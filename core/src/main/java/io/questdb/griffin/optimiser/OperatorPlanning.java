@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
-import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -217,12 +216,12 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The algorithm of a single-key sort whose input emits its rows in the order of the key, see
-     * {@link #isKeyOrdered}, null for any other sort: the sort keeps the input's order, see
+     * {@link PhysicalProperties#isKeyOrdered}, null for any other sort: the sort keeps the input's order, see
      * {@link SortPlan.Algorithm#INPUT_ORDER}, when it designates no other timestamp than the input, and declares its own
      * designated timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}.
      */
     private static SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort) {
-        if (sort.getColumnIds().size() != 1 || !isKeyOrdered(sort)) {
+        if (sort.getColumnIds().size() != 1 || !PhysicalProperties.isKeyOrdered(sort)) {
             return null;
         }
         final int sortedIndex = sort.getOutput().getTimestampIndex();
@@ -388,16 +387,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the input of the sort emits its rows in the order of the sort's first key, see
-     * {@link PhysicalProperties#orderOf}.
-     */
-    private static boolean isKeyOrdered(SortPlan sort) {
-        final LogicalPlan input = sort.getChild();
-        return PhysicalProperties.orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)))
-                == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
-    }
-
-    /**
      * Whether a capability an algorithm choice reads holds; the plan must carry it.
      */
     private static boolean isKnownYes(PhysicalProperties.Capability capability) {
@@ -513,17 +502,6 @@ final class OperatorPlanning implements Mutable {
      */
     private static LogicalPlan sharedTarget(LogicalPlan source) {
         return LogicalPlans.unwrapColumnProjections(LogicalPlans.leadingBranch(source));
-    }
-
-    /**
-     * The order the input of the sort emits the sort's first key in, as the plan proves it, see
-     * {@link PhysicalProperties#orderOf}, when that key is the input's designated timestamp;
-     * {@link PhysicalProperties.ScanDirection#OTHER} for any other key.
-     */
-    private static PhysicalProperties.ScanDirection timestampKeyOrder(SortPlan sort) {
-        final LogicalPlan input = sort.getChild();
-        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        return keyIndex == PhysicalProperties.timestampIndex(input) ? PhysicalProperties.orderOf(input, keyIndex) : PhysicalProperties.ScanDirection.OTHER;
     }
 
     /**
@@ -727,13 +705,13 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Whether the fill reads its input in the order the input delivers: ascending by the bucket, see
-     * {@link #isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
+     * {@link PhysicalProperties#isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
      * {@link PlanToFactoryRules#isPrevRowRead}, needs an input with random access as well, or a copy that gives it, see
      * {@link #copyInput}.
      */
     static boolean isFillInputOrdered(FillPlan fill) {
         final LogicalPlan input = fill.getChild();
-        return isFillBucketOrdered(fill)
+        return PhysicalProperties.isFillBucketOrdered(fill)
                 && (!PlanToFactoryRules.isPrevRowRead(fill) || PhysicalProperties.supportsRandomAccess(input) == PhysicalProperties.Capability.YES
                 || isRandomAccessCopyable(input));
     }
@@ -978,7 +956,7 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The index of the grouping expression a stream GROUP BY can finish its groups by, -1 for none: one that never
-     * decreases along the input rows, see {@link #isAscendingKey}, of a serial or parallel GROUP BY without grouping
+     * decreases along the input rows, see {@link PhysicalProperties#isAscendingKey}, of a serial or parallel GROUP BY without grouping
      * sets or shared reads that may stream at all, see {@link #isStreamable}.
      */
     private int streamKeyIndex(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
@@ -990,7 +968,7 @@ final class OperatorPlanning implements Mutable {
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (isAscendingKey(aggregate, keys.getQuick(i), isParallel)) {
+            if (PhysicalProperties.isAscendingKey(aggregate, keys.getQuick(i), isParallel)) {
                 return i;
             }
         }
@@ -1027,14 +1005,14 @@ final class OperatorPlanning implements Mutable {
      * How the stream GROUP BY that aggregates the buckets of an interpolating SAMPLE BY runs, see
      * {@link SampleByPlan#getPreAggregation()}; null when the interpolating factory aggregates the rows itself. The
      * SAMPLE BY binds a bucket, see {@link SampleByPlan#getBucket()}, that never decreases along the rows of the base
-     * read forward, see {@link #isAscendingKey}, and may stream, see {@link #isStreamable}, with aggregates whose
+     * read forward, see {@link PhysicalProperties#isAscendingKey}, and may stream, see {@link #isStreamable}, with aggregates whose
      * fixed-size states the interpolation copies, see {@link BoundExpression#SCALAR_STATE}. It runs in parallel where a
      * GROUP BY over the base would.
      */
     private AggregatePlan.Algorithm preAggregation(SampleByPlan sample, LogicalPlan base) throws SqlException {
         final BoundExpression bucket = sample.getBucket();
         if (bucket == null || !LogicalPlans.isStableWithinExecution(bucket) || !isStreamable(sample, base)
-                || !isAscendingKey(sample, bucket, false)) {
+                || !PhysicalProperties.isAscendingKey(sample, bucket, false)) {
             return null;
         }
         final ObjList<FunctionExpression> aggregates = sample.getAggregates();
@@ -1342,10 +1320,10 @@ final class OperatorPlanning implements Mutable {
         final SortPlan sort = (SortPlan) LogicalPlans.skipProjects(limited);
         final LogicalPlan input = sort.getChild();
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        final boolean isTimestampOrdered = isTimestampOrdered(sort);
+        final boolean isTimestampOrdered = PhysicalProperties.isTimestampOrdered(sort);
         final SortPlan.Algorithm keyOrderAlgorithm = isRowIdSortRequired(sort) ? null : deliveredSortAlgorithm(sort);
         final boolean isOrderDelivered = keyOrderAlgorithm != null
-                || !isRowIdSortRequired(sort) && isAdviceFollowed(input) && PlanToFactoryRules.hasAdvisedInput(input);
+                || !isRowIdSortRequired(sort) && PhysicalProperties.isOrderAdviceDelivered(input);
         final SortPlan.Algorithm deliveredAlgorithm = keyOrderAlgorithm != null ? keyOrderAlgorithm : SortPlan.Algorithm.INPUT_ORDER;
         if (keyOrderAlgorithm != null || isTimestampOrdered) {
             readOrder(input, false, true);
@@ -1373,7 +1351,7 @@ final class OperatorPlanning implements Mutable {
         }
         if (!isRandomAccess) {
             limit.setApplication(LimitPlan.Application.SORT);
-            if (isCopiedPresorted(sort)) {
+            if (PhysicalProperties.isCopiedPresorted(sort)) {
                 readOrder(input, false, true);
                 sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED);
             } else {
@@ -1537,12 +1515,11 @@ final class OperatorPlanning implements Mutable {
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
         final int timestampIndex = PhysicalProperties.timestampIndex(input);
         readOrder(input, true, keyIndex == timestampIndex);
-        final boolean isAdviceFollowed = isAdviceFollowed(input);
         if (isRowIdSortRequired(sort)) {
             sort.setAlgorithm(sortAlgorithm(input));
-        } else if (isAdviceFollowed && PlanToFactoryRules.hasAdvisedInput(input)) {
+        } else if (PhysicalProperties.isOrderAdviceDelivered(input)) {
             sort.setAlgorithm(SortPlan.Algorithm.INPUT_ORDER);
-        } else if (isAdviceFollowed && sort.isMarkoutHorizon()) {
+        } else if (isAdviceFollowed(input) && sort.isMarkoutHorizon()) {
             final int sortedIndex = sort.getOutput().getTimestampIndex();
             sort.setAlgorithm(sortedIndex < 0 || sortedIndex == timestampIndex || !isTimestampRequired
                     ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION);
@@ -1558,7 +1535,7 @@ final class OperatorPlanning implements Mutable {
     private void planWindow(WindowPlan window) {
         final LogicalPlan input = window.getChild();
         final SortKeys queryOrder = window.getQueryOrder();
-        final boolean isAdviceFollowed = isAdviceFollowed(input) && PlanToFactoryRules.hasAdvisedInput(input);
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input);
         final int timestampIndex = PhysicalProperties.timestampIndex(input);
         boolean isDirectionRead = false;
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
@@ -1567,8 +1544,8 @@ final class OperatorPlanning implements Mutable {
             final boolean isTimestampKey = order.size() == 1
                     && (queryOrder.size() < 2 || (window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.ORDERED_INPUT) != 0)
                     && input.getOutput().getColumnIndexById(order.getQuick(0)) == timestampIndex;
-            final boolean isOrderDelivered = isAdviceFollowed && spec.isOrderedByQueryOrder(queryOrder)
-                    || isTimestampKey && isTimestampKeyOrdered(input, spec);
+            final boolean isOrderDelivered = isAdviceDelivered && spec.isOrderedByQueryOrder(queryOrder)
+                    || isTimestampKey && PhysicalProperties.isTimestampKeyOrdered(input, spec);
             spec.setOrderDelivered(isOrderDelivered);
             isDirectionRead |= isTimestampKey || isOrderDelivered;
         }
@@ -2050,20 +2027,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the key never decreases along the input rows of the grouping: a TIMESTAMP, LONG or INT whose order the
-     * input proves, see {@link PhysicalProperties#keyOrder}, forward, or backward under a parallel GROUP BY, which reads
-     * the page frames of its base in the order it picks.
-     */
-    static boolean isAscendingKey(GroupingPlan grouping, BoundExpression key, boolean isParallel) {
-        final int keyType = key.getDataType();
-        if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
-            return false;
-        }
-        final PhysicalProperties.ScanDirection order = PhysicalProperties.keyOrder(grouping.getChild(), key);
-        return order == PhysicalProperties.ScanDirection.FORWARD || isParallel && order == PhysicalProperties.ScanDirection.BACKWARD;
-    }
-
-    /**
      * True when the light cached window reads its input: every window result is fixed-width and every window that
      * orders its own rows sorts by keys that encode.
      */
@@ -2077,28 +2040,6 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return true;
-    }
-
-    /**
-     * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
-     * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
-     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, which is the direction the input reports,
-     * see {@link PhysicalProperties#scanDirection}, as the sort reads that direction to tell whether it scans against its
-     * own order.
-     */
-    static boolean isCopiedPresorted(SortPlan sort) {
-        final PhysicalProperties.ScanDirection keyOrder = timestampKeyOrder(sort);
-        return keyOrder != PhysicalProperties.ScanDirection.OTHER && keyOrder == PhysicalProperties.scanDirection(sort.getChild());
-    }
-
-    /**
-     * True when the input of the fill emits its rows ascending by the bucket, as the plan proves it, see
-     * {@link PhysicalProperties#orderOf}.
-     */
-    static boolean isFillBucketOrdered(FillPlan fill) {
-        final LogicalPlan input = fill.getChild();
-        final int bucketIndex = input.getOutput().getColumnIndexById(fill.getTimestampColumnId());
-        return PhysicalProperties.orderOf(input, bucketIndex) == PhysicalProperties.ScanDirection.FORWARD;
     }
 
     /**
@@ -2210,30 +2151,6 @@ final class OperatorPlanning implements Mutable {
      */
     static boolean isStreamedWindow(WindowSpec spec, FunctionExpression function) {
         return (spec.getOrderByColumnIds().size() == 0 || spec.isOrderDelivered()) && (function.getFunctionFlags() & BoundExpression.MULTI_PASS) == 0;
-    }
-
-    /**
-     * True when the input of the window emits its rows in the order of the spec's only key, the input's designated
-     * timestamp: in the direction the input reports for a RANGE frame, which requires a designated timestamp and trusts
-     * it, else in the order the plan proves, see {@link PhysicalProperties#orderOf}.
-     */
-    static boolean isTimestampKeyOrdered(LogicalPlan input, WindowSpec spec) {
-        final IntList order = spec.getOrderByColumnIds();
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        if (order.size() != 1 || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
-            return false;
-        }
-        final PhysicalProperties.ScanDirection keyOrder = spec.getFramingMode() == WindowExpression.FRAMING_RANGE
-                ? PhysicalProperties.scanDirection(input) : PhysicalProperties.orderOf(input, timestampIndex);
-        return keyOrder == PhysicalProperties.ScanDirection.of(spec.getOrderByDirections().getQuick(0));
-    }
-
-    /**
-     * True when the input of the sort emits its rows in the order of the sort's first key, its designated timestamp,
-     * see {@link #timestampKeyOrder}.
-     */
-    static boolean isTimestampOrdered(SortPlan sort) {
-        return timestampKeyOrder(sort) == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**

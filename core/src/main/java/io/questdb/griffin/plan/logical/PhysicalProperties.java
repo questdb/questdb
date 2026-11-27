@@ -28,7 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -85,6 +87,49 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the key never decreases along the input rows of the grouping: a TIMESTAMP, LONG or INT whose order the
+     * input proves, see {@link #keyOrder}, forward, or backward under a parallel GROUP BY, which reads the page frames
+     * of its base in the order it picks.
+     */
+    public static boolean isAscendingKey(GroupingPlan grouping, BoundExpression key, boolean isParallel) {
+        final int keyType = key.getDataType();
+        if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
+            return false;
+        }
+        final ScanDirection order = keyOrder(grouping.getChild(), key);
+        return order == ScanDirection.FORWARD || isParallel && order == ScanDirection.BACKWARD;
+    }
+
+    /**
+     * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
+     * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
+     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, which is the direction the input reports,
+     * see {@link #scanDirection}, as the sort reads that direction to tell whether it scans against its own order.
+     */
+    public static boolean isCopiedPresorted(SortPlan sort) {
+        final ScanDirection keyOrder = timestampKeyOrder(sort);
+        return keyOrder != ScanDirection.OTHER && keyOrder == scanDirection(sort.getChild());
+    }
+
+    /**
+     * True when the input of the fill emits its rows ascending by the bucket, as the plan proves it, see
+     * {@link #orderOf}.
+     */
+    public static boolean isFillBucketOrdered(FillPlan fill) {
+        final LogicalPlan input = fill.getChild();
+        return orderOf(input, input.getOutput().getColumnIndexById(fill.getTimestampColumnId())) == ScanDirection.FORWARD;
+    }
+
+    /**
+     * True when the input of the sort emits its rows in the order of the sort's first key, see {@link #orderOf}.
+     */
+    public static boolean isKeyOrdered(SortPlan sort) {
+        final LogicalPlan input = sort.getChild();
+        return orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)))
+                == ScanDirection.of(sort.getDirections().getQuick(0));
+    }
+
+    /**
      * Whether the factory, or a factory along its base chain, reads long_sequence().
      */
     public static Capability isLongSequence(LogicalPlan plan) {
@@ -110,6 +155,15 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the input delivers the order its consumer requested of the scans under it: the input follows that
+     * order advice, see {@link #followsOrderAdvice}, and the advice reaches a filtered table scan, see
+     * {@link PlanToFactoryRules#hasAdvisedInput}.
+     */
+    public static boolean isOrderAdviceDelivered(LogicalPlan input) {
+        return followsOrderAdvice(input) == Capability.YES && PlanToFactoryRules.hasAdvisedInput(input);
+    }
+
+    /**
      * Whether the plan passes on the rows of its ordered input themselves, see {@link #orderedInput}, which a copy of
      * either holds alike: a filter, a LIMIT the sort under it does not apply, a sort that keeps its input's order and a
      * projection the window factories do not build.
@@ -124,6 +178,30 @@ public final class PhysicalProperties {
                             || PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.SELECTION;
             default -> false;
         };
+    }
+
+    /**
+     * True when the input of the window emits its rows in the order of the spec's only key, the input's designated
+     * timestamp: in the direction the input reports for a RANGE frame, which requires a designated timestamp and trusts
+     * it, else in the order the plan proves, see {@link #orderOf}.
+     */
+    public static boolean isTimestampKeyOrdered(LogicalPlan input, WindowSpec spec) {
+        final IntList order = spec.getOrderByColumnIds();
+        final int timestampIndex = timestampIndex(input);
+        if (order.size() != 1 || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
+            return false;
+        }
+        final ScanDirection keyOrder = spec.getFramingMode() == WindowExpression.FRAMING_RANGE
+                ? scanDirection(input) : orderOf(input, timestampIndex);
+        return keyOrder == ScanDirection.of(spec.getOrderByDirections().getQuick(0));
+    }
+
+    /**
+     * True when the input of the sort emits its rows in the order of the sort's first key, its designated timestamp,
+     * see {@link #timestampKeyOrder}.
+     */
+    public static boolean isTimestampOrdered(SortPlan sort) {
+        return timestampKeyOrder(sort) == ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**
@@ -552,6 +630,16 @@ public final class PhysicalProperties {
      */
     public static int timestampIndex(LogicalPlan plan) {
         return timestamp(plan, null, false);
+    }
+
+    /**
+     * The order the input of the sort emits the sort's first key in, as the plan proves it, see {@link #orderOf}, when
+     * that key is the input's designated timestamp; {@link ScanDirection#OTHER} for any other key.
+     */
+    public static ScanDirection timestampKeyOrder(SortPlan sort) {
+        final LogicalPlan input = sort.getChild();
+        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
+        return keyIndex == timestampIndex(input) ? orderOf(input, keyIndex) : ScanDirection.OTHER;
     }
 
     /**

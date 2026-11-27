@@ -314,7 +314,7 @@ final class PhysicalChoiceVerifier {
     /**
      * Whether the stream choice of the aggregate holds: a GROUP BY that streams is a serial or parallel GROUP BY without
      * grouping sets that streams by one of its keys that never decreases along its input rows, see
-     * {@link OperatorPlanning#isAscendingKey}, and scans backward only in parallel; any other aggregate never scans
+     * {@link PhysicalProperties#isAscendingKey}, and scans backward only in parallel; any other aggregate never scans
      * backward.
      */
     private static boolean isStreamConsistent(AggregatePlan aggregate, AggregatePlan.Algorithm algorithm, PlanToFactoryRules.AggregateFactory factory) {
@@ -327,7 +327,7 @@ final class PhysicalChoiceVerifier {
                 || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
             return false;
         }
-        return OperatorPlanning.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel);
+        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel);
     }
 
     /**
@@ -339,16 +339,13 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the input of the sort delivers its order: the input follows the order advice the sort gave its scans, or
-     * emits its rows in the order of the sort's only key, see {@link PhysicalProperties#orderOf}.
+     * Whether the input of the sort delivers its order: the input delivers the order advice the sort gave its scans, see
+     * {@link PhysicalProperties#isOrderAdviceDelivered}, or emits its rows in the order of the sort's only key, see
+     * {@link PhysicalProperties#isKeyOrdered}.
      */
     private static boolean isOrderDelivered(SortPlan sort) {
-        final LogicalPlan input = sort.getChild();
-        if (PhysicalProperties.followsOrderAdvice(input) == PhysicalProperties.Capability.YES && PlanToFactoryRules.hasAdvisedInput(input)) {
-            return true;
-        }
-        return sort.getColumnIds().size() == 1 && PhysicalProperties.orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)))
-                == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
+        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild())
+                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort);
     }
 
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
@@ -671,7 +668,7 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isValid = algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS
                 ? inputTimestampIndex == fill.derivedTimestampIndex()
-                : algorithm != FillPlan.Algorithm.INPUT_ORDER || OperatorPlanning.isFillBucketOrdered(fill);
+                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill);
         return isValid ? null : PlanVerifier.FILL_ALGORITHM;
     }
 
@@ -826,10 +823,10 @@ final class PhysicalChoiceVerifier {
         }
         if (isCopiedLimited(algorithm)) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
-                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && !OperatorPlanning.isCopiedPresorted(sort)
+                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && !PhysicalProperties.isCopiedPresorted(sort)
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
-        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !OperatorPlanning.isTimestampOrdered(sort)
+        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort)
                 || isTopK(algorithm) && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
                 ? PlanVerifier.LIMIT_APPLICATION : null;
     }
@@ -980,12 +977,11 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final LogicalPlan input = window.getChild();
-        final boolean isAdviceFollowed = PhysicalProperties.followsOrderAdvice(input) == PhysicalProperties.Capability.YES
-                && PlanToFactoryRules.hasAdvisedInput(input);
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input);
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
-            if (spec.isOrderDelivered() && !(isAdviceFollowed && spec.isOrderedByQueryOrder(window.getQueryOrder())
-                    || OperatorPlanning.isTimestampKeyOrdered(input, spec))) {
+            if (spec.isOrderDelivered() && !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
+                    || PhysicalProperties.isTimestampKeyOrdered(input, spec))) {
                 return PlanVerifier.WINDOW_ORDER;
             }
         }
