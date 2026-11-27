@@ -1422,6 +1422,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
                         Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latest.getAlgorithm());
                         latest.setAlgorithm(LatestByPlan.Algorithm.LIGHT);
                     }, PlanVerifier.INPUT_RANDOM_ACCESS);
+            assertAlgorithmContradicts("SELECT ts, k FROM (SELECT ts, k FROM ra_a UNION ALL SELECT a.ts, a.k FROM ra_a a CROSS JOIN ra_b b) ORDER BY ts",
+                    SetOperationPlan.class, operation -> {
+                        Assert.assertNull(operation.getRightBranchSort());
+                        operation.setMerge(operation.isMerged(), SortPlan.Algorithm.LIGHT);
+                    }, PlanVerifier.INPUT_RANDOM_ACCESS);
+            assertAlgorithmContradicts("SELECT DISTINCT ts, k, row_number() OVER () rn FROM ra_a", DistinctPlan.class, distinct -> {
+                Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm());
+                distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
+            }, PlanVerifier.INPUT_RANDOM_ACCESS);
         });
     }
 

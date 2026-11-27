@@ -74,7 +74,7 @@ public final class PlanToFactoryRules {
         if (postingDistinctScan(aggregate) != null) {
             return AggregateFactory.POSTING_DISTINCT;
         }
-        if (aggregate.getChild() instanceof HorizonJoinPlan horizon && horizon.getConsumer() == HorizonJoinPlan.Consumer.AGGREGATE) {
+        if (horizonRead(aggregate) != null) {
             return AggregateFactory.HORIZON;
         }
         if (LogicalPlans.isCount(aggregate)) {
@@ -274,26 +274,46 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * The HORIZON JOIN the aggregate builds into its factory, whose master the aggregate reads as its input, see
+     * {@link AggregateFactory#HORIZON}; null for any other plan.
+     */
+    public static HorizonJoinPlan horizonRead(LogicalPlan plan) {
+        return plan instanceof AggregatePlan aggregate && aggregate.getChild() instanceof HorizonJoinPlan horizon
+                && horizon.getConsumer() == HorizonJoinPlan.Consumer.AGGREGATE ? horizon : null;
+    }
+
+    /**
      * How the factory of the plan reads the rows of its input {@code index}, the node {@link #accessedInput} gives, which
-     * decides whether it reads a copy of them, see {@link LogicalPlan#getOutputCopy()}. A join reads its master by row
-     * id for a SPLICE or markout first step, its slave by row id for a SPLICE, light hash or light temporal step, and,
-     * before operator planning decides the step, for an ASOF or LT step over a slave column its full-fat join cannot
-     * carry, see {@link #fullFatTemporalRejectedColumn}; it reads an input again for each row of another for a nested
-     * loop, see {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again, see
+     * decides whether the input needs random access and whether the factory reads a copy of its rows, see
+     * {@link LogicalPlan#getOutputCopy()}. A join reads its master by row id for a first step that reads its master so,
+     * see {@link #isMasterReadByRowId}, its slave by row id for a SPLICE, light hash or light temporal step, and, before
+     * operator planning decides the step, for an ASOF or LT step over a slave column its full-fat join cannot carry, see
+     * {@link #fullFatTemporalRejectedColumn}; it reads an input again for each row of another for a nested loop, see
+     * {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again, see
      * {@link JoinInput#isMasterRewound()}, unless a rewind does not read that input again, see
-     * {@link #isSlaveRereadOnRewind}. A serial HORIZON JOIN, or the aggregate that builds one, reads the master by row
-     * id; a fill reads its input by row id for PREV values, see {@link #isPrevRowRead}, and the base of a SAMPLE BY
-     * with keys once more; a LATEST BY that does not scan a table reads its base once more or by row id; a LIMIT
-     * operator that may count from the last row reads its input once more. The other consumers read as far as operator
-     * planning decided them, and an undecided one reads each input once.
+     * {@link #isSlaveRereadOnRewind}. A sort whose algorithm keeps row ids, see {@link SortPlan.Algorithm#isRowIdRead},
+     * reads its input by row id, as a UNION ALL reads its right input when it sorts that branch so; a light cached
+     * window and a time-series DISTINCT read their input by row id. A serial HORIZON JOIN, or the aggregate that builds
+     * one, see {@link #horizonRead}, reads the master by row id; a fill reads its input by row id for PREV values, see
+     * {@link #isPrevRowRead}, and the base of a SAMPLE BY with keys once more; a LATEST BY that does not scan a table
+     * reads its base once more or by row id; a LIMIT operator that may count from the last row reads its input once
+     * more. The other consumers read as far as operator planning decided them, and an undecided one reads each input
+     * once. Order planning asks before any of it is decided, see {@link #mayReadByRowId}.
      */
     public static InputAccess inputAccess(LogicalPlan plan, int index) {
         return switch (plan) {
             case JoinPlan join -> joinInputAccess(join.getOrderedInputs(), index);
             case HorizonJoinPlan horizon -> index == 0 && horizon.getAlgorithm() == HorizonJoinPlan.Algorithm.SERIAL
                     ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
-            case AggregatePlan aggregate when aggregateFactory(aggregate) == AggregateFactory.HORIZON ->
+            case AggregatePlan aggregate when horizonRead(aggregate) != null ->
                     aggregate.getAlgorithm() == AggregatePlan.Algorithm.SERIAL ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+            case SortPlan sort -> isRowIdRead(sort.getAlgorithm()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+            case SetOperationPlan operation ->
+                    index == 1 && isRowIdRead(operation.getRightBranchSort()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+            case WindowPlan window ->
+                    window.getAlgorithm() == WindowPlan.Algorithm.CACHED_LIGHT ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+            case DistinctPlan distinct ->
+                    distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
             case FillPlan fill -> switch (fill.getAlgorithm()) {
                 case SAMPLE_BY_ROWS ->
                         isKeyedSampleBy((SampleByPlan) fill.getChild()) ? InputAccess.REREAD : InputAccess.ONCE;
@@ -345,7 +365,7 @@ public final class PlanToFactoryRules {
             case ProjectPlan project when projectionFactory(project) == ProjectionFactory.WINDOW
                     || projectionFactory(project) == ProjectionFactory.WINDOW_JOIN ->
                     project.getChild().getOutputCopy() != null;
-            case AggregatePlan aggregate when aggregateFactory(aggregate) == AggregateFactory.HORIZON ->
+            case AggregatePlan aggregate when horizonRead(aggregate) != null ->
                     aggregate.getChild().getOutputCopy() != null;
             default -> false;
         };
@@ -456,6 +476,16 @@ public final class PlanToFactoryRules {
      */
     public static boolean isMasterNullKeyChecked(JoinInput step) {
         return step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL && step.getJoinType().isSlaveNulling();
+    }
+
+    /**
+     * Whether the join step reads its master, the join of the inputs before it, back by row id, which requires that
+     * master to have random access: a SPLICE or markout step, and a light hash join that hashes its master, see
+     * {@link BuildSide#MASTER}, or may hash it at execution, see {@link BuildSide#SMALLER}.
+     */
+    public static boolean isMasterReadByRowId(JoinInput step) {
+        return step.getJoinType() == JoinKind.SPLICE || step.getAlgorithm() == JoinInput.Algorithm.MARKOUT
+                || step.isAlgorithmDecided() && (step.getBuildSide() == BuildSide.MASTER || step.getBuildSide() == BuildSide.SMALLER);
     }
 
     /**
@@ -694,6 +724,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
+     * before operator planning decides how the plan reads them, see {@link #inputAccess}: a join as the step that reads
+     * the input decides from its join type, a HORIZON JOIN and the aggregate that builds one, see {@link #horizonRead},
+     * their master, which they read by row id unless they read its page frames in parallel, and a fill the rows of the
+     * PREV values it reads again, see {@link #isPrevRowRead}. A LATEST BY reads its base by row id only where the base
+     * offers it, so it requires no random access.
+     */
+    public static boolean mayReadByRowId(LogicalPlan plan, int index) {
+        return switch (plan) {
+            case JoinPlan join -> inputAccess(join, index) == InputAccess.BY_ROW_ID;
+            case HorizonJoinPlan _ -> index == 0;
+            case AggregatePlan aggregate -> index == 0 && horizonRead(aggregate) != null;
+            case FillPlan fill -> isPrevRowRead(fill);
+            default -> false;
+        };
+    }
+
+    /**
      * How the factory of the join step finds the rows that pass its ON residual with a row whose keys are all NULL, see
      * {@link NullKeyMatch}: per slave row when the ON residual reads only the slave input, per master row when it
      * reads only the master input, either only when it takes the same value for a row on every evaluation, see
@@ -789,8 +837,7 @@ public final class PlanToFactoryRules {
     public static LogicalPlan accessedInput(LogicalPlan plan, int index) {
         return switch (plan) {
             case JoinPlan join -> join.getOrderedInputs().getQuick(index).getInput();
-            case AggregatePlan aggregate when aggregateFactory(aggregate) == AggregateFactory.HORIZON ->
-                    ((HorizonJoinPlan) aggregate.getChild()).getMaster();
+            case AggregatePlan aggregate when horizonRead(aggregate) != null -> horizonRead(aggregate).getMaster();
             case LatestByPlan latest -> latestByBase(latest);
             case FillPlan fill when fill.getAlgorithm() == FillPlan.Algorithm.SAMPLE_BY_ROWS ->
                     sampleByBase((SampleByPlan) fill.getChild());
@@ -957,10 +1004,13 @@ public final class PlanToFactoryRules {
                 && limit.getHi() == null && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) == 1;
     }
 
+    private static boolean isRowIdRead(@Nullable SortPlan.Algorithm algorithm) {
+        return algorithm != null && algorithm.isRowIdRead();
+    }
+
     private static InputAccess joinInputAccess(ObjList<JoinInput> ordered, int index) {
         if (index == 0) {
-            final JoinInput first = ordered.size() > 1 ? ordered.getQuick(1) : null;
-            if (first != null && (first.getJoinType() == JoinKind.SPLICE || first.getAlgorithm() == JoinInput.Algorithm.MARKOUT)) {
+            if (ordered.size() > 1 && isMasterReadByRowId(ordered.getQuick(1))) {
                 return InputAccess.BY_ROW_ID;
             }
             return isMasterRewoundAfter(ordered, 0) ? InputAccess.REWOUND : InputAccess.ONCE;

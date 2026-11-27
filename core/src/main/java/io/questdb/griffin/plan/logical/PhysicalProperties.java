@@ -566,10 +566,11 @@ public final class PhysicalProperties {
 
     private static int aggregate(AggregatePlan aggregate) {
         final Capability isKeyed = Capability.of(aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets());
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
-        if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
-            return computed(isKeyed, ScanDirection.FORWARD, capability(derive(((HorizonJoinPlan) aggregate.getChild()).getMaster(), null), LONG_SEQUENCE));
+        final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
+        if (horizon != null) {
+            return computed(isKeyed, ScanDirection.FORWARD, capability(derive(horizon.getMaster(), null), LONG_SEQUENCE));
         }
+        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
         if (factory == PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT) {
             return computed(Capability.NO, ScanDirection.FORWARD, Capability.NO);
         }

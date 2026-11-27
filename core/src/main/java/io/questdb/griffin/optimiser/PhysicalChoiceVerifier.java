@@ -252,18 +252,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the join step at ordered position {@code position} reads the join of the inputs before it back by row id,
-     * which requires that join to have random access: a light hash join that hashes its master, and a markout or SPLICE
-     * join after the first step. The read of the first input by a first step is the join's read of that input, see
-     * {@link PlanToFactoryRules#inputAccess}.
-     */
-    private static boolean isJoinedMasterReadByRowId(JoinInput step, int position) {
-        final JoinInput.Algorithm algorithm = step.getAlgorithm();
-        return step.isAlgorithmDecided() && step.getBuildSide() == BuildSide.MASTER
-                || position > 1 && (algorithm == JoinInput.Algorithm.MARKOUT || algorithm == JoinInput.Algorithm.SPLICE);
-    }
-
-    /**
      * Whether a step of the join under a MASTER_SUFFIX LIMIT may let its smaller input drive it although the master's
      * parallel filter returns the last rows of the master, whose suffix the LIMIT reads in master order.
      */
@@ -285,9 +273,10 @@ final class PhysicalChoiceVerifier {
      * or the GROUP BY's base: the source's page frames, or the frames under the filter it steals from the source, as
      * {@link OperatorPlanning#hasParallelFunctions} and {@link OperatorPlanning#isParallelGroupBy} allow.
      */
-    private static boolean isParallelAggregate(AggregatePlan aggregate, AggregatePlan.Algorithm algorithm, boolean isHorizon, boolean isPlanned) {
-        final LogicalPlan source = isHorizon ? ((HorizonJoinPlan) aggregate.getChild()).getMaster() : PlanToFactoryRules.aggregateBase(aggregate);
-        if (isHorizon ? !OperatorPlanning.hasParallelFunctions(aggregate) : !OperatorPlanning.isParallelGroupBy(aggregate, source)) {
+    private static boolean isParallelAggregate(AggregatePlan aggregate, AggregatePlan.Algorithm algorithm, boolean isPlanned) {
+        final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
+        final LogicalPlan source = horizon != null ? horizon.getMaster() : PlanToFactoryRules.aggregateBase(aggregate);
+        if (horizon != null ? !OperatorPlanning.hasParallelFunctions(aggregate) : !OperatorPlanning.isParallelGroupBy(aggregate, source)) {
             return false;
         }
         return algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER ? PlanToFactoryRules.stolenFilter(source) != null
@@ -360,14 +349,6 @@ final class PhysicalChoiceVerifier {
         }
         return sort.getColumnIds().size() == 1 && PhysicalProperties.orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)))
                 == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
-    }
-
-    /**
-     * Whether the sort reads its input back by row id, which requires an input with random access.
-     */
-    private static boolean isRowIdSort(@Nullable SortPlan.Algorithm algorithm) {
-        return algorithm == SortPlan.Algorithm.LIGHT || algorithm == SortPlan.Algorithm.LIMITED
-                || algorithm == SortPlan.Algorithm.PRESORTED_LIMITED || algorithm == SortPlan.Algorithm.LONG_TOP_K;
     }
 
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
@@ -587,7 +568,7 @@ final class PhysicalChoiceVerifier {
         final boolean isValid = hasChoice && switch (algorithm) {
             case HASH_JOIN -> !isHorizon && isHashJoin(aggregate.getHashJoin());
             case VECTORISED -> !isHorizon && PlanToFactoryRules.hasVectorShape(aggregate);
-            case PARALLEL, PARALLEL_STOLEN_FILTER -> isParallelAggregate(aggregate, algorithm, isHorizon, isPlanned);
+            case PARALLEL, PARALLEL_STOLEN_FILTER -> isParallelAggregate(aggregate, algorithm, isPlanned);
             case SERIAL -> true;
         };
         if (!isValid) {
@@ -636,7 +617,8 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks the algorithm operator planning records for the DISTINCT, see {@link DistinctPlan.Algorithm}: the
-     * time-series one exactly over an input with random access and a designated timestamp.
+     * time-series one over an input with a designated timestamp, whose random access {@link #inputReads} checks, and
+     * the hash one where the input lacks either.
      */
     static String distinct(DistinctPlan distinct, boolean isPlanned) {
         final DistinctPlan.Algorithm algorithm = distinct.getAlgorithm();
@@ -644,13 +626,16 @@ final class PhysicalChoiceVerifier {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final LogicalPlan input = distinct.getChild();
-        final PhysicalProperties.Capability isRandomAccess = PhysicalProperties.supportsRandomAccess(input);
         final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        if (isRandomAccess == PhysicalProperties.Capability.UNKNOWN || timestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {
+        if (timestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {
             return null;
         }
-        return (algorithm == DistinctPlan.Algorithm.TIME_SERIES) == (isRandomAccess == PhysicalProperties.Capability.YES && timestampIndex >= 0)
-                ? null : PlanVerifier.DISTINCT_ALGORITHM;
+        final boolean isValid = switch (algorithm) {
+            case TIME_SERIES -> timestampIndex >= 0;
+            case HASH ->
+                    timestampIndex < 0 || PhysicalProperties.supportsRandomAccess(input) != PhysicalProperties.Capability.YES;
+        };
+        return isValid ? null : PlanVerifier.DISTINCT_ALGORITHM;
     }
 
     /**
@@ -804,7 +789,8 @@ final class PhysicalChoiceVerifier {
         if (!isBuildSideSettled(join, position, step)) {
             return PlanVerifier.JOIN_BUILD_SIDE;
         }
-        return position > 0 && isJoinedMasterReadByRowId(step, position)
+        // The first step reads the first input, an input of the join, see PlanToFactoryRules.inputAccess.
+        return position > 1 && PlanToFactoryRules.isMasterReadByRowId(step)
                 && isUnsatisfied(PhysicalProperties.masterSupportsRandomAccess(join, position), isPlanned)
                 ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
     }
@@ -916,12 +902,9 @@ final class PhysicalChoiceVerifier {
 
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
-        if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
-            return PlanVerifier.SET_OPERATION_MERGE;
-        }
-        return isRowIdSort(rightSort) && isUnsatisfied(PhysicalProperties.supportsRandomAccess(operation.getRight()), isPlanned)
-                ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
+        return (operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
+                ? PlanVerifier.SET_OPERATION_MERGE : null;
     }
 
     static String sort(SortPlan sort, boolean isPlanned) {
@@ -929,13 +912,10 @@ final class PhysicalChoiceVerifier {
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
-        if (algorithm.isInputOrder() && !isMarkoutHorizonDelivered(sort) && !isOrderDelivered(sort)
+        return algorithm.isInputOrder() && !isMarkoutHorizonDelivered(sort) && !isOrderDelivered(sort)
                 || isBounded(algorithm) && !sort.isLimited()
-                || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null) {
-            return PlanVerifier.SORT_ALGORITHM;
-        }
-        return isRowIdSort(algorithm) && isUnsatisfied(PhysicalProperties.supportsRandomAccess(sort.getChild()), isPlanned)
-                ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
+                || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
+                ? PlanVerifier.SORT_ALGORITHM : null;
     }
 
     /**
@@ -969,12 +949,9 @@ final class PhysicalChoiceVerifier {
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             isStreamed &= OperatorPlanning.isStreamedWindow(window.getSpecs().getQuick(i), window.getFunctions().getQuick(i));
         }
-        if ((algorithm == WindowPlan.Algorithm.STREAMING) != isStreamed
-                || algorithm == WindowPlan.Algorithm.CACHED_LIGHT && !OperatorPlanning.isCachedLightShape(window)) {
-            return PlanVerifier.WINDOW_ALGORITHM;
-        }
-        return algorithm == WindowPlan.Algorithm.CACHED_LIGHT && isUnsatisfied(PhysicalProperties.supportsRandomAccess(window.getChild()), isPlanned)
-                ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
+        return (algorithm == WindowPlan.Algorithm.STREAMING) != isStreamed
+                || algorithm == WindowPlan.Algorithm.CACHED_LIGHT && !OperatorPlanning.isCachedLightShape(window)
+                ? PlanVerifier.WINDOW_ALGORITHM : null;
     }
 
     static String windowJoinStep(WindowJoinPlan windowJoin, int index, WindowJoinStep step, boolean isPlanned) {
