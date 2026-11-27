@@ -42,6 +42,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -4032,6 +4033,90 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotFloatingKeyBindsLinearlyInItsInValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, l LONG, v LONG)");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String key : new String[]{"d", "f", "l"}) {
+                    final boolean isFloating = !key.equals("l");
+                    final int count100 = preparedFunctionCount(compiler, inListPivot(key, 100, isFloating));
+                    final int count200 = preparedFunctionCount(compiler, inListPivot(key, 200, isFloating));
+                    final int count400 = preparedFunctionCount(compiler, inListPivot(key, 400, isFloating));
+                    Assert.assertEquals(key, 2 * (count200 - count100), count400 - count200);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyInListAtColumnLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, v LONG)");
+            execute("INSERT INTO t VALUES (0.5, 1), (1.5, 2), (1.5 + 5e-11, 4), (4999.5, 8), (7000.5, 16), (NULL, 32)");
+            final String expected = """
+                    c0\tc1\tc2\tc4999
+                    1\t6\tnull\t8
+                    """;
+            assertQuery("SELECT c0, c1, c2, c4999 FROM (" + inListPivot("d", 5_000, true) + ")")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN d = 0.5 THEN v END) c0, sum(CASE WHEN d = 1.5 THEN v END) c1,
+                        sum(CASE WHEN d = 2.5 THEN v END) c2, sum(CASE WHEN d = 4999.5 THEN v END) c4999
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyInValuesOfOtherTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, v LONG)");
+            execute("""
+                    INSERT INTO t VALUES (0.0, 0.0, 1), (-0.0, -0.0, 2), (1.0, 1.0, 4), (2.0, 2.0, 8), (3.0, 3.0, 16),
+                        (NULL, NULL, 32), (2.00000000005, 2.0, 64)
+                    """);
+            final String expected = """
+                    i\tz\ts\tl\tf\tn
+                    3\t3\t4\t72\t16\t32
+                    """;
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0 AS i, 0.0 AS z, 1::short AS s, 2::long AS l, 3::float AS f, NULL AS n))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN d = 0 THEN v END) i, sum(CASE WHEN d = 0.0 THEN v END) z, sum(CASE WHEN d = 1::short THEN v END) s,
+                        sum(CASE WHEN d = 2::long THEN v END) l, sum(CASE WHEN d = 3::float THEN v END) f, sum(CASE WHEN d = NULL THEN v END) n
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0 AS i, 0.0 AS z, 1::short AS s, 2::long AS l, 3::float AS f, NULL AS n))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN f = 0 THEN v END) i, sum(CASE WHEN f = 0.0 THEN v END) z, sum(CASE WHEN f = 1::short THEN v END) s,
+                        sum(CASE WHEN f = 2::long THEN v END) l, sum(CASE WHEN f = 3::float THEN v END) f, sum(CASE WHEN f = NULL THEN v END) n
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 0.0);
+            bindVariableService.setDouble(1, 1.0);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN ($1, $2))")
+                    .fails(40, "constant expected");
+        });
+    }
+
+    @Test
     public void testPivotInSubqueryValuesCompareAtTheirOwnType() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, ns TIMESTAMP_NS, d DATE, sym SYMBOL, i INT, l LONG, v LONG)");
@@ -7191,6 +7276,23 @@ public class PivotTest extends AbstractSqlParserTest {
         }
         Assert.assertEquals(pivot, expected.toString(), actual.toString());
         assertSqlCursors(reference, pivot);
+    }
+
+    private static String inListPivot(String key, int valueCount, boolean isFloating) {
+        final StringBuilder sql = new StringBuilder("SELECT * FROM t PIVOT (sum(v) FOR ").append(key).append(" IN (");
+        for (int i = 0; i < valueCount; i++) {
+            if (i > 0) {
+                sql.append(", ");
+            }
+            sql.append(i).append(isFloating ? ".5" : "").append(" AS c").append(i);
+        }
+        return sql.append("))").toString();
+    }
+
+    private static int preparedFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {
+        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            return compiler.getPreparedFunctionCount();
+        }
     }
 
     private static void assertViewCompileFlagsClear() {

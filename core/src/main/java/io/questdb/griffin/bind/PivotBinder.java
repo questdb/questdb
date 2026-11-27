@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.conditional.DoubleKeyIndex;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
@@ -61,7 +62,6 @@ import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.StringSink;
@@ -92,6 +92,8 @@ final class PivotBinder implements Mutable, WhereConjuncts {
      */
     private final ObjList<PivotForColumn> inColumns = new ObjList<>();
     private final IntList inCounts = new IntList();
+    // the IN values of a floating-point key or IN sub-query that = tells apart, see snapToInValue()
+    private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
     private final ObjList<ConstantExpression> inValues = new ObjList<>();
     private final JoinBinder joinBinder;
     private final StringSink pivotValueSink;
@@ -177,6 +179,7 @@ final class PivotBinder implements Mutable, WhereConjuncts {
         inBases.clear();
         inColumns.clear();
         inCounts.clear();
+        inKeys.clear();
         inValues.clear();
         windowColumns.clear();
         windowJoinPivotAggregatePool.clear();
@@ -335,6 +338,7 @@ final class PivotBinder implements Mutable, WhereConjuncts {
             final int base = inValues.size();
             boolean hasNull = false;
             pivotValues.clear();
+            inKeys.clear();
             scope.resetAliases();
             try (RecordCursor cursor = factory.getCursor(executionContext)) {
                 final Record record = cursor.getRecord();
@@ -344,7 +348,7 @@ final class PivotBinder implements Mutable, WhereConjuncts {
                     entry.put(pivotValueSink);
                     final CharSequence text = entry.toImmutable();
                     // = finds a NULL equal to a NULL, and two floating-point values within its tolerance equal
-                    if (isNull ? hasNull : isFloating ? hasEqualInValue(base, value.getDouble(record)) : !pivotValues.add(text)) {
+                    if (isNull ? hasNull : isFloating ? inKeys.add(value.getDouble(record)) > -1 : !pivotValues.add(text)) {
                         continue;
                     }
                     hasNull |= isNull;
@@ -765,21 +769,6 @@ final class PivotBinder implements Mutable, WhereConjuncts {
         return constant.markLiteral();
     }
 
-    /**
-     * Whether a floating-point IN value an IN sub-query returned from index {@code base} of {@link #inValues} on equals
-     * {@code value} as = finds it.
-     */
-    private boolean hasEqualInValue(int base, double value) {
-        for (int i = base, n = inValues.size(); i < n; i++) {
-            final ConstantExpression constant = inValues.getQuick(i);
-            if (!constant.isNull() && Numbers.equals(ColumnType.tagOf(constant.getDataType()) == ColumnType.FLOAT
-                    ? constant.getFloatValue() : constant.getDoubleValue(), value)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private int pivotInCount(PivotForColumn column) {
         final int index = pivotInIndex(column);
         return index < 0 ? column.getValueList().size() : inCounts.getQuick(index);
@@ -910,50 +899,48 @@ final class PivotBinder implements Mutable, WhereConjuncts {
     /**
      * Binds {@code key}, the DOUBLE or FLOAT key of FOR column {@code column}, as the first IN value it equals, of the
      * key's type, or as itself where it equals none: = compares such keys within a tolerance, so distinct keys can equal
-     * one IN value, and the cell of the value reads the rows of all of them as one group. An IN value equal to an
-     * earlier one never matches a key first, so it stays out.
+     * one IN value, and the cell of the value reads the rows of all of them as one group. The switch looks each IN
+     * value up as a DOUBLE, as = compares it with the key, see {@link DoubleKeyIndex}; an IN value equal to an earlier
+     * one never matches a key first, so it stays out, and the switch never finds two of its WHEN values equal.
      */
     private BoundExpression snapToInValue(BoundExpression key, PivotForColumn column, OutputSchema scope, SqlExecutionContext executionContext)
             throws SqlException {
         final int position = key.getPosition();
+        final int keyType = key.getDataType();
         final int base = inArguments.size();
         try {
-            inArguments.add(key);
+            // Every IN value binds before the index takes any: a value can bind a PIVOT of its own, which uses the index.
             for (int k = 0, n = pivotInCount(column); k < n; k++) {
-                final BoundExpression value = pivotInValue(column, k, scope, executionContext);
-                if (value instanceof ConstantExpression constant && constant.isNull() || hasEqualWhenValue(base, value, scope, executionContext)) {
+                inArguments.add(pivotInValue(column, k, scope, executionContext));
+            }
+            final int whenBase = inArguments.size();
+            inArguments.add(key);
+            inKeys.clear();
+            for (int k = base; k < whenBase; k++) {
+                final BoundExpression value = inArguments.getQuick(k);
+                final int valueTag = ColumnType.tagOf(value.getDataType());
+                final BoundExpression when = valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
+                        ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext);
+                if (!(when instanceof ConstantExpression constant)) {
+                    throw SqlException.$(value.getPosition(), "constant expected");
+                }
+                if (constant.isNull() || inKeys.add(valueTag == ColumnType.FLOAT ? constant.getFloatValue() : constant.getDoubleValue()) > -1) {
                     continue;
                 }
-                inArguments.add(value);
-                final BoundExpression copy = ctx.expressionRewriter.copy(value);
-                inArguments.add(copy.getDataType() == key.getDataType() ? copy : castTo(copy, key.getDataType(), position, scope, executionContext));
+                inArguments.add(when);
+                final BoundExpression copy = ctx.expressionRewriter.copy(when);
+                inArguments.add(copy.getDataType() == keyType ? copy : castTo(copy, keyType, position, scope, executionContext));
             }
             inArguments.add(ctx.expressionRewriter.copy(key));
             final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
             arguments.clear();
-            for (int k = base, n = inArguments.size(); k < n; k++) {
+            for (int k = whenBase, n = inArguments.size(); k < n; k++) {
                 arguments.add(inArguments.getQuick(k));
             }
         } finally {
             inArguments.setPos(base);
         }
         return ctx.functionBinder.bindCall("switch", position, scope, executionContext);
-    }
-
-    /**
-     * Whether a WHEN value of the switch {@link #snapToInValue} builds from index {@code base} of {@link #inArguments}
-     * on equals {@code value} as = finds it.
-     */
-    private boolean hasEqualWhenValue(int base, BoundExpression value, OutputSchema scope, SqlExecutionContext executionContext)
-            throws SqlException {
-        for (int i = base + 1, n = inArguments.size(); i < n; i += 2) {
-            final BoundExpression equals = ctx.functionBinder.bindCall("=", value.getPosition(), ctx.expressionRewriter.copy(inArguments.getQuick(i)),
-                    ctx.expressionRewriter.copy(value), scope, executionContext);
-            if (LogicalPlans.constantTruth(equals) == 1) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void validatePivotColumnNames(QueryModel pivot) throws SqlException {

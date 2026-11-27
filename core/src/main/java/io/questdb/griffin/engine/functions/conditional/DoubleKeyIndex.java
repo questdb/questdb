@@ -56,6 +56,7 @@ public final class DoubleKeyIndex {
     private static final long EXPONENT_BITS = 0x7FF0000000000000L;
     // the bits of non-negative doubles order as the doubles do
     private static final long GRID_LIMIT_BITS = Double.doubleToRawLongBits(1L << 30);
+    private static final int INITIAL_CAPACITY = 16;
     // Up to this many keys, comparing with each one costs about as much as a hash lookup when no
     // key matches, and less when one does; SwitchDoubleKeyBenchmark measures both.
     private static final int LINEAR_SCAN_LIMIT = 4;
@@ -68,7 +69,7 @@ public final class DoubleKeyIndex {
     private int usedSlots;
 
     public DoubleKeyIndex() {
-        allocate(16);
+        allocate(INITIAL_CAPACITY);
     }
 
     /**
@@ -97,6 +98,20 @@ public final class DoubleKeyIndex {
             file(keyIndex);
         }
         return -1;
+    }
+
+    /**
+     * Removes every key, and gives back the slots that many keys took.
+     */
+    public void clear() {
+        keys.clear();
+        nullKeyIndex = -1;
+        if (cells.length > INITIAL_CAPACITY) {
+            allocate(INITIAL_CAPACITY);
+        } else {
+            Arrays.fill(cells, EMPTY);
+            usedSlots = 0;
+        }
     }
 
     /**
