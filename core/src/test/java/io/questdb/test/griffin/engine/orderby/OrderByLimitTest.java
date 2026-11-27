@@ -960,6 +960,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         new LimitBounds(new LongConstant(10), null, 0),
                         sortColumnFilter,
                         -1,
+                        false,
                         sink,
                         configuration.getSqlSortValueMaxBytes()
                 );

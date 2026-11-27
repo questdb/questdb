@@ -627,7 +627,7 @@ final class SetOperationFactoryGenerator {
             Misc.free(branch, th);
             throw th;
         }
-        return sortGenerator.generateSort(metadata, branch, branchSortKeys, null, -1, configuration.isSqlOrderBySortEnabled(),
+        return sortGenerator.generateSort(metadata, branch, branchSortKeys, null, -1, false, configuration.isSqlOrderBySortEnabled(),
                 algorithm == SortPlan.Algorithm.MATERIALIZED, configuration.getSqlSortValueMaxBytes());
     }
 

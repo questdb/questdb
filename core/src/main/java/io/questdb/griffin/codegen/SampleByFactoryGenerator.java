@@ -358,7 +358,7 @@ final class SampleByFactoryGenerator {
                 assert !isEncoded || SortKeyEncoder.isSupported(sortMetadata, listColumnFilterA);
                 final RecordCursorFactory base = groupByFactory;
                 groupByFactory = null;
-                groupByFactory = sortGenerator.generateSort(sortMetadata, base, listColumnFilterA, null, -1, isEncoded, isMaterialized, configuration.getSqlSortValueMaxBytes());
+                groupByFactory = sortGenerator.generateSort(sortMetadata, base, listColumnFilterA, null, -1, false, isEncoded, isMaterialized, configuration.getSqlSortValueMaxBytes());
             }
 
             // A keyed fill copies the rows of an input without random access as it finds its keys.

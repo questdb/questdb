@@ -1353,7 +1353,7 @@ final class OperatorPlanning implements Mutable {
             limit.setApplication(LimitPlan.Application.SORT);
             if (PhysicalProperties.isCopiedPresorted(sort)) {
                 readOrder(input, false, true);
-                sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED);
+                sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED, PhysicalProperties.isScanAgainstOrder(sort));
             } else {
                 sort.setAlgorithm(SortPlan.Algorithm.COPIED_LIMITED);
             }

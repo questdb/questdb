@@ -823,7 +823,8 @@ final class PhysicalChoiceVerifier {
         }
         if (isCopiedLimited(algorithm)) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
-                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && !PhysicalProperties.isCopiedPresorted(sort)
+                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort)
+                    || sort.isScanAgainstOrder() != PhysicalProperties.isScanAgainstOrder(sort))
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
         return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort)

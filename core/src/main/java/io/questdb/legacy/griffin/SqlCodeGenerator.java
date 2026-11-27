@@ -10352,6 +10352,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     bounds,
                                     listColumnFilterA.copy(),
                                     baseCursorTimestampIndex,
+                                    baseCursorTimestampIndex != -1
+                                            && sortBase.getScanDirection() != SortedRecordCursorFactory.getScanDirection(listColumnFilterA),
                                     null,
                                     sortValueMaxBytes
                             );
@@ -10464,6 +10466,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 bounds,
                                 listColumnFilterA.copy(),
                                 sortTimestampIndex,
+                                sortTimestampIndex != -1
+                                        && sortBase.getScanDirection() != SortedRecordCursorFactory.getScanDirection(listColumnFilterA),
                                 sortSink,
                                 sortValueMaxBytes
                         );

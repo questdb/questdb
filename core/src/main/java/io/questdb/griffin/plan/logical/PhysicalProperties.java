@@ -103,12 +103,11 @@ public final class PhysicalProperties {
     /**
      * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
      * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
-     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, which is the direction the input reports,
-     * see {@link #scanDirection}, as the sort reads that direction to tell whether it scans against its own order.
+     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, in either direction, see
+     * {@link #isScanAgainstOrder}.
      */
     public static boolean isCopiedPresorted(SortPlan sort) {
-        final ScanDirection keyOrder = timestampKeyOrder(sort);
-        return keyOrder != ScanDirection.OTHER && keyOrder == scanDirection(sort.getChild());
+        return timestampKeyOrder(sort) != ScanDirection.OTHER;
     }
 
     /**
@@ -161,6 +160,16 @@ public final class PhysicalProperties {
      */
     public static boolean isOrderAdviceDelivered(LogicalPlan input) {
         return followsOrderAdvice(input) == Capability.YES && PlanToFactoryRules.hasAdvisedInput(input);
+    }
+
+    /**
+     * True when the input of the sort emits the sort's first key, its designated timestamp, in an order the plan proves,
+     * see {@link #timestampKeyOrder}, opposite to the direction the sort orders that key in, see
+     * {@link SortPlan#isScanAgainstOrder}.
+     */
+    public static boolean isScanAgainstOrder(SortPlan sort) {
+        final ScanDirection keyOrder = timestampKeyOrder(sort);
+        return keyOrder != ScanDirection.OTHER && keyOrder != ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**
