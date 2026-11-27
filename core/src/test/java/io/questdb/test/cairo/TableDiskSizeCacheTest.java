@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableDiskSizeCache;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -42,6 +43,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
@@ -126,6 +128,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                     } catch (Throwable th) {
                         error.compareAndSet(null, th);
                     } finally {
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                         Path.clearThreadLocals();
                     }
                 });
@@ -206,6 +209,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                     } catch (Throwable th) {
                         error.compareAndSet(null, th);
                     } finally {
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                         Path.clearThreadLocals();
                     }
                 });
@@ -997,6 +1001,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                     } catch (Throwable th) {
                         error = th;
                     } finally {
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                         Path.clearThreadLocals();
                     }
                 });
@@ -1074,6 +1079,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 } catch (Throwable th) {
                     error = th;
                 } finally {
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                     Path.clearThreadLocals();
                 }
             });

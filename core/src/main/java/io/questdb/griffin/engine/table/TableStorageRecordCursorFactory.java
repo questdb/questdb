@@ -31,8 +31,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableDiskSizeCache;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
@@ -59,7 +61,8 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * The record loads each value on first access, so a query reads only the files its projection
  * and filter need: the table name and the WAL flag come from the table token, the partitioning
- * from the table metadata, the counts from {@code _txn}, and the disk size from the engine's
+ * from the table metadata, the counts from {@code _txn} (from a table reader when the table holds
+ * Delta data), and the disk size from the engine's
  * {@link TableDiskSizeCache}. {@code SELECT tableName, rowCount FROM table_storage()} never walks
  * a table directory, and a filter on the table name walks only the directories of the tables
  * that pass it.
@@ -111,7 +114,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
-        return cursor.of(executionContext.getCircuitBreaker());
+        return cursor.of(executionContext);
     }
 
     @Override
@@ -127,13 +130,18 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private class TableStorageRecordCursor implements NoRandomAccessRecordCursor {
         private final TableStorageRecord record = new TableStorageRecord();
         private final ObjHashSet<TableToken> tableBucket = new ObjHashSet<>();
+        // the non-system tables the principal may see, in registry order
         private final ObjList<TableToken> tables = new ObjList<>();
         private SqlExecutionCircuitBreaker circuitBreaker;
+        private SqlExecutionContext executionContext;
+        private SecurityContext securityContext;
         private int tableIndex = -1;
 
         @Override
         public void close() {
             tableBucket.clear();
+            executionContext = null;
+            securityContext = null;
             tables.clear();
             // The factory nulls txReader once it is freed; a cursor closed after the
             // factory (late close on an error path) must not dereference it.
@@ -173,19 +181,25 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             tableIndex = -1;
         }
 
-        private TableStorageRecordCursor of(SqlExecutionCircuitBreaker circuitBreaker) {
-            this.circuitBreaker = circuitBreaker;
+        private TableStorageRecordCursor of(SqlExecutionContext executionContext) {
+            this.executionContext = executionContext;
+            circuitBreaker = executionContext.getCircuitBreaker();
+            securityContext = executionContext.getSecurityContext();
             engine.getTableTokens(tableBucket, false);
-            // Drops system tables up front, so that size() matches the rows hasNext() returns. Drops
-            // also every table whose name does not resolve to the listed token: CREATE and RENAME
-            // publish a table to the listing before its name resolves (see
-            // TableNameRegistryRW.registerName()), and the record verifies the table through its
-            // name. Once the listing and the name agree on a table, only a DROP or RENAME can
+            // Drops system tables and the tables the principal may not see up front, so that size()
+            // matches the rows hasNext() returns. Drops also every table whose name does not resolve
+            // to the listed token: CREATE and RENAME publish a table to the listing before its name
+            // resolves (see TableNameRegistryRW.registerName()), and the record verifies the table
+            // through its name. Once the listing and the name agree on a table, only a DROP or RENAME can
             // change that, and the record turns either into NULLs.
             tables.clear();
             for (int i = 0, n = tableBucket.size(); i < n; i++) {
                 final TableToken token = tableBucket.get(i);
-                if (!token.isSystem() && token.equals(engine.getTableTokenIfExists(token.getTableName()))) {
+                if (
+                        !token.isSystem()
+                                && securityContext.isTableVisible(token)
+                                && token.equals(engine.getTableTokenIfExists(token.getTableName()))
+                ) {
                     tables.add(token);
                 }
             }
@@ -316,7 +330,14 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                         TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
                         rowCount = txReader.getRowCount();
                         partitionCount = txReader.getPartitionCount();
-                    } catch (CairoException e) {
+                        if (txReader.hasAnyDelta()) {
+                            // Both values must describe the snapshot whose Delta catalogs we read.
+                            try (TableReader reader = executionContext.getReader(token)) {
+                                rowCount = reader.getLogicalRowCount();
+                                partitionCount = reader.getPartitionCount();
+                            }
+                        }
+                    } catch (CairoException | TableReferenceOutOfDateException e) {
                         if (!hasTableVanished()) {
                             throw e;
                         }

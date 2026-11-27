@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRW;
@@ -42,6 +43,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
@@ -660,6 +662,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             } catch (Throwable th) {
                 error.set(th);
             } finally {
+                Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                 Path.clearThreadLocals();
             }
         });
@@ -764,6 +767,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                 } finally {
                     // unblocks the query when the DDL fails before it parks
                     ddlParked.countDown();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                     Path.clearThreadLocals();
                 }
             });

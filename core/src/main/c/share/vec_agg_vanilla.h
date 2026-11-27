@@ -33,7 +33,7 @@ double sumDoubleAcc_Vanilla(double *d, int64_t count, int64_t *accCount);
 
 double sumDoubleKahan_Vanilla(double *d, int64_t count);
 
-double sumDoubleNeumaier_Vanilla(double *d, int64_t count);
+double sumDoubleNeumaier_Vanilla(double *d, int64_t count, double *pC);
 
 double minDouble_Vanilla(double *d, int64_t count);
 
@@ -48,6 +48,8 @@ double sumIntAcc_Vanilla(int32_t *pi, int64_t count, int64_t *accCount);
 int32_t minInt_Vanilla(int32_t *pi, int64_t count);
 
 int32_t maxInt_Vanilla(int32_t *pi, int64_t count);
+
+int64_t minMaxCountInt_Vanilla(int32_t *pi, int64_t count, int32_t *minMax);
 
 int64_t countLong_Vanilla(int64_t *pl, int64_t count);
 
