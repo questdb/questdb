@@ -97,6 +97,30 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyReplaceRangeInPartitionThatPredatesCoveredColumn() throws Exception {
+        // merge-append publishes the covering index on its own path; production has it off
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            createTableWithTwoDays();
+            final TableToken token = engine.verifyTableName("t");
+            execute("ALTER TABLE t ADD COLUMN var_top VARCHAR");
+            // VARCHAR returns from its aux read, so only a fixed-size column reaches the data-file read
+            execute("ALTER TABLE t ADD COLUMN d DOUBLE");
+            execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (var_top, d)");
+            drainWalQueue();
+            Assert.assertEquals("precondition: the older partition must not have the covered column", -1, columnTop(token, "var_top"));
+
+            commitEmptyReplaceRange(token);
+
+            assertNotSuspended();
+            assertCoveredRows(
+                    "SELECT ts, var_top, d FROM t WHERE sym = 'b'",
+                    "ts\tvar_top\td\n2022-02-25T10:00:00.000000Z\t\tnull\n"
+            );
+        });
+    }
+
+    @Test
     public void testFastLagAppendToPartitionThatDropPartitionBackdatedCoveredColumnTo() throws Exception {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
@@ -433,11 +457,11 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
             assertQuery("SELECT ts, sym, v, s2 FROM t WHERE sym = 'b'")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .returns("ts\tsym\tv\ts2\n"
-                            + "2022-02-25T10:00:00.000000Z\tb\t2\t\n"
-                            + (isRowAdded ? "2022-02-26T01:30:00.000000Z\tb\t9\td\n" : "")
-                            + "2022-02-26T02:00:00.000000Z\tb\t4\tc\n"
-                    );
+                    .returns("""
+                            ts\tsym\tv\ts2
+                            2022-02-25T10:00:00.000000Z\tb\t2\t
+                            %s2022-02-26T02:00:00.000000Z\tb\t4\tc
+                            """.formatted(isRowAdded ? "2022-02-26T01:30:00.000000Z\tb\t9\td\n" : ""));
         });
     }
 
@@ -493,11 +517,12 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
         };
         assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v " + columnType + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO t VALUES"
-                    + " ('2022-02-25T01:00:00.000000Z', 'a', " + value1 + "),"
-                    + " ('2022-02-25T10:00:00.000000Z', 'b', " + value2 + "),"
-                    + " ('2022-02-26T01:00:00.000000Z', 'a', " + value3 + ")"
-            );
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-25T01:00:00.000000Z', 'a', %s),
+                        ('2022-02-25T10:00:00.000000Z', 'b', %s),
+                        ('2022-02-26T01:00:00.000000Z', 'a', %s)
+                    """.formatted(value1, value2, value3));
 
             isFileMissing.set(true);
             try {
