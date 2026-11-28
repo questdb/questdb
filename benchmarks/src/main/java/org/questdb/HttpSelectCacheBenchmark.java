@@ -101,14 +101,16 @@ public class HttpSelectCacheBenchmark {
     @Setup
     public void setup() {
         final DefaultHttpServerConfiguration config = new DefaultHttpServerConfiguration(new DefaultCairoConfiguration("."));
-        context = isCacheEnabled
-                ? new HttpConnectionContext(
-                        config,
-                        PlainSocketFactory.INSTANCE,
-                        new ConcurrentAssociativeCache<>(config.getConcurrentCacheConfiguration()),
-                        ActiveConnectionTracker.NO_TRACKING
-                )
-                : new HttpConnectionContext(config, PlainSocketFactory.INSTANCE);
+        if (isCacheEnabled) {
+            context = new HttpConnectionContext(
+                    config,
+                    PlainSocketFactory.INSTANCE,
+                    new ConcurrentAssociativeCache<>(config.getConcurrentCacheConfiguration()),
+                    ActiveConnectionTracker.NO_TRACKING
+            );
+        } else {
+            context = new HttpConnectionContext(config, PlainSocketFactory.INSTANCE);
+        }
         final HttpHeaderParser header = (HttpHeaderParser) context.getRequestHeader();
         try (DirectUtf8Sink request = new DirectUtf8Sink(128 + valueLength)) {
             request.putAscii("GET /exec?query=");
