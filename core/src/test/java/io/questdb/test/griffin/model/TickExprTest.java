@@ -46,6 +46,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -3076,6 +3077,156 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprMaxIntervalCountOfTimeSlotsAtClockChanges() throws SqlException {
+        // A named zone splits a time slot only on a day when its clocks go back, so the bound has to
+        // hold on those days. For every zone whose clocks ever went back, evaluates one-second slots
+        // that start at the edges of the local times each clock change repeats, a second either side
+        // of them and every three hours, alone and with a duration of an hour forward or back, on the
+        // days around each change, and fails on a count above the bound.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+        final long hour = timestampDriver.fromHours(1);
+        final String[] durations = {"", ";1h", ";-1h"};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            final TreeSet<Long> slotStarts = new TreeSet<>();
+            for (int i = 0, n = repeats.size(); i < n; i++) {
+                for (long delta = -second; delta <= second; delta += second) {
+                    slotStarts.add(Math.floorMod(repeats.getQuick(i) + delta, day));
+                }
+            }
+            for (long start = 0; start < day; start += 3 * hour) {
+                slotStarts.add(start);
+            }
+            for (long slotStart : slotStarts) {
+                final long seconds = slotStart / second;
+                for (String duration : durations) {
+                    expression.clear();
+                    expression.put("$todayT");
+                    appendTwoDigits(expression, seconds / 3600);
+                    expression.put(':');
+                    appendTwoDigits(expression, (seconds / 60) % 60);
+                    expression.put(':');
+                    appendTwoDigits(expression, seconds % 60);
+                    expression.put('@').put(zone).put(duration);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                        final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                        Assert.assertTrue(expression.toString(), bound > 0);
+                        for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                            final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                            final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                            for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                                intervals.clear();
+                                compiled.evaluate(intervals, dayStart + day / 2);
+                                evaluationCount++;
+                                final int count = intervals.size() / 2;
+                                if (count > bound) {
+                                    Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                            + ", on " + timestampDriver.toMSecString(dayStart));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 1_000_000);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfTimeSlotsInNamedZones() throws SqlException {
+        // A named zone turns a local interval into one more for each of its ends, its start or the
+        // instant right after it, that falls strictly inside the local times that a clock change
+        // repeats. The time slots of a day start and end at the same times of day on every date, so
+        // the bound counts the ends whose time of day the zone ever repeats. London repeats 01:00 to
+        // 02:00 every autumn, as it has since 1981, and repeated 02:00 to 03:00 from 1916 to 1980.
+        assertMaxIntervalCount("$todayT09:00@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT14:30@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$today]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today, $yesterday]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$tomorrow + 1M]T09:00@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$today - 2bd]T09:00@Europe/London", Integer.MAX_VALUE, 1);
+        // The slot ends where a repeat starts, starts where it starts, starts inside it and ends
+        // where it ends, and lies inside it.
+        assertMaxIntervalCount("$todayT00:59@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:00@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:59@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("[$today]T[09:00,01:30]@Europe/London", Integer.MAX_VALUE, 4);
+        // A duration moves the end of the slot, forward or back. Days, weeks, months and years keep
+        // the time of day.
+        assertMaxIntervalCount("$todayT09:30@America/New_York;6h30m", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT00:30@Europe/London;1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-1h", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;-8h", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1M", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1y", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;2w1d16h30m", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1d", Integer.MAX_VALUE, 3);
+        // A whole day with a duration starts at midnight, which London never repeats.
+        assertMaxIntervalCount("$today@Europe/London;6h", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@Europe/London;90m", Integer.MAX_VALUE, 2);
+        // An end that overflows on some date would land at another time of day there, so a slot with
+        // a duration over a year counts three.
+        assertMaxIntervalCount("$todayT09:00@Europe/London;367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;-367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1y2d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;2147483647y", Integer.MAX_VALUE, 3);
+        // New York went back from 12:03:58 to 12:00 when it took up standard time in 1883, Juneau
+        // repeated a whole day from 15:33:32 in 1867, and St. John's went back across midnight, from
+        // 00:01 to 23:01, in the autumns of 1987 to 2010.
+        assertMaxIntervalCount("$todayT12:00@America/New_York", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT12:01@America/New_York", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT12:03@America/New_York", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT12:04@America/New_York", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@America/Juneau", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT15:33:31@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:59@America/St_Johns", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT00:00@America/St_Johns", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT00:01@America/St_Johns", Integer.MAX_VALUE, 1);
+        // Kolkata went back only around midnight, and Dubai never went back.
+        assertMaxIntervalCount("$todayT14:30@Asia/Kolkata", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@Asia/Dubai", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now@Asia/Dubai", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now - 1h@Asia/Dubai;30m", Integer.MAX_VALUE, 1);
+        // $now and offsets below a day land at any time of day, and a whole day counts one.
+        assertMaxIntervalCount("$now@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$today@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$today, $now]T09:00@Europe/London", Integer.MAX_VALUE, 4);
+        // A zone without clock changes, and a fixed offset.
+        assertMaxIntervalCount("$todayT01:30@UTC", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@+01:00", Integer.MAX_VALUE, 1);
+        // The JIT IN list threshold, 10 by default, takes four slots that London never splits, but
+        // not four that it splits in three.
+        assertMaxIntervalCount("[$today]T[09:00,10:00,11:00,12:00]@Europe/London", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 10, -1);
+
+        // The bound is reached: on 2024-10-27 and 2025-10-26 London repeats 01:00 to 02:00, and a
+        // slot that starts or ends inside it covers both occurrences, but not the instants between.
+        assertMaxIntervalCountReached("$todayT09:00@Europe/London", 1);
+        assertMaxIntervalCountReached("[$today]T[09:00,14:30]@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:00@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:59@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT00:30@Europe/London;1h", 2);
+        assertMaxIntervalCountReached("$today@Europe/London;90m", 2);
+        assertMaxIntervalCountReached("$todayT09:30@America/New_York;6h30m", 1);
+    }
+
+    @Test
     public void testCompiledTickExprMaxIntervalCountRandomLists() throws SqlException {
         // Builds random lists of date variables, which may repeat in other spellings, and static days,
         // bracket ranges, unsorted brackets, months and zero duration days of 2024, under a day
@@ -3084,7 +3235,11 @@ public class TickExprTest {
         // side of each of those instants.
         final String[] suffixes = {
                 "", "#workday", "#weekend", "@Europe/London", "@America/Santiago", "@Asia/Beirut", "@+05:00",
-                "T10:00", ";1d", "T00:00;1d", "T00:00#weekend;-6d", "#workday;-1d"
+                "T10:00", ";1d", "T00:00;1d", "T00:00#weekend;-6d", "#workday;-1d",
+                // time slots and durations that end inside the local times that a clock change of the
+                // zone repeats in 2024, and ones that miss them
+                "T01:30@Europe/London", "T09:00@Europe/London;1h", "T00:30@Europe/London;1h",
+                "T23:30@America/Santiago;1h", "T22:30@Asia/Beirut;-1h", "@Asia/Beirut;90m"
         };
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final TimestampDriver timestampDriver = timestampType.getDriver();
@@ -11765,6 +11920,13 @@ public class TickExprTest {
         for (int k = rnd.nextInt(3); k > 0; k--) {
             sink.put(' ');
         }
+    }
+
+    private static void appendTwoDigits(StringSink sink, long value) {
+        if (value < 10) {
+            sink.put('0');
+        }
+        sink.put(value);
     }
 
     private static int countMondays(LocalDate from, LocalDate to) {

@@ -75,4 +75,14 @@ public class FixedTimeZoneRule implements TimeZoneRules {
     public boolean hasFixedOffset() {
         return true;
     }
+
+    @Override
+    public boolean hasRepeatedTimesOfDay() {
+        return false;
+    }
+
+    @Override
+    public boolean isRepeatedTimeOfDay(long timeOfDay) {
+        return false;
+    }
 }

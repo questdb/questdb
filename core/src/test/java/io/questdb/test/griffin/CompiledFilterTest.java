@@ -634,6 +634,45 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableIntervalTimeSlotsInNamedZoneFollowClock() throws Exception {
+        // London goes back from 02:00 BST to 01:00 GMT at 01:00Z on 2024-10-27, so the local times
+        // from 01:00 up to 02:00 occur twice that day. A slot that starts or ends strictly inside
+        // them covers both occurrences but not the instants between, so it turns into two or three
+        // intervals, and the JIT checks a range more for each such end. A slot that misses them
+        // takes one check, so four such slots fit the IN list threshold (10 by default), and a slot
+        // that ends right where they end turns into one interval.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x
+                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
+                    FROM (
+                        SELECT 1 k, '2024-10-26T00:30:00.000000Z'::TIMESTAMP t UNION ALL
+                        SELECT 2, '2024-10-26T08:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 3, '2024-10-27T00:15:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 4, '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 5, '2024-10-27T01:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 6, '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 7, '2024-10-27T09:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 8, '2024-10-27T11:00:00.000000Z'::TIMESTAMP
+                    )
+                    """);
+            // Rows 1 and 2 are 01:30 and 09:00 BST on 2024-10-26, 3 and 4 are 01:15 and 01:30 BST on
+            // 2024-10-27, 5 and 6 are 01:00 and 01:30 GMT, and 7 and 8 are 09:00 and 11:00 GMT.
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(c + " IN '$todayT01:30@Europe/London'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '$todayT09:00@Europe/London'", true, oct27, keys(7), oct26, keys(2));
+                assertFilterFollowsClock(c + " NOT IN '$todayT01:30@Europe/London'", true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertFilterFollowsClock(c + " IN '$today@Europe/London;90m'", true, oct27, keys(3, 5), oct26, keys());
+                assertFilterFollowsClock(c + " IN '$today@Europe/London;2h'", true, oct27, keys(3, 4, 5, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", true, oct27, keys(7, 8), oct26, keys(2));
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableIntervalWithExchangeCalendarFollowsClock() throws Exception {
         // TestTickCalendarService holds the 2025 XNYS sessions: 14:30 to 21:00 UTC in January.
         final FactoryProvider previousFactoryProvider = factoryProvider;

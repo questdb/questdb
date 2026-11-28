@@ -1698,6 +1698,18 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestamp IN '$today..$today+5d'", 1);
         assertDateVariableCheckCount("adate IN ('[$today..$today+5d, $tomorrow + 1M]')", 2);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]'", 10);
+        // A time slot in a named zone takes one check, and one more for each of its ends, its start
+        // or the instant after it, whose time of day lies strictly inside the local times that a
+        // clock change of the zone repeats. London repeats 01:00 to 02:00 every autumn, and New York
+        // repeated 12:00 to 12:03:58 in 1883. $now can land at any time of day.
+        assertDateVariableCheckCount("atimestamp IN '$todayT09:00@Europe/London'", 1);
+        assertDateVariableCheckCount("atimestampns IN '[$today]T[09:00,14:30]@Europe/London'", 2);
+        assertDateVariableCheckCount("adate IN ('$todayT09:30@America/New_York;6h30m')", 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT01:00@Europe/London'", 2);
+        assertDateVariableCheckCount("atimestamp IN '$todayT01:30@Europe/London'", 3);
+        assertDateVariableCheckCount("atimestamp IN '$todayT12:01@America/New_York'", 3);
+        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London'", 3);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", 4);
 
         bindVariableService.clear();
         bindVariableService.setTimestamp("ts", 0);
@@ -1758,6 +1770,8 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 "$today..$today+2d;1h",
                 // Eleven intervals a day.
                 "[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00,11:00]",
+                // Four slots inside the hour that London repeats, three intervals each.
+                "[$today]T[01:10,01:20,01:30,01:40]@Europe/London",
                 // Ten minutes on ten days and $today.
                 "[$today, 2020-01-[01..10]T10:00]",
                 // An unknown offset unit.

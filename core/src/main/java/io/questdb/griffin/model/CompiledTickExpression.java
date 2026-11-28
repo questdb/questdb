@@ -379,13 +379,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     <li>SINGLE_VAR: the time override count, or 1 without time overrides.
      *     {@link #emitSingleVar} emits one interval per time override for a day-aligned value, and
      *     one interval otherwise. The day filter only drops intervals. A numeric offset maps each
-     *     interval to one. A named timezone with clock changes converts an interval that starts or
-     *     ends inside a repeated hour to up to three, see {@link IntervalUtils#localIntervalsToUtc},
-     *     so such an element counts three times as many, unless it is a whole day: a repeated hour
-     *     that starts or ends at midnight, or holds no midnight, leaves the days whole. A zone whose
-     *     clocks fall back across midnight would split a day, and
+     *     interval to one, and so does a named timezone whose clocks never went back. Where the
+     *     clocks go back, {@link IntervalUtils#localIntervalsToUtc} turns an interval into one more
+     *     for each of its ends, its start or the instant right after it, that falls strictly inside
+     *     the local times that the clocks repeat, see {@link TimeZoneRules#isRepeatedTimeOfDay}.
+     *     A day-aligned value starts at a local midnight, so its time slots, and the whole day with a
+     *     duration, start and end at the same times of day on every date, and each counts one, plus
+     *     one for each end at a time of day that the zone ever repeats. A duration of more than a
+     *     year counts three: its end can overflow on some date, which puts it at another time of day
+     *     there. A whole day counts one: a repeated hour that starts or ends at midnight, or holds no
+     *     midnight, leaves the days whole. A zone whose clocks fall back across midnight would split
+     *     a day, and
      *     {@link io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds} fails the query
-     *     rather than lose rows when the bound falls short.</li>
+     *     rather than lose rows when the bound falls short. $now and an offset below a day can
+     *     start or end at any time of day, so each of their intervals counts three.</li>
      *     <li>RANGE: 1 when the range is contiguous, that is, it has no business-day walk, and the
      *     expression has no time override, duration, day filter or named timezone (a numeric offset
      *     is fine). {@link #emitRange} then emits no interval (bounds reversed by an offset), one
@@ -407,14 +414,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         final int perDayCount = Math.max(1, timeOverrideCount);
-        // a named timezone with clock changes turns a local interval into up to three where clocks
-        // fall back, unless the interval is a whole day
-        final boolean hasRepeatedHours = tzRules != null && !tzRules.hasFixedOffset();
+        // a named timezone whose clocks went back turns a local interval into up to three where an
+        // end falls inside the local times that the clocks repeat
+        final boolean hasRepeatedTimes = tzRules != null && tzRules.hasRepeatedTimesOfDay();
         final boolean isContiguousRange = timeOverrideCount == 0
                 && durationPartCount == 0
                 && dayFilterMask == 0
                 && tzRules == null;
         long count = 0;
+        // the count of a day-aligned element other than a whole day, the same for every such element
+        long dayElementCount = -1;
         LongList staticIntervals = null;
         int pos = elemOff;
         for (int i = 0; i < elemCount; i++) {
@@ -424,10 +433,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (!hasKnownOffsetUnit(word)) {
                     return -1;
                 }
-                final boolean isWholeDay = timeOverrideCount == 0
-                        && durationPartCount == 0
-                        && DateVariableExpr.isDayLevel(word);
-                count += hasRepeatedHours && !isWholeDay ? 3L * perDayCount : perDayCount;
+                if (!hasRepeatedTimes) {
+                    count += perDayCount;
+                } else if (!DateVariableExpr.isDayLevel(word)) {
+                    // $now and an offset below a day can start or end at any time of day
+                    count += 3L * perDayCount;
+                } else if (timeOverrideCount == 0 && durationPartCount == 0) {
+                    // a whole day
+                    count += perDayCount;
+                } else {
+                    if (dayElementCount < 0) {
+                        dayElementCount = countDayElementIntervals();
+                    }
+                    count += dayElementCount;
+                }
                 pos++;
             } else if (tag == TAG_STATIC) {
                 if (staticIntervals == null) {
@@ -642,6 +661,43 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             applyDayFilter(out, startIndex);
         }
         applyTimezone(timestampDriver, ir.getQuick(IR_TZ_OFFSET_INDEX), tzRules, out, startIndex);
+    }
+
+    // The intervals that the timezone step makes at most of those of a day-aligned element with a
+    // time override or a duration, see getMaxIntervalCount(). The element starts at a local
+    // midnight, as emitDayInterval() receives it, so each interval starts and ends at the same times
+    // of day on every date.
+    private long countDayElementIntervals() {
+        if (timeOverrideCount == 0) {
+            // the whole day with a duration
+            return countIntervals(0, applyDuration(0));
+        }
+        long count = 0;
+        for (int j = 0; j < timeOverrideCount; j++) {
+            final int slot = toOff + j * 3;
+            // IntervalUtils.compileTickExpr() keeps no IR for a time slot with a timezone of its own
+            assert ir.getQuick(slot + 2) == Long.MIN_VALUE : "time slot with its own timezone";
+            final long offset = ir.getQuick(slot);
+            final long end = durationPartCount > 0 ? applyDuration(offset) : offset + ir.getQuick(slot + 1) + 1;
+            count += countIntervals(offset, end);
+        }
+        return count;
+    }
+
+    // The intervals that the timezone step makes at most of a local interval of a day-aligned
+    // element, which starts at the given start on 1970-01-01 and ends right before the given end, or
+    // starts at the end and ends right before the start, for a negative duration: one, plus one for
+    // each end at a time of day that the clocks of the zone repeat.
+    private long countIntervals(long start, long end) {
+        final long year = timestampDriver.fromDays(366);
+        if (end > start + year || end < start - year) {
+            // the end of a longer duration can overflow on some date, which puts it at another time
+            // of day there
+            return 3;
+        }
+        final long day = timestampDriver.fromDays(1);
+        return 1 + (tzRules.isRepeatedTimeOfDay(Math.floorMod(start, day)) ? 1 : 0)
+                + (tzRules.isRepeatedTimeOfDay(Math.floorMod(end, day)) ? 1 : 0);
     }
 
     private void emitDayInterval(long dayStart, LongList out) {

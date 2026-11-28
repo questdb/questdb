@@ -28,9 +28,11 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
+import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -45,6 +47,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class TimeZoneRulesMicrosTest {
     private static final Log LOG = LogFactory.getLog(TimeZoneRulesMicrosTest.class);
@@ -160,6 +164,118 @@ public class TimeZoneRulesMicrosTest {
                 zoneRules.get(i).getOffset(millis);
             }
             millis += Micros.DAY_MICROS;
+        }
+    }
+
+    @Test
+    public void testRepeatedTimesOfDay() {
+        // London repeats 01:00 to 02:00 when it leaves summer time, as it has since 1981, and
+        // repeated 02:00 to 03:00 from 1916 to 1980. A time of day where a repeat starts or ends is
+        // not strictly inside it.
+        final TimeZoneRulesMicros london = new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules());
+        Assert.assertTrue(london.hasRepeatedTimesOfDay());
+        Assert.assertFalse(london.isRepeatedTimeOfDay(0));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(Micros.HOUR_MICROS - 1));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(Micros.HOUR_MICROS));
+        Assert.assertTrue(london.isRepeatedTimeOfDay(Micros.HOUR_MICROS + 1));
+        Assert.assertTrue(london.isRepeatedTimeOfDay(Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS));
+        Assert.assertTrue(london.isRepeatedTimeOfDay(2 * Micros.HOUR_MICROS - 1));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(2 * Micros.HOUR_MICROS));
+        Assert.assertTrue(london.isRepeatedTimeOfDay(2 * Micros.HOUR_MICROS + 1));
+        Assert.assertTrue(london.isRepeatedTimeOfDay(3 * Micros.HOUR_MICROS - 1));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(3 * Micros.HOUR_MICROS));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(9 * Micros.HOUR_MICROS));
+        Assert.assertFalse(london.isRepeatedTimeOfDay(Micros.DAY_MICROS - 1));
+
+        // New York set its clocks back from 12:03:58 to 12:00 when it took up standard time on
+        // 1883-11-18.
+        final TimeZoneRulesMicros newYork = new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules());
+        final long noon = 12 * Micros.HOUR_MICROS;
+        Assert.assertFalse(newYork.isRepeatedTimeOfDay(noon));
+        Assert.assertTrue(newYork.isRepeatedTimeOfDay(noon + 1));
+        Assert.assertTrue(newYork.isRepeatedTimeOfDay(noon + 3 * Micros.MINUTE_MICROS + 58 * Micros.SECOND_MICROS - 1));
+        Assert.assertFalse(newYork.isRepeatedTimeOfDay(noon + 3 * Micros.MINUTE_MICROS + 58 * Micros.SECOND_MICROS));
+
+        // Juneau repeated a whole day from 15:33:32 on 1867-10-18, when Alaska moved to the American
+        // side of the date line, so every other time of day lies strictly inside that repeat.
+        final TimeZoneRulesMicros juneau = new TimeZoneRulesMicros(ZoneId.of("America/Juneau").getRules());
+        final long juneauRepeatLo = 15 * Micros.HOUR_MICROS + 33 * Micros.MINUTE_MICROS + 32 * Micros.SECOND_MICROS;
+        Assert.assertFalse(juneau.isRepeatedTimeOfDay(juneauRepeatLo));
+        Assert.assertTrue(juneau.isRepeatedTimeOfDay(juneauRepeatLo - 1));
+        Assert.assertTrue(juneau.isRepeatedTimeOfDay(juneauRepeatLo + 1));
+        Assert.assertTrue(juneau.isRepeatedTimeOfDay(0));
+        Assert.assertTrue(juneau.isRepeatedTimeOfDay(9 * Micros.HOUR_MICROS));
+        Assert.assertTrue(juneau.isRepeatedTimeOfDay(Micros.DAY_MICROS - 1));
+
+        // St. John's went back from 00:01 to 23:01 in the autumns of 1987 to 2010, a repeat across
+        // midnight.
+        final TimeZoneRulesMicros stJohns = new TimeZoneRulesMicros(ZoneId.of("America/St_Johns").getRules());
+        Assert.assertTrue(stJohns.isRepeatedTimeOfDay(0));
+        Assert.assertTrue(stJohns.isRepeatedTimeOfDay(Micros.MINUTE_MICROS - 1));
+        Assert.assertFalse(stJohns.isRepeatedTimeOfDay(Micros.MINUTE_MICROS));
+        Assert.assertTrue(stJohns.isRepeatedTimeOfDay(Micros.DAY_MICROS - 1));
+
+        // Dubai only ever set its clocks forward, from local mean time to +04:00.
+        final TimeZoneRulesMicros dubai = new TimeZoneRulesMicros(ZoneId.of("Asia/Dubai").getRules());
+        Assert.assertFalse(dubai.hasRepeatedTimesOfDay());
+        Assert.assertFalse(dubai.isRepeatedTimeOfDay(Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS));
+
+        // A zone without clock changes, and a fixed offset.
+        final TimeZoneRulesMicros utc = new TimeZoneRulesMicros(ZoneId.of("UTC").getRules());
+        Assert.assertFalse(utc.hasRepeatedTimesOfDay());
+        Assert.assertFalse(utc.isRepeatedTimeOfDay(Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS));
+        final FixedTimeZoneRule fixed = new FixedTimeZoneRule(Micros.HOUR_MICROS);
+        Assert.assertFalse(fixed.hasRepeatedTimesOfDay());
+        Assert.assertFalse(fixed.isRepeatedTimeOfDay(Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS));
+    }
+
+    @Test
+    public void testRepeatedTimesOfDayMatchJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMatchesJavaTime(TimeZoneRulesMicros::new, Micros.SECOND_MICROS);
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+    }
+
+    @Test
+    public void testRepeatedTimesOfDayOnConcurrentFirstUse() throws Exception {
+        // The rules find the repeated times of day when first asked, and the threads of concurrent
+        // queries may ask at once. Each round starts the threads on fresh rules together.
+        final ZoneId zone = ZoneId.of("Europe/London");
+        final int threadCount = 4;
+        final long repeated = Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS;
+        final long notRepeated = 9 * Micros.HOUR_MICROS;
+        for (int round = 0; round < 20; round++) {
+            final TimeZoneRulesMicros rules = new TimeZoneRulesMicros(zone.getRules());
+            final CyclicBarrier barrier = new CyclicBarrier(threadCount);
+            final AtomicInteger mismatches = new AtomicInteger();
+            final AtomicInteger failures = new AtomicInteger();
+            final Thread[] threads = new Thread[threadCount];
+            for (int i = 0; i < threadCount; i++) {
+                final boolean asksHasFirst = (i & 1) == 0;
+                threads[i] = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        final boolean hasRepeatedTimes;
+                        if (asksHasFirst) {
+                            hasRepeatedTimes = rules.hasRepeatedTimesOfDay();
+                        } else {
+                            hasRepeatedTimes = rules.isRepeatedTimeOfDay(repeated);
+                        }
+                        if (!hasRepeatedTimes || !rules.isRepeatedTimeOfDay(repeated) || rules.isRepeatedTimeOfDay(notRepeated)) {
+                            mismatches.incrementAndGet();
+                        }
+                    } catch (Throwable e) {
+                        LOG.error().$(e).$();
+                        failures.incrementAndGet();
+                    }
+                });
+                threads[i].start();
+            }
+            for (Thread thread : threads) {
+                thread.join();
+            }
+            Assert.assertEquals("round " + round, 0, failures.get());
+            Assert.assertEquals("round " + round, 0, mismatches.get());
         }
     }
 

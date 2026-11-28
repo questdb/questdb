@@ -58,4 +58,24 @@ public interface TimeZoneRules {
     long getStandardOffset();
 
     boolean hasFixedOffset();
+
+    /**
+     * Returns whether {@link #isRepeatedTimeOfDay(long)} holds for some time of day, that is, whether
+     * the clocks of the zone ever went back by more than one unit of these rules.
+     */
+    boolean hasRepeatedTimesOfDay();
+
+    /**
+     * Returns whether, on some date, the local time at {@code timeOfDay} lies strictly inside the
+     * local times that a clock change of the zone repeats. Where the clocks go back from local time B
+     * to local time A, the local times from A up to B occur twice. Between the two occurrences of a
+     * local time strictly between A and B lie instants whose local time is earlier and instants
+     * whose local time is later, so a local interval that starts at it, or ends right before it,
+     * covers both occurrences but not every instant in between. The clock changes are the historic
+     * ones and those of the rules that recur every year.
+     *
+     * @param timeOfDay the time since local midnight, in the resolution of these rules, from zero up
+     *                  to one day, exclusive
+     */
+    boolean isRepeatedTimeOfDay(long timeOfDay);
 }

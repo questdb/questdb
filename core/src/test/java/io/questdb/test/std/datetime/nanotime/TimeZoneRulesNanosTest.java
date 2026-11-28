@@ -31,6 +31,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
+import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -145,6 +146,13 @@ public class TimeZoneRulesNanosTest {
             }
             nanos += Nanos.DAY_NANOS;
         }
+    }
+
+    @Test
+    public void testRepeatedTimesOfDayMatchJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMatchesJavaTime(TimeZoneRulesNanos::new, Nanos.SECOND_NANOS);
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
     }
 
     @Test
