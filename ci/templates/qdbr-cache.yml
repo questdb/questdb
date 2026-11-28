@@ -1,0 +1,25 @@
+# The cache entry that holds the release Rust library (libquestdbr) for the test legs of a PR
+# build. Compiling it takes about 2.5 minutes in every leg; the key is a hash of all that goes
+# into it. The pattern matches dot directories; .cargo/config.toml is also named on its own, so
+# that the compiler flags stay in the key if that ever changes.
+#
+# Two kinds of job use the entry, and both must resolve the same key, which is why it lives here:
+#   - the test legs (steps.yml) restore it and, on a miss, save the library Maven compiled;
+#   - the x86-64 job of BuildRustLibrary (rust-build-job.yml) saves the library it compiled.
+# A run reads the entries of its own branch and, for a PR, of the target branch; it writes only
+# to its own scope, and an entry never changes once saved. A push to master runs the
+# BuildRustLibrary job alone (test-pipeline.yml), so master's scope holds the library of every
+# master commit and a PR hits from its first build on.
+parameters:
+  - name: condition
+    type: string
+    default: succeeded()
+
+steps:
+  - task: Cache@2
+    displayName: "Cache Rust library"
+    continueOnError: true
+    inputs:
+      key: '"qdbr-release" | "$(RUSTC_HOST_TRIPLE)" | "$(RUSTC_RELEASE)" | "$(LINUX_GLIBC_VERSION)" | core/rust/** | core/rust/qdbr/.cargo/config.toml | core/pom.xml'
+      path: $(Pipeline.Workspace)/qdbr-cache
+    condition: ${{ parameters.condition }}

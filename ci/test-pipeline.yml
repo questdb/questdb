@@ -7,10 +7,16 @@
 # OSS master in its scheduled OSS compatibility check.
 #
 # Also run in the GitHub merge queue: CI trigger on the ephemeral merge-queue branches.
+#
+# A push to master runs CheckChanges and the x86-64 job of BuildRustLibrary only. That job saves
+# the Rust library to the cache in master's scope, where the test legs of every PR build find
+# it (templates/qdbr-cache.yml); the other stages skip a build of master.
 trigger:
+  batch: true
   branches:
     include:
       - gh-readonly-queue/*
+      - master
 
 pr:
   branches:
@@ -93,6 +99,7 @@ stages:
           artifact: qdbr-native-linux-x86-64
           libName: libquestdbr.so
           expectedArch: x86_64
+          savesLegCache: true
       - template: templates/rust-build-job.yml
         parameters:
           name: linux_arm64
@@ -102,9 +109,11 @@ stages:
           artifact: qdbr-native-linux-aarch64
           libName: libquestdbr.so
           expectedArch: aarch64
+          condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
 
   - stage: SelfHostedRunTestsCoverageBranches
     displayName: "SelfHosted Running tests with cover"
+    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
     dependsOn:
       - CheckChanges
     jobs:
@@ -112,6 +121,7 @@ stages:
 
   - stage: JavaAndRustLint
     displayName: "Rust Test and Lint"
+    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
     dependsOn:
       - CheckChanges
     jobs:
