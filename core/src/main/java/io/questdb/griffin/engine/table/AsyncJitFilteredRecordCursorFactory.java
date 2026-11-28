@@ -66,7 +66,7 @@ import org.jetbrains.annotations.TestOnly;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 
 public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFactory {
-    private static final PageFrameReducer REDUCER = AsyncJitFilteredRecordCursorFactory::filter;
+    private static final PageFrameReducer REDUCER = AsyncJitFilteredRecordCursorFactory::reduce;
 
     private final SCSequence collectSubSeq = new SCSequence();
     private final ExpressionNode filterExpr;
@@ -235,6 +235,9 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         // Consult the breaker at open, so a scan over an empty table still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        // see AsyncFilteredRecordCursorFactory.getCursor()
+        final AsyncJitFilterAtom atom = frameSequence.getAtom();
+        atom.setFanOutRowLimit(0);
         long rowsRemaining;
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int order;
@@ -266,6 +269,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                         maxNegativeLimit
                 );
                 if (fanOutRowLimit > 0) {
+                    atom.setFanOutRowLimit(fanOutRowLimit);
                     negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, getNegativeLimitRows(), fanOut);
                     return negativeLimitCursor;
                 }
@@ -397,11 +401,13 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     /**
-     * Hands over the rows above the scan that the fan-out limit counts, see setFanOutLimit().
+     * Hands over the rows above the scan that the fan-out limit counts, and a copy of them for each worker,
+     * see AsyncFilteredRecordCursorFactory.setFanOut().
      */
-    public void setFanOut(RecordFanOut fanOut) {
+    public void setFanOut(RecordFanOut fanOut, @Nullable AsyncFilterFanOut workerFanOut) {
         assert fanOutLimitFunction != null;
         this.fanOut = fanOut;
+        AsyncFilteredRecordCursorFactory.setWorkerFanOut(frameSequence.getAtom(), workerFanOut, base);
     }
 
     /**
@@ -581,6 +587,19 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         } finally {
             atom.releaseFilter(filterId);
         }
+    }
+
+    // see AsyncFilteredRecordCursorFactory.reduce()
+    private static void reduce(
+            int workerId,
+            @NotNull PageFrameMemoryRecord record,
+            @NotNull PageFrameReduceTask task,
+            @NotNull SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable PageFrameSequence<?> stealingFrameSequence
+    ) {
+        filter(workerId, record, task, circuitBreaker, stealingFrameSequence);
+        final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
+        task.getFrameSequence(AsyncJitFilterAtom.class).getAtom().countFanOut(workerId, owner, record, task, circuitBreaker);
     }
 
     @Override

@@ -69,6 +69,9 @@ import org.jetbrains.annotations.Nullable;
  * the LIMIT rows above. The Limit above then drops the surplus of the earliest row it keeps. Rows that return
  * no row above, such as the empty arrays of UNNEST, can make it scan far, so it sizes the tasks in flight to
  * the rows above that the collected frames return, as the forward cursor does, see AdaptiveDispatchLimit.
+ * The threads that filter the frames count the rows above in parallel when the atom holds copies of the
+ * factories above for them, see AsyncFilterFanOut, and the cursor counts them as it collects the frames
+ * otherwise.
  */
 class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
@@ -87,6 +90,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
     private int frameIndex;
     private int frameLimit;
     private PageFrameSequence<?> frameSequence;
+    // the threads that filter the frames count the rows above the scan, see AsyncFilterFanOut
+    private boolean isFanOutCounted;
     private boolean isOpen;
     private PageFrameMemoryRecord recordB;
     private long rowCount;
@@ -221,6 +226,18 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         return frameSequence.buildInterruptionException();
     }
 
+    // Keeps the rows that the thread that filtered the frame counted, see AsyncFilterFanOut.countRows(): the frame
+    // holds pairs of a row and the rows that it returns above the scan, in the order of the read, until they return
+    // the LIMIT rows. The frames that the read collected before may already return part of the LIMIT, so the
+    // cursor can stop ahead of the last pair.
+    private void collectCountedFanOutRows(DirectLongList framePairs, long framePairSize) {
+        for (long i = 0; i < framePairSize && fanOutRowCount < rowLimit; i += 2) {
+            rows.set(--rowIndex, Rows.toRowID(frameIndex, framePairs.get(i)));
+            rowCount++;
+            fanOutRowCount += framePairs.get(i + 1);
+        }
+    }
+
     private void collectFanOutRow(long frameRowIndex) {
         record.setRowIndex(frameRowIndex);
         final long rowFanOut = fanOut.getFanOut(record);
@@ -283,7 +300,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
 
                     if (frameRowCount > 0 && rowCount < rowLimit + 1 && frameSequence.isActive()) {
                         // Copy rows into the buffer.
-                        if (fanOut != null) {
+                        if (isFanOutCounted) {
+                            collectCountedFanOutRows(frameRows, frameRowCount);
+                        } else if (fanOut != null) {
                             collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
                         } else if (hasDescendingOrder) {
                             for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
@@ -359,7 +378,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.fanOutRowCount = 0;
         fanOutDispatchLimit.of(rowLimit);
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
-        ((AsyncFilterAtom) frameSequence.getAtom()).setParentUsedColumns(null);
+        final AsyncFilterAtom atom = (AsyncFilterAtom) frameSequence.getAtom();
+        // the factory set the row limit of the atom for a read with a fan-out
+        this.isFanOutCounted = fanOut != null && atom.hasFanOut();
+        atom.setParentUsedColumns(null);
         frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
         record.of(frameSequence.getSymbolTableSource());
         if (recordB != null) {

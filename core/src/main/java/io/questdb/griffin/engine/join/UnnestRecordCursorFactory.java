@@ -183,7 +183,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
     // Binds the sources to the base row and returns the length of the longest of them, 0 when every array
     // of the row is empty or NULL.
-    private static int initSources(ObjList<UnnestSource> sources, Record baseRecord) {
+    static int initSources(ObjList<UnnestSource> sources, Record baseRecord) {
         int maxArrayLen = 0;
         for (int i = 0, n = sources.size(); i < n; i++) {
             final int len = sources.getQuick(i).init(baseRecord);

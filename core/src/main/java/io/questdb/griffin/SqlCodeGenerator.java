@@ -279,6 +279,7 @@ import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolKeyMappingRecordCopier;
 import io.questdb.griffin.engine.join.SymbolShortCircuit;
 import io.questdb.griffin.engine.join.SymbolToSymbolJoinKeyMapping;
+import io.questdb.griffin.engine.join.UnnestFanOut;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.join.UnnestSource;
 import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
@@ -297,6 +298,7 @@ import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
@@ -3096,9 +3098,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private void attachUnnestFanOut(
             @Nullable RecordCursorFactory levelScan,
             RecordCursorFactory unnestMaster,
+            CharSequence unnestMasterAlias,
             IQueryModel unnestModel,
-            UnnestRecordCursorFactory unnest
-    ) {
+            UnnestRecordCursorFactory unnest,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final AsyncFilteredRecordCursorFactory javaScan = levelScan instanceof AsyncFilteredRecordCursorFactory f ? f : null;
         final AsyncJitFilteredRecordCursorFactory jitScan = levelScan instanceof AsyncJitFilteredRecordCursorFactory f ? f : null;
         if (!(javaScan != null && javaScan.hasFanOutLimit() || jitScan != null && jitScan.hasFanOutLimit())) {
@@ -3122,11 +3126,77 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
         }
+        final AsyncFilterFanOut workerFanOut = compileWorkerFanOut(unnestMaster, unnestMasterAlias, unnestModel, unnest, executionContext);
         if (jitScan != null) {
-            jitScan.setFanOut(unnest);
+            jitScan.setFanOut(unnest, workerFanOut);
         } else {
-            javaScan.setFanOut(unnest);
+            javaScan.setFanOut(unnest, workerFanOut);
         }
+    }
+
+    // Compiles the UNNEST expressions once more for each worker, so that the threads that filter the frames of the
+    // level scan count the rows of UNNEST in parallel, see AsyncFilterFanOut. The expressions read the columns of
+    // the scan alone, see attachUnnestFanOut(), so they read them on the record of the scan as they do on the row
+    // of the master. Returns null for an expression that holds a sub-query, which each copy would run once more:
+    // the query thread counts the rows then, as it collects the frames.
+    private @Nullable AsyncFilterFanOut compileWorkerFanOut(
+            RecordCursorFactory unnestMaster,
+            CharSequence unnestMasterAlias,
+            IQueryModel unnestModel,
+            UnnestRecordCursorFactory unnest,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<ExpressionNode> unnestExprs = unnestModel.getUnnestExpressions();
+        final int exprCount = unnestExprs.size();
+        for (int i = 0; i < exprCount; i++) {
+            if (SqlOptimiser.hasNodeOfType(unnestExprs.getQuick(i), ExpressionNode.QUERY)) {
+                return null;
+            }
+        }
+        // a parallel filter runs on shared workers only, see SqlExecutionContextImpl.isParallelFilterEnabled()
+        final int workerCount = executionContext.getSharedQueryWorkerCount();
+        final RecordMetadata unnestMasterMetadata = unnestMaster.getMetadata();
+        final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, unnest, workerCount);
+        final JoinRecordMetadata parserMetadata = new JoinRecordMetadata(configuration, unnestMasterMetadata.getColumnCount());
+        try {
+            // the metadata that generateUnnest() compiles the expressions against
+            parserMetadata.copyColumnMetadataFrom(unnestMasterAlias, unnestMasterMetadata);
+            for (int w = 0; w < workerCount; w++) {
+                final ObjList<Function> functions = new ObjList<>(exprCount);
+                final ObjList<UnnestSource> sources = new ObjList<>(exprCount);
+                try {
+                    for (int i = 0; i < exprCount; i++) {
+                        final Function function = functionParser.parseFunction(unnestExprs.getQuick(i), parserMetadata, executionContext);
+                        functions.add(function);
+                        sources.add(newUnnestSource(unnestModel, i, function));
+                    }
+                } catch (Throwable th) {
+                    Misc.freeObjListIfCloseableBestEffort(th, sources);
+                    Misc.freeObjList(functions, th);
+                    throw th;
+                }
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+            }
+            return workerFanOut;
+        } catch (Throwable th) {
+            Misc.free(workerFanOut, th);
+            throw th;
+        } finally {
+            Misc.free(parserMetadata);
+        }
+    }
+
+    // Returns the source that UNNEST reads the array of the expression at exprIndex through.
+    private UnnestSource newUnnestSource(IQueryModel unnestModel, int exprIndex, Function function) {
+        if (unnestModel.isUnnestJsonSource(exprIndex)) {
+            return new JsonUnnestSource(
+                    function,
+                    unnestModel.getUnnestJsonColumnNames().getQuick(exprIndex),
+                    unnestModel.getUnnestJsonColumnTypes().getQuick(exprIndex),
+                    configuration.getJsonUnnestMaxValueSize()
+            );
+        }
+        return new ArrayUnnestSource(function);
     }
 
     private boolean assembleKeysAndFunctionReferences(
@@ -8341,11 +8411,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     if (slaveModel.getJoinType() == JOIN_UNNEST) {
                         assert master != null : "UNNEST requires a master factory";
                         final RecordCursorFactory unnestMaster = master;
+                        final CharSequence unnestMasterAlias = masterAlias;
                         final UnnestRecordCursorFactory unnest = generateUnnest(master, masterAlias, slaveModel, executionContext);
                         master = unnest;
                         closeSlaveOnFailure = false;
                         masterAlias = null;
-                        attachUnnestFanOut(levelScan, unnestMaster, slaveModel, unnest);
+                        attachUnnestFanOut(levelScan, unnestMaster, unnestMasterAlias, slaveModel, unnest, executionContext);
                         // Apply post-UNNEST filter (e.g., WHERE u.val > 3.0)
                         ExpressionNode unnestFilter = slaveModel.getPostJoinWhereClause();
                         if (unnestFilter != null) {
@@ -16330,7 +16401,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     unnestModel
                                             .getUnnestJsonColumnTypes()
                                             .getQuick(i);
-                            sources.add(new JsonUnnestSource(f, jsonColNames, jsonColTypes, configuration.getJsonUnnestMaxValueSize()));
+                            sources.add(newUnnestSource(unnestModel, i, f));
                             for (int j = 0, jn = jsonColNames.size();
                                  j < jn; j++) {
                                 CharSequence colName;
@@ -16360,7 +16431,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         .put(", got ")
                                         .put(ColumnType.nameOf(fType));
                             }
-                            sources.add(new ArrayUnnestSource(f));
+                            sources.add(newUnnestSource(unnestModel, i, f));
                             CharSequence colName;
                             if (aliasIdx < columnAliases.size()) {
                                 colName = columnAliases

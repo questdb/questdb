@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
@@ -54,11 +55,16 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.columns.ArrayColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.UnnestFanOut;
+import io.questdb.griffin.engine.join.UnnestSource;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
@@ -200,8 +206,36 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 factory.setFanOut(record -> {
                     final ArrayView array = record.getArray(arrIndex, arrType);
                     return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
-                });
+                }, null);
                 assertBackwardScanIds(factory, "5,4,3");
+            }
+            // The thread that filters a frame counts its rows from the first row of the frame, the end of a
+            // descending scan, as the cursor collects them, with a copy of UNNEST that counts the elements of
+            // the array, or the fan-out itself for the owner of the query. For LIMIT -5, every frame ends short
+            // of the LIMIT: rows 1 to 4 return 3 rows, and the next frame starts at row 5. For LIMIT -2, the
+            // first frame reaches it at row 4.
+            for (int limit : new int[]{5, 2}) {
+                try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                    final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                    final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                    factory.setFanOutLimit(LongConstant.newInstance(-limit));
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(ArrayColumn.newInstance(arrIndex, arrType));
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(functions.getQuick(0)));
+                    final RecordFanOut fanOut = record -> {
+                        final ArrayView array = record.getArray(arrIndex, arrType);
+                        return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
+                    };
+                    final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, fanOut, 1);
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                    factory.setFanOut(fanOut, workerFanOut);
+                    assertBackwardScanIds(factory, limit == 5 ? "5,4,3" : "4,3");
+                    final AsyncFilterFanOut counter = factory.getAtom().getFanOut();
+                    Assert.assertNotNull(counter);
+                    // at least the rows that the read needed: rows 1 to 5, or rows 1 to 4
+                    Assert.assertTrue(counter.getOwnerCountedRowCount() + counter.getWorkerCountedRowCount() >= (limit == 5 ? 5 : 4));
+                }
             }
             try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter(LongConstant.newInstance(-3))) {
                 assertBackwardScanIds(factory, "3,2,1");

@@ -66,7 +66,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     @TestOnly
     private static volatile Runnable constructorFailureHookForTesting;
-    private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::filter;
+    private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::reduce;
     private RecordCursorFactory base;
     private final SCSequence collectSubSeq = new SCSequence();
     private AsyncFilteredRecordCursor cursor;
@@ -200,6 +200,10 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         // Consult the breaker at open, so a scan over an empty table still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        // Only the read of a fan-out limit counts the rows above the scan, see AsyncFilterFanOut. A read that
+        // failed to open left its limit behind, as it cleared no state, so every read sets its own.
+        final AsyncFilterAtom atom = frameSequence.getAtom();
+        atom.setFanOutRowLimit(0);
         long rowsRemaining;
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int order;
@@ -226,6 +230,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             if (fanOut != null) {
                 final long fanOutRowLimit = getFanOutRowLimit(fanOutLimitFunction, frameSequence.getSymbolTableSource(), executionContext, maxNegativeLimit);
                 if (fanOutRowLimit > 0) {
+                    atom.setFanOutRowLimit(fanOutRowLimit);
                     negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, getNegativeLimitRows(), fanOut);
                     return negativeLimitCursor;
                 }
@@ -364,11 +369,14 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     /**
-     * Hands over the rows above the scan that the fan-out limit counts, see setFanOutLimit().
+     * Hands over the rows above the scan that the fan-out limit counts, see setFanOutLimit(), and a copy of
+     * them for each worker, which the atom takes over: the workers count the rows of their frames with them,
+     * see AsyncFilterFanOut. Without copies, the query thread counts the rows of the frames that it collects.
      */
-    public void setFanOut(RecordFanOut fanOut) {
+    public void setFanOut(RecordFanOut fanOut, @Nullable AsyncFilterFanOut workerFanOut) {
         assert fanOutLimitFunction != null;
         this.fanOut = fanOut;
+        setWorkerFanOut(frameSequence.getAtom(), workerFanOut, base);
     }
 
     /**
@@ -486,6 +494,15 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         }
     }
 
+    // Hands the copies that the workers count the rows above the scan with over to the atom, with the order of the
+    // scan, see setFanOut()
+    static void setWorkerFanOut(AsyncFilterAtom atom, @Nullable AsyncFilterFanOut workerFanOut, RecordCursorFactory base) {
+        if (workerFanOut != null) {
+            workerFanOut.setDescendingOrder(base.getScanDirection() == SCAN_DIRECTION_BACKWARD);
+        }
+        atom.setFanOut(workerFanOut);
+    }
+
     private static void filter(
             int workerId,
             @NotNull PageFrameMemoryRecord record,
@@ -590,6 +607,20 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             }
         }
         return cleanupFailure;
+    }
+
+    // Filters the frame, then counts the rows above the scan for the rows that the filter kept, when the read
+    // counts them, see AsyncFilterFanOut.
+    private static void reduce(
+            int workerId,
+            @NotNull PageFrameMemoryRecord record,
+            @NotNull PageFrameReduceTask task,
+            @NotNull SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable PageFrameSequence<?> stealingFrameSequence
+    ) {
+        filter(workerId, record, task, circuitBreaker, stealingFrameSequence);
+        final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
+        task.getFrameSequence(AsyncFilterAtom.class).getAtom().countFanOut(workerId, owner, record, task, circuitBreaker);
     }
 
     /**

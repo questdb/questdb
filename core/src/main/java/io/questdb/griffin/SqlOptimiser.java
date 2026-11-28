@@ -1207,21 +1207,6 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
-    private static boolean hasNodeOfType(ExpressionNode node, int type) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == type || hasNodeOfType(node.lhs, type) || hasNodeOfType(node.rhs, type)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasNodeOfType(node.args.getQuick(i), type)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /**
      * Returns true when rewriteSampleBy moved a non-NONE FILL list onto
      * baseModel.fillValues. Callers use this to detect SAMPLE BY FILL in the
@@ -20001,6 +19986,21 @@ public class SqlOptimiser implements Mutable {
             Misc.free(function);
             Misc.freeIfCloseable(nullRecord);
         }
+    }
+
+    static boolean hasNodeOfType(ExpressionNode node, int type) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == type || hasNodeOfType(node.lhs, type) || hasNodeOfType(node.rhs, type)) {
+            return true;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasNodeOfType(node.args.getQuick(i), type)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean isZeroOnEmptyAggregate(ExpressionNode node) {
