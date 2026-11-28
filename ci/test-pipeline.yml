@@ -17,7 +17,6 @@ trigger:
     include:
       - gh-readonly-queue/*
       - master
-      - jh_ci_faster
 
 pr:
   branches:
@@ -110,11 +109,11 @@ stages:
           artifact: qdbr-native-linux-aarch64
           libName: libquestdbr.so
           expectedArch: aarch64
-          condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/jh_ci_faster'))
+          condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
 
   - stage: SelfHostedRunTestsCoverageBranches
     displayName: "SelfHosted Running tests with cover"
-    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/jh_ci_faster'))
+    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
     dependsOn:
       - CheckChanges
     jobs:
@@ -122,7 +121,7 @@ stages:
 
   - stage: JavaAndRustLint
     displayName: "Rust Test and Lint"
-    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/jh_ci_faster'))
+    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
     dependsOn:
       - CheckChanges
     jobs:
