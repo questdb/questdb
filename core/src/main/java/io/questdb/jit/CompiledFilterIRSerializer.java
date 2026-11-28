@@ -4988,6 +4988,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 intervalEx.length(),
                 position
         );
+        compiledExpr.setExpiryPolicy(predicateContext.inOperationNode.isExpiryPolicy);
         final int threshold = configuration.getSqlJitMaxInListSizeThreshold();
         final int maxIntervalCount = compiledExpr.getMaxIntervalCount(threshold);
         if (maxIntervalCount < 1) {

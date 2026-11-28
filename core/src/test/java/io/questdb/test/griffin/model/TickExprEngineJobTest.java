@@ -393,27 +393,27 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                 engineJob.setNowAndFixClock(driver.parseFloorLiteral("2024-01-02T03:00:00.000000Z"), driver.getTimestampType());
 
                 builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
-                builder.intersectIntervals(malformed, 0, malformed.length(), 0);
+                builder.intersectIntervals(malformed, 0, malformed.length(), 0, false);
                 assertIntervalModel(builder, engineJob);
 
                 builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
-                builder.intersectIntervals("$today", 0, 6, 0);
-                builder.subtractIntervals(malformed, 0, malformed.length(), 0);
+                builder.intersectIntervals("$today", 0, 6, 0, false);
+                builder.subtractIntervals(malformed, 0, malformed.length(), 0, false);
                 assertIntervalModel(builder, engineJob, driver.parseFloorLiteral("2024-01-02T00:00:00.000000Z"), driver.parseFloorLiteral("2024-01-02T23:59:59.999999Z"));
 
                 builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
-                builder.subtractIntervals(malformed, 0, malformed.length(), 0);
+                builder.subtractIntervals(malformed, 0, malformed.length(), 0, false);
                 assertIntervalModel(builder, engineJob, Long.MIN_VALUE, Long.MAX_VALUE);
 
                 builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
-                builder.unionIntervals("$tomorrow", 0, 9, 0);
-                builder.unionIntervals(malformed, 0, malformed.length(), 0);
+                builder.unionIntervals("$tomorrow", 0, 9, 0, false);
+                builder.unionIntervals(malformed, 0, malformed.length(), 0, false);
                 assertIntervalModel(builder, engineJob, driver.parseFloorLiteral("2024-01-03T00:00:00.000000Z"), driver.parseFloorLiteral("2024-01-03T23:59:59.999999Z"));
 
                 // an OR intersects with its first branch, and unions the others
                 builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
-                builder.intersectIntervals(malformed, 0, malformed.length(), 0);
-                builder.unionIntervals("$tomorrow", 0, 9, 0);
+                builder.intersectIntervals(malformed, 0, malformed.length(), 0, false);
+                builder.unionIntervals("$tomorrow", 0, 9, 0, false);
                 assertIntervalModel(builder, engineJob, driver.parseFloorLiteral("2024-01-03T00:00:00.000000Z"), driver.parseFloorLiteral("2024-01-03T23:59:59.999999Z"));
 
                 final TimestampFunction head = new TimestampFunction(ColumnType.TIMESTAMP) {

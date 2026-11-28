@@ -113,8 +113,12 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.intersect(lo, hi);
     }
 
-    public void intersectIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void intersectIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position, isExpiryPolicy);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -258,8 +262,12 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
-    public void subtractIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void subtractIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position, isExpiryPolicy);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -285,8 +293,12 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.union(lo, hi);
     }
 
-    public void unionIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void unionIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position, isExpiryPolicy);
     }
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {

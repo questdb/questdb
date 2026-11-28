@@ -36,6 +36,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -232,7 +233,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class EqTimestampCompiledTickExprFunction extends NegatableBooleanFunction implements UnaryFunction {
+    private static class EqTimestampCompiledTickExprFunction extends NegatableBooleanFunction implements UnaryFunction, ExpiryPolicyFunction {
         private final CompiledTickExpression compiledExpr;
         private final LongList intervals = new LongList();
         private final Function left;
@@ -263,6 +264,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            compiledExpr.setExpiryPolicy(isExpiryPolicy);
         }
 
         @Override
@@ -311,7 +317,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction {
+    private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction, ExpiryPolicyFunction {
         private final CairoConfiguration configuration;
         private final LongList intervals = new LongList();
         private final Function left;
@@ -320,8 +326,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private final TimestampDriver timestampDriver;
         private final StringSink sink = new StringSink();
         private int checks = IntervalUtils.TICK_CHECK_ALL;
-        // set where IntervalUtils.isTickEvaluationLenient() holds: a value that does not parse acts
-        // as null there instead of failing
+        // see setExpiryPolicy()
+        private boolean isExpiryPolicy;
+        // set where IntervalUtils.isTickEvaluationLenient() holds, and for the values of an EXPIRE ROWS
+        // policy: a value that does not parse acts as null there instead of failing
         private boolean isLenient;
         private long now;
 
@@ -350,8 +358,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 if (isLenient) {
                     // An engine job has no caller to report to, and WAL apply would suspend the table
                     // on an UPDATE that the client was told succeeded. A cursor that the compiler
-                    // holds to inspect a query hands nobody its rows. The value acts as null, as
-                    // NOT IN, which negates IN, then agrees with a null value too.
+                    // holds to inspect a query hands nobody its rows. A reader of a table can change
+                    // neither its EXPIRE ROWS policy nor its rows. The value acts as null, as NOT IN,
+                    // which negates IN, then agrees with a null value too.
                     return negated;
                 }
                 // A value that does not parse fails the query, the way a literal does. The parser can
@@ -376,7 +385,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             BinaryFunction.super.init(symbolTableSource, executionContext);
             // a value resolves its date variables against the "now" of the query, as a literal does
             now = executionContext.getNow(timestampDriver.getTimestampType());
-            isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
+            // the values of an EXPIRE ROWS policy evaluate as the cleanup job evaluates them, see
+            // ExpiryPolicyFunction
+            isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
             // the interval limit still applies, as nothing checked the value before
             checks = isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
         }
@@ -384,6 +395,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            this.isExpiryPolicy = isExpiryPolicy;
         }
 
         @Override

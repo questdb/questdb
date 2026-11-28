@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.UntypedFunction;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
@@ -80,7 +81,9 @@ import org.jetbrains.annotations.TestOnly;
  * literal and a bind variable with the same expression always produce the same intervals.
  * <p>
  * A query that a user runs fails on a range that starts after it ends, on more intervals than
- * the limit, and on an expression without IR that does not parse. The SQL that the engine runs on
+ * the limit, and on an expression without IR that does not parse, except on a range of the EXPIRE
+ * ROWS policy of a table, see {@link #setExpiryPolicy}, which every read of the table evaluates and
+ * the reader cannot change. The SQL that the engine runs on
  * its own, see {@link SqlExecutionContext#isBackgroundJob()}, has no caller to report a failure
  * to: WAL apply would suspend the table on an UPDATE that the client was told succeeded. A cursor
  * that the compiler holds to inspect a query, see {@link SqlExecutionContext#isCompileProbe()},
@@ -89,7 +92,7 @@ import org.jetbrains.annotations.TestOnly;
  * apply, as {@link #validate} checked it when the SQL compiled, and an expression that does not
  * parse resolves to no interval, see {@link #evaluate(LongList)}.
  */
-public class CompiledTickExpression extends UntypedFunction {
+public class CompiledTickExpression extends UntypedFunction implements ExpiryPolicyFunction {
     // ---- Element tag (bits 63-62) ----
     static final long RANGE_BD_BIT = 1L << 61;
     static final long TAG_RANGE = 0x8000_0000_0000_0000L;
@@ -148,6 +151,8 @@ public class CompiledTickExpression extends UntypedFunction {
     private final TimeZoneRules tzRules;
     // the checks that evaluate() runs, see IntervalUtils.TICK_CHECK_ALL
     private int checks = IntervalUtils.TICK_CHECK_ALL;
+    // see setExpiryPolicy()
+    private boolean isExpiryPolicy;
     // set where IntervalUtils.isTickEvaluationLenient() holds: an expression that does not parse
     // resolves to no interval there instead of failing
     private boolean isLenient;
@@ -487,7 +492,13 @@ public class CompiledTickExpression extends UntypedFunction {
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
         now = executionContext.getNow(timestampDriver.getTimestampType());
         isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
-        checks = isLenient ? 0 : IntervalUtils.TICK_CHECK_ALL;
+        if (isLenient) {
+            checks = 0;
+        } else {
+            // a read checks the expression of an EXPIRE ROWS policy the way the statement that set
+            // the policy did, see validate()
+            checks = isExpiryPolicy ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
+        }
     }
 
     @Override
@@ -507,6 +518,19 @@ public class CompiledTickExpression extends UntypedFunction {
     @Override
     public boolean isRuntimeConstant() {
         return true;
+    }
+
+    /**
+     * Marks the expression as part of the EXPIRE ROWS policy of a table, see
+     * {@link ExpiryPolicyFunction}. A read of the table checks the expression only the way
+     * {@link #validate} checked it when the policy was set: whether a range starts after it ends
+     * depends on the time of the read. Such a range adds no interval, so that IN expires no row and
+     * NOT IN every row, as where the evaluation is lenient, see
+     * {@link IntervalUtils#isTickEvaluationLenient}.
+     */
+    @Override
+    public void setExpiryPolicy(boolean isExpiryPolicy) {
+        this.isExpiryPolicy = isExpiryPolicy;
     }
 
     @Override

@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
@@ -544,7 +545,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     }
                 }
             }
-            functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
+            final Function function = createFunction(node, mutableArgs, mutableArgPositions);
+            if (node.isExpiryPolicy && function instanceof ExpiryPolicyFunction expiryPolicyFunction) {
+                expiryPolicyFunction.setExpiryPolicy(true);
+            }
+            functionStack.push(function);
         }
         positionStack.push(node.position);
     }

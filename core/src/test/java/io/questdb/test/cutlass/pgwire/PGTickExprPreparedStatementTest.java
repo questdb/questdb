@@ -167,6 +167,56 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     }
 
     @Test
+    public void testPreparedReadOfExpiringViewFollowsNowOfEachRun() throws Exception {
+        // A read of a materialized view evaluates its EXPIRE ROWS policy, which the reader cannot
+        // change. Statements prepared once read the views at 03:00, when the range of the policies
+        // starts after it ends and expires no row, and at 12:00, when it expires the rows from midnight
+        // to 06:00, twice each. A value of a row that does not parse acts as null in the policy of mvs.
+        // The range that a statement writes itself still fails at 03:00, at its literal, and the
+        // connection keeps answering.
+        sharedQueryWorkerCount = 2;
+        try {
+            assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+                setCurrentMicros(NOW_1200);
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE base (ts TIMESTAMP, v INT, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    statement.execute("""
+                            INSERT INTO base VALUES
+                            ('2024-01-02T01:00:00.000000Z', 1, '$today..$now - 6h'),
+                            ('2024-01-02T05:00:00.000000Z', 2, 'garbage'),
+                            ('2024-01-02T10:00:00.000000Z', 3, '$today..$now - 6h')
+                            """);
+                }
+                drainWalQueue();
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN '$today..$now - 6h' AND v > 0");
+                    statement.execute("CREATE MATERIALIZED VIEW mvs AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN s");
+                }
+                drainWalAndMatViewQueues();
+                final String rangeSql = "SELECT v FROM mv WHERE ts IN '$today + 570m..$now'";
+                try (
+                        PreparedStatement read = connection.prepareStatement("SELECT v FROM mv");
+                        PreparedStatement readValues = connection.prepareStatement("SELECT v FROM mvs");
+                        PreparedStatement range = connection.prepareStatement(rangeSql)
+                ) {
+                    for (int i = 0; i < 2; i++) {
+                        currentMicros = NOW_0300;
+                        assertRows(read, "v[INTEGER]\n1\n2\n3\n");
+                        assertRows(readValues, "v[INTEGER]\n1\n2\n3\n");
+                        assertFails(range, "Invalid date range: start is after end", rangeSql.indexOf('\'') + 1);
+                        currentMicros = NOW_1200;
+                        assertRows(read, "v[INTEGER]\n3\n");
+                        assertRows(readValues, "v[INTEGER]\n2\n3\n");
+                        assertRows(range, "v[INTEGER]\n3\n");
+                    }
+                }
+            });
+        } finally {
+            sharedQueryWorkerCount = 0;
+        }
+    }
+
+    @Test
     public void testPreparedStaticDateTickCalendarDurationFollowsNowOfEachRun() throws Exception {
         // A statement prepared once with a literal with a fixed date, a date variable, a tick calendar
         // and a duration selects, on the day of each run, the session of the fixed date, Friday

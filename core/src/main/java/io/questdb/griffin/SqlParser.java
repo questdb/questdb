@@ -1595,7 +1595,9 @@ public class SqlParser {
                     + RowExpiryUtil.quoteIdentifier(designatedTimestampColumn) + ") WHERE " + RowExpiryUtil.KEEP_COLUMN;
             final GenericLexer windowLexer = viewLexers.next();
             windowLexer.of(windowSql);
+            final int policyNodeLo = expressionNodePool.getPos();
             final IQueryModel windowSubQuery = parseAsSubQuery(windowLexer, null, false, sqlParserCallback, null, true);
+            markExpiryPolicyNodes(policyNodeLo);
             markExpiryWindowBarrier(windowSubQuery);
             model.setExpiryWindowBarrier(true);
             model.getExpiryWindowPartitionBy().addAll(windowSubQuery.getExpiryWindowPartitionBy());
@@ -1630,7 +1632,9 @@ public class SqlParser {
         final GenericLexer subLexer = viewLexers.next();
         subLexer.of(syntheticSql);
 
+        final int policyNodeLo = expressionNodePool.getPos();
         final IQueryModel subQuery = parseAsSubQuery(subLexer, null, false, sqlParserCallback, null, true);
+        markExpiryPolicyNodes(policyNodeLo);
         if (!flip) {
             markExpiryKeepFilter(subQuery);
         }
@@ -1666,6 +1670,19 @@ public class SqlParser {
     private static void markExpiryKeepFilter(IQueryModel model) {
         for (IQueryModel m = model; m != null; m = m.getNestedModel()) {
             m.setExpiryKeepFilter(true);
+        }
+    }
+
+    /**
+     * Marks the nodes that parsing the keep-filter of an EXPIRE ROWS policy took from the pool, see
+     * {@link ExpressionNode#isExpiryPolicy}: the pool hands out its nodes in order and the parser
+     * returns none, so the nodes from {@code lo} on are those of the policy, the nodes of its
+     * sub-queries included. The caller's own predicates reach the keep-filter only later, as other
+     * nodes, so they keep failing on a range that starts after it ends.
+     */
+    private void markExpiryPolicyNodes(int lo) {
+        for (int i = lo, hi = expressionNodePool.getPos(); i < hi; i++) {
+            expressionNodePool.peekQuick(i).isExpiryPolicy = true;
         }
     }
 

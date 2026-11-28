@@ -2749,7 +2749,7 @@ public class TickExprTest {
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
         try {
-            builder.intersectIntervals("$garbage", 0, 8, 42);
+            builder.intersectIntervals("$garbage", 0, 8, 42, false);
             Assert.fail("Should throw SqlException at compile time");
         } catch (SqlException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), "Unknown date variable");
@@ -3245,7 +3245,7 @@ public class TickExprTest {
     public void testCompiledTickExprNonVariableStaysStatic() throws SqlException {
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
-        builder.intersectIntervals("2024-01", 0, 7, 0);
+        builder.intersectIntervals("2024-01", 0, 7, 0, false);
         try (RuntimeIntrinsicIntervalModel m = builder.build()) {
             Assert.assertTrue("Non-variable expression should produce static model", m.isStatic());
         }
@@ -12274,7 +12274,7 @@ public class TickExprTest {
         // Verify the builder produces a dynamic model
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
-        builder.intersectIntervals(expression, 0, expression.length(), 0);
+        builder.intersectIntervals(expression, 0, expression.length(), 0, false);
         try (RuntimeIntrinsicIntervalModel m = builder.build()) {
             Assert.assertFalse("Expression should produce dynamic model: " + expression, m.isStatic());
         }
@@ -12684,7 +12684,7 @@ public class TickExprTest {
         final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
         try {
-            builder.intersectIntervals(expression, 0, expression.length(), 42);
+            builder.intersectIntervals(expression, 0, expression.length(), 42, false);
             Assert.fail("Should throw SqlException at compile time: " + expression);
         } catch (SqlException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), expectedError);

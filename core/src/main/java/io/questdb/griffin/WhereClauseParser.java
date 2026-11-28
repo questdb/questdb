@@ -1278,9 +1278,9 @@ public final class WhereClauseParser implements Mutable {
                         }
                     } else {
                         if (!isNegated) {
-                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
                         } else {
-                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
                         }
                     }
                     in.intrinsicValue = IntrinsicModel.TRUE;
@@ -1293,9 +1293,9 @@ public final class WhereClauseParser implements Mutable {
                             if (func.isConstant()) {
                                 CharSequence funcVal = func.getStrA(null);
                                 if (!isNegated) {
-                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position);
+                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy);
                                 } else {
-                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position);
+                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy);
                                 }
                                 final Function ownedFunc = func;
                                 func = null;
@@ -1869,6 +1869,7 @@ public final class WhereClauseParser implements Mutable {
                             inArg.token.length() - 1,
                             inArg.position
                     );
+                    tickExpr.setExpiryPolicy(inArg.isExpiryPolicy);
                 } catch (SqlException | CairoException e) {
                     // The compiled form does not support every expression the static parser below
                     // accepts, and in() rejects such an expression, so only the static inversion can
@@ -2014,7 +2015,7 @@ public final class WhereClauseParser implements Mutable {
                         node.intrinsicValue = IntrinsicModel.FALSE;
                         return false;
                     }
-                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position);
+                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position, b.isExpiryPolicy);
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
@@ -3098,9 +3099,9 @@ public final class WhereClauseParser implements Mutable {
                 } else {
                     // Constant string - treat as interval (e.g., '2018-01-01' spans full day)
                     if (leftFirst) {
-                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
                     } else {
-                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
                     }
                 }
             } else {

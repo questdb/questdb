@@ -80,6 +80,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public boolean innerPredicate = false;
     public int intrinsicValue = IntrinsicModel.UNDEFINED;
     public boolean isConstantExpression;
+    // SqlParser.expandExpiringTable() sets it on the nodes it parses from the EXPIRE ROWS policy of a
+    // table, which every read of the table evaluates as its keep-filter. A TICK expression there
+    // evaluates without the range order check, see CompiledTickExpression.setExpiryPolicy().
+    public boolean isExpiryPolicy;
     // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
     // pushdown, which tells them from a hand-written and_offset call.
     public boolean isOptimiserAndOffset;
@@ -338,6 +342,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         paramCount = 0;
         intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
+        isExpiryPolicy = false;
         isOptimiserAndOffset = false;
         isTimestampOrderInherited = false;
         queryModel = null;
@@ -371,6 +376,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.scalarBoundCompileCache = other.scalarBoundCompileCache;
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
+        this.isExpiryPolicy = other.isExpiryPolicy;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
@@ -878,6 +884,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.scalarBoundCompileCache = node.scalarBoundCompileCache;
         copy.tableFunctionView = node.tableFunctionView;
         copy.isConstantExpression = node.isConstantExpression;
+        copy.isExpiryPolicy = node.isExpiryPolicy;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;

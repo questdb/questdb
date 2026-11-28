@@ -24,12 +24,14 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -57,6 +59,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
@@ -2141,6 +2144,56 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         IntrinsicModel m = modelOf("timestamp = '2015-05-10T15:03:10.000Z' and timestamp = '2015-05-11'");
         Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
         assertFilter(m, null);
+    }
+
+    @Test
+    public void testExpiryPolicyTickRangeBeforeItStarts() throws Exception {
+        // A read evaluates the EXPIRE ROWS policy of a table, whose nodes SqlParser marks, without the
+        // range order check, see ExpressionNode.isExpiryPolicy: at 03:00, the range from 09:30 to "now"
+        // starts after it ends and holds no instant. The same expression fails when a reader writes it.
+        // Each case reaches another place where WhereClauseParser compiles a TICK expression.
+        setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
+        try {
+            final TimestampDriver driver = timestampType.getDriver();
+            final long now = sqlExecutionContext.getNow(timestampType.getTimestampType());
+            final LongList intervals = new LongList();
+            // an intersection with no instant
+            final String nothing = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            // a subtraction of no instant
+            intervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            final String everything = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            // 2024-01-01, the day before "now"
+            intervals.clear();
+            intervals.add(driver.startOfDay(now, -1), driver.startOfDay(now, 0) - 1);
+            final String yesterday = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            // the condition, its intervals as a policy, and where the reader's condition fails
+            final String[][] cases = {
+                    // analyzeInInterval(), a literal
+                    {"timestamp IN '$today + 570m..$now'", nothing, "'"},
+                    {"timestamp NOT IN '$today + 570m..$now'", everything, "'"},
+                    // analyzeInInterval(), a constant function
+                    {"timestamp IN concat('$today + 570m', '..$now')", nothing, "concat"},
+                    {"timestamp NOT IN concat('$today + 570m', '..$now')", everything, "concat"},
+                    // analyzeNotEquals0()
+                    {"timestamp != '$today + 570m..$now'", everything, "'"},
+                    // extractOrTimestampIntervals()
+                    {"timestamp IN '$today + 570m..$now' OR timestamp IN '$yesterday'", yesterday, "'"},
+                    // analyzeMonotonicTimestampInInterval()
+                    {"dateadd('h', 1, timestamp) IN '$today + 570m..$now'", nothing, "'$"}
+            };
+            for (String[] c : cases) {
+                TestUtils.assertEquals(c[0], c[1], intervalToString(expiryPolicyModelOf(c[0])));
+                try {
+                    intervalToString(modelOf(c[0]));
+                    Assert.fail("the reader's condition should fail: " + c[0]);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(c[0], "Invalid date range: start is after end", e.getFlyweightMessage());
+                    Assert.assertEquals(c[0], c[0].indexOf(c[2]), e.getPosition());
+                }
+            }
+        } finally {
+            setCurrentMicros(-1);
+        }
     }
 
     @Test
@@ -4786,6 +4839,44 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         }
         b.put(']');
         return b;
+    }
+
+    private static void markExpiryPolicy(ExpressionNode node) {
+        if (node != null) {
+            node.isExpiryPolicy = true;
+            markExpiryPolicy(node.lhs);
+            markExpiryPolicy(node.rhs);
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                markExpiryPolicy(node.args.getQuick(i));
+            }
+        }
+    }
+
+    /**
+     * Extracts the model of the condition with its nodes marked as SqlParser marks the nodes of an
+     * EXPIRE ROWS policy.
+     */
+    private IntrinsicModel expiryPolicyModelOf(CharSequence seq) throws SqlException {
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+            final ExpressionNode node = compiler.testParseExpression(seq, queryModel);
+            markExpiryPolicy(node);
+            return e.extract(
+                    column -> column,
+                    node,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? reader : readerNanos,
+                    false,
+                    expressionNodePool
+            );
+        }
     }
 
     private IntrinsicModel modelOf(CharSequence seq) throws SqlException {

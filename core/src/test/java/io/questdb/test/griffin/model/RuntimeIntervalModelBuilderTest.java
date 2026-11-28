@@ -578,7 +578,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         builder.failNextReservation = true;
 
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -587,7 +587,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertEquals(dynamicSize + 1, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 4, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -605,7 +605,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         builder.intersectRuntimeTimestamp(adopted, 11);
 
         final String intervals = "2024-01-06#workday";
-        builder.intersectIntervals(intervals, 0, intervals.length(), 0);
+        builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertTrue(builder.isEmptySet());
         Assert.assertEquals(1, adopted.closeCount);
 
@@ -625,7 +625,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         // 2018-01-01 is a Monday, so January 2018 holds 23 workdays, one union interval each
         final String intervals = "2018-01#workday";
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -636,7 +636,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertEquals(dynamicSize + 23, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 23 * 4, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -670,7 +670,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         final String intervals = "2018-01-[10,15]T10:30;1h";
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -679,7 +679,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertEquals(dynamicSize + 2, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 8, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -696,7 +696,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         CloseCountingFunction adopted = new CloseCountingFunction();
         builder.intersectRuntimeTimestamp(adopted, 11);
         final String intervals = "2024-01-02#Mon";
-        builder.intersectIntervals(intervals, 0, intervals.length(), 0);
+        builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertTrue(builder.isEmptySet());
         Assert.assertEquals(0, builder.dynamicRangeSize());
         Assert.assertEquals(1, adopted.closeCount);
@@ -715,7 +715,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         final String intervals = "2018-01-[10,15]T10:30;1h";
         try {
-            builder.intersectIntervals(intervals, 0, intervals.length(), 0);
+            builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -725,7 +725,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(0, adopted.closeCount);
 
         // the two intervals go in as one set
-        builder.intersectIntervals(intervals, 0, intervals.length(), 0);
+        builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertEquals(dynamicSize + 2, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 8, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -745,7 +745,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         final String intervals = "2018-01-[10,15]T10:30;1h";
         try {
-            builder.subtractIntervals(intervals, 0, intervals.length(), 0);
+            builder.subtractIntervals(intervals, 0, intervals.length(), 0, false);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -755,7 +755,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(0, adopted.closeCount);
 
         // the complement of the two intervals is three intervals, which go in as one set
-        builder.subtractIntervals(intervals, 0, intervals.length(), 0);
+        builder.subtractIntervals(intervals, 0, intervals.length(), 0, false);
         Assert.assertEquals(dynamicSize + 3, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 12, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -977,10 +977,10 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
             final RuntimeIntervalModelBuilder tickBuilder = newConfiguredBuilder();
             final String nothing = "2024-01-02#Mon";
-            tickBuilder.intersectIntervals(nothing, 0, nothing.length(), 0);
+            tickBuilder.intersectIntervals(nothing, 0, nothing.length(), 0, false);
             Assert.assertTrue(tickBuilder.isEmptySet());
             final String day = "2024-01-03";
-            tickBuilder.unionIntervals(day, 0, day.length(), 0);
+            tickBuilder.unionIntervals(day, 0, day.length(), 0, false);
             try (RuntimeIntrinsicIntervalModel model = tickBuilder.build()) {
                 final LongList intervals = model.calculateIntervals(sqlExecutionContext);
                 Assert.assertEquals(2, intervals.size());
@@ -1217,9 +1217,9 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             final int staticSize = builder.staticIntervalsSize();
             final int dynamicSize = builder.dynamicRangeSize();
             switch (operation) {
-                case IntervalOperation.INTERSECT -> builder.intersectIntervals(intervals, 0, intervals.length(), 0);
-                case IntervalOperation.SUBTRACT -> builder.subtractIntervals(intervals, 0, intervals.length(), 0);
-                default -> builder.unionIntervals(intervals, 0, intervals.length(), 0);
+                case IntervalOperation.INTERSECT -> builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
+                case IntervalOperation.SUBTRACT -> builder.subtractIntervals(intervals, 0, intervals.length(), 0, false);
+                default -> builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
             }
             final LongList encoded = builder.staticIntervals();
             final int first = staticSize;
@@ -1355,9 +1355,9 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
     private static void addTickExpr(RuntimeIntervalModelBuilder builder, int operation, String expression) throws SqlException {
         switch (operation) {
-            case 0 -> builder.intersectIntervals(expression, 0, expression.length(), 42);
-            case 1 -> builder.subtractIntervals(expression, 0, expression.length(), 42);
-            default -> builder.unionIntervals(expression, 0, expression.length(), 42);
+            case 0 -> builder.intersectIntervals(expression, 0, expression.length(), 42, false);
+            case 1 -> builder.subtractIntervals(expression, 0, expression.length(), 42, false);
+            default -> builder.unionIntervals(expression, 0, expression.length(), 42, false);
         }
     }
 
