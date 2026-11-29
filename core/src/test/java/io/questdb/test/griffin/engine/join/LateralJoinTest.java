@@ -19985,15 +19985,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                                                                   keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_category]
                                                                     Hash Join Light
                                                                       condition: t2.t1_id=t1.id
-                                                                        Async JIT Filter workers: 1
-                                                                          filter: status='ACTIVE'
-                                                                            PageFrame
-                                                                                Row forward scan
-                                                                                Frame forward scan on: t1
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: t2
                                                                         Hash
-                                                                            PageFrame
-                                                                                Row forward scan
-                                                                                Frame forward scan on: t2
+                                                                            Async JIT Filter workers: 1
+                                                                              filter: status='ACTIVE'
+                                                                                PageFrame
+                                                                                    Row forward scan
+                                                                                    Frame forward scan on: t1
                             """)
                     .returns("""
                             id\tcategory\tcnt
