@@ -31,9 +31,9 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Numbers;
 
 /**
- * Declared by a factory whose built function computes one arithmetic operation over its two arguments, in their order,
- * and returns NULL when either is NULL: answers, from a bound call alone, which operation the call computes and, for a
- * LONG result, the order its values keep, see {@link #orderArgumentIndex}.
+ * Declared by a factory of integer arithmetic whose built function computes one operation over its arguments, in their
+ * order, and returns NULL when one is NULL: answers, from a bound call alone, which operation the call computes and,
+ * for a LONG result, the order its values keep, see {@link #orderArgumentIndex}.
  */
 public interface ArithmeticFunctionFactory {
 
@@ -79,6 +79,7 @@ public interface ArithmeticFunctionFactory {
             case ADD -> orderIndex;
             case SUBTRACT -> isLeftConstant ? -1 : orderIndex;
             case MULTIPLY -> constant > 0 ? orderIndex : -1;
+            case NEGATE -> -1;
         };
     }
 
@@ -88,9 +89,9 @@ public interface ArithmeticFunctionFactory {
     Operation getArithmeticOperation();
 
     /**
-     * An arithmetic operation over two arguments, the left one first.
+     * An arithmetic operation: the negation of one argument, or an operation over two, the left one first.
      */
     enum Operation {
-        ADD, SUBTRACT, MULTIPLY
+        ADD, SUBTRACT, MULTIPLY, NEGATE
     }
 }

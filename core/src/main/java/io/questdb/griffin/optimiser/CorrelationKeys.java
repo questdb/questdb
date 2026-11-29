@@ -36,7 +36,6 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -214,7 +213,7 @@ final class CorrelationKeys implements Mutable {
      * input's keys; returns whether it moved.
      */
     private boolean extractKey(JoinPlan join, JoinInput input, BoundExpression condition) {
-        if (!(condition instanceof FunctionExpression call) || !Chars.equals(call.getName(), '=') || call.getArgumentCount() != 2
+        if (!(condition instanceof FunctionExpression call) || !call.isEquality()
                 || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)
                 || left.isCast() || right.isCast()) {
             return false;

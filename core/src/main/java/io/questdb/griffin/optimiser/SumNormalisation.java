@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -246,7 +247,7 @@ final class SumNormalisation implements OptimiserPass {
                 removedAggregates.add(i);
             }
             int countIndex = -1;
-            if (operation.getName().charAt(0) != '*') {
+            if (ArithmeticFunctionFactory.operationOf(operation) != ArithmeticFunctionFactory.Operation.MULTIPLY) {
                 final int type = input.getColumnType(columnIndex);
                 final boolean isNullable = type == ColumnType.INT || type == ColumnType.LONG;
                 final FunctionExpression count = bindAggregate("count", position, isNullable ? inputColumn(input, columnIndex, column.getPosition()) : null, input);

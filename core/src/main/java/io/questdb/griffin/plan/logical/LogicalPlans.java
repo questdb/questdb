@@ -29,6 +29,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolKeyExtractor;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
@@ -1015,7 +1016,8 @@ public final class LogicalPlans {
     }
 
     /**
-     * The operation {@code c * k}, {@code c + k} or {@code c - k}, either operand order, of an aggregate of the grouping
+     * The operation {@code c * k}, {@code c + k} or {@code c - k}, either operand order, as its factory declares it, see
+     * {@link ArithmeticFunctionFactory}, of an aggregate of the grouping
      * that sums its argument, see {@link FunctionFactory#isArgumentSum}, where {@code c} is an uncast BYTE, SHORT, INT or
      * LONG column of the grouping's input and {@code k} an integer literal; a projection over the grouping can compute
      * such a sum from {@code sum(c)} and {@code count(c)}, see {@link #sumNormalisingGrouping}. Null for any other
@@ -1024,7 +1026,7 @@ public final class LogicalPlans {
     public static FunctionExpression normalisableSumOperation(GroupingPlan grouping, FunctionExpression aggregate) {
         if (aggregate.getArgumentCount() != 1 || !aggregate.getOverload().getFactory().isArgumentSum()
                 || !(aggregate.argumentAt(0) instanceof FunctionExpression operation) || operation.getArgumentCount() != 2
-                || operation.getName().length() != 1 || "*+-".indexOf(operation.getName().charAt(0)) < 0) {
+                || ArithmeticFunctionFactory.operationOf(operation) == null) {
             return null;
         }
         final boolean isColumnOnLeft = isIntegerLiteral(operation.argumentAt(1));

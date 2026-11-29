@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
@@ -38,7 +39,12 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class MulIntFunctionFactory implements FunctionFactory {
+public class MulIntFunctionFactory implements FunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.MULTIPLY;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
