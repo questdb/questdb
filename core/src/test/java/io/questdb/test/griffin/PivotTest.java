@@ -4035,6 +4035,68 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotFillerBindsOnceUnlessItReadsAForKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v LONG)");
+            execute("INSERT INTO t VALUES ('a', 1), ('b', 2), ('a', 4)");
+            final AtomicInteger constructionCount = new AtomicInteger();
+            registerAdminScalar(new AtomicInteger(SqlExecutionRequirements.NONE), constructionCount);
+            try {
+                final String[] lists = {"'a', 'c'", "'a', 'c', 'd', 'e', 'f', 'g'"};
+                final int[] counts = new int[lists.length];
+                for (int i = 0; i < lists.length; i++) {
+                    constructionCount.set(0);
+                    Misc.free(select("SELECT * FROM t PIVOT (count() + length(admin_scalar()) FOR k IN (" + lists[i] + "))"));
+                    counts[i] = constructionCount.get();
+                }
+                Assert.assertEquals(counts[0], counts[1]);
+                for (int i = 0; i < lists.length; i++) {
+                    constructionCount.set(0);
+                    Misc.free(select("SELECT * FROM t PIVOT (count() + length(admin_scalar()) + length(k) FOR k IN (" + lists[i] + "))"));
+                    counts[i] = constructionCount.get();
+                }
+                Assert.assertEquals(counts[0] + 4, counts[1]);
+
+                final String expected = """
+                        a\tc\td
+                        3\t1\t1
+                        """;
+                assertQuery("SELECT * FROM t PIVOT (count() + length(admin_scalar()) FOR k IN ('a', 'c', 'd'))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("""
+                        SELECT count(CASE WHEN k = 'a' THEN 1 END) + length('a') a, count(CASE WHEN k = 'c' THEN 1 END) + length('a') c,
+                            count(CASE WHEN k = 'd' THEN 1 END) + length('a') d
+                        FROM t
+                        """)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                final String keyed = """
+                        a\tc\tdd
+                        4\t2\t3
+                        """;
+                assertQuery("SELECT * FROM t PIVOT (count() + length(admin_scalar()) + length(k) FOR k IN ('a', 'c', 'dd'))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(keyed);
+                assertQuery("""
+                        SELECT count(CASE WHEN k = 'a' THEN 1 END) + length('a') + length('a') a,
+                            count(CASE WHEN k = 'c' THEN 1 END) + length('a') + length('c') c,
+                            count(CASE WHEN k = 'dd' THEN 1 END) + length('a') + length('dd') dd
+                        FROM t
+                        """)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(keyed);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "admin_scalar");
+            }
+        });
+    }
+
+    @Test
     public void testPivotFloatingKeyBindsLinearlyInItsInValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d DOUBLE, f FLOAT, l LONG, v LONG)");

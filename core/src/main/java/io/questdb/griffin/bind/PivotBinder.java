@@ -91,6 +91,8 @@ final class PivotBinder implements Mutable {
     // the IN values of a floating-point key or IN sub-query that = tells apart, see snapToInValue()
     private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
     private final JoinBinder joinBinder;
+    // per measure of each PIVOT being bound, the filler its cells copy when it reads no FOR key, see bindPivotFiller()
+    private final ObjList<BoundExpression> measureFillers = new ObjList<>();
     private final StringSink pivotValueSink;
     private final CharSequenceHashSet pivotValues;
     private final TemporalJoinBinder temporalJoinBinder;
@@ -132,6 +134,7 @@ final class PivotBinder implements Mutable {
         forColumnsPool.clear();
         inArguments.clear();
         inKeys.clear();
+        measureFillers.clear();
         windowColumns.clear();
         windowJoinPivotAggregatePool.clear();
         windowNodes.clear();
@@ -407,15 +410,19 @@ final class PivotBinder implements Mutable {
     /**
      * Binds the value {@code measure} takes over a group of no rows, the value of a cell no row reaches, over
      * {@code output}, the output of the PIVOT: each aggregate reads the value its factory declares over no rows, a
-     * GROUP BY key reads the column of the PIVOT, and a FOR key the IN value of the current combination.
+     * GROUP BY key reads the column of the PIVOT, and a FOR key the IN value of the current combination. A filler that
+     * reads no FOR key is the same in every combination, so it lands in slot {@code fillerSlot} of
+     * {@link #measureFillers} for the other cells of the measure to copy. The measure binds again rather than taking
+     * the IN values into a bound filler, as constant folding would then lose the presence test a FOR key needs.
      */
     private BoundExpression bindPivotFiller(QueryColumn measure, QueryModel input, AggregatePlan grouped, @Nullable WindowJoinPlan windowJoin,
-                                            OutputSchema output, ForColumns columns, int groupByCount,
+                                            OutputSchema output, ForColumns columns, int groupByCount, int fillerSlot,
                                             SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final ExpressionNode ast = measure.getAst();
         fillerNodes.clear();
         fillerValues.clear();
+        boolean readsForKey = false;
         try {
             aggregateBinder.collectAggregateOutputs(ast, input, grouped);
             final OutputSchema groupedOutput = grouped.getOutput();
@@ -428,16 +435,23 @@ final class PivotBinder implements Mutable {
                 final int index = groupedOutput.getColumnIndexById(column.getColumnId());
                 final int type = groupedOutput.getColumnType(index);
                 fillerNodes.add(node);
-                fillerValues.add(index < keyCount
-                        ? pivotKeySubstitute(index, type, node.position, output, columns, groupByCount, executionContext)
-                        : ctx.functionBinder.bindEmptyGroupValue(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position, output,
-                        executionContext));
+                if (index < keyCount) {
+                    readsForKey |= scope.pivotKeyIndexes.indexOf(index, 0, scope.pivotKeyIndexes.size()) >= groupByCount;
+                    fillerValues.add(pivotKeySubstitute(index, type, node.position, output, columns, groupByCount, executionContext));
+                } else {
+                    fillerValues.add(ctx.functionBinder.bindEmptyGroupValue(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position,
+                            output, executionContext));
+                }
             }
         } finally {
             scope.substitutionNodes.clear();
             scope.aggregateSubstitutions.clear();
         }
-        return ctx.functionBinder.bindValue(ast, output, null, fillerNodes, fillerValues, executionContext);
+        final BoundExpression filler = ctx.functionBinder.bindValue(ast, output, null, fillerNodes, fillerValues, executionContext);
+        if (!readsForKey) {
+            measureFillers.setQuick(fillerSlot, filler);
+        }
+        return filler;
     }
 
     /**
@@ -1081,8 +1095,7 @@ final class PivotBinder implements Mutable {
             }
             grouped.getAggregates().add(function);
         }
-        boolean isDirect = scope.aggregateNodes.size() == measures.size() && scope.pivotKeyIndexes.size() == keyCount
-                && keyCount == grouped.getGroupingExpressions().size();
+        boolean isDirect = scope.aggregateNodes.size() == measures.size() && scope.pivotKeyIndexes.size() == keyCount;
         for (int i = 0, n = measures.size(); i < n && isDirect; i++) {
             isDirect = scope.aggregateNodes.getQuick(i) == measures.getQuick(i).getAst();
         }
@@ -1121,6 +1134,10 @@ final class PivotBinder implements Mutable {
         }
         final int fillerBase = cellFillers.size();
         final int presenceBase = cellPresences.size();
+        final int measureFillerBase = measureFillers.size();
+        for (int k = 0, m = measures.size(); k < m; k++) {
+            measureFillers.add(null);
+        }
         boolean hasFiller = false;
         scope.pivotIndexes.setAll(forCount, 0);
         for (int combination = 0; combination < combinations; combination++) {
@@ -1136,7 +1153,10 @@ final class PivotBinder implements Mutable {
                         ? emptyGroupValue(grouped, aggregateIndex, windowJoin) : FunctionFactory.EmptyGroupValue.NULL;
                 BoundExpression filler = null;
                 if (aggregateIndex < 0) {
-                    filler = bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), executionContext);
+                    final BoundExpression shared = measureFillers.getQuick(measureFillerBase + k);
+                    filler = shared != null ? ctx.expressionRewriter.copy(shared)
+                            : bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), measureFillerBase + k,
+                            executionContext);
                 } else if (groupBy.size() == 0 && emptyValue != FunctionFactory.EmptyGroupValue.NULL) {
                     filler = ctx.functionBinder.bindEmptyGroupValue(emptyValue, measuredOutput.getColumnType(measureIndex), position, pivoted.getOutput(),
                             executionContext);
@@ -1188,6 +1208,7 @@ final class PivotBinder implements Mutable {
         } finally {
             cellFillers.setPos(fillerBase);
             cellPresences.setPos(presenceBase);
+            measureFillers.setPos(measureFillerBase);
         }
     }
 
