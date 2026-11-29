@@ -33,6 +33,8 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
@@ -45,6 +47,7 @@ import org.junit.Test;
 
 import static io.questdb.test.griffin.FunctionBindingHarness.binary;
 import static io.questdb.test.griffin.FunctionBindingHarness.call;
+import static io.questdb.test.griffin.FunctionBindingHarness.cast;
 import static io.questdb.test.griffin.FunctionBindingHarness.constant;
 import static io.questdb.test.griffin.FunctionBindingHarness.literal;
 
@@ -162,6 +165,47 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 Assert.assertFalse(commuted.isOrderIdentity());
             }
         });
+    }
+
+    @Test
+    public void testOrderFactsRecordedAfterSubstitution() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(71, "i", ColumnType.INT, true)
+                    .add(72, "ts", ColumnType.TIMESTAMP_MICRO, true).add(73, "c", ColumnType.CHAR, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(constant("'h'"));
+                arguments.add(literal("i"));
+                arguments.add(literal("ts"));
+                final FunctionExpression dateadd = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                assertOrderFacts(dateadd, -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("1"), input, null, sqlExecutionContext)), 2, 2, false);
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("-1"), input, null, sqlExecutionContext)), 2, 2, false);
+                // Construction rejects a NULL stride; the declaration records no facts rather than raise that error.
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("null"), input, null, sqlExecutionContext)), -1, -1, false);
+                arguments.setQuick(1, literal("c"));
+                final FunctionExpression charStride = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                assertOrderFacts(charStride, -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'5'"), input, null, sqlExecutionContext)), 2, 2, false);
+                // A CHAR that spells no number fails to read as an INT: the declaration records no facts.
+                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'a'"), input, null, sqlExecutionContext)), -1, -1, false);
+                final FunctionExpression shift = (FunctionExpression) binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext);
+                assertOrderFacts(shift, 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("3_600_000_000"), input, null, sqlExecutionContext)), 0, 0, false);
+                // A shift past the largest designated timestamp may overflow, so the call keeps no order.
+                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("9_223_372_036_854_775_807"), input, null, sqlExecutionContext)), 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(shift, 72, binder.bind(cast(constant("0"), "timestamp"), input, null, sqlExecutionContext)), 0, -1, false);
+            }
+        });
+    }
+
+    private static void assertOrderFacts(BoundExpression expression, int timestampIndex, int orderIndex, boolean isIdentity) {
+        final FunctionExpression call = (FunctionExpression) expression;
+        Assert.assertEquals(timestampIndex, call.getTimestampArgumentIndex());
+        Assert.assertEquals(orderIndex, call.getOrderArgumentIndex());
+        Assert.assertEquals(isIdentity, call.isOrderIdentity());
     }
 
     private static void assertOrderFacts(FunctionBindingHarness binder, ExpressionNode node, OutputSchema input, int timestampIndex,

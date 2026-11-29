@@ -172,6 +172,50 @@ public class MonotonicConstantArgumentTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectedConstantArgumentsUnderFusedGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+            execute("CREATE TABLE fb (k INT)");
+            execute("INSERT INTO fb VALUES (1), (2)");
+            final String[] types = {"TIMESTAMP", "TIMESTAMP_NS"};
+            final String[] fractions = {".000000Z", ".000000000Z"};
+            for (int i = 0; i < types.length; i++) {
+                final String table = "fa" + i;
+                final String fraction = fractions[i];
+                execute("CREATE TABLE " + table + " (ts " + types[i] + ", k INT) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T00:00:00Z', 1), ('2024-01-01T05:00:00Z', 1), ('2024-01-02T03:00:00Z', 2)");
+                drainWalQueue();
+                final String join = " FROM " + table + " a JOIN fb b ON a.k = b.k) GROUP BY k ORDER BY k";
+                assertFused("SELECT k, max(dateadd('h', n, ts)) m FROM (SELECT a.ts, a.k, 1 AS n" + join, """
+                        k\tm
+                        1\t2024-01-01T06:00:00%1$s
+                        2\t2024-01-02T04:00:00%1$s
+                        """.formatted(fraction));
+                assertFused("SELECT k, min(dateadd('h', n, ts)) m FROM (SELECT a.ts, a.k, -1 AS n" + join, """
+                        k\tm
+                        1\t2023-12-31T23:00:00%1$s
+                        2\t2024-01-02T02:00:00%1$s
+                        """.formatted(fraction));
+                assertFused("SELECT k, max(to_utc(ts, z)) m FROM (SELECT a.ts, a.k, '+01:00' AS z" + join, """
+                        k\tm
+                        1\t2024-01-01T04:00:00%1$s
+                        2\t2024-01-02T02:00:00%1$s
+                        """.formatted(fraction));
+            }
+            assertFused("SELECT k, max(ts + n) m FROM (SELECT a.ts, a.k, 3_600_000_000 AS n FROM fa0 a JOIN fb b ON a.k = b.k) GROUP BY k ORDER BY k", """
+                    k\tm
+                    1\t2024-01-01T06:00:00.000000Z
+                    2\t2024-01-02T04:00:00.000000Z
+                    """);
+            assertFused("SELECT k, max(ts + n) m FROM (SELECT a.ts, a.k, 3_600_000_000_000 AS n FROM fa1 a JOIN fb b ON a.k = b.k) GROUP BY k ORDER BY k", """
+                    k\tm
+                    1\t2024-01-01T06:00:00.000000000Z
+                    2\t2024-01-02T04:00:00.000000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testReproductionFloorIntOrigin() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
@@ -247,6 +291,10 @@ public class MonotonicConstantArgumentTest extends AbstractCairoTest {
             expected.append(TIMESTAMPS[row]).append(isNano ? ".000000000Z\t" : ".000000Z\t").append(row).append('\n');
         }
         return expected.toString();
+    }
+
+    private void assertFused(String sql, String expected) throws Exception {
+        assertQuery(sql).noLeakCheck().expectSize().withPlanContaining("Hash Join Group By").returns(expected);
     }
 
     private void assertRows(String predicate, int... rows) throws Exception {

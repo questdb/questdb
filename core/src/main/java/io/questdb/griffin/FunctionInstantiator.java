@@ -855,12 +855,11 @@ public final class FunctionInstantiator implements Mutable {
      * and when every argument but the timestamp argument is a constant, the declaration answers as the built function
      * does.
      */
-    private boolean isDeclaredTimestampOrder(FunctionExpression call, Function function, Function timestampArgument) throws SqlException {
+    private boolean isDeclaredTimestampOrder(FunctionExpression call, Function function, Function timestampArgument) {
         if (!MonotonicTimestampFunctionFactory.isOrderFactsRecorded(call, constantArguments)) {
             return false;
         }
-        final MonotonicTimestampFunctionFactory factory = MonotonicTimestampFunctionFactory.of(call);
-        if (factory == null) {
+        if (MonotonicTimestampFunctionFactory.of(call) == null) {
             return true;
         }
         final int timestampIndex = call.getTimestampArgumentIndex();
@@ -870,7 +869,7 @@ public final class FunctionInstantiator implements Mutable {
         if (!(function instanceof MonotonicTimestampFunction monotonic)) {
             return true;
         }
-        final boolean isDeclared = factory.preservesTimestampOrder(call, constantArguments);
+        final boolean isDeclared = MonotonicTimestampFunctionFactory.declaresTimestampOrder(call, constantArguments);
         final boolean isBuilt = monotonic.preservesTimestampOrder();
         if (isDeclared && !isBuilt) {
             return false;

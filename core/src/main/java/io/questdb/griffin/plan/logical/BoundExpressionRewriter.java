@@ -360,7 +360,7 @@ public final class BoundExpressionRewriter implements Mutable {
             args.add(remapped);
             isChanged |= remapped != argument;
         }
-        return isChanged ? functions.next().of(call, args) : call;
+        return isChanged ? rewrite(call, args, call.getFunctionFlags()) : call;
     }
 
     /**
@@ -460,7 +460,7 @@ public final class BoundExpressionRewriter implements Mutable {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 args.add(substituteProjection(call.argumentAt(i), projection));
             }
-            return functions.next().of(call, args, substitutedFlags(call, args));
+            return rewrite(call, args, substitutedFlags(call, args));
         }
         return expression;
     }
@@ -479,7 +479,7 @@ public final class BoundExpressionRewriter implements Mutable {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             args.add(unwrapProjectedOffsets(call.argumentAt(i)));
         }
-        return functions.next().of(call, args);
+        return rewrite(call, args, call.getFunctionFlags());
     }
 
     /**
@@ -522,9 +522,18 @@ public final class BoundExpressionRewriter implements Mutable {
      * Describes the call of the overload over the arguments and positions the temporary lists hold, recording the order
      * facts its factory declares for them, see {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
      */
-    private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) throws SqlException {
+    private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) {
         return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position),
                 constantArguments);
+    }
+
+    /**
+     * Describes the call over rewritten arguments, recording the order facts its factory declares for them, see
+     * {@link MonotonicTimestampFunctionFactory#recordOrderFacts}: a constant in place of a column can make a call keep
+     * the order of its timestamp, or stop reading one.
+     */
+    private FunctionExpression rewrite(FunctionExpression call, ObjList<BoundExpression> arguments, int flags) {
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, flags), constantArguments);
     }
 
     private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) throws SqlException {
@@ -566,7 +575,7 @@ public final class BoundExpressionRewriter implements Mutable {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             args.add(copy(call.argumentAt(i)));
         }
-        return functions.next().of(call, args);
+        return rewrite(call, args, call.getFunctionFlags());
     }
 
     private BoundExpression copyRemappedColumns0(BoundExpression expression, IntIntHashMap columnIds) {
@@ -582,7 +591,7 @@ public final class BoundExpressionRewriter implements Mutable {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 args.add(copyRemappedColumns0(call.argumentAt(i), columnIds));
             }
-            return functions.next().of(call, args);
+            return rewrite(call, args, call.getFunctionFlags());
         }
         return copy(expression);
     }
@@ -608,7 +617,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 isChanged |= replacement != argument;
             }
             if (isChanged) {
-                final FunctionExpression replacement = functions.next().of(call, args);
+                final FunctionExpression replacement = rewrite(call, args, call.getFunctionFlags());
                 retargetPreparation(expression, replacement, columnIds, input);
                 return replacement;
             }
@@ -641,7 +650,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 changed |= original != replacement;
             }
             if (changed || !isMoving) {
-                final FunctionExpression replacement = functions.next().of(call, args);
+                final FunctionExpression replacement = rewrite(call, args, call.getFunctionFlags());
                 args.clear();
                 if (isMoving) {
                     retargetPreparation(expression, replacement, projection);
@@ -699,7 +708,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 args.add(substituted);
             }
         }
-        return args == null ? expression : functions.next().of(call, args, substitutedFlags(call, args));
+        return args == null ? expression : rewrite(call, args, substitutedFlags(call, args));
     }
 
     private BoundExpression substituteColumn0(BoundExpression expression, int columnId, BoundExpression replacement) {
