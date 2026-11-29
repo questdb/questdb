@@ -204,6 +204,35 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
         );
     }
 
+    @Test
+    public void testStackedArgumentsMatchSqlText() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final OutputSchema input = input();
+                final ObjList<BoundExpression> stack = new ObjList<>();
+                final String[] texts = {"sum(s)", "s + c * 3", "i IN (1, 2, 3)", "ts BETWEEN '2024-01-01' AND '2024-01-02'", "now()", "2 * 3"};
+                for (String text : texts) {
+                    final ExpressionNode node = compiler.parseExpression(text);
+                    final BoundExpression expected = binder.isGroupBy(node.token)
+                            ? binder.bindAggregate(node, input, null, sqlExecutionContext)
+                            : binder.bind(node, input, null, sqlExecutionContext);
+                    // an argument of an earlier call stays below the arguments of this one
+                    stack.add(expected);
+                    try {
+                        assertSameBinding(expected, bindViaStack(binder, node, input, stack));
+                    } catch (AssertionError e) {
+                        throw new AssertionError(text, e);
+                    }
+                    Assert.assertEquals(1, stack.size());
+                    Assert.assertSame(expected, stack.getQuick(0));
+                    stack.clear();
+                    binder.clear();
+                }
+            }
+        });
+    }
+
     private static void assertEquivalent(String... texts) throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -302,6 +331,36 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             }
         }
         return binder.bindCall(node.token, node.position, args, input, sqlExecutionContext);
+    }
+
+    /**
+     * Rebuilds the bound tree bottom-up as {@link #bindViaApi} does, each call over the arguments it stacks above those
+     * of the calls around it in one list.
+     */
+    private static BoundExpression bindViaStack(FunctionBindingHarness binder, ExpressionNode node, OutputSchema input, ObjList<BoundExpression> stack)
+            throws SqlException {
+        if (node.type != ExpressionNode.FUNCTION && node.type != ExpressionNode.OPERATION
+                && node.type != ExpressionNode.SET_OPERATION) {
+            return binder.bind(node, input, null, sqlExecutionContext);
+        }
+        final int base = stack.size();
+        if (node.paramCount < 3) {
+            if (node.paramCount == 2) {
+                stack.add(bindViaStack(binder, node.lhs, input, stack));
+            }
+            if (node.paramCount > 0) {
+                stack.add(bindViaStack(binder, node.rhs, input, stack));
+            }
+        } else {
+            for (int i = node.paramCount - 1; i >= 0; i--) {
+                stack.add(bindViaStack(binder, node.args.getQuick(i), input, stack));
+            }
+        }
+        try {
+            return binder.bindCall(node.token, node.position, stack, base, stack.size(), input, sqlExecutionContext);
+        } finally {
+            stack.setPos(base);
+        }
     }
 
     private static OutputSchema input() {
