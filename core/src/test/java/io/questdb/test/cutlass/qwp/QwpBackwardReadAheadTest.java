@@ -1007,6 +1007,72 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
+    public void testTouchPathCapsWindowRows() throws Exception {
+        // Without MADV_WILLNEED the stream reads each window itself, so over narrow rows it caps
+        // windows at MAX_TOUCH_WINDOW_ROWS (65,536 rows, 2.5 MiB for five 8-byte columns),
+        // keeping pauses between batches and circuit-breaker checks bounded, while MADV_WILLNEED
+        // still grows the same 1,000,000-row frame up to MAX_WINDOW_BYTES (419,430 rows, 16 MiB).
+        // The cap also holds when adviseRows() resizes maxWindowRows from var-size extents.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 1_000_000;
+            final int[] fiveLongs = {ColumnType.LONG, ColumnType.LONG, ColumnType.LONG, ColumnType.LONG, ColumnType.TIMESTAMP};
+            final AddressedFrame frame = new AddressedFrame(fiveLongs.length, rows);
+            final long colBytes = 8L * rows;
+            for (int ci = 0; ci < fiveLongs.length; ci++) {
+                frame.set(ci, (ci + 1L) * (1L << 30), colBytes, 0, 0);
+            }
+            for (boolean isWillNeed : new boolean[]{true, false}) {
+                final RecordingFacade ff = new RecordingFacade(isWillNeed);
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(metadata(fiveLongs));
+                readAhead.ofFrame(frame, rows);
+                final long col0 = frame.getPageAddress(0);
+                long advisedLo = rows;
+                long maxWindowRows = 0;
+                for (long emitted = 0; emitted < rows; ) {
+                    final long slice = Math.min(SLICE_ROWS, rows - emitted);
+                    final long lo = rows - emitted - slice;
+                    final long batchLo = emitted < QwpBackwardReadAhead.INITIAL_WINDOW_ROWS
+                            ? Math.max(0, rows - QwpBackwardReadAhead.INITIAL_WINDOW_ROWS)
+                            : 0;
+                    readAhead.advise(lo, batchLo);
+                    final long lowest = (ff.lowestWithin(col0, col0 + colBytes) - col0) / 8;
+                    if (lowest < advisedLo) {
+                        maxWindowRows = Math.max(maxWindowRows, advisedLo - lowest);
+                        advisedLo = lowest;
+                    }
+                    emitted += slice;
+                }
+                Assert.assertEquals(0, advisedLo);
+                for (int ci = 0; ci < fiveLongs.length; ci++) {
+                    ff.assertTiles("col " + ci, frame.getPageAddress(ci), frame.getPageAddress(ci) + colBytes);
+                }
+                Assert.assertEquals(
+                        isWillNeed ? QwpBackwardReadAhead.MAX_WINDOW_BYTES / 40 : QwpBackwardReadAhead.MAX_TOUCH_WINDOW_ROWS,
+                        maxWindowRows
+                );
+            }
+
+            // Var-size frame with a burst of long values followed by short values: adviseRows()
+            // recomputes maxWindowRows from the observed extent, and must keep the touch cap.
+            try (SyntheticFrame varFrame = new SyntheticFrame(new int[]{ColumnType.LONG, ColumnType.VARCHAR}, 250_000)) {
+                varFrame.values(1, 0, r -> r >= 230_000 ? 4_000 : 10);
+                final LongList windows = assertWindowsHoldEveryByte(
+                        "var-size burst then short",
+                        varFrame,
+                        (int) QwpBackwardReadAhead.INITIAL_WINDOW_ROWS,
+                        false
+                );
+                long max = 0;
+                for (int i = 0, n = windows.size(); i < n; i++) {
+                    max = Math.max(max, windows.getQuick(i));
+                }
+                Assert.assertEquals(QwpBackwardReadAhead.MAX_TOUCH_WINDOW_ROWS, max);
+            }
+        });
+    }
+
+    @Test
     public void testTouchPathChecksNothing() throws Exception {
         // Without MADV_WILLNEED the stream reads every frame, in memory or not: a read of a page
         // in memory costs a load, so the stream checks nothing, trusts nothing and needs no
@@ -1218,12 +1284,12 @@ public class QwpBackwardReadAheadTest {
     @Test
     public void testTouchPathReadsEachWindowWhenTheWalkReachesIt() throws Exception {
         // Without MADV_WILLNEED a read waits for storage, so the stream reads a window only when
-        // the slice it appends reaches below the rows it has read. It reads the windows that
-        // MADV_WILLNEED asks for: the first holds the first batch, the next ones double up to
-        // the byte cap. Down 200,000 rows of a LONG and a DOUBLE they hold 16,384, 32,768 and
-        // 65,536 rows, then the last 85,312, and down rows of 320 bytes the cap stops them at
-        // 52,428 rows. A first batch of 1,000 or 7 rows reads 1,024, a slice, and the windows
-        // after it double from the 16,384 rows the stream planned to read.
+        // the slice it appends reaches below the rows it has read. The first window holds the
+        // first batch, and the next ones double up to MAX_TOUCH_WINDOW_ROWS and MAX_WINDOW_BYTES.
+        // Down 200,000 rows of a LONG and a DOUBLE they hold 16,384, 32,768, 65,536, 65,536 and
+        // the last 19,776 rows, and down rows of 320 bytes the byte cap stops them at 52,428
+        // rows. A first batch of 1,000 or 7 rows reads 1,024, a slice, and the windows after it
+        // double from the 16,384 rows the stream planned to read.
         TestUtils.assertMemoryLeak(() -> {
             final int[] wide = new int[40];
             Arrays.fill(wide, ColumnType.LONG);
@@ -1234,9 +1300,9 @@ public class QwpBackwardReadAheadTest {
                         final LongList windows = assertWindowsHoldEveryByte(context, frame, batchRows, false);
                         final String expected;
                         if (batchRows == QwpBackwardReadAhead.INITIAL_WINDOW_ROWS) {
-                            expected = types.length == 2 ? "[16384,32768,65536,85312]" : "[16384,32768,52428,52428,45992]";
+                            expected = types.length == 2 ? "[16384,32768,65536,65536,19776]" : "[16384,32768,52428,52428,45992]";
                         } else {
-                            expected = types.length == 2 ? "[1024,32768,65536,100672]" : "[1024,32768,52428,52428,52428,8924]";
+                            expected = types.length == 2 ? "[1024,32768,65536,65536,35136]" : "[1024,32768,52428,52428,52428,8924]";
                         }
                         Assert.assertEquals(context, expected, windows.toString());
                     }
@@ -2359,6 +2425,12 @@ public class QwpBackwardReadAheadTest {
                         context + ": window [" + windowLo + ", " + advisedLo + ") takes " + windowBytes + " bytes",
                         windowBytes <= QwpBackwardReadAhead.MAX_WINDOW_BYTES || windowRows <= Math.max(SLICE_ROWS, advisedLo - lo)
                 );
+                if (!isWillNeed) {
+                    Assert.assertTrue(
+                            context + ": window [" + windowLo + ", " + advisedLo + ") holds " + windowRows + " rows",
+                            windowRows <= QwpBackwardReadAhead.MAX_TOUCH_WINDOW_ROWS
+                    );
+                }
                 // a read reaches no row below the first batch, but to hold a slice of rows
                 final long cutLo = Math.min(batchLo, advisedLo - SLICE_ROWS);
                 if (!isWillNeed && batchLo > 0) {

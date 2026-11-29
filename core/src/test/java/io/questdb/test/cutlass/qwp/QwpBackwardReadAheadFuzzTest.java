@@ -46,10 +46,10 @@ import org.junit.Test;
  * reads it. So must a stream that trusts its windows after a streak in memory, unless it read
  * the hole itself, in a trusted window that takes at most the trusted cap of any range, while
  * its thread takes major faults at random. Where the OS does not read advised pages, the stream
- * must read every byte once itself, before the walk reads its row, in the same windows, read a
- * window only when the slice reaches below the rows it has read, and read no row below the first
- * batch but to hold a slice of rows. None may ask for, or read, anything outside the published
- * extents.
+ * must read every byte once itself, before the walk reads its row, in windows of at most
+ * {@link QwpBackwardReadAhead#MAX_TOUCH_WINDOW_ROWS} rows and the byte cap, read a window only
+ * when the slice reaches below the rows it has read, and read no row below the first batch but
+ * to hold a slice of rows. None may ask for, or read, anything outside the published extents.
  * <p>
  * The first var-size column of a stream cycles through every type, value shape and kind of data,
  * so every run covers each combination; the rest is random. A run prints its seeds, which
@@ -317,6 +317,12 @@ public class QwpBackwardReadAheadFuzzTest {
                                     context + ": window [" + windowLo + ", " + advisedLo + ") takes " + windowBytes + " bytes",
                                     windowBytes <= QwpBackwardReadAhead.MAX_WINDOW_BYTES || isOneSlice
                             );
+                            if (isRead) {
+                                Assert.assertTrue(
+                                        context + ": window [" + windowLo + ", " + advisedLo + ") holds " + windowRows + " rows",
+                                        windowRows <= QwpBackwardReadAhead.MAX_TOUCH_WINDOW_ROWS
+                                );
+                            }
                             if (windowBytes > QwpBackwardReadAhead.MAX_WINDOW_BYTES) {
                                 coverage.windowsOfOneSliceOverCap++;
                             } else if (windowBytes >= QwpBackwardReadAhead.MAX_WINDOW_BYTES * 3 / 4) {

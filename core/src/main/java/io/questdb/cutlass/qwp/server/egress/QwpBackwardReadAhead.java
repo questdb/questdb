@@ -83,21 +83,28 @@ import org.jetbrains.annotations.TestOnly;
  * memory before it trusts again double each time. The stream checks a window of long
  * values whose slice alone takes more than a trusted window may, trusting or not.
  * <p>
- * Elsewhere the stream reads the same windows itself, each forward, see
+ * Elsewhere the stream reads the windows itself, each forward, see
  * {@link FilesFacade#touchPages(long, long)}: the OS reads them in large requests, and the
  * walk down finds them in page cache. A read waits for storage, and running further ahead
  * would gain nothing, so the stream reads a window only when the slice it appends reaches
- * below the rows it has read. While the first batch fills, no window reaches below the
- * lowest row the batch takes, but to hold a slice of rows, so the first batch waits for its
- * own rows only; the windows after it keep the size they planned and span batches, which
- * reads in larger requests. The reads between two batches stay within the rows of the batch
- * and one window, and a stream that its client abandons has read at most one window it did
- * not use. Reading a page that is in memory costs a load, so the stream checks nothing. It
- * asks the OS for nothing either, so it counts none of these bytes as read ahead.
+ * below the rows it has read, and caps each window at {@link #MAX_TOUCH_WINDOW_ROWS} rows
+ * as well as {@link #MAX_WINDOW_BYTES}: over narrow rows on slow storage, capping the rows
+ * keeps pauses between batches short and lets the egress check the circuit breaker between
+ * windows. While the first batch fills, no window reaches below the lowest row the batch
+ * takes, but to hold a slice of rows, so the first batch waits for its own rows only; the
+ * windows after it keep the size they planned and span batches, which reads in larger
+ * requests. The reads between two batches stay within the rows of the batch and one window,
+ * and a stream that its client abandons has read at most one window it did not use. Reading
+ * a page that is in memory costs a load, so the stream checks nothing. It asks the OS for
+ * nothing either, so it counts none of these bytes as read ahead.
  */
 public class QwpBackwardReadAhead implements Mutable {
     // The rows of the first batch: the egress fills a batch with at most this many rows.
     public static final long INITIAL_WINDOW_ROWS = QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH;
+    // Most rows a window holds where the OS does not read advised pages and the stream reads
+    // each window itself: four batches (512 KiB of an 8-byte column), keeping pauses between
+    // batches and circuit-breaker checks bounded over narrow rows on slow storage.
+    public static final long MAX_TOUCH_WINDOW_ROWS = 65_536;
     public static final long MAX_WINDOW_BYTES = 16L * 1024 * 1024;
     // A frame is small, and goes in one window, when no range it publishes, of values, aux
     // entries or data, holds more than this many bytes. A window the stream trusts takes at
@@ -756,6 +763,7 @@ public class QwpBackwardReadAhead implements Mutable {
     }
 
     private long windowCap(long rows) {
-        return Math.max(MIN_WINDOW_ROWS, Math.min(frameRows, rows));
+        final long maxRows = isWillNeedSupported ? frameRows : Math.min(frameRows, MAX_TOUCH_WINDOW_ROWS);
+        return Math.max(MIN_WINDOW_ROWS, Math.min(maxRows, rows));
     }
 }
