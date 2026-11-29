@@ -380,6 +380,35 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalLimitDoesNotApplyToDateRangeMerges() throws Exception {
+        // A user's query merges a date range on the days where the merged and the new intervals
+        // together exceed the limit, to fail where the parser does. Without the limit, the range
+        // merges only once the new intervals are as many as the merged ones.
+        assertMemoryLeak(() -> {
+            final CairoConfiguration limit300 = tickCalendarConfiguration(256, 300);
+            final String expression = "[$today-300d..$today]T09:00;1h";
+            try (SqlExecutionContextImpl engineJob = newEngineJobContext()) {
+                for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+                    final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, limit300, expression, 0, expression.length(), 0)) {
+                        engineJob.setNowAndFixClock(now, driver.getTimestampType());
+                        compiled.init(null, engineJob);
+                        final long countBefore = compiled.getRangeMergeIntervalCountForTesting();
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        // 301 days from 2024-03-30: a union of the first 256, and the other 45 meet
+                        // only in the final union
+                        Assert.assertEquals(256, compiled.getRangeMergeIntervalCountForTesting() - countBefore);
+                        Assert.assertEquals(2 * 301, intervals.size());
+                        Assert.assertEquals(driver.parseFloorLiteral("2024-03-30T09:00:00.000000Z"), intervals.getQuick(0));
+                        Assert.assertEquals(driver.parseFloorLiteral("2025-01-24T10:00:00.000000Z") - 1, intervals.getLast());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIntervalScanOfExpressionThatDoesNotParse() throws Exception {
         // A WAL written before SQL validated literals as it compiled can hold one that does not
         // parse. An engine job evaluates it as a null value in the interval scan: an intersection

@@ -223,7 +223,12 @@ An expression parsed on evaluation skips these phases, see above.
 1. Walk elements (elemOff → end of ir):
    - SINGLE_VAR: decode expr → evaluate → emit day/point interval
    - STATIC:     skip
-   - RANGE:      decode both exprs → evaluate → emit day-by-day or single interval
+   - RANGE:      decode both exprs → evaluate → emit day-by-day or single interval;
+                 once the list holds the merge threshold of intervals, merge them
+                 on each day where the merged and the new ones together exceed
+                 the interval cap, where it applies, which fails on the day the
+                 parser fails, and otherwise once the new ones are as many as
+                 the merged ones
 
 2. Apply day filter (bitmask check on day-of-week of each lo)
 

@@ -890,12 +890,15 @@ public class TickExprTest {
 
     @Test
     public void testCompiledDateRangeMergeCount() throws SqlException {
-        // Once a compiled date range holds as many intervals as the merge threshold, it merges each
-        // day's intervals into the merged ones so far. The days of a range come in order, so a day
-        // lands after every merged interval: the merge sorts the day's intervals, compares them with
-        // the last merged one, and merges them with it, and never sorts the merged ones again. The
-        // count is of the intervals that the merges sort, merge with, move and compare with; the
-        // first merge of an evaluation is a union of all intervals. 2025-01-24 is a Friday.
+        // Once a compiled date range holds as many intervals as the merge threshold, it merges them,
+        // and then merges the new intervals into the merged ones once they are as many as the merged
+        // ones, or where both together exceed the interval limit. The days of a range come in order,
+        // so they land after every merged interval: the merge sorts the new intervals, compares the
+        // first with the last merged one, and merges them with it, and never sorts the merged ones
+        // again. The count is of the intervals that the days sort for a merge, and that the merges
+        // sort, merge with, move and compare with; the first merge of an evaluation is a union of all
+        // intervals, and the intervals after the last merge meet only in the final union, which the
+        // count leaves out. 2025-01-24 is a Friday.
         final TimestampDriver driver = timestampType.getDriver();
         final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
         final LocalDate today = LocalDate.of(2025, 1, 24);
@@ -904,24 +907,33 @@ public class TickExprTest {
         final long minute = driver.fromMinutes(1);
         final LongList expected = new LongList();
 
-        // 1,001 days from 2022-04-30, with 2024-02-29: a union of the first 256, then each of 745 days
-        // adds one interval and merges it with the last merged one, after one comparison
+        // 1,001 days from 2022-04-30, with 2024-02-29: a union of the first 256, then the next 256
+        // merge with the last merged one, after one comparison; the 489 days after them would merge
+        // only with 512 new ones
         expected.clear();
         addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + hour - 1);
-        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;1h", now, expected, 256 + 745 * 3);
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;1h", now, expected, 256 + (256 + 1 + 1));
 
-        // 1,000 Saturdays in 7,001 days: the other days add no interval and merge nothing
+        // 1,000 Saturdays in 7,001 days: the other days add no interval and merge nothing, so the
+        // merges come with the 256th and the 512th Saturday
         expected.clear();
         addDayIntervals(expected, today.minusDays(7000), today, day -> day.getDayOfWeek() == DayOfWeek.SATURDAY, nine, nine + hour - 1);
-        assertDateRangeMergeCount(configuration, "[$today-7000d..$today]T09:00#Sat;1h", now, expected, 256 + 744 * 3);
+        assertDateRangeMergeCount(configuration, "[$today-7000d..$today]T09:00#Sat;1h", now, expected, 256 + (256 + 1 + 1));
 
-        // two intervals a day, in reverse order: a union after 128 days, then 373 days each sort two
+        // two intervals a day, in reverse order: from the 128th day on, the list holds 256 intervals,
+        // and each of the 374 days to the end sorts its two, so the 256 new intervals of the merge
+        // after the 256th day come in order
         expected.clear();
         addDayIntervals(expected, today.minusDays(500), today, null, nine, nine + hour - 1, nine + 6 * hour, nine + 7 * hour - 1);
-        assertDateRangeMergeCount(configuration, "[$today-500d..$today]T[15:00,09:00];1h", now, expected, 256 + 373 * 4);
+        assertDateRangeMergeCount(configuration, "[$today-500d..$today]T[15:00,09:00];1h", now, expected, 256 + 374 * 2 + (256 + 1 + 1));
+        // only the union after the 128th day finds its intervals out of order, those of the days
+        // before the threshold, which append them as they come: the merge after the 256th day and
+        // the final union find the days after it in order
+        assertDateRangeUnsortedMergeCount(configuration, "[$today-500d..$today]T[15:00,09:00];1h", now, 1);
+        assertDateRangeUnsortedMergeCount(configuration, "[$today-1000d..$today]T09:00;1h", now, 0);
 
         // 401 business days from Friday 2023-07-14: a range whose end is in business days skips the
-        // weekends before the merge
+        // weekends before the merge, which comes once, with the 256th
         expected.clear();
         addDayIntervals(
                 expected,
@@ -931,20 +943,21 @@ public class TickExprTest {
                 nine,
                 nine + minute - 1
         );
-        assertDateRangeMergeCount(configuration, "[$today-560d..$today+0bd]T09:00", now, expected, 256 + 145 * 3);
+        assertDateRangeMergeCount(configuration, "[$today-560d..$today+0bd]T09:00", now, expected, 256);
 
-        // days of 3 days that overlap: the 256 intervals of the first merge become one, then the
-        // next 255 merge after the 511th day and the 766th, and the last 235 only in the final union
+        // days of 3 days that overlap: from the 256th day on, each day extends the interval of the
+        // day before it, so the list keeps 255 intervals, which meet only in the final union
         expected.clear();
         expected.add(driver.fromDays((int) today.minusDays(1000).toEpochDay()) + nine, driver.fromDays((int) today.plusDays(3).toEpochDay()) + nine - 1);
-        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;3d", now, expected, 256 + 2 * (255 + 1 + 1));
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;3d", now, expected, 0);
 
         // fewer intervals than the threshold merge only in the final union
         expected.clear();
         addDayIntervals(expected, today.minusDays(100), today, null, nine, nine + hour - 1);
         assertDateRangeMergeCount(configuration, "[$today-100d..$today]T09:00;1h", now, expected, 0);
 
-        // 255, 256 and 257 days: the first merge comes with the 256th
+        // 255, 256 and 257 days: the first merge comes with the 256th, and the 257th waits for 255
+        // more
         for (int days = 255; days <= 257; days++) {
             expected.clear();
             addDayIntervals(expected, today.minusDays(days - 1), today, null, nine, nine + hour - 1);
@@ -953,14 +966,21 @@ public class TickExprTest {
                     "[$today-" + (days - 1) + "d..$today]T09:00;1h",
                     now,
                     expected,
-                    days < 256 ? 0 : 256 + (days - 256) * 3
+                    days < 256 ? 0 : 256
             );
         }
 
-        // a threshold of 8 and a limit of 16
+        // a threshold of 8 and a limit of 16: a union of the first 8, then a merge of the next 8,
+        // which do not exceed the limit together with them
         expected.clear();
         addDayIntervals(expected, today.minusDays(15), today, null, nine, nine + minute - 1);
-        assertDateRangeMergeCount(intervalLimitConfiguration(8, 16), "[$today-15d..$today]T09:00", now, expected, 8 + 8 * 3);
+        assertDateRangeMergeCount(intervalLimitConfiguration(8, 16), "[$today-15d..$today]T09:00", now, expected, 8 + (8 + 1 + 1));
+
+        // a threshold of 1: the first day is the first interval of the list, and merges alone, then
+        // each whole day starts right after the merged one, and extends it
+        expected.clear();
+        expected.add(driver.fromDays((int) today.minusDays(10).toEpochDay()), driver.fromDays((int) today.plusDays(1).toEpochDay()) - 1);
+        assertDateRangeMergeCount(intervalLimitConfiguration(1, 64), "[$today-10d..$today]", now, expected, 1);
 
         // a threshold that no range reaches: one union at the end, of the same intervals
         final CairoConfiguration noMerge = intervalLimitConfiguration(1_000_000, 2_000_000);
@@ -981,7 +1001,7 @@ public class TickExprTest {
                     "[$today-400d..$today]T09:00;1h",
                     driver.parseFloorLiteral(day + "T12:00:00.000000Z"),
                     expected,
-                    256 + 145 * 3
+                    256
             );
         }
     }
@@ -1014,17 +1034,64 @@ public class TickExprTest {
             }
         }
         Assert.assertEquals(2 * 403, expected.size());
-        // a union of the first 256 intervals after 255 days, to 2024-07-08, then 145 days of one
-        // interval, and 2024-10-27, whose two intervals sort and merge with the last merged one
-        assertDateRangeMergeCount(configuration, "[$today-400d..$today]T01:30@Europe/London;1h", now, expected, 256 + 145 * 3 + (2 + 1 + 1));
+        // a union of the first 256 intervals after 255 days, to 2024-07-08, then 2024-10-27 sorts its
+        // two intervals, and the 147 intervals of the last 146 days meet only in the final union
+        assertDateRangeMergeCount(configuration, "[$today-400d..$today]T01:30@Europe/London;1h", now, expected, 256 + 2);
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCountExactlyWhereLimitCanBeExceeded() throws SqlException {
+        // A range merges on each day where the merged and the new intervals together exceed the
+        // limit, as only there can their union exceed it. It fails on the first day whose union
+        // does, with the error of the parser, which merges after every day, rather than in the
+        // final union, whose error differs.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final CairoConfiguration limit300 = intervalLimitConfiguration(256, 300);
+        final LongList expected = new LongList();
+        addDayIntervals(expected, today.minusDays(299), today, null, nine, nine + hour - 1);
+
+        // 300 days: a union of the first 256, and the other 44 do not exceed the limit with them
+        assertDateRangeMergeCount(limit300, "[$today-299d..$today]T09:00;1h", now, expected, 256);
+
+        // then a day that joins a merged day, though not the day before it: as the 45th new interval
+        // it merges with the others, and the union of 300 stays within the limit
+        assertDateRangeMergeCount(limit300, "[$today-299d..$today, $yesterday..$yesterday]T09:00;1h", now, expected, 256 + (45 + 1 + 1));
+
+        // 301 days: the merge after the 301st day fails, in the compiled form and in the parser
+        final String overLimit = "[$today-300d..$today]T09:00;1h";
+        final String limitError = "Date range expansion produces too many intervals (max 300)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, limit300, overLimit, 0, overLimit.length(), 7)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail(overLimit);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(limitError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+        }
+        out.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, limit300, overLimit, 0, overLimit.length(), 7, out, new StringSink(), now);
+            Assert.fail(overLimit);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(limitError, e.getFlyweightMessage());
+            Assert.assertEquals(7, e.getPosition());
+        }
     }
 
     @Test
     public void testCompiledDateRangeMergeCountKeepsMergedIntervalsAcrossRanges() throws SqlException {
         // The merged intervals of a range stay merged for the next range of the list, also across a
         // range that starts after it ends, which adds no interval without the range order check, and
-        // across a range between two points in time, which adds its interval without a merge. Each
-        // day of the next range then merges with the last merged interval, as in one range.
+        // across a range between two points in time, which adds its interval without a merge. The
+        // next range then counts the new intervals of the ranges before it towards its next merge,
+        // as in one range.
         final TimestampDriver driver = timestampType.getDriver();
         final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
         final LocalDate today = LocalDate.of(2025, 1, 24);
@@ -1032,8 +1099,9 @@ public class TickExprTest {
         final long hour = driver.fromHours(1);
         final LongList expected = new LongList();
         addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + hour - 1);
-        // 501 days, then 500 days that come after them
-        assertDateRangeMergeCount(configuration, "[$today-1000d..$today-500d, $today-499d..$today]T09:00;1h", now, expected, 256 + 245 * 3 + 500 * 3);
+        // 501 days, then 500 days that come after them: a union of the first 256, then the other 245
+        // days of the first range and the first 11 of the second merge with the last merged one
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today-500d, $today-499d..$today]T09:00;1h", now, expected, 256 + (256 + 1 + 1));
 
         final String reversed = "[$today-1000d..$today-500d, $today..$yesterday, $today-499d..$today]T09:00;1h";
         final String pointInTime = "[$today-1000d..$today-500d, $now-1h..$now, $today-499d..$today]T09:00;1h";
@@ -1045,7 +1113,7 @@ public class TickExprTest {
             // interval there
             long countBefore = reversedRange.getRangeMergeIntervalCountForTesting();
             reversedRange.validate(now);
-            Assert.assertEquals(256 + 245 * 3 + 500 * 3, reversedRange.getRangeMergeIntervalCountForTesting() - countBefore);
+            Assert.assertEquals(256 + (256 + 1 + 1), reversedRange.getRangeMergeIntervalCountForTesting() - countBefore);
             out.clear();
             try {
                 reversedRange.evaluate(out, now);
@@ -1055,11 +1123,10 @@ public class TickExprTest {
                 Assert.assertEquals(7, e.getPosition());
             }
 
-            // the interval from 11:00 to 12:00 goes after the merged ones: the first day of the next
-            // range sorts the two and merges them with the last merged one, and each day after that
-            // lands before 11:00, so a binary search over the merged ones finds its place, and 11:00
-            // to 12:00 moves after it; the binary searches compare 4,482 merged intervals
-            final long expectedCount = 256 + 245 * 3 + (2 + 1 + 1) + 499 * 4 + 4_482;
+            // the interval from 11:00 to 12:00 waits with the other 245 days of the first range for
+            // the next merge, which comes after 10 days of the last range: it sorts the 256 new
+            // intervals, 11:00 to 12:00 last, which all land after the merged ones
+            final long expectedCount = 256 + (256 + 1 + 1);
             countBefore = pointInTimeRange.getRangeMergeIntervalCountForTesting();
             pointInTimeRange.validate(now);
             Assert.assertEquals(expectedCount, pointInTimeRange.getRangeMergeIntervalCountForTesting() - countBefore);
@@ -1072,9 +1139,11 @@ public class TickExprTest {
     @Test
     public void testCompiledDateRangeMergeCountWithElementsLaterInTimeFirst() throws SqlException {
         // Merged intervals of the elements before a range can lie later in time than the days of the
-        // range, which then land in front of them. The merge finds the place of a day by a binary
-        // search, merges it with the merged interval before that place, and moves the merged
-        // intervals after it once their number before them changes. No merged interval sorts again.
+        // range, which then land in front of them. A merge finds the place of its first new interval
+        // by a binary search, merges the new ones with the merged interval before that place and with
+        // those they reach, and moves the merged intervals after them once their number before them
+        // changes. No merged interval sorts again, and as a merge waits until the new intervals are as
+        // many as the merged ones, the days do not move the merged intervals one day at a time.
         final TimestampDriver driver = timestampType.getDriver();
         final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
         final LocalDate today = LocalDate.of(2025, 1, 24);
@@ -1083,21 +1152,26 @@ public class TickExprTest {
         final long minute = driver.fromMinutes(1);
         final LongList expected = new LongList();
 
-        // 500 later days, then 501 days before them: each of these lands after its own days and before
-        // the 500 later ones, which move by one interval, after a binary search of up to 10 steps:
-        // the binary searches compare 4,793 merged intervals, besides 9 for the first day
-        final long reachBackCount = 256 + 244 * 3 + (1 + 500 + 1 + 9) + 500 * (1 + 1 + 500 + 1) + 4_793;
+        // 500 later days, then 501 days before them: a union of the first 256 later days, then the
+        // other 244 later days and the first 12 earlier ones sort, the earliest lands before all 256
+        // merged ones, as a binary search of 8 steps finds after one comparison, and all of them
+        // merge; the last 489 days meet only in the final union
+        final long reachBackCount = 256 + (256 + 256 + 1 + 8);
         expected.clear();
         addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine + hour - 1);
         assertDateRangeMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h", now, expected, reachBackCount);
+        // the second merge sorts the earlier days before the later ones; the days after it come in
+        // order, and the final union merges them where they land
+        assertDateRangeUnsortedMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h", now, 1);
         // a duration of 0 makes each interval end right before it starts, and changes no merge
         expected.clear();
         addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine - 1);
         assertDateRangeMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;0h", now, expected, reachBackCount);
 
         // 1,000 static dates from 2200, then 10,001 days from today that merge into one interval: a
-        // union of all 1,001 intervals after the first day, then each day merges with the first merged
-        // one, after a comparison with the last one and a binary search of 10 steps over 1,001
+        // union of all 1,001 intervals after the first day; the second day starts before the last
+        // static date, so it waits for the next merge, and each day after it extends it, so that
+        // merge never comes
         final StringBuilder hostile = new StringBuilder("[");
         final LongList staticDays = new LongList();
         for (LocalDate day = LocalDate.of(2200, 1, 1), last = day.plusDays(1998); !day.isAfter(last); day = day.plusDays(2)) {
@@ -1110,22 +1184,26 @@ public class TickExprTest {
         expected.clear();
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(staticDays);
-        assertDateRangeMergeCount(configuration, hostile.toString(), now, expected, 1001 + 10_000 * (1 + 1 + 1 + 10));
+        assertDateRangeMergeCount(configuration, hostile.toString(), now, expected, 1001);
 
-        // a later day first: each day of the range lands before it, and moves it
+        // a later day first: a union of it and the first 255 days, then the next 256 days land before
+        // it, as a binary search of 8 steps finds after one comparison, merge with the merged day
+        // before them, and move it; the last 490 days meet only in the final union
         expected.clear();
         addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + minute - 1);
         addDayIntervals(expected, today.plusDays(5), today.plusDays(5), null, nine, nine + minute - 1);
-        assertDateRangeMergeCount(configuration, "[$today+5d, $today-1000d..$today]T09:00", now, expected, 256 + 746 * (1 + 1 + 1 + 1) + 6_458);
+        assertDateRangeMergeCount(configuration, "[$today+5d, $today-1000d..$today]T09:00", now, expected, 256 + (256 + 1 + 1 + 1 + 8));
 
-        // 11 later days first: each day of the range moves them
+        // 11 later days first: a union of them and the first 245 days, then the next 256 days land
+        // before them, as a binary search of 8 steps finds after one comparison, merge with the merged
+        // day before them, and move them; the last 489 days meet only in the final union
         expected.clear();
         addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + minute - 1);
-        assertDateRangeMergeCount(configuration, "[$today-10d..$today, $today-1000d..$today-11d]T09:00", now, expected, 256 + 745 * (1 + 1 + 11 + 1) + 6_906);
+        assertDateRangeMergeCount(configuration, "[$today-10d..$today, $today-1000d..$today-11d]T09:00", now, expected, 256 + (256 + 1 + 11 + 1 + 8));
 
-        // an earlier day after a merged range: the first day of the next range, which comes after the
-        // merged ones, and the earlier day sort and merge with all 501 merged intervals, after a
-        // binary search of 9 steps
+        // an earlier day after a merged range: a union of the first 256 days, then the other 245 days
+        // of the range, the earlier day and the 5 days after them, 251 intervals, meet only in the
+        // final union
         expected.clear();
         addDayIntervals(expected, today.minusDays(1000), today.minusDays(1000), null, nine, nine + hour - 1);
         addDayIntervals(expected, today.minusDays(500), today.plusDays(5), null, nine, nine + hour - 1);
@@ -1134,10 +1212,15 @@ public class TickExprTest {
                 "[$today-500d..$today, $today-1000d, $today+1d..$today+5d]T09:00;1h",
                 now,
                 expected,
-                256 + 245 * 3 + (2 + 501 + 1 + 9) + 4 * 3
+                256
         );
 
-        // a limit of 10,000: 2,000 later days, then 2,001 days that move them
+        // a limit of 10,000: 2,000 later days, then 2,001 days before them. A union of the first 256,
+        // then merges of the next 256 and 512, after the last merged one. The last 976 later days and
+        // the first 48 earlier ones then sort, the earliest lands before all 1,024 merged ones, as a
+        // binary search of 10 steps finds after one comparison, and all of them merge; the last 1,953
+        // days meet only in the final union. Moving the 2,000 later days for each of the earlier days
+        // would take 4 million moves.
         expected.clear();
         addDayIntervals(expected, today.minusDays(2000), today.plusDays(2000), null, nine, nine + hour - 1);
         assertDateRangeMergeCount(
@@ -1145,7 +1228,7 @@ public class TickExprTest {
                 "[$today+1d..$today+2000d, $today-2000d..$today]T09:00;1h",
                 now,
                 expected,
-                256 + 1744 * 3 + (1 + 2000 + 1 + 11) + 2000 * (1 + 1 + 2000 + 1) + 23_175
+                256 + (256 + 1 + 1) + (512 + 1 + 1) + (1024 + 1024 + 1 + 10)
         );
     }
 
@@ -12786,6 +12869,21 @@ public class TickExprTest {
             final long mergeCount = compiled.getRangeMergeIntervalCountForTesting() - countBefore;
             TestUtils.assertEquals(expression, expectedText, intervalToString(driver, out));
             Assert.assertEquals(expression, expectedMergeCount, mergeCount);
+        }
+    }
+
+    /**
+     * Asserts how many merges after the days of the date ranges of the expression, and in its final
+     * union, found their new intervals out of order in one evaluation of its compiled form, see
+     * CompiledTickExpression#getUnsortedMergeCountForTesting.
+     */
+    private void assertDateRangeUnsortedMergeCount(CairoConfiguration configuration, String expression, long now, long expectedCount) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+            final long countBefore = compiled.getUnsortedMergeCountForTesting();
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expression, expectedCount, compiled.getUnsortedMergeCountForTesting() - countBefore);
         }
     }
 

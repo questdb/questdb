@@ -5333,11 +5333,6 @@ public final class IntervalUtils {
         return false;
     }
 
-    // the order of LongGroupSort over (lo, hi) groups, which a union sorts intervals by
-    private static boolean isGroupBefore(long lo1, long hi1, long lo2, long hi2) {
-        return lo1 < lo2 || (lo1 == lo2 && hi1 < hi2);
-    }
-
     /**
      * Checks if a bracket contains a time list (has ':' in content).
      * Time list brackets contain full time values like [09:00,14:30] vs numeric expansion like [09,14].
@@ -6189,6 +6184,11 @@ public final class IntervalUtils {
             }
         }
         intervals.setPos(writeIndex);
+    }
+
+    // the order of LongGroupSort over (lo, hi) groups, which a union sorts intervals by
+    static boolean isGroupBefore(long lo1, long hi1, long lo2, long hi2) {
+        return lo1 < lo2 || (lo1 == lo2 && hi1 < hi2);
     }
 
     static void replaceHiLoInterval(long lo, long hi, short operation, LongList out) {

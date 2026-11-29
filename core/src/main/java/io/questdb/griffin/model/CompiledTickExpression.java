@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.UntypedFunction;
+import io.questdb.std.LongGroupSort;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.DateLocale;
@@ -170,9 +171,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // resolves to no interval there instead of failing
     private boolean isLenient;
     private long now;
-    // the intervals that the merges after the days of date ranges sorted, merged, moved or compared,
-    // over all evaluations of this expression
+    // the intervals that the days of date ranges sorted for their merges, and that the merges sorted,
+    // merged, moved or compared, over all evaluations of this expression
     private long rangeMergeIntervalCount;
+    // the merges after the days of date ranges, and the final ones, whose new intervals were out of
+    // order, over all evaluations of this expression, which only an assertion counts, see
+    // countUnsortedMerge()
+    private long unsortedMergeCount;
 
     CompiledTickExpression(
             TimestampDriver timestampDriver,
@@ -287,6 +292,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         };
     }
 
+    // The size of the list at which a date range merges the intervals after mergedEnd into the merged
+    // ones before it, see emitRange(): once the new intervals are as many as the merged ones, and at
+    // least the merge threshold, or, where the interval limit applies, once both together exceed it.
+    private static long nextMergeSize(int outStart, int mergedEnd, int mergeThreshold, int maxIntervals, boolean isLimitChecked) {
+        final int mergedCount = (mergedEnd - outStart) / 2;
+        final long batchSize = mergedEnd + 2L * Math.max(mergeThreshold, mergedCount);
+        if (isLimitChecked) {
+            return Math.min(batchSize, mergedEnd + 2L * ((long) maxIntervals - mergedCount + 1));
+        }
+        return batchSize;
+    }
+
     /**
      * Evaluates the tick expression with the given "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. For callers that
@@ -356,9 +373,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
 
-        // Sort and merge the intervals, then check the final count, as the parser does
+        // Sort and merge the intervals, then check the final count, as the parser does. Without the
+        // tick calendar filter, the intervals before mergedEnd are still the output of the last merge
+        // of a range, so the union sorts only the ones after them, which can land before them.
         if (outIntervals.size() > outStart + 2) {
-            unionAndCheckLimit(outIntervals, outStart, outStart, "Bracket expansion");
+            final int finalMergedEnd = exchangeSchedule == null ? mergedEnd : outStart;
+            assert countUnsortedMerge(outIntervals, finalMergedEnd);
+            unionAndCheckLimit(outIntervals, outStart, finalMergedEnd, "Bracket expansion");
         }
     }
 
@@ -526,8 +547,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
-     * Returns the number of intervals that the merges after the days of date ranges sorted, merged,
-     * moved or compared to find where the new ones land, over all evaluations of this expression.
+     * Returns the number of intervals that the days of date ranges sorted for their merges, as a day
+     * with more than one interval does, and that the merges sorted, merged, moved or compared to find
+     * where the new ones land, over all evaluations of this expression.
      */
     @TestOnly
     public long getRangeMergeIntervalCountForTesting() {
@@ -537,6 +559,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     @Override
     public int getType() {
         return ColumnType.UNDEFINED;
+    }
+
+    /**
+     * Returns the number of merges after the days of date ranges, and of final unions, whose new
+     * intervals were out of order, which their sort then had to reorder, over all evaluations of
+     * this expression. Only evaluations with assertions enabled count them.
+     */
+    @TestOnly
+    public long getUnsortedMergeCountForTesting() {
+        return unsortedMergeCount;
     }
 
     @Override
@@ -759,6 +791,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return length <= tzRules.getMinRepeatGap() ? 2 : 3;
     }
 
+    // Counts a merge whose new intervals, after mergedEnd, are out of order, see
+    // getUnsortedMergeCountForTesting(). It returns true, so that only an assertion calls it.
+    private boolean countUnsortedMerge(LongList out, int mergedEnd) {
+        for (int i = mergedEnd + 2, n = out.size(); i < n; i += 2) {
+            if (IntervalUtils.isGroupBefore(out.getQuick(i), out.getQuick(i + 1), out.getQuick(i - 2), out.getQuick(i - 1))) {
+                unsortedMergeCount++;
+                break;
+            }
+        }
+        return true;
+    }
+
     private void emitDayInterval(long dayStart, LongList out) {
         if (timeOverrideCount > 0) {
             for (int j = 0; j < timeOverrideCount; j++) {
@@ -836,14 +880,26 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
         // Iterate the days of the range, and clip their intervals to the endpoint that is a point
         // in time, if any. A whole-day endpoint covers its entire day. Like the parser, run the
-        // steps of each day on its intervals, then merge all intervals so far once there are
-        // enough of them, and stop when the merged ones exceed the limit. Only the intervals after
-        // mergedEnd are new to a merge: the ones before it are the output of the last merge.
+        // steps of each day on its intervals before any merge. The parser merges all intervals so
+        // far after each day once they are as many as the merge threshold, and fails on the first
+        // day whose union holds more intervals than the limit. A union holds no more intervals than
+        // the merged and the new ones together, and the limit exceeds the threshold, so only a day
+        // where they together exceed the limit can fail, and the parser merges on each such day.
+        // The range merges on such a day too, which fails on the same day as the parser, and
+        // otherwise once the new intervals are as many as the merged ones, and at least the
+        // threshold. That bounds memory, and keeps days that land before many merged intervals
+        // from moving them on every day. Only the intervals after mergedEnd are new to a merge: the
+        // ones before it are the output of the last merge.
         final boolean isBusinessDay = (startEncoded & RANGE_BD_BIT) != 0;
         final boolean isClipped = !isStartDay || !isEndDay;
         final long clipLo = isStartDay ? Long.MIN_VALUE : start;
         final long clipHi = isEndDay ? Long.MAX_VALUE : end;
         final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
+        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
+        // below the threshold, the days only append their intervals
+        final long mergeThresholdSize = outStart + 2L * mergeThreshold;
+        long mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
         long currentDay = timestampDriver.startOfDay(start, 0);
         long endDay = timestampDriver.startOfDay(end, 0);
         while (currentDay <= endDay) {
@@ -860,9 +916,35 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi);
             }
             applyElementSteps(out, dayStart);
-            if ((out.size() - outStart) / 2 >= mergeThreshold) {
-                rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
-                mergedEnd = out.size();
+            if (out.size() >= mergeThresholdSize) {
+                final int daySize = out.size() - dayStart;
+                if (daySize == 2) {
+                    // a day of one interval that starts inside the interval before it, or right
+                    // after it, as the days of a duration longer than a day do, extends that
+                    // interval, as the union would
+                    if (dayStart > outStart) {
+                        final long prevLo = out.getQuick(dayStart - 2);
+                        final long prevHi = out.getQuick(dayStart - 1);
+                        final long lo = out.getQuick(dayStart);
+                        // the two-clause check avoids prevHi + 1 wrapping around at Long.MAX_VALUE
+                        if (lo >= prevLo && (lo <= prevHi || lo == prevHi + 1)) {
+                            out.setQuick(dayStart - 1, Math.max(prevHi, out.getQuick(dayStart + 1)));
+                            out.setPos(dayStart);
+                        }
+                    }
+                } else if (daySize > 2) {
+                    // the days come in order, unless time slots have zones of their own, so sorting
+                    // the intervals of each day keeps the days of a merge in order, which its sort
+                    // then only scans
+                    LongGroupSort.quickSort(2, out, dayStart / 2, out.size() / 2);
+                    rangeMergeIntervalCount += daySize / 2;
+                }
+                if (out.size() >= mergeSize) {
+                    assert countUnsortedMerge(out, mergedEnd);
+                    rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
+                    mergedEnd = out.size();
+                    mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+                }
             }
             currentDay = timestampDriver.addDays(currentDay, 1);
         }
