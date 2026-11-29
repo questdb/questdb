@@ -1846,17 +1846,8 @@ public class BitmapIndexTest extends AbstractCairoTest {
             BitmapIndexWriter.isScannedKeyBytesCounterEnabled = true;
             try {
                 for (boolean isOpenByFd : new boolean[]{false, true}) {
-                    removeIndexFiles();
-                    create(configuration, path.trimTo(plen), "x", 64);
-                    try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
-                        for (int key = 0; key < 1_000; key++) {
-                            writer.add(key, key);
-                        }
-                        writer.setMaxValue(999);
-                        writer.closeNoTruncate();
-                    }
+                    writeRollbackSlack();
                     final long length = keyFileLength();
-                    Assert.assertEquals(512 * 1024, length);
                     final int farKey = (int) (length / BitmapIndexUtils.KEY_ENTRY_SIZE);
                     // the entries end at 32_064, in the 8th 4 KiB page
                     ff.reset(0, 32_768);
@@ -1907,17 +1898,8 @@ public class BitmapIndexTest extends AbstractCairoTest {
             BitmapIndexWriter.isScannedKeyBytesCounterEnabled = true;
             try {
                 for (boolean isOpenByFd : new boolean[]{false, true}) {
-                    removeIndexFiles();
-                    create(configuration, path.trimTo(plen), "x", 64);
-                    try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
-                        for (int key = 0; key < 1_000; key++) {
-                            writer.add(key, key);
-                        }
-                        writer.setMaxValue(999);
-                        writer.closeNoTruncate();
-                    }
+                    writeRollbackSlack();
                     final long length = keyFileLength();
-                    Assert.assertEquals(512 * 1024, length);
                     // its entry lies past the length the writer maps
                     final int farKey = (int) (length / BitmapIndexUtils.KEY_ENTRY_SIZE);
 
@@ -3854,6 +3836,19 @@ public class BitmapIndexTest extends AbstractCairoTest {
             }
             writer.setMaxValue(999);
             writer.closeNoTruncate();
+        }
+        // The writer extends the key file by a key append page once the keys outgrow the page the file starts with.
+        // They outgrow a page of 4 KiB and fit in the 64 KiB page of Windows, where the file stays a page long:
+        // extend it there to the length the rollback leaves it elsewhere.
+        final FilesFacade ff = configuration.getFilesFacade();
+        final long fd = TableUtils.openRW(ff, BitmapIndexUtils.keyFileName(path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE), LOG, configuration.getWriterFileOpenOpts());
+        path.trimTo(plen);
+        try {
+            if (ff.length(fd) < 512 * 1024) {
+                Assert.assertTrue(ff.truncate(fd, 512 * 1024));
+            }
+        } finally {
+            ff.close(fd);
         }
         Assert.assertEquals(512 * 1024, keyFileLength());
     }
