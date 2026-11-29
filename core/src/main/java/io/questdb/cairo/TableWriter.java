@@ -21793,6 +21793,68 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    // Positions the reopened previous partition's columns at rowCount without mapping or growing any file.
+    // switchPartition() truncated those files to the OS page, so jumping into them during rowCancel() would
+    // re-allocate a full dataAppendPageSize per column and distress the writer on a full disk. Each column
+    // maps its page lazily on the next put, while getAppendOffset() stays exact for commit(), close() and O3.
+    private void setAppendPositionNoMap(final long rowCount) {
+        notifyLastOpenPartitionMutates(rowCount);
+
+        long recordLength = 0;
+        try {
+            for (int i = 0; i < columnCount; i++) {
+                final int columnType = metadata.getColumnType(i);
+                if (columnType > 0) { // Not deleted
+                    final MemoryMA dataMem = getPrimaryColumn(i);
+                    final long pos = Math.max(0, rowCount - getColumnTop(i));
+                    if (ColumnType.isVarSize(columnType)) {
+                        final MemoryMA auxMem = getSecondaryColumn(i);
+                        final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                        final long auxOffset = driver.getAuxVectorSize(pos);
+                        final long dataOffset;
+                        if (pos > 0) {
+                            dataOffset = driver.getDataVectorSizeAtFromFd(ff, auxMem.getFd(), pos - 1);
+                            auxMem.jumpToNoMap(auxOffset);
+                        } else {
+                            dataOffset = 0;
+                            if (auxOffset > 0) {
+                                final long auxLen = ff.length(auxMem.getFd());
+                                if (auxLen < 0) {
+                                    throw CairoException.critical(ff.errno())
+                                            .put("could not read aux file size [fd=").put(auxMem.getFd()).put(']');
+                                }
+                                if (auxLen < auxOffset) {
+                                    // Defensive: an open native partition already holds STRING/BINARY's 0L sentinel.
+                                    auxMem.jumpTo(0);
+                                    driver.configureAuxMemMA(auxMem);
+                                } else {
+                                    auxMem.jumpToNoMap(auxOffset);
+                                }
+                            } else {
+                                auxMem.jumpToNoMap(0);
+                            }
+                        }
+                        dataMem.jumpToNoMap(dataOffset);
+                        recordLength += dataOffset + auxOffset - driver.getMinAuxVectorSize();
+                    } else {
+                        final long dataOffset = pos << ColumnType.pow2SizeOf(columnType);
+                        dataMem.jumpToNoMap(dataOffset);
+                        recordLength += dataOffset;
+                    }
+                }
+            }
+        } catch (CairoException e) {
+            throwDistressException(e);
+        }
+
+        if (rowCount > 0) {
+            avgRecordSize = recordLength / rowCount;
+            avgRecordSizeMeasured = true;
+        } else {
+            avgRecordSize = Math.max(avgRecordSize, recordLength);
+        }
+    }
+
     private long setColumnAppendPosition(int columnIndex, long size, boolean doubleAllocate) {
         long dataSizeBytes = 0;
         try {
@@ -24445,7 +24507,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     try {
                         txWriter.setMaxTimestamp(rollbackToMaxTimestamp);
                         openPartition(rollbackToMaxTimestamp, rollbackToTransientRowCount);
-                        setAppendPosition(rollbackToTransientRowCount, false);
+                        setAppendPositionNoMap(rollbackToTransientRowCount);
                     } catch (Throwable e) {
                         freeColumns(false);
                         throw e;

@@ -60,6 +60,100 @@ public class ArrayTypeDriverTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testRewindAppendPositionUnmapped() throws Exception {
+        // After a partition-switch cancel reopens the previous partition's OS-page-truncated files without mapping
+        // them, rewindAppendPosition() on an untouched column or on a partial put whose aux write failed must not
+        // map or allocate auxMem.
+        TestUtils.assertMemoryLeak(() -> {
+            final long pageSize = 4 * Files.PAGE_SIZE;
+            final AllocationCountingFacade ff = new AllocationCountingFacade();
+            final ObjList<double[]> values = new ObjList<>();
+            for (int i = 0; i < 10; i++) {
+                values.add(arrayOf(i * 10, 1 + i % 3));
+            }
+            final long committedRows = values.size();
+            final long committedAuxSize = committedRows * ARRAY_AUX_WIDTH_BYTES;
+            final long committedDataSize;
+            try (
+                    Path auxPath = new Path().of(temp.newFile().getAbsolutePath());
+                    Path dataPath = new Path().of(temp.newFile().getAbsolutePath());
+                    DirectArray array = new DirectArray()
+            ) {
+                try (
+                        MemoryPMARImpl auxMem = new MemoryPMARImpl(ff, auxPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+                        MemoryPMARImpl dataMem = new MemoryPMARImpl(ff, dataPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)
+                ) {
+                    for (int i = 0, n = values.size(); i < n; i++) {
+                        append(auxMem, dataMem, array, values.getQuick(i));
+                    }
+                    committedDataSize = dataMem.getAppendOffset();
+                    auxMem.close(true);
+                    dataMem.close(true);
+                }
+
+                try (
+                        MemoryPMARImpl auxMem = new MemoryPMARImpl(ff, auxPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+                        MemoryPMARImpl dataMem = new MemoryPMARImpl(ff, dataPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)
+                ) {
+                    auxMem.jumpToNoMap(committedAuxSize);
+                    dataMem.jumpToNoMap(committedDataSize);
+
+                    // Case 1: neither memory moved; rewind must allocate nothing and keep both unmapped.
+                    int allocations = ff.allocations.get();
+                    ArrayTypeDriver.INSTANCE.rewindAppendPosition(committedRows, auxMem, dataMem);
+                    Assert.assertEquals(allocations, ff.allocations.get());
+                    Assert.assertEquals(0, auxMem.getPageAddress(0));
+                    Assert.assertEquals(0, dataMem.getPageAddress(0));
+                    Assert.assertEquals(committedAuxSize, auxMem.getAppendOffset());
+                    Assert.assertEquals(committedDataSize, dataMem.getAppendOffset());
+
+                    // Case 2: dataMem maps and writes, then auxMem fails to allocate; rewind restores dataMem
+                    // without mapping or allocating auxMem.
+                    failAppend("unmapped aux", ff, auxMem.getFd(), auxMem, dataMem, array, arrayOf(-1, 2));
+                    Assert.assertEquals(0, auxMem.getPageAddress(0));
+                    Assert.assertTrue(dataMem.getAppendOffset() > committedDataSize);
+
+                    allocations = ff.allocations.get();
+                    ArrayTypeDriver.INSTANCE.rewindAppendPosition(committedRows, auxMem, dataMem);
+                    Assert.assertEquals(allocations, ff.allocations.get());
+                    Assert.assertEquals(0, auxMem.getPageAddress(0));
+                    Assert.assertEquals(committedAuxSize, auxMem.getAppendOffset());
+                    Assert.assertEquals(committedDataSize, dataMem.getAppendOffset());
+
+                    // Next appends map lazily and produce dense data.
+                    values.add(arrayOf(100, 4));
+                    values.add(null);
+                    values.add(arrayOf(200, 1));
+                    for (int i = (int) committedRows, n = values.size(); i < n; i++) {
+                        append(auxMem, dataMem, array, values.getQuick(i));
+                    }
+                }
+                try (
+                        MemoryCMR auxMem = Vm.getCMRInstance(ff, auxPath.$(), ff.length(auxPath.$()), MemoryTag.MMAP_DEFAULT);
+                        MemoryCMR dataMem = Vm.getCMRInstance(ff, dataPath.$(), ff.length(dataPath.$()), MemoryTag.MMAP_DEFAULT)
+                ) {
+                    final BorrowedArray actual = new BorrowedArray();
+                    final long auxAddr = auxMem.addressOf(0);
+                    final long dataAddr = dataMem.addressOf(0);
+                    Assert.assertFalse(ArrayTypeDriver.INSTANCE.isSparseDataVector(auxAddr, dataAddr, values.size()));
+                    for (int i = 0, n = values.size(); i < n; i++) {
+                        actual.of(DOUBLE_ARRAY, auxAddr, auxAddr + auxMem.size(), dataAddr, dataAddr + dataMem.size(), i);
+                        final double[] value = values.getQuick(i);
+                        if (value == null) {
+                            Assert.assertTrue(actual.isNull());
+                        } else {
+                            Assert.assertEquals(value.length, actual.getDimLen(0));
+                            for (int j = 0; j < value.length; j++) {
+                                Assert.assertEquals(value[j], actual.getDouble(j), 0);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     private static void append(MemoryMA auxMem, MemoryMA dataMem, DirectArray array, double[] value) {
         if (value == null) {
             ArrayTypeDriver.INSTANCE.appendNull(auxMem, dataMem);

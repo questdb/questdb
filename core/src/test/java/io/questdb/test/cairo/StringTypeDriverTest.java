@@ -61,6 +61,17 @@ public class StringTypeDriverTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testRewindAppendPositionUnmapped() throws Exception {
+        // After a partition-switch cancel reopens the previous partition's OS-page-truncated files without mapping
+        // them, rewindAppendPosition() on an untouched column or on a partial put whose aux write failed must not
+        // map or allocate auxMem.
+        TestUtils.assertMemoryLeak(() -> {
+            assertRewindUnmapped(StringTypeDriver.INSTANCE, false);
+            assertRewindUnmapped(BinaryTypeDriver.INSTANCE, true);
+        });
+    }
+
     private static void append(MemoryMA auxMem, MemoryMA dataMem, boolean isBinary, Object value) {
         if (isBinary) {
             auxMem.putLong(dataMem.putBin(value == null ? null : new TestBinarySequence().of((byte[]) value)));
@@ -156,6 +167,105 @@ public class StringTypeDriverTest extends AbstractTest {
 
                 // the next values: one longer than half a page, NULL, and a short one
                 values.add(valueOf('L', (int) pageSize / 2, isBinary));
+                values.add(null);
+                values.add(valueOf('z', 1, isBinary));
+                for (int i = (int) committedRows, n = values.size(); i < n; i++) {
+                    append(auxMem, dataMem, isBinary, values.getQuick(i));
+                }
+            }
+            try (
+                    MemoryCMR auxMem = Vm.getCMRInstance(ff, auxPath.$(), ff.length(auxPath.$()), MemoryTag.MMAP_DEFAULT);
+                    MemoryCMR dataMem = Vm.getCMRInstance(ff, dataPath.$(), ff.length(dataPath.$()), MemoryTag.MMAP_DEFAULT)
+            ) {
+                long offset = 0;
+                for (int i = 0, n = values.size(); i < n; i++) {
+                    final Object value = values.getQuick(i);
+                    Assert.assertEquals(context + ", row " + i, offset, auxMem.getLong((long) i * Long.BYTES));
+                    if (isBinary) {
+                        final BinarySequence actual = dataMem.getBin(offset);
+                        if (value == null) {
+                            Assert.assertNull(context + ", row " + i, actual);
+                        } else {
+                            final byte[] bytes = new byte[(int) actual.length()];
+                            for (int j = 0; j < bytes.length; j++) {
+                                bytes[j] = actual.byteAt(j);
+                            }
+                            Assert.assertArrayEquals(context + ", row " + i, (byte[]) value, bytes);
+                        }
+                    } else {
+                        final CharSequence actual = dataMem.getStrA(offset);
+                        if (value == null) {
+                            Assert.assertNull(context + ", row " + i, actual);
+                        } else {
+                            TestUtils.assertEquals(context + ", row " + i, (String) value, actual);
+                        }
+                    }
+                    offset += sizeOf(value, isBinary);
+                }
+                Assert.assertEquals(context, offset, auxMem.getLong((long) values.size() * Long.BYTES));
+            }
+        }
+    }
+
+    private static void assertRewindUnmapped(StringTypeDriver driver, boolean isBinary) throws Exception {
+        final String context = isBinary ? "BINARY unmapped" : "STRING unmapped";
+        final long pageSize = 4 * Files.PAGE_SIZE;
+        final AllocationCountingFacade ff = new AllocationCountingFacade();
+        final ObjList<Object> values = new ObjList<>();
+        for (int i = 0; i < 10; i++) {
+            values.add(valueOf((char) ('a' + i % 26), 1 + i % 3, isBinary));
+        }
+        final long committedRows = values.size();
+        final long committedAuxSize = (committedRows + 1) * Long.BYTES;
+        final long committedDataSize;
+        try (
+                Path auxPath = new Path().of(temp.newFile().getAbsolutePath());
+                Path dataPath = new Path().of(temp.newFile().getAbsolutePath())
+        ) {
+            try (
+                    MemoryPMARImpl auxMem = new MemoryPMARImpl(ff, auxPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+                    MemoryPMARImpl dataMem = new MemoryPMARImpl(ff, dataPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)
+            ) {
+                driver.configureAuxMemMA(auxMem);
+                for (int i = 0, n = values.size(); i < n; i++) {
+                    append(auxMem, dataMem, isBinary, values.getQuick(i));
+                }
+                committedDataSize = dataMem.getAppendOffset();
+                auxMem.close(true);
+                dataMem.close(true);
+            }
+
+            try (
+                    MemoryPMARImpl auxMem = new MemoryPMARImpl(ff, auxPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+                    MemoryPMARImpl dataMem = new MemoryPMARImpl(ff, dataPath.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)
+            ) {
+                auxMem.jumpToNoMap(committedAuxSize);
+                dataMem.jumpToNoMap(committedDataSize);
+
+                // Case 1: neither memory moved; rewind must allocate nothing and keep both unmapped.
+                int allocations = ff.allocations.get();
+                driver.rewindAppendPosition(committedRows, auxMem, dataMem);
+                Assert.assertEquals(context, allocations, ff.allocations.get());
+                Assert.assertEquals(context, 0, auxMem.getPageAddress(0));
+                Assert.assertEquals(context, 0, dataMem.getPageAddress(0));
+                Assert.assertEquals(context, committedAuxSize, auxMem.getAppendOffset());
+                Assert.assertEquals(context, committedDataSize, dataMem.getAppendOffset());
+
+                // Case 2: dataMem maps and writes, then auxMem fails to allocate; rewind restores dataMem
+                // without mapping or allocating auxMem.
+                failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, isBinary, valueOf('F', 6, isBinary));
+                Assert.assertEquals(context, 0, auxMem.getPageAddress(0));
+                Assert.assertTrue(context, dataMem.getAppendOffset() > committedDataSize);
+
+                allocations = ff.allocations.get();
+                driver.rewindAppendPosition(committedRows, auxMem, dataMem);
+                Assert.assertEquals(context, allocations, ff.allocations.get());
+                Assert.assertEquals(context, 0, auxMem.getPageAddress(0));
+                Assert.assertEquals(context, committedAuxSize, auxMem.getAppendOffset());
+                Assert.assertEquals(context, committedDataSize, dataMem.getAppendOffset());
+
+                // Next appends map lazily and produce dense data.
+                values.add(valueOf('L', 32, isBinary));
                 values.add(null);
                 values.add(valueOf('z', 1, isBinary));
                 for (int i = (int) committedRows, n = values.size(); i < n; i++) {

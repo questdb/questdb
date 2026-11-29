@@ -46,6 +46,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
@@ -1387,12 +1388,12 @@ public class AppendPageFailureTest extends AbstractCairoTest {
         // the random test makes, on these seeds, each shape of failed row that the cancel must take back; its tables
         // have pages of FUZZ_PAGE_SIZE, so the seeds make the same shapes on every OS
         final long[][] seeds = {
-                // a STRING put at the start of a page, STRING puts, an aux page, fixed-size pages, disk-full runs,
+                // a STRING put at the start of a page, STRING puts, fixed-size pages, disk-full runs,
                 // mappings that fail in the cancel
-                {315L, 316L},
+                {442L, 443L},
                 // all-NULL rows that fail after a fixed-size, a VARCHAR and an array column
                 {24L, 25L},
-                // BINARY puts, all-NULL rows that fail after a STRING column
+                // BINARY puts, aux pages, all-NULL rows that fail after a STRING column
                 {30L, 31L},
         };
         final FailedRowShapes shapes = new FailedRowShapes();
@@ -1670,6 +1671,393 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                 Assert.assertFalse(next.isDistressed());
             }
             assertStringAuxPageTablesNextRows(n);
+        });
+    }
+
+    @Test
+    public void testPartitionSwitchCancelAtPageBoundaryDiskFull() throws Exception {
+        // Day 1 ends at an exact dataAppendPageSize boundary on fixed-size (ts) and var-size (s, v, a) aux files.
+        // Cancelling day 2's first row on a full disk must not allocate the next page of day 1's files.
+        final long pageSize = 4 * Files.PAGE_SIZE;
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        // Trigger ENOSPC on day 2's first row when s.d needs a 2nd page (> pageSize).
+        final DiskFillingFacade ff = new DiskFillingFacade("t", "s.d");
+        assertMemoryLeak(ff, () -> {
+            final long rowsPerLongPage = pageSize / Long.BYTES;
+            executeOnBoth("CREATE TABLE %t (ts TIMESTAMP, s STRING, v VARCHAR, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // Commit rows 1..(rowsPerLongPage - 3) in day 1, then leave 3 uncommitted rows so day 1 ends at exactly
+            // rowsPerLongPage rows: ts.d == pageSize, v.i == 2 * pageSize, a.i == 2 * pageSize, s.i == pageSize + 8
+            // (and we also test s.i == pageSize by adding a column with columnTop = 1).
+            executeOnBoth("INSERT INTO %t SELECT (x * 1000)::TIMESTAMP, 's' || x, ('v' || x)::VARCHAR, ARRAY[x * 1.0]"
+                    + " FROM long_sequence(" + (rowsPerLongPage - 3) + ")");
+            executeOnBoth("ALTER TABLE %t ADD COLUMN s_top STRING");
+            try (
+                    TableWriter writer = getWriter("t");
+                    TableWriter refWriter = getWriter("ref");
+                    DirectArray array = new DirectArray()
+            ) {
+                for (long x = rowsPerLongPage - 2; x <= rowsPerLongPage; x++) {
+                    for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                        final TableWriter.Row row = w.newRow(x * 1000);
+                        row.putStr(1, "s" + x);
+                        row.putVarchar(2, new Utf8String("v" + x));
+                        array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+                        array.setDimLen(0, 1);
+                        array.applyShape();
+                        array.putDouble(0, x * 1.0);
+                        row.putArray(3, array);
+                        row.putStr(4, "t" + x);
+                        row.append();
+                    }
+                }
+                Assert.assertEquals(3, writer.getUncommittedRowCount());
+
+                // First row of day 2: oversized STRING forces page 1 of day 2's s.d, which fills the disk.
+                final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS);
+                ff.isArmed.set(true);
+                try {
+                    row.putStr(1, "X".repeat((int) (pageSize / Character.BYTES)));
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                }
+                Assert.assertFalse(ff.isArmed.get());
+                Assert.assertTrue(ff.isFull.get());
+                Assert.assertEquals(1, ff.failedAllocations.get());
+
+                // Cancel and commit while disk stays completely full: zero allocations allowed.
+                row.cancel();
+                Assert.assertFalse(writer.isDistressed());
+                Assert.assertEquals(3, writer.getUncommittedRowCount());
+                Assert.assertEquals(1, ff.failedAllocations.get());
+
+                writer.commit();
+                refWriter.commit();
+                Assert.assertEquals(1, ff.failedAllocations.get());
+            }
+            assertSqlCursors("ref", "t");
+            assertVarSizeDataDense("boundary day 1", "t");
+
+            // Free the disk and append more rows across day 1 (crossing the boundary) and day 2.
+            ff.isFull.set(false);
+            executeOnBoth("INSERT INTO %t VALUES"
+                    + " (" + ((rowsPerLongPage + 1) * 1000) + "::TIMESTAMP, 'after1', 'vafter1'::VARCHAR, ARRAY[1.5], 'tafter1'),"
+                    + " (" + (Micros.DAY_MICROS + 1000) + "::TIMESTAMP, 'day2', 'vday2'::VARCHAR, ARRAY[2.5], 'tday2')");
+            assertSqlCursors("ref", "t");
+            assertVarSizeDataDense("boundary after", "t");
+        });
+    }
+
+    @Test
+    public void testPartitionSwitchCancelDiskFullKeepsTransaction() throws Exception {
+        // Reproduces A2 across all column kinds (fixed, STRING, BINARY, VARCHAR inlined/split, DOUBLE[],
+        // indexed & plain SYMBOL, dropped column, and columnTop both > 0 and == rowCount) under both NOSYNC
+        // and SYNC commit modes: switchPartition() truncates day 1's column files from 4 OS pages down to 1 OS
+        // page; cancelling day 2's first row on a disk that stays full must not re-grow day 1's files or lose
+        // uncommitted rows.
+        final long pageSize = 4 * Files.PAGE_SIZE;
+        for (String commitMode : new String[]{"nosync", "sync"}) {
+            for (boolean failOnSymbolMap : new boolean[]{true, false}) {
+                final String context = "commitMode=" + commitMode + ", failOnSymbolMap=" + failOnSymbolMap;
+                assertCase(context, () -> {
+                    setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+                    setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+                    final DiskFillingFacade ff = new DiskFillingFacade("t", failOnSymbolMap ? "sym.c" : "s.d");
+                    assertMemoryLeak(ff, () -> {
+                        executeOnBoth("CREATE TABLE %t ("
+                                + "ts TIMESTAMP, "
+                                + "l LONG, "
+                                + "d DOUBLE, "
+                                + "s STRING, "
+                                + "b BINARY, "
+                                + "v VARCHAR, "
+                                + "a DOUBLE[], "
+                                + "sym SYMBOL CAPACITY 128 NOCACHE, "
+                                + "sym_idx SYMBOL CAPACITY 16 INDEX, "
+                                + "dropped INT"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                        executeOnBoth("ALTER TABLE %t DROP COLUMN dropped");
+                        // 3 committed rows, then add columns with columnTop = 3, then 3 more committed rows (6 total).
+                        executeOnBoth("INSERT INTO %t SELECT "
+                                + "(x * 1000)::TIMESTAMP, x, x / 2.0, 's' || x, "
+                                + "from_base64('QUFBQUFB'), "
+                                + "(CASE WHEN x % 2 = 0 THEN 'v' || x ELSE 'varchar-split-value-' || x END)::VARCHAR, "
+                                + "ARRAY[x * 1.0, x + 0.5], "
+                                + "'k' || x, 'idx' || (x % 2) "
+                                + "FROM long_sequence(3)");
+                        executeOnBoth("ALTER TABLE %t ADD COLUMN top_s STRING");
+                        executeOnBoth("ALTER TABLE %t ADD COLUMN top_v VARCHAR");
+                        executeOnBoth("INSERT INTO %t SELECT "
+                                + "((x + 3) * 1000)::TIMESTAMP, x + 3, (x + 3) / 2.0, 's' || (x + 3), "
+                                + "from_base64('QkJCQkJC'), "
+                                + "(CASE WHEN x % 2 = 0 THEN 'v' || (x + 3) ELSE 'varchar-split-value-' || (x + 3) END)::VARCHAR, "
+                                + "ARRAY[(x + 3) * 1.0, (x + 3) + 0.5], "
+                                + "'k' || (x + 3), 'idx' || ((x + 3) % 2), "
+                                + "'ts' || (x + 3), ('tv' || (x + 3))::VARCHAR "
+                                + "FROM long_sequence(3)");
+                        // Columns added at columnTop == 6 (zero rows on day 1 before uncommitted rows, plus one left at pos == 0
+                        // if we didn't write to it; here we write 3 uncommitted rows, so top_s/top_v have pos = 6,
+                        // and empty_s/empty_v/empty_a/empty_l stay tested in the dedicated pos == 0 check below).
+                        executeOnBoth("ALTER TABLE %t ADD COLUMN empty_s STRING");
+                        executeOnBoth("ALTER TABLE %t ADD COLUMN empty_v VARCHAR");
+                        executeOnBoth("ALTER TABLE %t ADD COLUMN empty_a DOUBLE[]");
+
+                        // Fill sym.c's first OS page so the next new symbol grows sym.c when failOnSymbolMap == true.
+                        final String padSymbol = "P".repeat((int) (Files.PAGE_SIZE / Character.BYTES));
+
+                        try (
+                                TableWriter writer = getWriter("t");
+                                TableWriter refWriter = getWriter("ref");
+                                DirectArray array = new DirectArray()
+                        ) {
+                            final TestBinarySequence bin = new TestBinarySequence();
+                            final byte[] raw = {1, 2, 3, 4, 5, 6};
+                            // 3 uncommitted rows on day 1 (9 rows total in day 1).
+                            for (long x = 7; x <= 9; x++) {
+                                for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                                    final TableWriter.Row row = w.newRow(x * 1000);
+                                    row.putLong(1, x);
+                                    row.putDouble(2, x / 2.0);
+                                    row.putStr(3, "s" + x);
+                                    row.putBin(4, bin.of(raw));
+                                    row.putVarchar(5, new Utf8String(x % 2 == 0 ? "v" + x : "varchar-split-value-" + x));
+                                    array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+                                    array.setDimLen(0, 2);
+                                    array.applyShape();
+                                    array.putDouble(0, x * 1.0);
+                                    array.putDouble(1, x + 0.5);
+                                    row.putArray(6, array);
+                                    row.putSym(7, "k" + x);
+                                    row.putSym(8, "idx" + (x % 2));
+                                    row.putStr(10, "ts" + x);
+                                    row.putVarchar(11, new Utf8String("tv" + x));
+                                    row.append();
+                                }
+                            }
+                            Assert.assertEquals(context, 3, writer.getUncommittedRowCount());
+
+                            // First row of day 2 triggers switchPartition(), truncating day 1's column files to 1 OS page.
+                            final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS);
+                            ff.isArmed.set(true);
+                            try {
+                                if (failOnSymbolMap) {
+                                    row.putSym(7, padSymbol);
+                                } else {
+                                    row.putStr(3, "X".repeat((int) (pageSize / Character.BYTES)));
+                                }
+                                Assert.fail(context);
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(context, e.getFlyweightMessage(), "No space left");
+                            }
+                            Assert.assertFalse(context, ff.isArmed.get());
+                            Assert.assertTrue(context, ff.isFull.get());
+                            Assert.assertEquals(context, 1, ff.failedAllocations.get());
+
+                            // Cancel on a full disk: must NOT allocate or distress, and must preserve all 3 uncommitted rows.
+                            row.cancel();
+                            Assert.assertFalse(context, writer.isDistressed());
+                            Assert.assertEquals(context, 3, writer.getUncommittedRowCount());
+                            Assert.assertEquals(context, 1, ff.failedAllocations.get());
+
+                            // A follow-up newRow on day 1 while disk is still full fails cleanly in updateMaxTimestamp
+                            // without distressing the writer or losing rows.
+                            try {
+                                writer.newRow(10_000);
+                                Assert.fail(context);
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(context, e.getFlyweightMessage(), "No space left");
+                            }
+                            Assert.assertFalse(context, writer.isDistressed());
+                            Assert.assertEquals(context, 3, writer.getUncommittedRowCount());
+                            Assert.assertEquals(context, 2, ff.failedAllocations.get());
+
+                            // Commit while disk is STILL full: zero extra allocations, all 9 rows survive.
+                            writer.commit();
+                            refWriter.commit();
+                            Assert.assertFalse(context, writer.isDistressed());
+                            Assert.assertEquals(context, 2, ff.failedAllocations.get());
+                        }
+
+                        // Reopen from disk while disk is still full and verify all 9 rows + index lookup.
+                        engine.releaseAllWriters();
+                        engine.releaseAllReaders();
+                        assertSqlCursors("ref", "t");
+                        assertQuery("SELECT count() FROM t WHERE sym_idx = 'idx1'")
+                                .noLeakCheck()
+                                .expectSize()
+                                .noRandomAccess()
+                                .returns("count\n5\n");
+
+                        // Free the disk and verify both day 1 (lazy remap) and day 2 accept new rows cleanly.
+                        ff.isFull.set(false);
+                        executeOnBoth("INSERT INTO %t (ts, l, d, s, v, a, sym, sym_idx, top_s, top_v, empty_s, empty_v, empty_a) VALUES"
+                                + " (10000::TIMESTAMP, 10, 5.0, 's10', 'varchar-split-value-10'::VARCHAR, ARRAY[10.0, 10.5], 'k10', 'idx0', 'ts10', 'tv10'::VARCHAR, 'es10', 'ev10'::VARCHAR, ARRAY[1.0]),"
+                                + " (" + (Micros.DAY_MICROS + 1000) + "::TIMESTAMP, 11, 5.5, 's11', 'v11'::VARCHAR, ARRAY[11.0, 11.5], 'k11', 'idx1', 'ts11', 'tv11'::VARCHAR, 'es11', 'ev11'::VARCHAR, ARRAY[2.0])");
+                        assertSqlCursors("ref", "t");
+                        assertQuery("SELECT count() FROM t WHERE sym_idx = 'idx1'")
+                                .noLeakCheck()
+                                .expectSize()
+                                .noRandomAccess()
+                                .returns("count\n6\n");
+                        assertVarSizeDataDense(context, "t");
+                        execute("DROP TABLE t");
+                        execute("DROP TABLE ref");
+                    });
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testPartitionSwitchCancelThenPartialRowCancelAndO3() throws Exception {
+        // Exercises the full lifecycle after a partition-switch cancel leaves the previous partition's columns
+        // unmapped:
+        // 1. Multi-partition uncommitted transaction (day 1 + day 2 uncommitted) cancelling day 3 row 1 twice,
+        //    plus a pos == 0 STRING column (columnTop == rowCount).
+        // 2. Follow-up row on day 2 that maps ts.d (1 page available) then fails on another column and cancels
+        //    via rewindAppendPosition() while other var-size columns are still unmapped.
+        // 3. Commit on a full disk preserves every uncommitted row across day 1 and day 2.
+        // 4. Subsequent O3 merge and O3 last-partition append (including o3DataSize == 0 inlined varchars)
+        //    succeed against unmapped columns via MemoryMAR.getAppendAddressSize() == 0.
+        final long pageSize = 4 * Files.PAGE_SIZE;
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        final AtomicInteger remainingAllocations = new AtomicInteger(Integer.MAX_VALUE);
+        final AtomicInteger failedAllocations = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                while (true) {
+                    final int rem = remainingAllocations.get();
+                    if (rem <= 0) {
+                        failedAllocations.incrementAndGet();
+                        return false;
+                    }
+                    if (rem == Integer.MAX_VALUE || remainingAllocations.compareAndSet(rem, rem - 1)) {
+                        return super.allocate(fd, size);
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            executeOnBoth("CREATE TABLE %t ("
+                    + "ts TIMESTAMP, "
+                    + "s STRING, "
+                    + "v VARCHAR, "
+                    + "a DOUBLE[], "
+                    + "b BINARY"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // 2 committed rows in day 1, then add a STRING column at columnTop == 2 (pos == 0 in day 1).
+            executeOnBoth("INSERT INTO %t SELECT (x * 1000)::TIMESTAMP, 's' || x, ('varchar-split-' || x)::VARCHAR, ARRAY[x * 1.0], from_base64('QUFBQUFB')"
+                    + " FROM long_sequence(2)");
+            executeOnBoth("ALTER TABLE %t ADD COLUMN late_s STRING");
+
+            try (
+                    TableWriter writer = getWriter("t");
+                    TableWriter refWriter = getWriter("ref");
+                    DirectArray array = new DirectArray()
+            ) {
+                final TestBinarySequence bin = new TestBinarySequence();
+                final byte[] raw = {7, 8, 9, 10};
+
+                // Cancel day 2 row 1 right after ADD COLUMN (late_s has pos == 0 on day 1) while disk is full.
+                TableWriter.Row row = writer.newRow(Micros.DAY_MICROS);
+                remainingAllocations.set(0);
+                row.cancel();
+                Assert.assertFalse(writer.isDistressed());
+                Assert.assertEquals(0, failedAllocations.get());
+
+                // Free disk, add uncommitted rows to day 1 AND day 2 in a single transaction.
+                remainingAllocations.set(Integer.MAX_VALUE);
+                for (long day = 0; day <= 1; day++) {
+                    for (long x = 3; x <= 5; x++) {
+                        final long ts = day * Micros.DAY_MICROS + x * 1000;
+                        for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                            final TableWriter.Row r = w.newRow(ts);
+                            r.putStr(1, "d" + day + "_s" + x);
+                            r.putVarchar(2, new Utf8String(x % 2 == 0 ? "v" + x : "varchar-split-d" + day + "-" + x));
+                            array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+                            array.setDimLen(0, 2);
+                            array.applyShape();
+                            array.putDouble(0, day * 10.0 + x);
+                            array.putDouble(1, x + 0.25);
+                            r.putArray(3, array);
+                            r.putBin(4, bin.of(raw));
+                            r.putStr(5, "late_" + day + "_" + x);
+                            r.append();
+                        }
+                    }
+                }
+                Assert.assertEquals(6, writer.getUncommittedRowCount());
+
+                // Switch to day 3, fail on oversized STRING with disk full, cancel twice in a row.
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    remainingAllocations.set(Integer.MAX_VALUE);
+                    row = writer.newRow(2 * Micros.DAY_MICROS);
+                    remainingAllocations.set(0);
+                    final int failuresBefore = failedAllocations.get();
+                    try {
+                        row.putStr(1, "Y".repeat((int) (pageSize / Character.BYTES)));
+                        Assert.fail();
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                    }
+                    Assert.assertEquals(failuresBefore + 1, failedAllocations.get());
+                    row.cancel();
+                    Assert.assertFalse(writer.isDistressed());
+                    Assert.assertEquals(6, writer.getUncommittedRowCount());
+                    Assert.assertEquals(failuresBefore + 1, failedAllocations.get());
+                }
+
+                // Day 2 columns are now unmapped. Allow just 2 allocations: ts.d (for newRow) + s.d (partial putStr
+                // whose aux write to s.i then fails), leaving s.i, v.*, a.*, b.*, late_s.* unmapped.
+                remainingAllocations.set(2);
+                final int failuresBeforePartial = failedAllocations.get();
+                row = writer.newRow(Micros.DAY_MICROS + 6000);
+                try {
+                    row.putStr(1, "partial_put");
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                }
+                Assert.assertEquals(failuresBeforePartial + 1, failedAllocations.get());
+                // Same-partition rewindAppendPosition() must rewind ts.d & s.d without touching unmapped aux files.
+                row.cancel();
+                Assert.assertFalse(writer.isDistressed());
+                Assert.assertEquals(6, writer.getUncommittedRowCount());
+                Assert.assertEquals(failuresBeforePartial + 1, failedAllocations.get());
+
+                // Commit day 1 + day 2 while disk stays completely full: zero extra allocations.
+                writer.commit();
+                refWriter.commit();
+                Assert.assertEquals(failuresBeforePartial + 1, failedAllocations.get());
+
+                // Now leave day 2 unmapped again (via a cancelled day 3 row 1) and run O3 inserts into day 2:
+                // 1) out-of-order merge with inlined varchar (o3DataSize == 0) + NULL array,
+                // 2) last-partition O3 append after an earlier O3 row.
+                remainingAllocations.set(Integer.MAX_VALUE);
+                row = writer.newRow(2 * Micros.DAY_MICROS);
+                remainingAllocations.set(0);
+                row.cancel();
+                Assert.assertFalse(writer.isDistressed());
+
+                remainingAllocations.set(Integer.MAX_VALUE);
+                for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                    final TableWriter.Row o3Merge = w.newRow(Micros.DAY_MICROS + 3500);
+                    o3Merge.putStr(1, "o3_merge");
+                    o3Merge.putVarchar(2, new Utf8String("in"));
+                    o3Merge.append();
+
+                    final TableWriter.Row o3Tail = w.newRow(Micros.DAY_MICROS + 9000);
+                    o3Tail.putStr(1, "o3_tail");
+                    o3Tail.putVarchar(2, new Utf8String("in2"));
+                    o3Tail.append();
+                }
+                writer.commit();
+                refWriter.commit();
+            }
+
+            assertSqlCursors("ref", "t");
+            assertVarSizeDataDense("after partial cancel and o3", "t");
         });
     }
 

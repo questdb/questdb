@@ -664,6 +664,109 @@ public class MemoryPMARImplTest {
     }
 
     @Test
+    public void testJumpToNoMap() throws Exception {
+        // jumpToNoMap() positions a reopened OS-page-truncated file without allocating or mapping a page,
+        // reports getAppendAddress() == 0 and getAppendAddressSize() == 0 while unmapped (and at an exact
+        // page end), truncates cleanly on close, and maps lazily on the next put.
+        TestUtils.assertMemoryLeak(() -> {
+            final long pageSize = 4 * Files.PAGE_SIZE;
+            final AtomicInteger mmapCount = new AtomicInteger();
+            final AtomicInteger munmapCount = new AtomicInteger();
+            final AllocationCountingFacade ff = new AllocationCountingFacade() {
+                @Override
+                public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                    mmapCount.incrementAndGet();
+                    return super.mmap(fd, len, offset, flags, memoryTag);
+                }
+
+                @Override
+                public void munmap(long address, long size, int memoryTag) {
+                    munmapCount.incrementAndGet();
+                    super.munmap(address, size, memoryTag);
+                }
+            };
+
+            final File file = temp.newFile();
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                // Write 9 longs (72 bytes) and close(true), truncating the file from 4 OS pages down to 1 OS page.
+                try (MemoryPMARImpl mem = new MemoryPMARImpl(ff, path.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)) {
+                    for (long i = 0; i < 9; i++) {
+                        mem.putLong(i + 100);
+                    }
+                    mem.close(true);
+                }
+                Assert.assertEquals(Files.PAGE_SIZE, file.length());
+
+                // Reopen and position at 72 without mapping: zero allocations and zero mmaps.
+                ff.allocations.set(0);
+                mmapCount.set(0);
+                munmapCount.set(0);
+                try (MemoryPMARImpl mem = new MemoryPMARImpl(ff, path.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)) {
+                    mem.jumpToNoMap(9 * Long.BYTES);
+                    Assert.assertEquals(0, ff.allocations.get());
+                    Assert.assertEquals(0, mmapCount.get());
+                    Assert.assertEquals(9 * Long.BYTES, mem.getAppendOffset());
+                    Assert.assertEquals(0, mem.getPageAddress(0));
+                    Assert.assertEquals(0, mem.getAppendAddress());
+                    Assert.assertEquals(0, mem.getAppendAddressSize());
+                    Assert.assertFalse(mem.isMapped(0, Long.BYTES));
+
+                    // Zero-length block / zeroMem from unmapped state must neither map nor crash.
+                    mem.putBlockOfBytes(0, 0);
+                    mem.zeroMem(0);
+                    Assert.assertEquals(0, ff.allocations.get());
+                    Assert.assertEquals(0, mmapCount.get());
+
+                    // Truncating close from unmapped state keeps the file at 1 OS page with zero allocations.
+                    mem.close(true);
+                    Assert.assertEquals(0, ff.allocations.get());
+                    Assert.assertEquals(0, mmapCount.get());
+                }
+                Assert.assertEquals(Files.PAGE_SIZE, file.length());
+
+                // Reopen, jumpToNoMap(72), then write lazily: maps page 0 and preserves prior 9 longs.
+                try (MemoryPMARImpl mem = new MemoryPMARImpl(ff, path.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)) {
+                    mem.jumpToNoMap(9 * Long.BYTES);
+                    mem.putLong(109);
+                    Assert.assertEquals(1, ff.allocations.get());
+                    Assert.assertEquals(1, mmapCount.get());
+                    Assert.assertEquals(10 * Long.BYTES, mem.getAppendOffset());
+                    Assert.assertTrue(mem.getAppendAddressSize() > 0);
+                    Assert.assertNotEquals(0, mem.getAppendAddress());
+
+                    // In-page jumpToNoMap keeps the mapping; out-of-page jumpToNoMap releases without remapping.
+                    mem.jumpToNoMap(8 * Long.BYTES);
+                    Assert.assertEquals(0, munmapCount.get());
+                    Assert.assertEquals(8 * Long.BYTES, mem.getAppendOffset());
+                    mem.jumpToNoMap(pageSize);
+                    Assert.assertEquals(1, munmapCount.get());
+                    Assert.assertEquals(1, mmapCount.get());
+                    Assert.assertEquals(pageSize, mem.getAppendOffset());
+                    Assert.assertEquals(0, mem.getAppendAddress());
+                    Assert.assertEquals(0, mem.getAppendAddressSize());
+
+                    // Fill page 0 exactly to pageSize: getAppendAddressSize() and getAppendAddress() must be 0 at page end.
+                    mem.jumpTo(9 * Long.BYTES);
+                    for (long i = 9, n = pageSize / Long.BYTES; i < n; i++) {
+                        mem.putLong(i + 100);
+                    }
+                    Assert.assertEquals(pageSize, mem.getAppendOffset());
+                    Assert.assertEquals(0, mem.getAppendAddress());
+                    Assert.assertEquals(0, mem.getAppendAddressSize());
+                    mem.close(true);
+                }
+
+                try (MemoryCMRImpl ro = new MemoryCMRImpl(ff, path.$(), pageSize, MemoryTag.MMAP_DEFAULT)) {
+                    for (long i = 0, n = pageSize / Long.BYTES; i < n; i++) {
+                        Assert.assertEquals(i + 100, ro.getLong(i * Long.BYTES));
+                    }
+                }
+            }
+            Assert.assertTrue(file.delete());
+        });
+    }
+
+    @Test
     public void testPageSwitchIoCalls() throws Exception {
         // A page costs one allocate() and one mmap(), and a page switch one munmap(). A failed page switch costs
         // the failed allocate(), and the put after it the allocate() and the mmap() of the page.

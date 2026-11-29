@@ -530,6 +530,9 @@ public class MemoryPARWImpl implements MemoryARW {
 
     @Override
     public final void putBlockOfBytes(long from, long len) {
+        if (len == 0) {
+            return;
+        }
         if (len < pageHi - appendPointer) {
             Vect.memcpy(appendPointer, from, len);
             appendPointer += len;
@@ -1031,6 +1034,9 @@ public class MemoryPARWImpl implements MemoryARW {
 
     @Override
     public void zeroMem(int length) {
+        if (length == 0) {
+            return;
+        }
         if (pageHi - appendPointer >= length) {
             Unsafe.setMemory(appendPointer, length, (byte) 0);
             appendPointer += length;
@@ -1189,7 +1195,9 @@ public class MemoryPARWImpl implements MemoryARW {
                 break;
             }
 
-            Vect.memcpy(appendPointer, start, half);
+            if (half > 0) {
+                Vect.memcpy(appendPointer, start, half);
+            }
             pageAt(getAppendOffset() + half);  // +1?
             len -= half;
             start += half;
@@ -1354,7 +1362,22 @@ public class MemoryPARWImpl implements MemoryARW {
      * into the unmapped page is left to write through.
      */
     protected final void clearPageLimits() {
-        baseOffset = getAppendOffset() + 1;
+        setAppendOffset(getAppendOffset());
+    }
+
+    protected final boolean jumpToIfMapped(long offset) {
+        assert offset > -1;
+        final long p = offset - baseOffset;
+        if (p > pageLo && p < pageHi) {
+            appendPointer = p;
+            return true;
+        }
+        return false;
+    }
+
+    protected final void setAppendOffset(long offset) {
+        assert offset > -1;
+        baseOffset = offset + 1;
         appendPointer = -1;
         pageHi = -1;
         pageLo = -1;

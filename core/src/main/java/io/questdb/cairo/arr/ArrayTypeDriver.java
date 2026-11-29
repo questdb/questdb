@@ -757,14 +757,13 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
             auxMem.jumpTo(auxOffset);
             dataOffset = readDataOffset(auxMem.getAppendAddress());
         } else if (pos > 0) {
-            // The row wrote no aux entry, but a put that failed can still have written data. Putting the entry
-            // before back, rather than jumping to auxOffset, leaves the aux memory at auxOffset without mapping the
-            // next page when the entry ends a page.
+            // The row wrote no aux entry, but a put that failed can still have written data. Read the entry before
+            // without jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
             assert auxMem.getAppendOffset() == auxOffset;
-            auxMem.jumpTo(auxOffset - ARRAY_AUX_WIDTH_BYTES);
-            final long entry = auxMem.getAppendAddress();
-            dataOffset = calcDataOffsetEnd(entry);
-            auxMem.putLong128(Unsafe.getLong(entry), Unsafe.getLong(entry + Long.BYTES));
+            final long entryAddr = auxMem.map(auxOffset - ARRAY_AUX_WIDTH_BYTES, ARRAY_AUX_WIDTH_BYTES);
+            dataOffset = entryAddr != 0
+                    ? calcDataOffsetEnd(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
         } else {
             // the first row of the column
             assert auxMem.getAppendOffset() == 0;

@@ -151,6 +151,16 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
         return 0L;
     }
 
+    @Override
+    public void jumpToNoMap(long offset) {
+        assert offset > -1;
+        if (jumpToIfMapped(offset)) {
+            return;
+        }
+        releaseCurrentPage();
+        setAppendOffset(offset);
+    }
+
     public long mapPage(int page) {
         // set page to "not mapped" in case mapping fails
         final long size = getExtendSegmentSize();
