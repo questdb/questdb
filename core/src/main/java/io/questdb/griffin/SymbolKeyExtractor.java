@@ -137,7 +137,7 @@ public final class SymbolKeyExtractor implements Mutable {
         intrinsics.clear();
     }
 
-    public BoundExpression extract(BoundExpression predicate, int candidateColumnId, BoundExpressionRewriter rewriter) {
+    public BoundExpression extract(BoundExpression predicate, int candidateColumnId, BoundExpressionRewriter rewriter) throws SqlException {
         clear();
         columnId = candidateColumnId;
         final boolean isKeyOrRewritable = columnId >= 0 && predicate != null && predicate.walk(WITHIN_CALLS);
@@ -145,7 +145,7 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     public BoundExpression extractIndexed(BoundExpression predicate, OutputSchema input, IntList indexes,
-                                          TableAccessInfo table, BoundExpressionRewriter rewriter) {
+                                          TableAccessInfo table, BoundExpressionRewriter rewriter) throws SqlException {
         clear();
         selectColumn(predicate, input, indexes, table);
         return extractKeys(predicate, rewriter);
@@ -484,7 +484,7 @@ public final class SymbolKeyExtractor implements Mutable {
         }
     }
 
-    private BoundExpression extractKeys(BoundExpression predicate, BoundExpressionRewriter rewriter) {
+    private BoundExpression extractKeys(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
         if (columnId < 0) {
             return predicate;
         }
@@ -524,7 +524,7 @@ public final class SymbolKeyExtractor implements Mutable {
         return leftText == null ? rightText == null : rightText != null && Chars.equals(leftText, rightText);
     }
 
-    private BoundExpression keyEqualityOrsToIn(BoundExpression predicate, BoundExpressionRewriter rewriter) {
+    private BoundExpression keyEqualityOrsToIn(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
         if (!(predicate instanceof FunctionExpression call)) {
             return predicate;
         }
@@ -564,7 +564,7 @@ public final class SymbolKeyExtractor implements Mutable {
         }
     }
 
-    private BoundExpression residual(BoundExpression predicate, BoundExpressionRewriter rewriter) {
+    private BoundExpression residual(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
         if (intrinsics.contains(predicate)) {
             return null;
         }

@@ -160,7 +160,8 @@ public final class IntervalAnalysis {
 
     /**
      * Stands in for each runtime bound with a distinct inert function, since the builder tracks bound ownership by
-     * identity, and resolves monotonic operands through the declarations of their factories.
+     * identity, and resolves monotonic operands through the timestamp arguments the binder records on them, see
+     * {@link FunctionExpression#getTimestampArgumentIndex}, and the inversions their factories declare.
      */
     private static final class PlaceholderBounds implements IntervalBoundSource {
         private final MonotonicTimestampFunctionFactory.ConstantArguments arguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
@@ -239,9 +240,8 @@ public final class IntervalAnalysis {
             return placeholders.getQuick(placeholderCount++);
         }
 
-        private int timestampArgumentIndex(BoundExpression expression) throws SqlException {
-            final MonotonicTimestampFunctionFactory factory = MonotonicTimestampFunctionFactory.of(expression);
-            return factory != null ? factory.getTimestampArgumentIndex((FunctionExpression) expression, arguments) : -1;
+        private static int timestampArgumentIndex(BoundExpression expression) {
+            return expression instanceof FunctionExpression call ? call.getTimestampArgumentIndex() : -1;
         }
     }
 }

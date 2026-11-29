@@ -45,6 +45,7 @@ public final class FunctionExpression extends BoundExpression {
     private boolean isSetOperation;
     private int orderArgumentIndex = -1;
     private FunctionFactoryDescriptor overload;
+    private int timestampArgumentIndex = -1;
 
     public FunctionExpression() {
         arguments = new ObjList<>();
@@ -71,6 +72,7 @@ public final class FunctionExpression extends BoundExpression {
         isProjectedOffset = false;
         orderArgumentIndex = -1;
         isOrderIdentity = false;
+        timestampArgumentIndex = -1;
     }
 
     /**
@@ -127,6 +129,15 @@ public final class FunctionExpression extends BoundExpression {
 
     public FunctionFactoryDescriptor getOverload() {
         return overload;
+    }
+
+    /**
+     * The argument the function built for the call reads its timestamp from, -1 when that function is no monotonic
+     * timestamp function, as the factory declares it, see
+     * {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory#getTimestampArgumentIndex}.
+     */
+    public int getTimestampArgumentIndex() {
+        return timestampArgumentIndex;
     }
 
     /**
@@ -264,8 +275,17 @@ public final class FunctionExpression extends BoundExpression {
         return this;
     }
 
-    public void setOrderArgument(int orderArgumentIndex, boolean isOrderIdentity) {
+    /**
+     * Records what the factory declares of the order of the call over its arguments, see
+     * {@link #getTimestampArgumentIndex}, {@link #getOrderArgumentIndex} and {@link #isOrderIdentity}; the binder and
+     * the rewriter record them through
+     * {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory#recordOrderFacts} for every call they
+     * describe.
+     */
+    public void setOrderFacts(int timestampArgumentIndex, int orderArgumentIndex, boolean isOrderIdentity) {
+        assert orderArgumentIndex == -1 || orderArgumentIndex == timestampArgumentIndex;
         assert !isOrderIdentity || orderArgumentIndex >= 0;
+        this.timestampArgumentIndex = timestampArgumentIndex;
         this.orderArgumentIndex = orderArgumentIndex;
         this.isOrderIdentity = isOrderIdentity;
     }
@@ -277,5 +297,6 @@ public final class FunctionExpression extends BoundExpression {
         isProjectedOffset = expression.isProjectedOffset;
         orderArgumentIndex = expression.orderArgumentIndex;
         isOrderIdentity = expression.isOrderIdentity;
+        timestampArgumentIndex = expression.timestampArgumentIndex;
     }
 }

@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
@@ -43,6 +44,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import static io.questdb.test.griffin.FunctionBindingHarness.binary;
+import static io.questdb.test.griffin.FunctionBindingHarness.call;
 import static io.questdb.test.griffin.FunctionBindingHarness.constant;
 import static io.questdb.test.griffin.FunctionBindingHarness.literal;
 
@@ -129,6 +131,45 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testOrderFactsRecordedAtBind() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(70, "nt", ColumnType.TIMESTAMP_NANO, true)
+                    .add(71, "i", ColumnType.INT, true).add(72, "ts", ColumnType.TIMESTAMP_MICRO, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                // The truncation to the nanosecond builds the timestamp argument itself.
+                assertOrderFacts(binder, binary("date_trunc", constant("'nanosecond'"), literal("nt")), input, 1, 1, true);
+                assertOrderFacts(binder, binary("date_trunc", constant("'hour'"), literal("nt")), input, 1, 1, false);
+                assertOrderFacts(binder, binary("to_str", literal("nt"), constant("'yyyy'")), input, -1, -1, false);
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(constant("'h'"));
+                arguments.add(constant("1"));
+                arguments.add(literal("ts"));
+                assertOrderFacts(binder, call("dateadd", arguments), input, 2, 2, false);
+                // An hour added to a nanosecond timestamp may pass the largest one, so the call keeps no order.
+                arguments.setQuick(2, literal("nt"));
+                assertOrderFacts(binder, call("dateadd", arguments), input, 2, -1, false);
+                // A stride from a column builds no monotonic timestamp function.
+                arguments.setQuick(1, literal("i"));
+                assertOrderFacts(binder, call("dateadd", arguments), input, -1, -1, false);
+                final FunctionExpression equality = (FunctionExpression) binder.bind(binary("=", literal("nt"), literal("nt")), input, null, sqlExecutionContext);
+                final FunctionExpression commuted = binder.commuteEquality(equality);
+                Assert.assertEquals(-1, commuted.getTimestampArgumentIndex());
+                Assert.assertEquals(-1, commuted.getOrderArgumentIndex());
+                Assert.assertFalse(commuted.isOrderIdentity());
+            }
+        });
+    }
+
+    private static void assertOrderFacts(FunctionBindingHarness binder, ExpressionNode node, OutputSchema input, int timestampIndex,
+                                         int orderIndex, boolean isIdentity) throws SqlException {
+        final FunctionExpression call = (FunctionExpression) binder.bind(node, input, null, sqlExecutionContext);
+        Assert.assertEquals(timestampIndex, call.getTimestampArgumentIndex());
+        Assert.assertEquals(orderIndex, call.getOrderArgumentIndex());
+        Assert.assertEquals(isIdentity, call.isOrderIdentity());
     }
 
     private static Record timestampRecord(int expectedIndex, long value) {

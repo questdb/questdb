@@ -1205,11 +1205,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     ctx.tmpArguments.add(ctx.planNodes.types.next().of(function.getType(), position));
                     ctx.tmpPositions.add(position);
                     ctx.tmpPositions.add(position);
-                    final FunctionExpression conversion = ctx.planNodes.functions.next().of(overload, ctx.tmpArguments,
-                            ctx.tmpPositions, function.getType(),
-                            BoundExpression.functionFlags(function), position);
-                    conversion.setOrderArgument(MonotonicTimestampFunctionFactory.orderArgumentIndex(conversion, constantArguments),
-                            MonotonicTimestampFunctionFactory.isIdentityCall(conversion, constantArguments));
+                    final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(
+                            overload, ctx.tmpArguments, ctx.tmpPositions, function.getType(), BoundExpression.functionFlags(function), position
+                    ), constantArguments);
                     if (!unconstructedIndex.excludes(arguments.getQuick(index))) {
                         addUnconstructed(conversion);
                     }
@@ -1511,9 +1509,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * description while it generates that subquery, see {@link RequirementFact#firstAdministrative}.
      */
     private FunctionExpression describeCall(FunctionFactoryDescriptor overload, CharSequence name, int type, int flags, int position) throws SqlException {
-        final FunctionExpression call = ctx.planNodes.functions.next().of(overload, arguments, argumentPositions, type, flags, position);
-        call.setOrderArgument(MonotonicTimestampFunctionFactory.orderArgumentIndex(call, constantArguments),
-                MonotonicTimestampFunctionFactory.isIdentityCall(call, constantArguments));
+        final FunctionExpression call = MonotonicTimestampFunctionFactory.recordOrderFacts(
+                ctx.planNodes.functions.next().of(overload, arguments, argumentPositions, type, flags, position), constantArguments);
         if ((overload.getFactory().getExecutionRequirements() & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
             call.setAdministrativeFact(RequirementFact.administrative(name, resolver.getRequirementPosition(position), false));
         }
@@ -1554,7 +1551,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return null;
     }
 
-    private void finish(Function function) {
+    private void finish(Function function) throws SqlException {
         final int index = expressionStack.size() - 1;
         final BoundExpression expression = expressionStack.getQuick(index);
         final BoundExpression normalized = normalizeArgument(expression, function);
@@ -1579,7 +1576,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return null;
     }
 
-    private Function foldArgument(int index, Function function, int position) {
+    private Function foldArgument(int index, Function function, int position) throws SqlException {
         final Function argument = resolver.foldArgument(function, position);
         try {
             if (argument instanceof ConstantFunction && !(argument instanceof TypeConstant)) {
@@ -1599,7 +1596,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
     }
 
-    private Function foldRoot(Function function, int position) {
+    private Function foldRoot(Function function, int position) throws SqlException {
         final Function root = resolver.foldRoot(function, position);
         try {
             finish(root);
@@ -1709,7 +1706,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return ctx.planNodes.cursors.next();
     }
 
-    private BoundExpression normalizeArgument(BoundExpression expression, Function function) {
+    private BoundExpression normalizeArgument(BoundExpression expression, Function function) throws SqlException {
         if (function instanceof TypeConstant) {
             return expression;
         }
@@ -1725,8 +1722,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     ctx.tmpArguments.add(call.argumentAt(i));
                     ctx.tmpPositions.add(call.getArgumentPosition(i));
                 }
-                return ctx.planNodes.functions.next().of(call.getOverload(), ctx.tmpArguments, ctx.tmpPositions,
-                                function.getType(), callFlags(function, ctx.tmpArguments), call.getPosition())
+                return MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(call.getOverload(), ctx.tmpArguments,
+                                ctx.tmpPositions, function.getType(), callFlags(function, ctx.tmpArguments), call.getPosition()), constantArguments)
                         .setAdministrativeFact(call.getAdministrativeFact());
             } finally {
                 ctx.tmpArguments.clear();
@@ -1951,7 +1948,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return createFunction(overload, name, position, role, isSetOperation, args, positions);
     }
 
-    private Function returnCastArgument(Function function, ObjList<Function> args, int position) {
+    private Function returnCastArgument(Function function, ObjList<Function> args, int position) throws SqlException {
         try {
             final BoundExpression argument = normalizeArgument(arguments.getQuick(0), function);
             // No runtime cast is needed, but diagnostics must retain the CAST's

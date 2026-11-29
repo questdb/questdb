@@ -68,25 +68,36 @@ public interface MonotonicTimestampFunctionFactory {
     }
 
     /**
-     * The argument whose order the function built for the call keeps, see {@link #preservesTimestampOrder}, or which
-     * it is, see {@link #isIdentity}; -1 for none, see {@link FunctionExpression#getOrderArgumentIndex()}.
+     * Whether the order facts recorded on the call, see {@link #recordOrderFacts}, are the ones its factory declares
+     * for its arguments now.
      */
-    static int orderArgumentIndex(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+    static boolean isOrderFactsRecorded(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         final MonotonicTimestampFunctionFactory factory = of(call);
-        if (factory == null) {
-            return -1;
-        }
-        final int index = factory.getTimestampArgumentIndex(call, arguments);
-        return index >= 0 && (factory.preservesTimestampOrder(call, arguments) || factory.isIdentity(call, arguments)) ? index : -1;
+        final int timestampIndex = factory != null ? factory.getTimestampArgumentIndex(call, arguments) : -1;
+        final boolean isIdentity = timestampIndex >= 0 && factory.isIdentity(call, arguments);
+        return call.getTimestampArgumentIndex() == timestampIndex && call.isOrderIdentity() == isIdentity
+                && call.getOrderArgumentIndex() == orderArgumentIndex(factory, call, arguments, timestampIndex, isIdentity);
     }
 
     /**
-     * Whether the function built for the call is its timestamp argument itself, see {@link #isIdentity} and
-     * {@link FunctionExpression#isOrderIdentity()}.
+     * Records on the call what its factory declares of its order over the arguments it has, see
+     * {@link FunctionExpression#setOrderFacts}: the argument the built function reads its timestamp from, see
+     * {@link #getTimestampArgumentIndex}, that argument again when the built function keeps its order, see
+     * {@link #preservesTimestampOrder}, or is it, see {@link #isIdentity}, and whether it is. Every construction of a
+     * call description records them, so {@link io.questdb.griffin.FunctionInstantiator} finds them as the factory
+     * declares them.
      */
-    static boolean isIdentityCall(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+    static FunctionExpression recordOrderFacts(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         final MonotonicTimestampFunctionFactory factory = of(call);
-        return factory != null && factory.getTimestampArgumentIndex(call, arguments) >= 0 && factory.isIdentity(call, arguments);
+        final int timestampIndex = factory != null ? factory.getTimestampArgumentIndex(call, arguments) : -1;
+        final boolean isIdentity = timestampIndex >= 0 && factory.isIdentity(call, arguments);
+        call.setOrderFacts(timestampIndex, orderArgumentIndex(factory, call, arguments, timestampIndex, isIdentity), isIdentity);
+        return call;
+    }
+
+    private static int orderArgumentIndex(MonotonicTimestampFunctionFactory factory, FunctionExpression call, ConstantArguments arguments,
+                                          int timestampIndex, boolean isIdentity) throws SqlException {
+        return timestampIndex >= 0 && (isIdentity || factory.preservesTimestampOrder(call, arguments)) ? timestampIndex : -1;
     }
 
     /**

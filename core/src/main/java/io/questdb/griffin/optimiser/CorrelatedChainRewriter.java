@@ -303,7 +303,7 @@ final class CorrelatedChainRewriter {
      * Adds the argument-free window function with the function flags to the window as a hidden column; returns that
      * column.
      */
-    private ColumnExpression windowColumn(WindowPlan window, CharSequence function, int flags, WindowSpec spec, CharSequence name, int position) {
+    private ColumnExpression windowColumn(WindowPlan window, CharSequence function, int flags, WindowSpec spec, CharSequence name, int position) throws SqlException {
         final FunctionExpression call = context.getRewriter().describeWindowCall(function, flags, position);
         final int columnId = context.newColumnId();
         window.getFunctions().add(call);
