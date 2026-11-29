@@ -38,6 +38,11 @@ import io.questdb.std.ObjList;
 
 public class LtDateFunctionFactory implements FunctionFactory {
     @Override
+    public int getComparedTimestampIndex(int index) {
+        return 1 - index;
+    }
+
+    @Override
     public String getSignature() {
         return "<(MM)";
     }
@@ -45,6 +50,15 @@ public class LtDateFunctionFactory implements FunctionFactory {
     @Override
     public boolean isBoolean() {
         return true;
+    }
+
+    /**
+     * {@code ts < x} reads a finer {@code x} as the first value of {@code ts} not before it, {@code x < ts} as the last
+     * value not after it.
+     */
+    @Override
+    public boolean isTimestampRoundedUp(int index) {
+        return index == 1;
     }
 
     @Override

@@ -345,19 +345,38 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * The type the factory of the overload receives argument {@code index} as, the one decision of the conversion of
+     * runtime-constant text that the resolver wraps when it constructs a call and that a bound call reads, see
+     * {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory#timestampArgumentType}: text passed to
+     * a TIMESTAMP parameter arrives at the type of the TIMESTAMP operand a comparison compares it with, see
+     * {@link FunctionFactory#getComparedTimestampIndex}, and otherwise as a TIMESTAMP or a DATE, as its parameter
+     * says. An overload that takes a cursor, and any other argument, receives the argument as it is, see
+     * {@link #coerceArguments}.
+     *
+     * @param argumentType      the type of the argument
+     * @param isRuntimeConstant whether the argument is runtime constant
+     * @param comparedType      the type of the argument the comparison compares it with, or
+     *                          {@link ColumnType#UNDEFINED} when it compares none
+     */
+    public static int receivedArgumentType(FunctionFactoryDescriptor overload, int index, int argumentType, boolean isRuntimeConstant, int comparedType) {
+        if (!isRuntimeConstant || !ColumnType.isVarcharOrString(argumentType) || index >= overload.getSigArgCount() || hasCursorParameter(overload)) {
+            return argumentType;
+        }
+        final short parameterTypeTag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(index));
+        if (parameterTypeTag == ColumnType.DATE) {
+            return ColumnType.DATE;
+        }
+        if (parameterTypeTag != ColumnType.TIMESTAMP) {
+            return argumentType;
+        }
+        return ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP ? comparedType : ColumnType.getTimestampType(argumentType);
+    }
+
+    /**
      * Whether the operator orders two values: {@code <}, {@code <=}, {@code >} or {@code >=}.
      */
     public static boolean isOrderingOperator(CharSequence operator) {
         return Chars.equals(operator, '<') || Chars.equals(operator, "<=") || Chars.equals(operator, '>') || Chars.equals(operator, ">=");
-    }
-
-    /**
-     * Whether an ordering comparison reads the constant at {@code constantIndex}, when it is finer than the TIMESTAMP
-     * operand on the other side, as the first operand value not before it rather than the last one not after it:
-     * true when the constant is the inclusive lower bound of {@code >=} or the exclusive upper bound of {@code <}.
-     */
-    public static boolean isRoundedUp(CharSequence operator, int constantIndex) {
-        return (Chars.equals(operator, '<') || Chars.equals(operator, ">=")) == (constantIndex == 1);
     }
 
     /**
@@ -1671,36 +1690,22 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         ex.put(ColumnType.nameOf(arg.getType()));
     }
 
-    /**
-     * The index of the TIMESTAMP operand whose type the other operands of a comparison or BETWEEN take, as
-     * FunctionBinder canonicalizes comparison constants; -1 for any other call.
-     */
-    private static int timestampOperandIndex(CharSequence name, ObjList<Function> args) {
-        if (args.size() == 2 && isTemporalComparisonOperator(name)) {
-            return ColumnType.tagOf(args.getQuick(0).getType()) == ColumnType.TIMESTAMP ? 0
-                    : ColumnType.tagOf(args.getQuick(1).getType()) == ColumnType.TIMESTAMP ? 1 : -1;
-        }
-        return args.size() == 3 && isBetweenKeyword(name) && ColumnType.tagOf(args.getQuick(0).getType()) == ColumnType.TIMESTAMP ? 0 : -1;
-    }
-
     private static void wrapTemporalText(FunctionFactoryDescriptor overload, @Nullable ObjList<Function> args, IntList argPositions) {
-        if (args == null || hasCursorParameter(overload)) {
+        if (args == null) {
             return;
         }
-        final CharSequence name = overload.getName();
-        final int operandIndex = timestampOperandIndex(name, args);
-        for (int i = 0, n = Math.min(args.size(), overload.getSigArgCount()); i < n; i++) {
-            final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(i));
+        final FunctionFactory factory = overload.getFactory();
+        for (int i = 0, n = args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (RuntimeConstFunction.wrappedArgumentType(sigArgTypeTag, arg.getType(), arg.isRuntimeConstant()) != arg.getType()) {
-                if (operandIndex > -1 && i != operandIndex && sigArgTypeTag == ColumnType.TIMESTAMP) {
-                    final boolean isCeil = args.size() == 3 ? i == 1 : isRoundedUp(name, i);
-                    args.setQuick(i, RuntimeConstFunction.wrapTimestampText(arg, args.getQuick(operandIndex).getType(),
-                            argPositions.getQuick(i), isCeil));
-                } else {
-                    args.setQuick(i, RuntimeConstFunction.wrapTemporalText(arg, sigArgTypeTag, argPositions.getQuick(i)));
-                }
+            final int compared = factory.getComparedTimestampIndex(i);
+            final int comparedType = compared >= 0 && compared < n ? args.getQuick(compared).getType() : ColumnType.UNDEFINED;
+            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
+            if (type == arg.getType()) {
+                continue;
             }
+            args.setQuick(i, ColumnType.isTimestamp(type) && type == comparedType
+                    ? RuntimeConstFunction.wrapTimestampText(arg, type, argPositions.getQuick(i), factory.isTimestampRoundedUp(i))
+                    : RuntimeConstFunction.wrapTemporalText(arg, type, argPositions.getQuick(i)));
         }
     }
 

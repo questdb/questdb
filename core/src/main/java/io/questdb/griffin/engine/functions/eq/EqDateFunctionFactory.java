@@ -34,6 +34,11 @@ import io.questdb.std.ObjList;
 
 public class EqDateFunctionFactory implements FunctionFactory {
     @Override
+    public int getComparedTimestampIndex(int index) {
+        return 1 - index;
+    }
+
+    @Override
     public String getSignature() {
         return "=(MM)";
     }

@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
@@ -203,6 +204,31 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testComparisonsDeclareTimestampRounding() {
+        // ts < x holds for every ts before x, so a finer x reads as the first ts not before it, and x < ts as the last
+        // ts not after it; = and != hold for an exact x only and round neither way.
+        final String[] operators = {"<", "<=", ">", ">=", "=", "!=", "<>"};
+        final boolean[] roundsRight = {true, false, false, true, false, false, false};
+        final boolean[] roundsLeft = {false, true, true, false, false, false, false};
+        for (int type : new int[]{ColumnType.TIMESTAMP, ColumnType.DATE}) {
+            for (int i = 0; i < operators.length; i++) {
+                final FunctionFactory factory = comparisonFactory(operators[i], type, 2);
+                Assert.assertEquals(operators[i], 1, factory.getComparedTimestampIndex(0));
+                Assert.assertEquals(operators[i], 0, factory.getComparedTimestampIndex(1));
+                Assert.assertEquals(operators[i] + " right", roundsRight[i], factory.isTimestampRoundedUp(1));
+                Assert.assertEquals(operators[i] + " left", roundsLeft[i], factory.isTimestampRoundedUp(0));
+            }
+        }
+        final FunctionFactory between = comparisonFactory("between", ColumnType.TIMESTAMP, 3);
+        Assert.assertEquals(-1, between.getComparedTimestampIndex(0));
+        Assert.assertEquals(0, between.getComparedTimestampIndex(1));
+        Assert.assertEquals(0, between.getComparedTimestampIndex(2));
+        Assert.assertTrue(between.isTimestampRoundedUp(1));
+        Assert.assertFalse(between.isTimestampRoundedUp(2));
+        Assert.assertEquals(-1, comparisonFactory("dateadd", ColumnType.TIMESTAMP, 3).getComparedTimestampIndex(1));
+    }
+
+    @Test
     public void testTimestampOffsetDeclaredByItsFactory() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
@@ -230,6 +256,22 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
             Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), literal("dateadd")));
             Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), null));
         });
+    }
+
+    /**
+     * The overload of the name whose last argument has the type's tag, among those with the argument count.
+     */
+    private static FunctionFactory comparisonFactory(String name, int type, int argCount) {
+        final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(name);
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+            if (overload.getSigArgCount() == argCount
+                    && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(argCount - 1)) == ColumnType.tagOf(type)
+                    && (argCount != 2 || FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0)) == ColumnType.tagOf(type))) {
+                return overload.getFactory();
+            }
+        }
+        throw new AssertionError("no overload of " + name + " over " + ColumnType.nameOf(type));
     }
 
     private static void assertOrderFacts(BoundExpression expression, int timestampIndex, int orderIndex, boolean isIdentity) {

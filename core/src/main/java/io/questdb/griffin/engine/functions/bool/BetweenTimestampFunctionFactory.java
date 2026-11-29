@@ -50,6 +50,14 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
         return ColumnType.BOOLEAN;
     }
 
+    /**
+     * Both bounds compare with the operand, the first argument.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        return index == 0 ? -1 : 0;
+    }
+
     @Override
     public String getSignature() {
         return "between(NNN)";
@@ -61,6 +69,15 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
         final Function toFn = args.getQuick(2);
         return !fromFn.isConstant() || !toFn.isConstant()
                 || fromFn.getTimestamp(null) != Numbers.LONG_NULL && toFn.getTimestamp(null) != Numbers.LONG_NULL;
+    }
+
+    /**
+     * A finer lower bound reads as the first operand value not before it, a finer upper bound as the last one not after
+     * it.
+     */
+    @Override
+    public boolean isTimestampRoundedUp(int index) {
+        return index == 1;
     }
 
     @Override

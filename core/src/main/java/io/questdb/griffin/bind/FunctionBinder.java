@@ -1072,7 +1072,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return null;
     }
 
-    private Function canonicalizeTemporalBinary(CharSequence operator, ObjList<Function> args) throws SqlException {
+    private Function canonicalizeTemporalBinary(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args) throws SqlException {
         final int operandIndex = isTemporalOperand(args.getQuick(0)) ? 0 : isTemporalOperand(args.getQuick(1)) ? 1 : -1;
         if (operandIndex < 0) {
             return null;
@@ -1099,7 +1099,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
                 replaceTemporalConstant(args, index, ceil, operandType, true);
             } else {
-                replaceTemporalConstant(args, index, FunctionResolver.isRoundedUp(operator, index) ? ceil : floor, operandType, isExact);
+                assert overload.getFactory().getComparedTimestampIndex(index) == operandIndex : "comparison declares no compared operand";
+                replaceTemporalConstant(args, index, overload.getFactory().isTimestampRoundedUp(index) ? ceil : floor, operandType, isExact);
             }
         } catch (NumericException | ImplicitCastException e) {
             return null;
@@ -1115,11 +1116,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * IN element it cannot hold drops out. A constant outside the range of the operand's precision fails at its
      * position, see {@link #validateTemporalConstant}. Returns the boolean the comparison folds to, or null.
      */
-    private Function canonicalizeTemporalComparison(CharSequence operator, ObjList<Function> args, IntList positions) throws SqlException {
+    private Function canonicalizeTemporalComparison(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
+                                                    IntList positions) throws SqlException {
         canonicalTimestampCount = 0;
         final int count = args == null ? 0 : args.size();
         if (count == 2 && FunctionResolver.isTemporalComparisonOperator(operator)) {
-            return canonicalizeTemporalBinary(operator, args);
+            return canonicalizeTemporalBinary(overload, operator, args);
         }
         if (count == 3 && SqlKeywords.isBetweenKeyword(operator)) {
             return canonicalizeTemporalBetween(args);
@@ -1340,7 +1342,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final int staticType;
         try {
             validateTimestampText(overload, name, args, sqlExecutionContext);
-            Function folded = canonicalizeTemporalComparison(name, args, positions);
+            Function folded = canonicalizeTemporalComparison(overload, name, args, positions);
             IntervalSearch intervalSearch = null;
             if (folded == null && isIntervalSearch(overload, args)) {
                 assert arguments.getQuick(1) instanceof ConstantExpression : "constant text bound to a non-constant";

@@ -42,6 +42,11 @@ import io.questdb.std.ObjList;
 public class LtTimestampFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getComparedTimestampIndex(int index) {
+        return 1 - index;
+    }
+
+    @Override
     public String getSignature() {
         return "<(NN)";
     }
@@ -54,6 +59,15 @@ public class LtTimestampFunctionFactory implements FunctionFactory {
     @Override
     public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
         return true;
+    }
+
+    /**
+     * {@code ts < x} reads a finer {@code x} as the first value of {@code ts} not before it, {@code x < ts} as the last
+     * value not after it.
+     */
+    @Override
+    public boolean isTimestampRoundedUp(int index) {
+        return index == 1;
     }
 
     @Override
