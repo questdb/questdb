@@ -63,10 +63,5 @@ public class CastBooleanToStrFunctionFactory implements FunctionFactory {
         public CharSequence getStrB(Record rec) {
             return arg.getStrB(rec);
         }
-
-        @Override
-        public boolean isThreadSafe() {
-            return arg.isThreadSafe();
-        }
     }
 }
