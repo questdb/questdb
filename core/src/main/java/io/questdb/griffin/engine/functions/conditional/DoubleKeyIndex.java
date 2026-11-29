@@ -114,6 +114,10 @@ public final class DoubleKeyIndex {
         }
     }
 
+    public double getKey(int index) {
+        return keys.getQuick(index);
+    }
+
     /**
      * Returns the index of the first key that equals the value, or -1 when none does.
      */

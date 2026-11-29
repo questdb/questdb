@@ -4117,6 +4117,55 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotFloatingKeyRejectsInValuesTooCloseToTellApart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, v LONG)");
+            execute("INSERT INTO t VALUES (0.0, 0.0, 4), (6e-11, 6e-11, 1), (1.2e-10, 1.2e-10, 2), (2.0000001e-10, 2.0000001e-10, 8)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0, 1.2e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (1.2e-10, 0.0))")
+                    .fails(49, "PIVOT IN values 1.2E-10 and 0.0 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0, 2e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 2.0E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (2e-10, 0.0))")
+                    .fails(47, "PIVOT IN values 2.0E-10 and 0.0 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
+            final String apart = """
+                    a\tb
+                    5\t10
+                    """;
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0 AS a, 2.0000001e-10 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT sum(CASE WHEN d = 0.0 THEN v END) a, sum(CASE WHEN d = 2.0000001e-10 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0 AS a, 2e-10 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT sum(CASE WHEN f = 0.0 THEN v END) a, sum(CASE WHEN f = 2e-10 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            execute("CREATE TABLE vals (d DOUBLE)");
+            execute("INSERT INTO vals VALUES (0.0), (1.2e-10)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (SELECT d FROM vals))")
+                    .fails(40, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (9007199254740992 AS a, 9007199254740993 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            null\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testPivotInSubqueryValuesCompareAtTheirOwnType() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, ns TIMESTAMP_NS, d DATE, sym SYMBOL, i INT, l LONG, v LONG)");
