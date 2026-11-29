@@ -1328,14 +1328,19 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     @Test
     public void testDstOverlapTickExpr() throws Exception {
         // On 2024-10-27 Berlin clocks fall back from 03:00 CEST to 02:00 CET at 01:00Z, so local
-        // times from 02:00 to 02:59 happen twice. A literal, which compiles, and a bind variable,
-        // which the parser evaluates, must both select the rows of both occurrences.
+        // times from 02:00 to 02:59 happen twice; on 2024-11-03 New York clocks fall back from
+        // 02:00 EDT to 01:00 EST at 06:00Z. A literal, which compiles, and a bind variable, which
+        // the parser evaluates, must both select the rows of both occurrences, including a range
+        // end or point in time at the start of the repeated hour.
         assertMemoryLeak(() -> {
-            // a row every ten minutes from 2024-10-26T20:00Z to 2024-10-28T01:50Z
+            // a row every ten minutes from 2024-10-26T20:00Z to 2024-10-28T01:50Z, and on 2024-11-03
             execute("""
                     CREATE TABLE t AS (
                         SELECT timestamp_sequence('2024-10-26T20:00:00.000000Z', 600_000_000L) ts
                         FROM long_sequence(180)
+                        UNION ALL
+                        SELECT timestamp_sequence('2024-11-03T00:00:00.000000Z', 600_000_000L) ts
+                        FROM long_sequence(72)
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-10-27T12:00:00.000000Z"));
@@ -1345,11 +1350,27 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 assertTickExprMatches("[$today]T02:30@Europe/Berlin", minute);
                 assertTickExprBindVariableMatches("[$today]T02:30@Europe/Berlin", minute);
                 assertTickExprMatches("2024-10-27T02:30@Europe/Berlin", minute);
+                // 02:00 local time occurs at 00:00Z in CEST and again right at 01:00Z in CET
+                final String berlinRange = "14\t2024-10-26T22:00:00.000000Z\t2024-10-27T01:00:00.000000Z";
+                assertTickExprMatches("[$today..$today + 2h]@Europe/Berlin", berlinRange);
+                assertTickExprBindVariableMatches("[$today..$today + 2h]@Europe/Berlin", berlinRange);
+                final String berlinPoint = "2\t2024-10-27T00:00:00.000000Z\t2024-10-27T01:00:00.000000Z";
+                assertTickExprMatches("$today + 2h@Europe/Berlin", berlinPoint);
+                assertTickExprBindVariableMatches("$today + 2h@Europe/Berlin", berlinPoint);
                 // every minute of the day covers its 25 hours, the same as the day itself
                 final String day = "150\t2024-10-26T22:00:00.000000Z\t2024-10-27T22:50:00.000000Z";
                 assertTickExprMatches("[$today]T[00..23]:[00..59]@Europe/Berlin", day);
                 assertTickExprBindVariableMatches("[$today]T[00..23]:[00..59]@Europe/Berlin", day);
                 assertTickExprMatches("$today@Europe/Berlin", day);
+
+                // 01:00 New York time occurs at 05:00Z in EDT and again right at 06:00Z in EST
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-11-03T12:00:00.000000Z"));
+                final String nyRange = "8\t2024-11-03T04:00:00.000000Z\t2024-11-03T06:00:00.000000Z";
+                assertTickExprMatches("[$today..$today + 1h]@America/New_York", nyRange);
+                assertTickExprBindVariableMatches("[$today..$today + 1h]@America/New_York", nyRange);
+                final String nyPoint = "2\t2024-11-03T05:00:00.000000Z\t2024-11-03T06:00:00.000000Z";
+                assertTickExprMatches("$today + 1h@America/New_York", nyPoint);
+                assertTickExprBindVariableMatches("$today + 1h@America/New_York", nyPoint);
             } finally {
                 setCurrentMicros(-1);
             }

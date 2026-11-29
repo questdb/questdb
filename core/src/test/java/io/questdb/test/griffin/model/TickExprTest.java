@@ -11546,6 +11546,18 @@ public class TickExprTest {
                 "$todayT02:30@Europe/Berlin;1h",
                 "2024-10-27T12:00:00.000000Z"
         );
+        // Range end at the start of the repeated hour: the second occurrence is the single
+        // transition instant, at 01:00Z in Berlin and at 06:00Z on 2024-11-03 in New York
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-26T22:00:00.000000Z, hi=2024-10-27T00:00:00.000000Z},{lo=2024-10-27T01:00:00.000000Z, hi=2024-10-27T01:00:00.000000Z}]",
+                "[$today..$today + 2h]@Europe/Berlin",
+                "2024-10-27T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-11-03T04:00:00.000000Z, hi=2024-11-03T05:00:00.000000Z},{lo=2024-11-03T06:00:00.000000Z, hi=2024-11-03T06:00:00.000000Z}]",
+                "[$today..$today + 1h]@America/New_York",
+                "2024-11-03T12:00:00.000000Z"
+        );
     }
 
     @Test

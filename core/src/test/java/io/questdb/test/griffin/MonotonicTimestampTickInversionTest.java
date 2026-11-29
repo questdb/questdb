@@ -268,6 +268,12 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         "[(\"2024-10-27T00:50:00.000000Z\",\"2024-10-27T00:59:59.999999Z\"),(\"2024-10-27T01:50:00.000000Z\",\"2024-10-27T02:09:59.999999Z\")]",
                         "count\tmin\tmax\n6\t2024-10-27T00:50:00.000000Z\t2024-10-27T02:05:00.000000Z\n"
                 );
+                // up to 01:00, which occurs at 00:00Z in BST and again right at 01:00Z in GMT
+                assertDstIntervals(
+                        "$today..$today + 1h",
+                        "[(\"2024-10-26T23:00:00.000000Z\",\"2024-10-27T00:00:00.000000Z\"),(\"2024-10-27T01:00:00.000000Z\",\"2024-10-27T01:00:00.000000Z\")]",
+                        "count\tmin\tmax\n14\t2024-10-26T23:00:00.000000Z\t2024-10-27T01:00:00.000000Z\n"
+                );
             } finally {
                 setCurrentMicros(-1);
             }
