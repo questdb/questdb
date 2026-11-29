@@ -278,6 +278,15 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true when the factory, or a factory along its base chain, see {@link #getBaseFactory()}, reads
+     * long_sequence(), as the factory that reads it declares.
+     */
+    default boolean isLongSequence() {
+        final RecordCursorFactory base = getBaseFactory();
+        return base != null && base.isLongSequence();
+    }
+
+    /**
      * Returns true if the factory stands for nothing more but a projection, so that
      * the above factory (e.g. a parallel GROUP BY one) can steal the projection.
      * <p>
