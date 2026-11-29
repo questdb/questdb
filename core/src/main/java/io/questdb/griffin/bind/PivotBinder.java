@@ -197,6 +197,11 @@ final class PivotBinder implements Mutable, WhereConjuncts {
         return filterColumns.size();
     }
 
+    @Override
+    public CharSequence getConjunctOrigin() {
+        return "PIVOT FOR key";
+    }
+
     /**
      * Whether a key value of a FLOAT key, or of a DOUBLE key, equals both {@code a} and {@code b} as = finds it: the
      * value of the key's type nearest to the middle of the two, or one next to it.

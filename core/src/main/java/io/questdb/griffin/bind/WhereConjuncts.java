@@ -48,4 +48,9 @@ interface WhereConjuncts {
     ExpressionNode getConjunctColumns(int index);
 
     int getConjunctCount();
+
+    /**
+     * The clause the conjuncts come from, as an error about one of them names it.
+     */
+    CharSequence getConjunctOrigin();
 }

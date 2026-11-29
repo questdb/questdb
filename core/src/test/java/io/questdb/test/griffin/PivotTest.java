@@ -4494,6 +4494,10 @@ public class PivotTest extends AbstractSqlParserTest {
                     86, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
             assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR nosuch IN ('a', 'b'))",
                     86, "Invalid column: nosuch");
+            assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR concat(s, sym) IN ('aa', 'bb'))",
+                    96, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
+            assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR s IN ('a', 'b') sym IN ('a', 'b'))",
+                    102, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
         });
     }
 
@@ -4687,6 +4691,21 @@ public class PivotTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             createWindowJoinTables();
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))", 115, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    143, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW WHERE false PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    127, "WINDOW join cannot reference right table non-aggregate column: sym");
+            execute("CREATE TABLE u (s SYMBOL, w INT)");
+            execute("INSERT INTO u VALUES ('a', 1), ('b', 2)");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    135, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    163, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR w + px IN (1, 2))",
+                    139, "WINDOW join cannot reference right table non-aggregate column: px");
+            execute("CREATE TABLE us (s SYMBOL, sym SYMBOL)");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN us ON t.s = us.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    137, "Ambiguous column [name=sym]");
         });
     }
 

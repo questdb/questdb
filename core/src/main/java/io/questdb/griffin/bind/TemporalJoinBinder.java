@@ -32,7 +32,6 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.HorizonJoinContext;
-import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowJoinContext;
@@ -55,9 +54,11 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
 
@@ -70,6 +71,7 @@ final class TemporalJoinBinder {
     private final JoinBinder joinBinder;
     private final OrderBinder orderBinder;
     private final WindowBinder windowBinder;
+    private final ObjectPool<WindowJoinConjuncts> windowJoinConjuncts = new ObjectPool<>(WindowJoinConjuncts::new, 2);
 
     TemporalJoinBinder(
             BindContext ctx,
@@ -362,11 +364,12 @@ final class TemporalJoinBinder {
     }
 
     /**
-     * The step of the slave that holds the column, or -1 when the master holds it or no model does. Rejects a name that
-     * more than one model of the join holds.
+     * The step of the slave that holds the column, or -1 when {@code master}, the master of the join, which
+     * {@code masterAlias} names, holds it or no model does. Rejects a name that more than one model of the join holds.
      */
-    private static int windowJoinColumnStep(ExpressionNode column, WindowJoinPlan plan) throws SqlException {
-        boolean isHeld = holdsColumn(column, plan.inputAt(0).getOutput(), plan.getSteps().getQuick(0).getMasterAlias());
+    private static int windowJoinColumnStep(ExpressionNode column, OutputSchema master, CharSequence masterAlias, WindowJoinPlan plan)
+            throws SqlException {
+        boolean isHeld = holdsColumn(column, master, masterAlias);
         int step = -1;
         for (int s = 0, n = plan.getSteps().size(); s < n; s++) {
             final WindowJoinStep candidate = plan.getSteps().getQuick(s);
@@ -642,7 +645,7 @@ final class TemporalJoinBinder {
             return step;
         }
         if (node.type == ExpressionNode.LITERAL) {
-            final int columnStep = windowJoinColumnStep(node, plan);
+            final int columnStep = windowJoinColumnStep(node, plan.inputAt(0).getOutput(), plan.getSteps().getQuick(0).getMasterAlias(), plan);
             if (columnStep < 0) {
                 return step;
             }
@@ -840,7 +843,7 @@ final class TemporalJoinBinder {
         final QueryModel masterModel = sources.getQuick(0);
         final CharSequence masterAlias = sourceAlias(masterModel);
         LogicalPlan master = binder.bindSource(masterModel, executionContext);
-        // A clause that reads beyond the master fails once every input's columns are known.
+        // A clause or conjunct that reads beyond the master fails once every input's columns are known, see below.
         final int whereOutsidePosition = where == null ? Integer.MAX_VALUE : firstUnresolvableReference(where, master.getOutput(), masterAlias);
         if (whereOutsidePosition == Integer.MAX_VALUE) {
             int conjunctsOutsidePosition = Integer.MAX_VALUE;
@@ -917,13 +920,13 @@ final class TemporalJoinBinder {
         if (where != null) {
             rejectHorizonWhere(where, output, whereOutsidePosition);
         }
-        final ObjList<PivotForColumn> forColumns = model.getPivotForColumns();
-        for (int i = 0, n = forColumns.size(); i < n; i++) {
-            final ExpressionNode key = forColumns.getQuick(i).getInExpr();
-            resolveHorizonWhere(key, output);
-            final int outsidePosition = firstUnresolvableReference(key, masterOutput, masterAlias);
+        for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
+            final ExpressionNode columns = conjuncts.getConjunctColumns(i);
+            resolveHorizonWhere(columns, output);
+            final int outsidePosition = firstUnresolvableReference(columns, masterOutput, masterAlias);
             if (outsidePosition != Integer.MAX_VALUE) {
-                throw SqlException.position(outsidePosition).put("PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
+                throw SqlException.position(outsidePosition).put(conjuncts.getConjunctOrigin())
+                        .put(" of HORIZON JOIN can only reference left-hand side columns");
             }
         }
         bindHorizonOffsets(plan, horizon, masterOutput.getColumnType(masterTimestampIndex),
@@ -987,22 +990,9 @@ final class TemporalJoinBinder {
         rejectWindows(model, source, "WINDOW functions are not allowed in WINDOW JOIN queries");
         final QueryModel masterModel = sources.getQuick(0);
         final CharSequence masterAlias = first > 1 ? null : sourceAlias(masterModel);
-        LogicalPlan master;
-        if (first > 1) {
-            master = joinBinder.bindJoins(source, where, conjuncts, first, executionContext);
-            where = null;
-            conjuncts = null;
-        } else {
-            master = binder.bindSource(masterModel, executionContext);
-            if (binder.isLatestOverLeadingInput(source)) {
-                validateWindowJoinWhere(where, sources, first, master.getOutput());
-                master = binder.bindLatestBy(master, where, binder.bindWhereConjuncts(conjuncts, master.getOutput(), masterAlias, executionContext),
-                        source, executionContext);
-                where = null;
-                conjuncts = null;
-            }
-        }
-        final WindowJoinPlan plan = ctx.planNodes.windowJoinPlans.next().of(master, source.getModelPosition());
+        // The slaves bind first: a conjunct the caller adds to the master's WHERE rejects a read of a slave column
+        // before it binds over the master, which does not hold the column.
+        final WindowJoinPlan plan = ctx.planNodes.windowJoinPlans.next();
         for (int i = first, n = sources.size(); i < n; i++) {
             final QueryModel occurrence = sources.getQuick(i);
             final LogicalPlan slave = binder.bindSource(occurrence, executionContext);
@@ -1012,10 +1002,26 @@ final class TemporalJoinBinder {
                     && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
             plan.getSteps().add(step);
         }
-        final ObjList<PivotForColumn> forColumns = model.getPivotForColumns();
-        for (int i = 0, n = forColumns.size(); i < n; i++) {
-            rejectWindowJoinReads(forColumns.getQuick(i).getInExpr(), plan);
+        LogicalPlan master;
+        if (first > 1) {
+            master = joinBinder.bindJoins(source, where, conjuncts == null ? null : windowJoinConjuncts.next().of(conjuncts, plan), first,
+                    executionContext);
+            where = null;
+            conjuncts = null;
+        } else {
+            master = binder.bindSource(masterModel, executionContext);
+            for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
+                rejectWindowJoinReads(conjuncts.getConjunctColumns(i), master.getOutput(), masterAlias, plan);
+            }
+            if (binder.isLatestOverLeadingInput(source)) {
+                validateWindowJoinWhere(where, sources, first, master.getOutput());
+                master = binder.bindLatestBy(master, where, binder.bindWhereConjuncts(conjuncts, master.getOutput(), masterAlias, executionContext),
+                        source, executionContext);
+                where = null;
+                conjuncts = null;
+            }
         }
+        plan.of(master, source.getModelPosition());
         boolean isEmpty = false;
         if (where != null || conjuncts != null) {
             BoundExpression predicate = null;
@@ -1209,23 +1215,78 @@ final class TemporalJoinBinder {
      * holds, and a column of a slave, which only an aggregate reads.
      */
     void rejectWindowJoinReads(ExpressionNode node, WindowJoinPlan plan) throws SqlException {
+        rejectWindowJoinReads(node, plan.inputAt(0).getOutput(), plan.getSteps().getQuick(0).getMasterAlias(), plan);
+    }
+
+    /**
+     * Rejects what an expression over {@code master}, the master of the WINDOW JOIN, which {@code masterAlias} names,
+     * reads outside its aggregates, see {@link #rejectWindowJoinReads(ExpressionNode, WindowJoinPlan)}.
+     */
+    void rejectWindowJoinReads(ExpressionNode node, OutputSchema master, CharSequence masterAlias, WindowJoinPlan plan) throws SqlException {
         if (node == null || ctx.isAggregate(node)) {
             return;
         }
         if (node.type == ExpressionNode.LITERAL) {
-            if (windowJoinColumnStep(node, plan) >= 0) {
+            if (windowJoinColumnStep(node, master, masterAlias, plan) >= 0) {
                 throw SqlException.position(node.position)
                         .put("WINDOW join cannot reference right table non-aggregate column: ").put(node.token);
             }
             return;
         }
         for (int i = 0, n = node.operandCount(); i < n; i++) {
-            rejectWindowJoinReads(node.operandAt(i), plan);
+            rejectWindowJoinReads(node.operandAt(i), master, masterAlias, plan);
         }
+    }
+
+    void clear() {
+        windowJoinConjuncts.clear();
     }
 
     @FunctionalInterface
     private interface WindowJoinBoundSetter {
         void set(long value, BoundExpression expression, int sign, char timeUnit, int position);
+    }
+
+    /**
+     * The conjuncts a caller adds to the WHERE clause of a WINDOW JOIN whose master joins several sources: each rejects
+     * a read of a slave column, see {@link #rejectWindowJoinReads}, before it binds over the output of those sources.
+     */
+    private final class WindowJoinConjuncts implements WhereConjuncts, Mutable {
+        private WhereConjuncts conjuncts;
+        private WindowJoinPlan plan;
+
+        @Override
+        public BoundExpression bindConjunct(int index, OutputSchema output, CharSequence alias, SqlExecutionContext executionContext)
+                throws SqlException {
+            rejectWindowJoinReads(conjuncts.getConjunctColumns(index), output, plan.getSteps().getQuick(0).getMasterAlias(), plan);
+            return conjuncts.bindConjunct(index, output, alias, executionContext);
+        }
+
+        @Override
+        public void clear() {
+            conjuncts = null;
+            plan = null;
+        }
+
+        @Override
+        public ExpressionNode getConjunctColumns(int index) {
+            return conjuncts.getConjunctColumns(index);
+        }
+
+        @Override
+        public int getConjunctCount() {
+            return conjuncts.getConjunctCount();
+        }
+
+        @Override
+        public CharSequence getConjunctOrigin() {
+            return conjuncts.getConjunctOrigin();
+        }
+
+        WindowJoinConjuncts of(WhereConjuncts conjuncts, WindowJoinPlan plan) {
+            this.conjuncts = conjuncts;
+            this.plan = plan;
+            return this;
+        }
     }
 }
