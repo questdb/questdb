@@ -555,6 +555,10 @@ public class WalUtils {
                 // of the applied transactions, the ones the scan did not read, and the scanned ones carry none.
                 scan.isStateLoaded = readMatViewStateFile(tablePath, tablePathLen, blockFileReader, matViewStateReader, tableToken);
             }
+        } finally {
+            // The scan reads a segment's transactions from the newest down, and the reader keeps the segment's files
+            // mapped meanwhile, so it opens each segment once.
+            walEventReader.close();
         }
         if (scan.isStateLoaded && scan.isBaseTableIdFound) {
             matViewStateReader.setBaseTableId(scan.baseTableId);
@@ -730,7 +734,8 @@ public class WalUtils {
             final int segmentTxn = mem.getInt(offset + TableTransactionLogFile.TX_LOG_SEGMENT_TXN_OFFSET);
             tablePath.trimTo(tablePathLen).concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
             try {
-                final WalEventCursor walEventCursor = walEventReader.of(tablePath, segmentTxn);
+                // the reader keeps the segment's files mapped for its older transactions, see readMatViewState()
+                final WalEventCursor walEventCursor = walEventReader.of(tablePath, walId, segmentId, segmentTxn);
                 if (walEventCursor.getType() == MAT_VIEW_INVALIDATE) {
                     return walEventCursor.getMatViewInvalidationInfo().getBaseTableId();
                 }
@@ -739,8 +744,6 @@ public class WalUtils {
                 LOG.info().$("could not read materialized view WAL event, skipping it for the base table id [path=").$(tablePath)
                         .$(", ex=").$(th)
                         .I$();
-            } finally {
-                walEventReader.close();
             }
         }
         return Integer.MIN_VALUE;
@@ -766,12 +769,12 @@ public class WalUtils {
             tablePath.trimTo(tablePathLen).concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
             // Since we are scanning the transaction log of a materialized view table,
             // we assume the last transaction is the one we are looking for (for the most cases).
-            // As a result, fd and memory usage is not optimized.
             boolean refreshStateLoaded = false;
             int eventBaseTableId = Integer.MIN_VALUE;
             boolean isUnappliedWithoutState = false;
-            try (WalEventReader eventReader = walEventReader) {
-                WalEventCursor walEventCursor = eventReader.of(tablePath, segmentTxn);
+            try {
+                // the reader keeps the segment's files mapped for its older transactions, see readMatViewState()
+                final WalEventCursor walEventCursor = walEventReader.of(tablePath, walId, segmentId, segmentTxn);
                 if (walEventCursor.getType() == MAT_VIEW_DATA) {
                     matViewStateReader.of(walEventCursor.getMatViewDataInfo());
                     refreshStateLoaded = true;

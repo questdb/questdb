@@ -60,7 +60,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
+import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
@@ -4267,6 +4269,77 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             final String withTimeZone = "ALTER MATERIALIZED VIEW floor_1h AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/London')";
             assertExceptionNoLeakCheck(withTimeZone, withTimeZone.indexOf("'Europe/London'"),
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=, offset=00:00]");
+        });
+    }
+
+    @Test
+    public void testBootLoadOpensEachViewWalSegmentOnce() throws Exception {
+        // The view's WAL is suspended while refreshes go on, so it holds a definition event and, above it, many refresh
+        // transactions that it has not applied, in several segments: each refresh writes a view state event and a data
+        // commit. The boot load walks the unapplied transactions from the newest down twice: for the view's state,
+        // which stops at the newest state event, the one below the newest data commit, and for a pending definition,
+        // which reaches the definition event at the bottom. Each walk opens the event file of each segment it enters
+        // once, not once per transaction, and the load still finds the newest refresh state and the definition.
+        // NOSYNC: under ADAPTIVE the engine's recovery pass reads the view's WAL first.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 10);
+        final AtomicBoolean isCounting = new AtomicBoolean();
+        final AtomicInteger eventOpens = new AtomicInteger();
+        final StringSink viewWalDir = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isCounting.get() && viewWalDir.length() > 0 && Utf8s.containsAscii(name, viewWalDir)
+                        && Utf8s.endsWithAscii(name, Files.SEPARATOR + WalUtils.EVENT_FILE_NAME)) {
+                    eventOpens.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBaseWithRefreshedView("IMMEDIATE");
+            final TableToken viewToken = viewToken();
+            viewWalDir.put(viewToken.getDirName()).put(Files.SEPARATOR).put(WalUtils.WAL_NAME_BASE);
+            execute(ALTER_PREFIX + "SUSPEND WAL");
+            final long appliedSeqTxn = engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn();
+            final long definitionSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken)) {
+                definitionSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+            }
+            Assert.assertEquals(appliedSeqTxn + 1, definitionSeqTxn);
+            final int refreshCount = 40;
+            for (int i = 0; i < refreshCount; i++) {
+                execute("INSERT INTO base VALUES ('a', " + i + ".0, 1.0, '2024-01-01T00:" + (10 + i) + ":00.000000Z')");
+                drainWalAndMatViewQueues();
+            }
+            Assert.assertEquals(appliedSeqTxn, engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn());
+            final long lastTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+            Assert.assertEquals(definitionSeqTxn + 2L * refreshCount, lastTxn);
+            try (WalEventReader eventReader = new WalEventReader(configuration); Path path = new Path()) {
+                Assert.assertEquals(WalTxnType.MAT_VIEW_DATA, openViewEvent(eventReader, path, lastTxn).getType());
+                Assert.assertEquals(WalTxnType.MAT_VIEW_INVALIDATE, openViewEvent(eventReader, path, lastTxn - 1).getType());
+            }
+            // the segments of the unapplied transactions, and the ones of the newest two
+            final LongHashSet segments = new LongHashSet();
+            final LongHashSet newestSegments = new LongHashSet();
+            try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(viewToken, appliedSeqTxn)) {
+                while (cursor.hasNext()) {
+                    Assert.assertTrue(cursor.getWalId() > 0);
+                    final long segment = Numbers.encodeLowHighInts(cursor.getSegmentId(), cursor.getWalId());
+                    segments.add(segment);
+                    if (cursor.getTxn() >= lastTxn - 1) {
+                        newestSegments.add(segment);
+                    }
+                }
+            }
+            Assert.assertTrue(segments.size() > 2);
+            restartEngineCountingBoot(isCounting, (restarted, context) -> {
+                Assert.assertEquals(newestSegments.size() + segments.size(), eventOpens.get());
+                final MatViewState state = viewState(restarted);
+                Assert.assertEquals(definitionSeqTxn, state.getPendingDefinitionSeqTxn());
+                // the refresh position of the newest data commit: the base's last insert
+                Assert.assertEquals(1 + refreshCount, state.getLastRefreshBaseTxn());
+            });
         });
     }
 

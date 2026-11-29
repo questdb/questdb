@@ -5219,7 +5219,8 @@ public class CairoEngine implements Closeable, WriterSource {
 
     // Records in the view's state the newest MAT_VIEW_DEFINITION event that the view's WAL holds committed and not
     // applied, see MatViewState#getPendingDefinitionSeqTxn(). It reads the sequencer's log, whose open drops a torn tail
-    // whose seqTxns later commits take, newest first, down to the view's applied seqTxn. A record whose log entry or
+    // whose seqTxns later commits take, newest first, down to the view's applied seqTxn, and opens the event files of
+    // each segment once, for its newest transaction that the walk reads. A record whose log entry or
     // event cannot be read, or whose event is not its own, claims nothing: the consumers of the record release it only
     // when the WAL apply applies or skips a definition event there. An unknown applied seqTxn or log records nothing.
     private void loadMatViewPendingDefinition(TableToken viewToken, Path path, int pathLen, WalEventReader walEventReader) {
@@ -5281,11 +5282,14 @@ public class CairoEngine implements Closeable, WriterSource {
                         // a structural change or a drop carries no event
                         continue;
                     }
+                    final int segmentId = cursor.getSegmentId();
                     final int segmentTxn = cursor.getSegmentTxn();
-                    path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(cursor.getSegmentId());
+                    path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
                     final byte type;
-                    try (WalEventReader eventReader = walEventReader) {
-                        final WalEventCursor eventCursor = eventReader.of(path, segmentTxn);
+                    try {
+                        // The reader keeps the segment's files mapped for the segment's older transactions, which the
+                        // walk reads next, so it opens each segment once.
+                        final WalEventCursor eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
                         // An event stores the segment txn it was written at, so another value is another record's
                         // event, which a damaged event index can point at.
                         type = eventCursor.getTxn() == segmentTxn ? eventCursor.getType() : WalTxnType.NONE;
@@ -5321,6 +5325,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     .$(", ex=").$(th)
                     .I$();
         } finally {
+            walEventReader.close();
             path.trimTo(pathLen);
         }
         assert !isCursorMisstepped : viewToken;
