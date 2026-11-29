@@ -130,13 +130,17 @@ public class ArrayTypeDriverTest extends AbstractTest {
 
                 // the writes of the cancelled row
                 switch (cancelled) {
-                    case NULL, NULL_AT_ROW_ZERO, NULL_OPENS_AUX_PAGE -> ArrayTypeDriver.INSTANCE.appendNull(auxMem, dataMem);
+                    case NULL, NULL_AT_ROW_ZERO, NULL_OPENS_AUX_PAGE ->
+                            ArrayTypeDriver.INSTANCE.appendNull(auxMem, dataMem);
                     case VALUE, VALUE_AT_ROW_ZERO, VALUE_OPENS_AUX_PAGE, VALUE_OPENS_DATA_PAGE ->
                             append(auxMem, dataMem, array, arrayOf(-1, 2));
-                    case VALUE_CUT_BY_FAILED_PAGE -> failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, array, arrayOf(-1, 12));
+                    case VALUE_CUT_BY_FAILED_PAGE ->
+                            failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, array, arrayOf(-1, 12));
                     // its shape lands, its doubles take a page
-                    case VALUE_CUT_AT_ROW_ZERO -> failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, array, arrayOf(-1, (int) pageSize / Double.BYTES));
-                    case VALUE_WITH_FAILED_AUX_PAGE -> failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, array, arrayOf(-1, 2));
+                    case VALUE_CUT_AT_ROW_ZERO ->
+                            failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, array, arrayOf(-1, (int) pageSize / Double.BYTES));
+                    case VALUE_WITH_FAILED_AUX_PAGE ->
+                            failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, array, arrayOf(-1, 2));
                     default -> {
                     }
                 }

@@ -518,13 +518,17 @@ public class VarcharTypeDriverTest extends AbstractTest {
 
                 // the writes of the cancelled row
                 switch (cancelled) {
-                    case NULL, NULL_AT_ROW_ZERO, NULL_OPENS_AUX_PAGE -> VarcharTypeDriver.INSTANCE.appendNull(auxMem, dataMem);
+                    case NULL, NULL_AT_ROW_ZERO, NULL_OPENS_AUX_PAGE ->
+                            VarcharTypeDriver.INSTANCE.appendNull(auxMem, dataMem);
                     case VALUE_INLINED -> VarcharTypeDriver.appendValue(auxMem, dataMem, utf8Of("V"));
                     case VALUE, VALUE_AT_ROW_ZERO, VALUE_OPENS_AUX_PAGE, VALUE_OPENS_DATA_PAGE ->
                             VarcharTypeDriver.appendValue(auxMem, dataMem, utf8Of("V".repeat(20)));
-                    case VALUE_CUT_BY_FAILED_PAGE -> failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, "F".repeat(100));
-                    case VALUE_CUT_AT_ROW_ZERO -> failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, "F".repeat((int) pageSize + 100));
-                    case VALUE_WITH_FAILED_AUX_PAGE -> failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, "F".repeat(20));
+                    case VALUE_CUT_BY_FAILED_PAGE ->
+                            failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, "F".repeat(100));
+                    case VALUE_CUT_AT_ROW_ZERO ->
+                            failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, "F".repeat((int) pageSize + 100));
+                    case VALUE_WITH_FAILED_AUX_PAGE ->
+                            failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, "F".repeat(20));
                     default -> {
                     }
                 }

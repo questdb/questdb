@@ -136,8 +136,10 @@ public class StringTypeDriverTest extends AbstractTest {
                 // the writes of the cancelled row
                 switch (cancelled) {
                     case NULL, NULL_AT_ROW_ZERO, NULL_OPENS_AUX_PAGE -> driver.appendNull(auxMem, dataMem);
-                    case VALUE_CUT_BY_FAILED_PAGE -> failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, isBinary, valueOf('F', longLen, isBinary));
-                    case VALUE_WITH_FAILED_AUX_PAGE -> failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, isBinary, valueOf('F', 2, isBinary));
+                    case VALUE_CUT_BY_FAILED_PAGE ->
+                            failAppend(context, ff, dataMem.getFd(), auxMem, dataMem, isBinary, valueOf('F', longLen, isBinary));
+                    case VALUE_WITH_FAILED_AUX_PAGE ->
+                            failAppend(context, ff, auxMem.getFd(), auxMem, dataMem, isBinary, valueOf('F', 2, isBinary));
                     default -> {
                     }
                 }
