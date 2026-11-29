@@ -1369,7 +1369,7 @@ final class OperatorPlanning implements Mutable {
         if (markoutIndex >= 0 && markoutIndex == PhysicalProperties.masterTimestampIndex(join, inputIndex)
                 && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
                 || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput()))
-                && PhysicalProperties.isLongSequence(slave) == PhysicalProperties.Capability.YES
+                && PhysicalProperties.isMarkoutOffsetOrdered(step, proofPins)
                 && PhysicalProperties.masterScanDirection(join, inputIndex, proofPins) == PhysicalProperties.ScanDirection.FORWARD) {
             pinProof();
             step.setAlgorithm(JoinInput.Algorithm.MARKOUT);

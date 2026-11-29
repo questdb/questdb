@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -220,7 +221,7 @@ final class OrderPlanning implements OptimiserPass {
             }
             final int index = project.getOutput().getColumnIndexById(columnId);
             if (index >= 0 && project.getExpressions().getQuick(index) instanceof FunctionExpression call && call.getArgumentCount() == 2
-                    && Chars.equals(call.getName(), '+')
+                    && ArithmeticFunctionFactory.operationOf(call) == ArithmeticFunctionFactory.Operation.ADD
                     && call.argumentAt(0) instanceof ColumnExpression left
                     && call.argumentAt(1) instanceof ColumnExpression right) {
                 markMarkoutHorizon(sort, plan, left.getColumnId(), right.getColumnId());

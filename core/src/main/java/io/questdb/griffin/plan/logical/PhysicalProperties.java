@@ -163,6 +163,16 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the slave of the markout horizon step emits its offsets ascending, as the plan proves it, see
+     * {@link #orderOf}, so the markout join emits the rows of each master row in horizon order. Adds to {@code pins},
+     * when true, the steps the proof relies on.
+     */
+    public static boolean isMarkoutOffsetOrdered(JoinInput step, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan slave = step.getInput();
+        return orderOf(slave, slave.getOutput().getColumnIndexById(step.getMarkoutSequenceColumnId()), pins) == ScanDirection.FORWARD;
+    }
+
+    /**
      * Whether the factory, or a factory along its base chain, reads long_sequence().
      */
     public static Capability isLongSequence(LogicalPlan plan) {

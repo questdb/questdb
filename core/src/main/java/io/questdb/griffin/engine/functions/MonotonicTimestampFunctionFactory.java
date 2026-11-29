@@ -83,9 +83,10 @@ public interface MonotonicTimestampFunctionFactory {
      * Records on the call what its factory declares of its order over the arguments it has, see
      * {@link FunctionExpression#setOrderFacts}: the argument the built function reads its timestamp from, see
      * {@link #getTimestampArgumentIndex}, that argument again when the built function keeps its order, see
-     * {@link #preservesTimestampOrder}, or is it, see {@link #isIdentity}, and whether it is. Every construction of a
-     * call description records them, so {@link io.questdb.griffin.FunctionInstantiator} finds them as the factory
-     * declares them.
+     * {@link #preservesTimestampOrder}, or is it, see {@link #isIdentity}, and whether it is; for any other factory, the
+     * argument whose order its arithmetic keeps, see {@link ArithmeticFunctionFactory#orderArgumentIndex}. Every
+     * construction of a call description records them, so {@link io.questdb.griffin.FunctionInstantiator} finds them
+     * as the factory declares them.
      */
     static FunctionExpression recordOrderFacts(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         final MonotonicTimestampFunctionFactory factory = of(call);
@@ -97,6 +98,9 @@ public interface MonotonicTimestampFunctionFactory {
 
     private static int orderArgumentIndex(MonotonicTimestampFunctionFactory factory, FunctionExpression call, ConstantArguments arguments,
                                           int timestampIndex, boolean isIdentity) throws SqlException {
+        if (factory == null) {
+            return ArithmeticFunctionFactory.orderArgumentIndex(call, arguments);
+        }
         return timestampIndex >= 0 && (isIdentity || factory.preservesTimestampOrder(call, arguments)) ? timestampIndex : -1;
     }
 

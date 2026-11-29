@@ -121,7 +121,8 @@ public final class FunctionExpression extends BoundExpression {
     /**
      * The argument whose order the values of the call keep, -1 for none: they never decrease as it grows while every
      * other argument stays the same, or the call is that argument itself, see {@link #isOrderIdentity}, as the factory
-     * declares it, see {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory}.
+     * declares it, see {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory} and
+     * {@link io.questdb.griffin.engine.functions.ArithmeticFunctionFactory#orderArgumentIndex}.
      */
     public int getOrderArgumentIndex() {
         return orderArgumentIndex;
@@ -283,7 +284,7 @@ public final class FunctionExpression extends BoundExpression {
      * describe.
      */
     public void setOrderFacts(int timestampArgumentIndex, int orderArgumentIndex, boolean isOrderIdentity) {
-        assert orderArgumentIndex == -1 || orderArgumentIndex == timestampArgumentIndex;
+        assert orderArgumentIndex == -1 || timestampArgumentIndex == -1 || orderArgumentIndex == timestampArgumentIndex;
         assert !isOrderIdentity || orderArgumentIndex >= 0;
         this.timestampArgumentIndex = timestampArgumentIndex;
         this.orderArgumentIndex = orderArgumentIndex;

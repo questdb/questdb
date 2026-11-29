@@ -748,7 +748,8 @@ final class PhysicalChoiceVerifier {
                     joinType == JoinKind.ASOF && !isLinear(step) && isTimeFrameFilterStolen(step, isPlanned);
             case SPLICE -> joinType == JoinKind.SPLICE;
             case MARKOUT -> joinType.isRelational() && step.getMarkoutTimestampColumnId() >= 0 && position > 0
-                    && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD;
+                    && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD
+                    && PhysicalProperties.isMarkoutOffsetOrdered(step, null);
             case NESTED_LOOP -> step.isNestedLoop();
             case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
