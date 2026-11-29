@@ -5282,6 +5282,7 @@ public class SqlOptimiser implements Mutable {
     private ExpressionNode copyConjunctBeforeNullingJoin(ExpressionNode node) {
         final ExpressionNode copy = ExpressionNode.deepClone(expressionNodePool, node);
         copy.innerPredicate = true;
+        copy.isScanFilterCopy = true;
         return copy;
     }
 

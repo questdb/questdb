@@ -83,6 +83,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
     // pushdown, which tells them from a hand-written and_offset call.
     public boolean isOptimiserAndOffset;
+    // SqlOptimiser.copyConjunctBeforeNullingJoin sets it on the copy of a WHERE conjunct that filters a
+    // table before the master-nulling join that NULL-extends it. The post-join filter of that join keeps
+    // the conjunct itself, so a plan may compile the table's scan without the copy.
+    public boolean isScanFilterCopy;
     // A synthetic timestamp reference keeps the column live without declaring output order.
     // Code generation inherits the input factory's designation, including no designation.
     public boolean isTimestampOrderInherited;
@@ -339,6 +343,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
         isOptimiserAndOffset = false;
+        isScanFilterCopy = false;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
@@ -372,6 +377,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
+        this.isScanFilterCopy = other.isScanFilterCopy;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
@@ -879,6 +885,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.tableFunctionView = node.tableFunctionView;
         copy.isConstantExpression = node.isConstantExpression;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
+        copy.isScanFilterCopy = node.isScanFilterCopy;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;

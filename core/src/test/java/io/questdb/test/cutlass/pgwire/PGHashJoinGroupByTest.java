@@ -135,6 +135,23 @@ public class PGHashJoinGroupByTest extends BasePGTest {
                     g[INTEGER],n[BIGINT],v[BIGINT],w[DOUBLE]
                     """
     };
+    // The rows of d with b, each joined to every row of f with its key, as in EXPECTED[1] for a; the
+    // WHERE clause drops the rows of f that no row of d with the symbol matches.
+    private static final String INDEXED_RIGHT_B_EXPECTED = """
+            g[INTEGER],n[BIGINT],v[BIGINT],w[DOUBLE]
+            0,353,176467,25973.5
+            1,369,183947,27288.5
+            2,353,176333,26256.5
+            3,369,183845,27587.5
+            4,353,176199,26539.5
+            5,370,184744,28057.0
+            6,353,176065,26997.5
+            """;
+    // A RIGHT join builds the table before it, here d, and both WHERE conjuncts read only d. The
+    // constant d.w > 0 rejects the NULL row of d, so SqlOptimiser copies both into the scan of d.
+    private static final String INDEXED_RIGHT_SQL = """
+            SELECT d.g, count(*) n, sum(f.v) v, sum(d.w) w FROM d RIGHT JOIN f ON d.k = f.k
+            WHERE d.sym = ? AND d.w > 0 ORDER BY d.g""";
     private static final String LEFT_EXPECTED = """
             g[INTEGER],n[BIGINT],v[BIGINT],w[DOUBLE]
             null,160,80720,null
@@ -382,6 +399,22 @@ public class PGHashJoinGroupByTest extends BasePGTest {
                 EXPECTED,
                 true,
                 true
+        );
+    }
+
+    // With an index on d.sym, the copy of d.sym = ? turns the scan of d into an index scan, which the
+    // fused plan cannot walk, so it compiles d without the copies, and its post-join filter applies
+    // both conjuncts on every rebind.
+    @Test
+    public void testNamedStatementRebindsIndexedSymbolInFusedRightJoin() throws Exception {
+        assertNamedStatement(
+                "ALTER TABLE d ALTER COLUMN sym ADD INDEX",
+                INDEXED_RIGHT_SQL,
+                (statement, values) -> statement.setString(1, values[2]),
+                // the symbols of BINDS: a, a, b, b, a
+                new String[]{EXPECTED[1], EXPECTED[1], INDEXED_RIGHT_B_EXPECTED, INDEXED_RIGHT_B_EXPECTED, EXPECTED[1]},
+                true,
+                false
         );
     }
 
@@ -675,8 +708,22 @@ public class PGHashJoinGroupByTest extends BasePGTest {
             boolean isFusedWhenEnabled,
             boolean isBuildChoice
     ) throws Exception {
+        assertNamedStatement(null, sql, binder, expected, isFusedWhenEnabled, isBuildChoice);
+    }
+
+    private void assertNamedStatement(
+            @Nullable String ddl,
+            String sql,
+            Binder binder,
+            String[] expected,
+            boolean isFusedWhenEnabled,
+            boolean isBuildChoice
+    ) throws Exception {
         assertMemoryLeak(() -> {
             createTables();
+            if (ddl != null) {
+                execute(ddl);
+            }
             for (boolean isFused : new boolean[]{true, false}) {
                 withServer(isFused, false, null, port -> {
                     for (boolean isBinary : new boolean[]{true, false}) {

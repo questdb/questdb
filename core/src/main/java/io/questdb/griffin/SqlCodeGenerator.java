@@ -2215,6 +2215,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    // True when the WHERE clause is a copy that SqlOptimiser made of a conjunct before a master-nulling join,
+    // see ExpressionNode.isScanFilterCopy, or ANDs one with other conjuncts.
+    private static boolean hasScanFilterCopy(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.isScanFilterCopy) {
+            return true;
+        }
+        return node.type == OPERATION && isAndKeyword(node.token)
+                && (hasScanFilterCopy(node.lhs) || hasScanFilterCopy(node.rhs));
+    }
+
     // SymbolTranslatingRecord translates each column it reads through the symbol table of one partner column.
     // A translated column that compares symbol ids with two different columns would be translated through
     // the wrong symbol table for one of them, so the callers keep every key a string. HORIZON joins
@@ -2428,6 +2441,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         };
     }
 
+    private static boolean isOnNestedChain(IQueryModel chain, IQueryModel model) {
+        for (IQueryModel current = chain; current != null; current = current.getNestedModel()) {
+            if (current == model) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Over a hash GROUP BY, only these factories pass random access through to a light join or sort.
     private static boolean isOverStreamGroupBy(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; !f.recordCursorSupportsRandomAccess();
@@ -2554,6 +2576,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             default -> false;
         };
+    }
+
+    // Returns the WHERE clause without the conjuncts that ExpressionNode.isScanFilterCopy marks, or null when
+    // it holds no other conjunct. It rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private static ExpressionNode removeScanFilterCopies(@Nullable ExpressionNode node) {
+        if (node == null || node.isScanFilterCopy) {
+            return null;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = removeScanFilterCopies(node.lhs);
+            final ExpressionNode rhs = removeScanFilterCopies(node.rhs);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            node.lhs = lhs;
+            node.rhs = rhs;
+        }
+        return node;
     }
 
     // Rewrites each master column that the expression reads into the slave key column that slaveKeyColumns
@@ -7000,10 +7044,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             // The build walks page frames too: it keeps row ids, and probes read payload columns at
             // those rows of the same frames.
-            final IntList buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
-            final RecordCursorFactory buildInput = hashJoinGroupByFrameInput(build);
+            IntList buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
+            RecordCursorFactory buildInput = hashJoinGroupByFrameInput(build);
             if (!HashJoinGroupByCandidate.isSupportedFramedInput(buildInput)) {
-                return null;
+                // SqlOptimiser copies a WHERE conjunct of the table before a RIGHT join into the
+                // table's scan, and the join's post-join filter keeps the conjunct itself. A copy on an
+                // indexed SYMBOL turns the scan into an index scan, and with the parallel filter off a
+                // copy puts a serial filter over it, so this plan cannot walk the build's page frames.
+                // Compile the build again without the copies: it then scans what the build scans when
+                // the optimiser makes no copy. The finally block gives the copies back to the ordinary
+                // plan, which keeps them when this plan does not qualify.
+                if (!restoreHashJoinBuildWithoutScanFilterCopies(candidate.getBuildModel(), inputModels, whereClauses, backups)) {
+                    return null;
+                }
+                build = Misc.free(build);
+                build = generateQuery(candidate.getBuildModel(), executionContext, false);
+                buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
+                buildInput = hashJoinGroupByFrameInput(build);
+                if (!HashJoinGroupByCandidate.isSupportedFramedInput(buildInput)) {
+                    return null;
+                }
             }
             // The build keeps its rows' own SYMBOL keys, so its dictionary must hold each text once.
             if (candidate.getKeys().hasTranslatedSymbol() && !HashJoinGroupByCandidate.isSupportedTranslatedSymbolBuild(buildInput)) {
@@ -17679,6 +17739,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         listColumnFilterA.setPos(keptCount);
         listColumnFilterB.setPos(keptCount);
+    }
+
+    // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before
+    // the build's compile consumed it, without its scan filter copies, see ExpressionNode.isScanFilterCopy,
+    // and the backup it took. Returns false, and changes no model, when no such WHERE clause holds a copy.
+    private boolean restoreHashJoinBuildWithoutScanFilterCopies(
+            IQueryModel buildModel,
+            ObjList<IQueryModel> inputModels,
+            ObjList<ExpressionNode> whereClauses,
+            ObjList<ExpressionNode> backups
+    ) {
+        boolean hasCopy = false;
+        for (int i = 0, n = inputModels.size(); i < n && !hasCopy; i++) {
+            hasCopy = isOnNestedChain(buildModel, inputModels.getQuick(i)) && hasScanFilterCopy(whereClauses.getQuick(i));
+        }
+        if (!hasCopy) {
+            return false;
+        }
+        for (int i = 0, n = inputModels.size(); i < n; i++) {
+            final IQueryModel model = inputModels.getQuick(i);
+            if (isOnNestedChain(buildModel, model)) {
+                model.setWhereClause(removeScanFilterCopies(deepClone(expressionNodePool, whereClauses.getQuick(i))));
+                model.setBackupWhereClause(deepClone(expressionNodePool, backups.getQuick(i)));
+            }
+        }
+        return true;
     }
 
     private void restoreScratch(GenerationScratch scratch) {
