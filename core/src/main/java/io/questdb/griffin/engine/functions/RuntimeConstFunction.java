@@ -168,21 +168,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
      * text, not the value it parses to.
      */
     static Function wrapTemporalText(Function arg, int temporalType, int position) {
-        assert wrappedArgumentType(temporalType, arg.getType(), arg.isRuntimeConstant()) != arg.getType();
+        assert ColumnType.isVarcharOrString(arg.getType()) && arg.isRuntimeConstant() : "runtime-constant text expected";
         return temporalType == ColumnType.DATE ? new DateRuntimeConstFunction(arg, position) : new TimestampRuntimeConstFunction(arg, position);
-    }
-
-    /**
-     * The type a parameter of {@code parameterTypeTag} receives for an argument of {@code argumentType}: a TIMESTAMP or
-     * DATE parameter receives runtime-constant text as a TIMESTAMP of {@link ColumnType#getTimestampType} or as a DATE,
-     * which {@link #wrapTemporalText} parses; any other argument keeps its type.
-     */
-    static int wrappedArgumentType(int parameterTypeTag, int argumentType, boolean isRuntimeConstant) {
-        if (parameterTypeTag != ColumnType.TIMESTAMP && parameterTypeTag != ColumnType.DATE
-                || !ColumnType.isVarcharOrString(argumentType) || !isRuntimeConstant) {
-            return argumentType;
-        }
-        return parameterTypeTag == ColumnType.DATE ? ColumnType.DATE : ColumnType.getTimestampType(argumentType);
     }
 
     /**

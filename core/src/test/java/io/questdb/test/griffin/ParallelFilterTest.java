@@ -528,10 +528,10 @@ public class ParallelFilterTest extends AbstractCairoTest {
                     try {
                         for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
                             sqlExecutionContext.setJitMode(mode);
-                            // A text cast to VARCHAR is no literal, so it runs on the Java filter in every mode.
+                            // A text cast to VARCHAR compiles as the literal does.
                             for (String filter : new String[]{"tm IN '$today'", "tm IN ('$today')", "tm IN '[$yesterday, $today]#tue,wed'", "tm IN '$today'::VARCHAR"}) {
                                 final String query = "SELECT count() FROM x WHERE " + filter;
-                                final boolean isJit = mode != SqlJitMode.JIT_MODE_DISABLED && !filter.contains("VARCHAR");
+                                final boolean isJit = mode != SqlJitMode.JIT_MODE_DISABLED;
                                 assertQuery(query)
                                         .withEngine(engine)
                                         .withContext(sqlExecutionContext)

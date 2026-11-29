@@ -146,6 +146,9 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                     .noLeakCheck()
                                     .returns("v\n1\n");
                             assertQuery("SELECT v FROM " + table + " WHERE " + key + " NOT IN '" + epoch + "'::VARCHAR").noLeakCheck().returns("v\n2\n3\n4\n5\n");
+                            final String foldedList = "('2024-03-01', concat('" + epoch.substring(0, 10) + "', '" + epoch.substring(10) + "'))";
+                            assertQuery("SELECT v FROM " + table + " WHERE " + key + " IN " + foldedList).noLeakCheck().returns("v\n1\n4\n");
+                            assertQuery("SELECT v FROM " + table + " WHERE " + key + " NOT IN " + foldedList).noLeakCheck().returns("v\n2\n3\n5\n");
                         }
                         assertQuery("SELECT v FROM " + table + " WHERE t2 IN '" + epoch + "#Wed'").noLeakCheck().returns("v\n1\n");
                         assertQuery("SELECT v FROM " + table + " WHERE t2 IN ('2024-01-10', '2024-02-09')").noLeakCheck().returns("v\n1\n3\n");
@@ -419,6 +422,31 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeIntervalTextFailsAtItsPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE xd (d DATE, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO xd VALUES ('2024-01-10', '2024-01-10', 1), ('2024-03-01', '2024-03-01', 2), (NULL, '2024-03-10', 3)");
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode = SqlJitMode.JIT_MODE_DISABLED; mode >= SqlJitMode.JIT_MODE_ENABLED; mode--) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String table : TABLES) {
+                        for (String key : new String[]{"ts", "t2"}) {
+                            assertIntervalText(table, key + " IN ", "v\n1\n2\n", "v\n");
+                            assertIntervalText(table, key + " NOT IN ", "v\n3\n4\n5\n", ALL);
+                        }
+                    }
+                    assertIntervalText("xd", "d IN ", "v\n1\n", "v\n3\n");
+                    assertIntervalText("xd", "d NOT IN ", "v\n2\n3\n", "v\n1\n2\n");
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
+            }
+        });
+    }
+
+    @Test
     public void testRuntimeConstantTextMatchesConstantText() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (t2 TIMESTAMP, tn TIMESTAMP_NS, d DATE, v INT)");
@@ -486,6 +514,36 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 bindText(bindVariableService, textType, "e", end);
             }
         };
+    }
+
+    /**
+     * Interval text that only execution knows, a function's value or a bind variable, searches the intervals it spells,
+     * NULL text searches NULL, and text that spells no interval fails at the text whether the scan or the filter reads
+     * it.
+     */
+    private void assertIntervalText(String table, String predicate, String inJanuary, String nullText) throws Exception {
+        final String function = "SELECT v FROM " + table + " WHERE " + predicate + "current_user()";
+        assertQuery(function).noLeakCheck().fails(function.indexOf("current_user"), "Invalid date: admin");
+        final String limited = "SELECT v FROM (SELECT * FROM " + table + " LIMIT 100) WHERE " + predicate + "current_user()";
+        assertQuery(limited).noLeakCheck().fails(limited.indexOf("current_user"), "Invalid date: admin");
+        final String bound = "SELECT v FROM " + table + " WHERE " + predicate + "$1";
+        for (String textType : TEXT_TYPES) {
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("month", inJanuary, bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01")));
+            cases.add(BindVarTuple.ok("null text", nullText, bindVariableService -> bindText(bindVariableService, textType, 0, null)));
+            cases.add(BindVarTuple.fails("invalid text", bound.indexOf("$1"), "Invalid date: abc",
+                    bindVariableService -> bindText(bindVariableService, textType, 0, "abc")));
+            cases.add(BindVarTuple.ok("month rebound", inJanuary, bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01")));
+            assertQuery(bound).noLeakCheck().assertBinds(cases);
+        }
+    }
+
+    private static void bindText(BindVariableService bindVariableService, String textType, int index, String value) throws SqlException {
+        if (textType.equals("STRING")) {
+            bindVariableService.setStr(index, value);
+        } else {
+            bindVariableService.setVarchar(index, value != null ? new Utf8String(value) : null);
+        }
     }
 
     private void assertError(String table, String predicate, int offset, String message) throws Exception {

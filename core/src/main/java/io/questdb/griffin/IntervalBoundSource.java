@@ -25,7 +25,6 @@
 
 package io.questdb.griffin;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -38,9 +37,6 @@ import io.questdb.std.Interval;
  * timestamp operands: codegen builds them, analysis stands in for them.
  */
 public interface IntervalBoundSource {
-
-    Function compileTickExpr(TimestampDriver timestampDriver, CairoConfiguration configuration, CharSequence seq, int lo, int lim, int position)
-            throws SqlException;
 
     Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 

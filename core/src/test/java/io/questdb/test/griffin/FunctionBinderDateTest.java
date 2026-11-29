@@ -27,12 +27,16 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
@@ -45,6 +49,7 @@ import org.junit.Test;
 
 import static io.questdb.test.griffin.FunctionBindingHarness.binary;
 import static io.questdb.test.griffin.FunctionBindingHarness.call;
+import static io.questdb.test.griffin.FunctionBindingHarness.cast;
 import static io.questdb.test.griffin.FunctionBindingHarness.constant;
 import static io.questdb.test.griffin.FunctionBindingHarness.literal;
 
@@ -162,6 +167,118 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 Assert.assertFalse(commuted.isOrderIdentity());
             }
         });
+    }
+
+    @Test
+    public void testOrderFactsRecordedAfterSubstitution() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(71, "i", ColumnType.INT, true)
+                    .add(72, "ts", ColumnType.TIMESTAMP_MICRO, true).add(73, "c", ColumnType.CHAR, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(constant("'h'"));
+                arguments.add(literal("i"));
+                arguments.add(literal("ts"));
+                final FunctionExpression dateadd = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                assertOrderFacts(dateadd, -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("1"), input, null, sqlExecutionContext)), 2, 2, false);
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("-1"), input, null, sqlExecutionContext)), 2, 2, false);
+                // Construction rejects a NULL stride; the declaration records no facts rather than raise that error.
+                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("null"), input, null, sqlExecutionContext)), -1, -1, false);
+                arguments.setQuick(1, literal("c"));
+                final FunctionExpression charStride = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                assertOrderFacts(charStride, -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'5'"), input, null, sqlExecutionContext)), 2, 2, false);
+                // A CHAR that spells no number fails to read as an INT: the declaration records no facts.
+                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'a'"), input, null, sqlExecutionContext)), -1, -1, false);
+                final FunctionExpression shift = (FunctionExpression) binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext);
+                assertOrderFacts(shift, 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("3_600_000_000"), input, null, sqlExecutionContext)), 0, 0, false);
+                // A shift past the largest designated timestamp may overflow, so the call keeps no order.
+                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("9_223_372_036_854_775_807"), input, null, sqlExecutionContext)), 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumn(shift, 72, binder.bind(cast(constant("0"), "timestamp"), input, null, sqlExecutionContext)), 0, -1, false);
+            }
+        });
+    }
+
+    @Test
+    public void testComparisonsDeclareTimestampRounding() {
+        // ts < x holds for every ts before x, so a finer x reads as the first ts not before it, and x < ts as the last
+        // ts not after it; = and != hold for an exact x only and round neither way.
+        final String[] operators = {"<", "<=", ">", ">=", "=", "!=", "<>"};
+        final boolean[] roundsRight = {true, false, false, true, false, false, false};
+        final boolean[] roundsLeft = {false, true, true, false, false, false, false};
+        for (int type : new int[]{ColumnType.TIMESTAMP, ColumnType.DATE}) {
+            for (int i = 0; i < operators.length; i++) {
+                final FunctionFactory factory = comparisonFactory(operators[i], type, 2);
+                Assert.assertEquals(operators[i], 1, factory.getComparedTimestampIndex(0));
+                Assert.assertEquals(operators[i], 0, factory.getComparedTimestampIndex(1));
+                Assert.assertEquals(operators[i] + " right", roundsRight[i], factory.isTimestampRoundedUp(1));
+                Assert.assertEquals(operators[i] + " left", roundsLeft[i], factory.isTimestampRoundedUp(0));
+            }
+        }
+        final FunctionFactory between = comparisonFactory("between", ColumnType.TIMESTAMP, 3);
+        Assert.assertEquals(-1, between.getComparedTimestampIndex(0));
+        Assert.assertEquals(0, between.getComparedTimestampIndex(1));
+        Assert.assertEquals(0, between.getComparedTimestampIndex(2));
+        Assert.assertTrue(between.isTimestampRoundedUp(1));
+        Assert.assertFalse(between.isTimestampRoundedUp(2));
+        Assert.assertEquals(-1, comparisonFactory("dateadd", ColumnType.TIMESTAMP, 3).getComparedTimestampIndex(1));
+    }
+
+    @Test
+    public void testTimestampOffsetDeclaredByItsFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(71, "i", ColumnType.INT, true).add(72, "ts", ColumnType.TIMESTAMP_MICRO, true);
+            final ObjList<ExpressionNode> arguments = new ObjList<>();
+            arguments.add(constant("'h'"));
+            arguments.add(constant("-1"));
+            arguments.add(literal("ts"));
+            for (String name : new String[]{"dateadd", "DateAdd"}) {
+                final ExpressionNode dateadd = call(name, arguments);
+                final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), dateadd);
+                Assert.assertNotNull(name, offset);
+                Assert.assertEquals("'h'", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetUnitIndex()).token);
+                Assert.assertEquals("-1", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetStrideIndex()).token);
+                Assert.assertEquals("ts", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetTimestampIndex()).token);
+            }
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final BoundExpression bound = binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                Assert.assertNotNull(TimestampOffsetFunctionFactory.of(bound));
+                Assert.assertNull(TimestampOffsetFunctionFactory.of(binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext)));
+            }
+            // The time zone overload adds its stride in local time, and declares no offset.
+            arguments.add(constant("'Europe/Berlin'"));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), call("dateadd", arguments)));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), literal("dateadd")));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), null));
+        });
+    }
+
+    /**
+     * The overload of the name whose last argument has the type's tag, among those with the argument count.
+     */
+    private static FunctionFactory comparisonFactory(String name, int type, int argCount) {
+        final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(name);
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+            if (overload.getSigArgCount() == argCount
+                    && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(argCount - 1)) == ColumnType.tagOf(type)
+                    && (argCount != 2 || FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0)) == ColumnType.tagOf(type))) {
+                return overload.getFactory();
+            }
+        }
+        throw new AssertionError("no overload of " + name + " over " + ColumnType.nameOf(type));
+    }
+
+    private static void assertOrderFacts(BoundExpression expression, int timestampIndex, int orderIndex, boolean isIdentity) {
+        final FunctionExpression call = (FunctionExpression) expression;
+        Assert.assertEquals(timestampIndex, call.getTimestampArgumentIndex());
+        Assert.assertEquals(orderIndex, call.getOrderArgumentIndex());
+        Assert.assertEquals(isIdentity, call.isOrderIdentity());
     }
 
     private static void assertOrderFacts(FunctionBindingHarness binder, ExpressionNode node, OutputSchema input, int timestampIndex,

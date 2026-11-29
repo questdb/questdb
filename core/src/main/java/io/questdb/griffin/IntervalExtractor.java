@@ -35,8 +35,11 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
-import io.questdb.griffin.model.DateExpressionEvaluator;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalOperation;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -57,6 +60,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Timestamp bounds for a single generated scan occurrence.
@@ -67,12 +71,7 @@ public final class IntervalExtractor implements Mutable {
     private final ColumnExpression identityColumn = new ColumnExpression();
     private final Interval interval;
     private final StringSink intervalText;
-    private final RuntimeIntervalModelBuilder intervals = new RuntimeIntervalModelBuilder() {
-        @Override
-        protected Function compileTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
-            return bounds.compileTickExpr(ColumnType.getTimestampDriver(timestampType), configuration, seq, lo, lim, position);
-        }
-    };
+    private final RuntimeIntervalModelBuilder intervals = new RuntimeIntervalModelBuilder();
     private final boolean isNestedOffset;
     private final LongList parsedIntervals;
     private final LongList points = new LongList();
@@ -94,6 +93,16 @@ public final class IntervalExtractor implements Mutable {
         this.parsedIntervals = parsedIntervals;
         this.interval = interval;
         this.isNestedOffset = isNestedOffset;
+    }
+
+    /**
+     * Whether interval text over a key of {@code keyType} may spell an epoch number: a string literal over a TIMESTAMP
+     * key reads a bare number as an invalid interval, while folded text, text over a DATE key and text bound later read
+     * one as an epoch. The binder parses the text of an interval IN, and checks the text elements of a list, by this
+     * rule, and interval extraction parses those elements by it.
+     */
+    public static boolean isEpochAllowed(int keyType, BoundExpression text) {
+        return ColumnType.tagOf(keyType) != ColumnType.TIMESTAMP || !(text instanceof ConstantExpression constant && isStringLiteral(constant));
     }
 
     /**
@@ -282,9 +291,26 @@ public final class IntervalExtractor implements Mutable {
         }
         return left instanceof FunctionExpression l && right instanceof FunctionExpression r
                 && l.isProjectedOffset() && r.isProjectedOffset()
-                && ((ConstantExpression) l.argumentAt(0)).getLongValue() == ((ConstantExpression) r.argumentAt(0)).getLongValue()
-                && ((ConstantExpression) l.argumentAt(1)).getLongValue() == ((ConstantExpression) r.argumentAt(1)).getLongValue()
-                && isSameOffset(l.argumentAt(2), r.argumentAt(2));
+                && offsetUnit(l) == offsetUnit(r) && offsetStride(l) == offsetStride(r)
+                && isSameOffset(offsetTimestamp(l), offsetTimestamp(r));
+    }
+
+    private static TimestampOffsetFunctionFactory offsetLayout(FunctionExpression offset) {
+        final TimestampOffsetFunctionFactory layout = TimestampOffsetFunctionFactory.of(offset);
+        assert layout != null : "projected offset of a call that declares no timestamp offset";
+        return layout;
+    }
+
+    private static long offsetStride(FunctionExpression offset) {
+        return ((ConstantExpression) offset.argumentAt(offsetLayout(offset).getOffsetStrideIndex())).getLongValue();
+    }
+
+    private static BoundExpression offsetTimestamp(FunctionExpression offset) {
+        return offset.argumentAt(offsetLayout(offset).getOffsetTimestampIndex());
+    }
+
+    private static char offsetUnit(FunctionExpression offset) {
+        return (char) ((ConstantExpression) offset.argumentAt(offsetLayout(offset).getOffsetUnitIndex())).getLongValue();
     }
 
     private static boolean isSameResidual(BoundExpression residual, BoundExpression other) {
@@ -624,24 +650,19 @@ public final class IntervalExtractor implements Mutable {
                 return predicate;
             }
             if (bound instanceof ConstantExpression constant) {
-                final CharSequence text = ColumnType.isVarcharOrString(bound.getDataType()) ? constant.getText() : null;
-                if (text != null) {
-                    final CharSequence seq = isStringLiteral(constant) ? quote(text) : text;
-                    final int lo = seq == text ? 0 : 1;
-                    if (negated) {
-                        intervals.subtractIntervals(seq, lo, seq.length() - lo, bound.getPosition());
-                    } else {
-                        intervals.intersectIntervals(seq, lo, seq.length() - lo, bound.getPosition());
+                if (ColumnType.isVarcharOrString(bound.getDataType())) {
+                    final IntervalSearch search = intervalSearch(constant);
+                    if (search == null) {
+                        return predicate;
                     }
+                    intersectSearch(search, negated);
                     isIntrinsicFalse |= intervals.isEmptySet();
                 } else {
-                    final CharSequence seq = intervalElement(constant);
-                    if (seq != null) {
-                        final int lo = seq == intervalText ? 1 : 0;
+                    if (parseIntervalElement(constant)) {
                         if (negated) {
-                            intervals.subtractIntervals(seq, lo, seq.length() - lo, bound.getPosition());
+                            intervals.subtractIntervals(parsedIntervals);
                         } else {
-                            intervals.intersectIntervals(seq, lo, seq.length() - lo, bound.getPosition());
+                            intervals.intersectIntervals(parsedIntervals);
                         }
                         isIntrinsicFalse |= intervals.isEmptySet();
                         return null;
@@ -684,19 +705,18 @@ public final class IntervalExtractor implements Mutable {
         points.clear();
         for (int i = count - 1; i > 0; i--) {
             final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
-            final CharSequence seq = intervalElement(constant);
+            final boolean isInterval = parseIntervalElement(constant);
             if (negated) {
-                if (seq != null) {
-                    final int lo = seq == intervalText ? 1 : 0;
-                    intervals.subtractIntervals(seq, lo, seq.length() - lo, constant.getPosition());
+                if (isInterval) {
+                    intervals.subtractIntervals(parsedIntervals);
                 } else {
                     final long value = timestampValue(constant);
                     intervals.subtractInterval(value, value);
                 }
-            } else if (seq != null) {
+            } else if (isInterval) {
                 intervals.unionPoints(points);
                 points.clear();
-                unionElement(constant, seq);
+                intervals.unionIntervals(parsedIntervals);
             } else {
                 points.add(timestampValue(constant));
             }
@@ -799,11 +819,10 @@ public final class IntervalExtractor implements Mutable {
                 || constant.getStrValue() == null) {
             return predicate;
         }
-        final CharSequence text = constant.getStrValue();
-        for (int i = 0, n = text.length(); i < n; i++) {
-            if (DateExpressionEvaluator.isDateVariable(text, i, n)) {
-                return predicate;
-            }
+        final IntervalSearch search = constant.getIntervalSearch();
+        final LongList searched = search != null ? search.getIntervals() : null;
+        if (searched == null || searched.size() != 2) {
+            return predicate;
         }
         final Function head = bounds.instantiate(predicate.argumentAt(0), input, executionContext);
         Throwable failure = null;
@@ -811,18 +830,7 @@ public final class IntervalExtractor implements Mutable {
             if (bounds.monotonicColumnId(predicate.argumentAt(0), head) != timestampColumnId) {
                 return predicate;
             }
-            parsedIntervals.clear();
-            intervalText.clear();
-            try {
-                IntervalUtils.parseTickExpr(ColumnType.getTimestampDriver(predicate.argumentAt(0).getDataType()), configuration,
-                        text, 0, text.length(), constant.getPosition(), parsedIntervals, intervalText);
-            } catch (SqlException | CairoException e) {
-                return predicate;
-            }
-            if (parsedIntervals.size() != 2) {
-                return predicate;
-            }
-            interval.of(parsedIntervals.getQuick(0), parsedIntervals.getQuick(1));
+            interval.of(searched.getQuick(0), searched.getQuick(1));
             final int soundness;
             try {
                 soundness = bounds.invertMonotonic(predicate.argumentAt(0), head, interval);
@@ -976,12 +984,12 @@ public final class IntervalExtractor implements Mutable {
             return predicate;
         }
         FunctionExpression offset = outerOffset;
-        while (offset.argumentAt(2) instanceof FunctionExpression inner) {
+        while (offsetTimestamp(offset) instanceof FunctionExpression inner) {
             offset = inner;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        final char unit = (char) ((ConstantExpression) offset.argumentAt(0)).getLongValue();
-        final int stride = (int) ((ConstantExpression) offset.argumentAt(1)).getLongValue();
+        final char unit = offsetUnit(offset);
+        final int stride = (int) offsetStride(offset);
         final TimestampDriver.TimestampAddMethod addMethod = driver.getAddMethod(unit);
         if (addMethod == null || stride == Numbers.INT_NULL) {
             return predicate;
@@ -1018,15 +1026,34 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * The spelling of an IN list element that is text spelling intervals rather than a timestamp, a string literal
-     * quoted as in SQL, or null for any other element. The binder rejects text that spells neither.
+     * The intervals the binder parsed from the text of an interval IN over the scan's timestamp, see
+     * {@link io.questdb.griffin.FunctionFactory#isIntervalSearch()}. The binder parses every constant text of such an
+     * IN, and no rewrite puts constant text in place of a column under one, so a text without them is a defect,
+     * which the filter covers by keeping the predicate.
      */
-    private CharSequence intervalElement(ConstantExpression constant) {
-        final CharSequence text = constant.getText();
-        if (text == null || IntervalUtils.isTimestampText(ColumnType.getTimestampDriver(timestampType), text)) {
-            return null;
+    private @Nullable IntervalSearch intervalSearch(ConstantExpression text) {
+        final IntervalSearch search = text.getIntervalSearch();
+        assert search != null : "interval IN text bound without its interval search";
+        assert search.getTimestampType() == timestampType : "interval search parsed at another precision";
+        return search;
+    }
+
+    /**
+     * Intersects the scan with the intervals of an interval IN, or with their complement for NOT IN.
+     */
+    private void intersectSearch(IntervalSearch search, boolean negated) {
+        final CompiledTickExpression compiledExpr = search.getCompiledExpr();
+        if (compiledExpr != null) {
+            if (negated) {
+                intervals.subtractCompiledTickExpr(compiledExpr);
+            } else {
+                intervals.intersectCompiledTickExpr(compiledExpr);
+            }
+        } else if (negated) {
+            intervals.subtractIntervals(search.getIntervals());
+        } else {
+            intervals.intersectIntervals(search.getIntervals());
         }
-        return isStringLiteral(constant) ? quote(text) : text;
     }
 
     private boolean isScalarBound(BoundExpression expression) {
@@ -1068,8 +1095,9 @@ public final class IntervalExtractor implements Mutable {
             }
             for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
                 final BoundExpression bound = call.argumentAt(i);
-                if (bound instanceof ConstantExpression) {
-                    if (isUnusableTimestampBound(bound) || ColumnType.isTimestamp(bound.getDataType()) && bound.getDataType() != timestampType) {
+                if (bound instanceof ConstantExpression constant) {
+                    if (isUnusableTimestampBound(bound) || ColumnType.isTimestamp(bound.getDataType()) && bound.getDataType() != timestampType
+                            || n == 2 && ColumnType.isVarcharOrString(bound.getDataType()) && intervalSearch(constant) == null) {
                         return false;
                     }
                 } else if (bound instanceof CursorExpression || !isRuntimePoint(bound)) {
@@ -1098,14 +1126,21 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * The SQL spelling of a string literal. Interval parsing reads a bare number as an epoch only
-     * when it is the whole sequence, so a quoted literal spelling such as '1583077401000000' is an
-     * invalid date while the same text computed by a function is an epoch.
+     * Parses into {@link #parsedIntervals} an IN list element that is text spelling intervals rather than a timestamp,
+     * by the epoch rule of {@link #isEpochAllowed}; false for any other element. The binder rejects text that spells
+     * neither.
      */
-    private CharSequence quote(CharSequence text) {
-        intervalText.clear();
-        intervalText.put('\'').put(text).put('\'');
-        return intervalText;
+    private boolean parseIntervalElement(ConstantExpression constant) throws SqlException {
+        final CharSequence text = constant.getText();
+        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        if (text == null || IntervalUtils.isTimestampText(driver, text)) {
+            return false;
+        }
+        if (!InTimestampTimestampFunctionFactory.parseIntervalElement(driver, configuration, text, parsedIntervals, intervalText,
+                isEpochAllowed(timestampType, constant))) {
+            throw SqlException.invalidDate(constant.getPosition());
+        }
+        return true;
     }
 
     /**
@@ -1174,16 +1209,26 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * Unions an IN list element: the intervals of its {@link #intervalElement spelling} when it has one, otherwise
-     * the timestamp it spells.
+     * Unions an IN list element: the intervals it spells when it is {@link #parseIntervalElement interval text},
+     * otherwise the timestamp it spells.
      */
-    private void unionElement(ConstantExpression constant, CharSequence seq) throws SqlException {
-        if (seq != null) {
-            final int lo = seq == intervalText ? 1 : 0;
-            intervals.unionIntervals(seq, lo, seq.length() - lo, constant.getPosition());
+    private void unionElement(ConstantExpression constant) throws SqlException {
+        if (parseIntervalElement(constant)) {
+            intervals.unionIntervals(parsedIntervals);
         } else {
             final long value = timestampValue(constant);
             intervals.union(value, value);
+        }
+    }
+
+    /**
+     * Unions the intervals of an interval IN, see {@link #intersectSearch}.
+     */
+    private void unionSearch(IntervalSearch search) {
+        if (search.getCompiledExpr() != null) {
+            intervals.unionCompiledTickExpr(search.getCompiledExpr());
+        } else {
+            intervals.unionIntervals(search.getIntervals());
         }
     }
 
@@ -1192,17 +1237,16 @@ public final class IntervalExtractor implements Mutable {
             unionTimestampPredicates((FunctionExpression) call.argumentAt(0), input, executionContext);
             unionTimestampPredicates((FunctionExpression) call.argumentAt(1), input, executionContext);
         } else if ("in".equals(call.getName())) {
-            final CharSequence text = call.getArgumentCount() == 2 && call.argumentAt(1) instanceof ConstantExpression constant
-                    && ColumnType.isVarcharOrString(constant.getDataType()) ? constant.getText() : null;
-            if (text != null) {
-                final CharSequence seq = isStringLiteral((ConstantExpression) call.argumentAt(1)) ? quote(text) : text;
-                final int lo = seq == text ? 0 : 1;
-                intervals.unionIntervals(seq, lo, seq.length() - lo, call.argumentAt(1).getPosition());
+            if (call.getArgumentCount() == 2 && call.argumentAt(1) instanceof ConstantExpression constant
+                    && ColumnType.isVarcharOrString(constant.getDataType())) {
+                final IntervalSearch search = intervalSearch(constant);
+                assert search != null : "union of text without its interval search";
+                unionSearch(search);
             } else {
                 for (int i = call.getArgumentCount() - 1; i > 0; i--) {
                     final BoundExpression bound = call.argumentAt(i);
                     if (bound instanceof ConstantExpression constant) {
-                        unionElement(constant, intervalElement(constant));
+                        unionElement(constant);
                     } else {
                         intervals.unionRuntimeTimestamp(bounds.instantiate(bound, input, executionContext), bound.getPosition());
                     }

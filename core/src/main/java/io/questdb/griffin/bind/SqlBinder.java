@@ -645,7 +645,7 @@ public final class SqlBinder implements Mutable {
             translating.clear();
         }
         if (!hasWindows) {
-            validateTimestampOffset(model, sourcePlan, sourceAlias(source));
+            validateTimestampOffset(model, sourcePlan, sourceAlias(source), ctx.functionFactoryCache);
         }
         final OutputSchema output = sourcePlan.getOutput();
         final OutputSchema bindingScope = hasWindows ? ctx.windowBindingScope(output) : output;
@@ -811,7 +811,7 @@ public final class SqlBinder implements Mutable {
             return pivotBinder.bindPivot(source, executionContext);
         }
         if (source.getNestedModel() != null) {
-            validateTimestampOffsetUnit(source);
+            validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
             return bindTimestamp(bindQuery(source.getNestedModel(), executionContext), source);
         } else if (source.getTableNameExpr() != null && source.getTableNameExpr().type == ExpressionNode.FUNCTION) {
             return bindTimestamp(bindFunctionSource(source.getTableNameExpr(), executionContext), source);

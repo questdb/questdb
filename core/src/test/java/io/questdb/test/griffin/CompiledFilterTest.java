@@ -1024,11 +1024,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
             createTemporalInTable();
             for (String c : new String[]{"dt", "tm", "tn"}) {
                 assertFilterWithAndWithoutJit(c + " IN '2024-01-02'", keys(1, 2), true);
-                // A text folded from an expression, a cast included, runs on the Java filter.
-                assertFilterWithAndWithoutJit(c + " IN '2024-01-02'::VARCHAR", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN ('2024-01-02'::VARCHAR)", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN '2024-01' || '-02'", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN ('2024-01' || '-02')", keys(1, 2), false);
+                // A text folded from an expression, a cast included, compiles as the literal does.
+                assertFilterWithAndWithoutJit(c + " IN '2024-01-02'::VARCHAR", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN ('2024-01-02'::VARCHAR)", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN '2024-01' || '-02'", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN ('2024-01' || '-02')", keys(1, 2), true);
                 // A bare number in quotes is a year, never a point or an epoch.
                 assertFilterWithAndWithoutJit(c + " IN '2024'", keys(1, 2, 3, 5), true);
                 assertFilterWithAndWithoutJit(c + " NOT IN '2024'", keys(4), true);
@@ -1227,12 +1227,12 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN '" + overCap + "'", 28, overCapError);
                     assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN '" + overCap + "'", 32, overCapError);
                     // The row filter parses a bind string when the cursor opens, and any parse error
-                    // fails the query at position 0.
+                    // fails the query at the bind variable.
                     bindVariableService.setStr("p", "2024-13-45");
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, "Invalid date: 2024-13-45");
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, "Invalid date: 2024-13-45");
                     bindVariableService.setStr("p", overCap);
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, overCapError);
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN :p", 0, overCapError);
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, overCapError);
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN :p", 32, overCapError);
                     // the JIT never compiles a timestamp IN over a bind variable
                     for (String sql : new String[]{"SELECT k FROM x WHERE ts IN :p", "SELECT k FROM x WHERE ts NOT IN :p"}) {
                         try (RecordCursorFactory factory = select(sql)) {
@@ -1241,7 +1241,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     }
                     // the check after each day of a date variable range reports its own message
                     bindVariableService.setStr("p", "[$today..$today+5000d]T[00,12]:00#mon;1h");
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, "Date range expansion produces too many intervals (max 1024)");
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, "Date range expansion produces too many intervals (max 1024)");
                 }
             } finally {
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);

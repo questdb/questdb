@@ -45,6 +45,15 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         this.delegate = delegate;
     }
 
+    /**
+     * The argument the delegate compares the other argument with, swapped as the arguments are.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        final int compared = delegate.getComparedTimestampIndex(1 - index);
+        return compared < 0 ? -1 : 1 - compared;
+    }
+
     @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
@@ -83,6 +92,11 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         swapArgs(args, argPositions);
         return delegate.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+    }
+
+    @Override
+    public boolean isTimestampRoundedUp(int index) {
+        return delegate.isTimestampRoundedUp(1 - index);
     }
 
     @Override

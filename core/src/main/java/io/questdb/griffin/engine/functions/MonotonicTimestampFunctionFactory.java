@@ -25,11 +25,13 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -59,24 +61,39 @@ public interface MonotonicTimestampFunctionFactory {
 
     /**
      * The type the function built for {@code call} receives its argument {@code index} as, which the bound argument
-     * does not record for runtime-constant text, see {@link RuntimeConstFunction#wrappedArgumentType}.
+     * does not record for runtime-constant text, by the decision the resolver wraps the text by, see
+     * {@link FunctionResolver#receivedArgumentType}.
      */
     static int timestampArgumentType(FunctionExpression call, int index) {
         final BoundExpression argument = call.argumentAt(index);
-        return RuntimeConstFunction.wrappedArgumentType(FunctionFactoryDescriptor.toTypeTag(call.getOverload().getArgTypeWithFlags(index)),
-                argument.getDataType(), (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0);
+        final int compared = call.getOverload().getFactory().getComparedTimestampIndex(index);
+        final int comparedType = compared >= 0 && compared < call.getArgumentCount() ? call.argumentAt(compared).getDataType() : ColumnType.UNDEFINED;
+        return FunctionResolver.receivedArgumentType(call.getOverload(), index, argument.getDataType(),
+                (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
+    }
+
+    /**
+     * Whether the factory of the call declares that the function built for it keeps the order of its timestamp
+     * argument, see {@link #preservesTimestampOrder}; false when the declaration cannot read a constant argument, as
+     * {@link #recordOrderFacts} records it.
+     */
+    static boolean declaresTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
+        final MonotonicTimestampFunctionFactory factory = of(call);
+        try {
+            return factory != null && factory.getTimestampArgumentIndex(call, arguments) >= 0 && factory.preservesTimestampOrder(call, arguments);
+        } catch (SqlException | CairoException | ImplicitCastException e) {
+            return false;
+        }
     }
 
     /**
      * Whether the order facts recorded on the call, see {@link #recordOrderFacts}, are the ones its factory declares
      * for its arguments now.
      */
-    static boolean isOrderFactsRecorded(FunctionExpression call, ConstantArguments arguments) throws SqlException {
-        final MonotonicTimestampFunctionFactory factory = of(call);
-        final int timestampIndex = factory != null ? factory.getTimestampArgumentIndex(call, arguments) : -1;
-        final boolean isIdentity = timestampIndex >= 0 && factory.isIdentity(call, arguments);
-        return call.getTimestampArgumentIndex() == timestampIndex && call.isOrderIdentity() == isIdentity
-                && call.getOrderArgumentIndex() == orderArgumentIndex(factory, call, arguments, timestampIndex, isIdentity);
+    static boolean isOrderFactsRecorded(FunctionExpression call, ConstantArguments arguments) {
+        final int facts = declaredOrderFacts(call, arguments);
+        return call.getTimestampArgumentIndex() == timestampIndex(facts) && call.isOrderIdentity() == isIdentity(facts)
+                && call.getOrderArgumentIndex() == orderIndex(facts);
     }
 
     /**
@@ -85,19 +102,48 @@ public interface MonotonicTimestampFunctionFactory {
      * {@link #getTimestampArgumentIndex}, that argument again when the built function keeps its order, see
      * {@link #preservesTimestampOrder}, or is it, see {@link #isIdentity}, and whether it is. Every construction of a
      * call description records them, so {@link io.questdb.griffin.FunctionInstantiator} finds them as the factory
-     * declares them.
+     * declares them. A declaration that cannot read a constant argument, such as a CHAR that spells no number, records
+     * none: the construction or the evaluation of the call reports the error where the call is.
      */
-    static FunctionExpression recordOrderFacts(FunctionExpression call, ConstantArguments arguments) throws SqlException {
-        final MonotonicTimestampFunctionFactory factory = of(call);
-        final int timestampIndex = factory != null ? factory.getTimestampArgumentIndex(call, arguments) : -1;
-        final boolean isIdentity = timestampIndex >= 0 && factory.isIdentity(call, arguments);
-        call.setOrderFacts(timestampIndex, orderArgumentIndex(factory, call, arguments, timestampIndex, isIdentity), isIdentity);
+    static FunctionExpression recordOrderFacts(FunctionExpression call, ConstantArguments arguments) {
+        final int facts = declaredOrderFacts(call, arguments);
+        call.setOrderFacts(timestampIndex(facts), orderIndex(facts), isIdentity(facts));
         return call;
     }
 
-    private static int orderArgumentIndex(MonotonicTimestampFunctionFactory factory, FunctionExpression call, ConstantArguments arguments,
-                                          int timestampIndex, boolean isIdentity) throws SqlException {
-        return timestampIndex >= 0 && (isIdentity || factory.preservesTimestampOrder(call, arguments)) ? timestampIndex : -1;
+    /**
+     * The order facts the factory of the call declares: the timestamp argument index plus one, shifted past a bit for
+     * whether the built function keeps the order of that argument and a bit for whether it is that argument; zero for
+     * none.
+     */
+    private static int declaredOrderFacts(FunctionExpression call, ConstantArguments arguments) {
+        final MonotonicTimestampFunctionFactory factory = of(call);
+        if (factory == null) {
+            return 0;
+        }
+        try {
+            final int timestampIndex = factory.getTimestampArgumentIndex(call, arguments);
+            if (timestampIndex < 0) {
+                return 0;
+            }
+            final boolean isIdentity = factory.isIdentity(call, arguments);
+            final boolean isOrdered = isIdentity || factory.preservesTimestampOrder(call, arguments);
+            return (timestampIndex + 1) << 2 | (isOrdered ? 2 : 0) | (isIdentity ? 1 : 0);
+        } catch (SqlException | CairoException | ImplicitCastException e) {
+            return 0;
+        }
+    }
+
+    private static boolean isIdentity(int facts) {
+        return (facts & 1) != 0;
+    }
+
+    private static int orderIndex(int facts) {
+        return (facts & 2) != 0 ? timestampIndex(facts) : -1;
+    }
+
+    private static int timestampIndex(int facts) {
+        return (facts >> 2) - 1;
     }
 
     /**

@@ -517,11 +517,12 @@ public class CompiledFilterIRSerializer implements Mutable {
     /**
      * The intervals the binder parsed for {@code ts IN '<interval>'} or {@code ts IN ('<interval>')} over a TIMESTAMP,
      * TIMESTAMP_NS or DATE key, which InTimestampTimestampFunctionFactory reads as an interval search, or null for any
-     * other call: the right operand is a literal that carries them, never re-read through a folded source.
+     * other call: the binder attaches them to the text of a call that searches intervals, whether a literal or folded
+     * text, see {@link io.questdb.griffin.FunctionFactory#isIntervalSearch()}, and the text is never re-read through
+     * its folded source.
      */
     private static @Nullable IntervalSearch intervalSearch(FunctionExpression call) {
-        if (call.getArgumentCount() == 2 && SqlKeywords.isInKeyword(call.getName())
-                && call.argumentAt(1) instanceof ConstantExpression interval && interval.isLiteral()) {
+        if (call.getArgumentCount() == 2 && call.argumentAt(1) instanceof ConstantExpression interval) {
             final IntervalSearch search = interval.getIntervalSearch();
             assert search == null || search.getTimestampType() == ColumnType.getTimestampType(call.argumentAt(0).getDataType())
                     : "interval search parsed at another precision";

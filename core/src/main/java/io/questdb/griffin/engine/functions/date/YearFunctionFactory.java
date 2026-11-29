@@ -67,7 +67,7 @@ public class YearFunctionFactory implements FunctionFactory, MonotonicTimestampF
 
     @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) {
-        return YearFunction.invert(io, ColumnType.getTimestampDriver(ColumnType.getTimestampType(call.argumentAt(0).getDataType())));
+        return YearFunction.invert(io, ColumnType.getTimestampDriver(ColumnType.getTimestampType(MonotonicTimestampFunctionFactory.timestampArgumentType(call, 0))));
     }
 
     @Override

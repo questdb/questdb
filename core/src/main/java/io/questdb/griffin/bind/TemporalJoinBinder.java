@@ -26,9 +26,10 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.HorizonJoinContext;
@@ -683,8 +684,9 @@ final class TemporalJoinBinder {
     }
 
     /**
-     * A constant-offset dateadd over the designated timestamp keeps its order when its unit adds a fixed
-     * duration, so it designates the projection when the timestamp itself is not selected.
+     * A constant timestamp offset, see {@link TimestampOffsetFunctionFactory}, over the designated timestamp keeps its
+     * order when its unit adds a fixed duration, so it designates the projection when the timestamp itself is not
+     * selected.
      */
     static void designateTimestampOffset(ProjectPlan project) {
         final OutputSchema output = project.getOutput();
@@ -700,13 +702,14 @@ final class TemporalJoinBinder {
             }
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (project.getExpressions().getQuick(i) instanceof FunctionExpression call && call.getArgumentCount() == 3
-                    && SqlKeywords.isDateaddKeyword(call.getName())
-                    && LogicalPlans.isFixedDurationDateaddUnit(call.argumentAt(0))
-                    && call.argumentAt(1) instanceof ConstantExpression stride && stride.isLiteral()
+            final BoundExpression expression = project.getExpressions().getQuick(i);
+            final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(expression);
+            if (offset != null && expression instanceof FunctionExpression call
+                    && LogicalPlans.isFixedDurationDateaddUnit(call.argumentAt(offset.getOffsetUnitIndex()))
+                    && call.argumentAt(offset.getOffsetStrideIndex()) instanceof ConstantExpression stride && stride.isLiteral()
                     && (ColumnType.tagOf(stride.getDataType()) == ColumnType.INT || ColumnType.tagOf(stride.getDataType()) == ColumnType.LONG
                     || ColumnType.tagOf(stride.getDataType()) == ColumnType.SHORT || ColumnType.tagOf(stride.getDataType()) == ColumnType.BYTE)
-                    && call.argumentAt(2) instanceof ColumnExpression column && column.getColumnId() == timestampId
+                    && call.argumentAt(offset.getOffsetTimestampIndex()) instanceof ColumnExpression column && column.getColumnId() == timestampId
                     && ColumnType.isTimestamp(output.getColumnType(i))) {
                 output.setTimestampIndex(i);
                 return;
@@ -727,10 +730,11 @@ final class TemporalJoinBinder {
     }
 
     /**
-     * The first constant-offset dateadd over the designated timestamp inverts its stride for interval
-     * pushdown, so the inverse must fit dateadd's INT stride. A projected plain timestamp takes precedence.
+     * The first constant timestamp offset over the designated timestamp, see {@link TimestampOffsetFunctionFactory},
+     * inverts its stride for interval pushdown, so the inverse must fit the INT stride. A projected plain timestamp
+     * takes precedence.
      */
-    static void validateTimestampOffset(QueryModel model, LogicalPlan input, CharSequence alias) throws SqlException {
+    static void validateTimestampOffset(QueryModel model, LogicalPlan input, CharSequence alias, FunctionFactoryCache functions) throws SqlException {
         final OutputSchema output = input.getOutput();
         final int timestampIndex = output.getTimestampIndex();
         if (timestampIndex < 0 || hasOwnTimestampContract(input)) {
@@ -745,13 +749,13 @@ final class TemporalJoinBinder {
         }
         for (int i = 0, n = columns.size(); i < n; i++) {
             final ExpressionNode ast = columns.getQuick(i).getAst();
-            if (ast.type != ExpressionNode.FUNCTION || ast.paramCount != 3 || ast.args.size() != 3
-                    || !SqlKeywords.isDateaddKeyword(ast.token) || ast.args.getQuick(2).type != ExpressionNode.CONSTANT
-                    || ast.args.getQuick(0).type != ExpressionNode.LITERAL
-                    || FunctionBinder.findColumn(ast.args.getQuick(0), output, alias) != timestampIndex) {
+            final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(functions, ast);
+            if (offset == null || TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetUnitIndex()).type != ExpressionNode.CONSTANT
+                    || TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetTimestampIndex()).type != ExpressionNode.LITERAL
+                    || FunctionBinder.findColumn(TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetTimestampIndex()), output, alias) != timestampIndex) {
                 continue;
             }
-            final ExpressionNode stride = ast.args.getQuick(1);
+            final ExpressionNode stride = TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetStrideIndex());
             final boolean isNegated = stride.type == ExpressionNode.OPERATION && stride.paramCount == 1
                     && Chars.equals(stride.token, '-') && stride.rhs != null && stride.rhs.type == ExpressionNode.CONSTANT;
             if (stride.type != ExpressionNode.CONSTANT && !isNegated) {
@@ -763,7 +767,7 @@ final class TemporalJoinBinder {
             } catch (NumericException e) {
                 continue;
             }
-            final CharSequence unit = ast.args.getQuick(2).token;
+            final CharSequence unit = TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetUnitIndex()).token;
             final int unitLength = unit.length();
             final long inverse = isNegated ? value : -value;
             if ((unitLength == 1 || unitLength == 3 && unit.charAt(0) == '\'' && unit.charAt(2) == '\'')
@@ -777,21 +781,23 @@ final class TemporalJoinBinder {
     }
 
     /**
-     * Reports an invalid dateadd unit of a dateadd-designated timestamp at the WHERE clause's reference to
-     * that timestamp, before the projection compiles, because the predicate binds below the projection.
+     * Reports an invalid unit of a timestamp designated by a timestamp offset, see
+     * {@link TimestampOffsetFunctionFactory}, at the WHERE clause's reference to that timestamp, before the projection
+     * compiles, because the predicate binds below the projection.
      */
-    static void validateTimestampOffsetUnit(QueryModel source) throws SqlException {
+    static void validateTimestampOffsetUnit(QueryModel source, FunctionFactoryCache functions) throws SqlException {
         final ExpressionNode timestamp = source.getTimestamp();
         if (timestamp == null || source.getWhereClause() == null) {
             return;
         }
         final QueryColumn column = source.getNestedModel().getAliasToColumnMap().get(timestamp.token);
         final ExpressionNode ast = column == null ? null : column.getAst();
-        if (ast == null || ast.type != ExpressionNode.FUNCTION || !SqlKeywords.isDateaddKeyword(ast.token) || ast.args.size() != 3
-                || ast.args.getQuick(0).type != ExpressionNode.LITERAL || ast.args.getQuick(2).type != ExpressionNode.CONSTANT) {
+        final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(functions, ast);
+        if (offset == null || TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetTimestampIndex()).type != ExpressionNode.LITERAL
+                || TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetUnitIndex()).type != ExpressionNode.CONSTANT) {
             return;
         }
-        final CharSequence unit = ast.args.getQuick(2).token;
+        final CharSequence unit = TimestampOffsetFunctionFactory.argument(ast, offset.getOffsetUnitIndex()).token;
         final char period = unit.length() == 1 ? unit.charAt(0)
                 : unit.length() == 3 && unit.charAt(0) == '\'' && unit.charAt(2) == '\'' ? unit.charAt(1) : 0;
         if (period == 0 || ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).getAddMethod(period) != null) {

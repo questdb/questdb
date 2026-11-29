@@ -49,6 +49,15 @@ public class NegatingFunctionFactory implements FunctionFactory {
         this.delegate = delegate;
     }
 
+    /**
+     * The negation of a comparison compares the same operands and rounds the same way: {@code NOT (ts < x)} is
+     * {@code ts >= x}, and both read a finer {@code x} rounded up.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        return delegate.getComparedTimestampIndex(index);
+    }
+
     @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
@@ -90,6 +99,11 @@ public class NegatingFunctionFactory implements FunctionFactory {
             return BooleanConstant.of(!function.getBool(null));
         }
         throw SqlException.$(position, "negating operation is not supported for result of function ").put(delegate.getSignature());
+    }
+
+    @Override
+    public boolean isTimestampRoundedUp(int index) {
+        return delegate.isTimestampRoundedUp(index);
     }
 
     @Override

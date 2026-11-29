@@ -8559,6 +8559,65 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampIntervalInFoldedText() throws Exception {
+        // The binder parses folded text as it parses a literal, so the JIT compiles the intervals of either. A row every
+        // six hours from 2024-01-01, with every tenth row NULL.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT CASE WHEN x % 10 = 0 THEN NULL ELSE dateadd('h', 6 * (x::INT - 1), '2024-01-01'::TIMESTAMP) END t,
+                            x::INT v
+                        FROM long_sequence(40)
+                    )
+                    """);
+            execute("ALTER TABLE x ADD COLUMN tn TIMESTAMP_NS");
+            execute("ALTER TABLE x ADD COLUMN d DATE");
+            execute("UPDATE x SET tn = t::TIMESTAMP_NS, d = t::DATE");
+            final String secondDay = """
+                    v
+                    5
+                    6
+                    7
+                    8
+                    """;
+            final String nullKeys = """
+                    v
+                    10
+                    20
+                    30
+                    40
+                    """;
+            for (String key : new String[]{"t", "tn", "d"}) {
+                final String query = "SELECT v FROM x WHERE " + key;
+                assertJitScalarAndVectorMatchJava(query + " IN '2024-01-0' || '2'", secondDay);
+                assertJitScalarAndVectorMatchJava(query + " IN concat('2024-01-', '02')", secondDay);
+                assertJitScalarAndVectorMatchJava(query + " IN '2024-01-02'::VARCHAR", secondDay);
+                assertJitScalarAndVectorMatchJava(query + " IN concat('2024-01-02T0', '6')", """
+                        v
+                        6
+                        """);
+                assertJitScalarAndVectorMatchJava("SELECT v FROM x WHERE NOT (" + key + " IN '2024-01-' || '02') AND v < 12", """
+                        v
+                        1
+                        2
+                        3
+                        4
+                        9
+                        10
+                        11
+                        """);
+                assertJitScalarAndVectorMatchJava(query + " IN NULL::VARCHAR", nullKeys);
+                assertJitScalarAndVectorMatchJava(query + " NOT IN NULL::VARCHAR AND v < 4", """
+                        v
+                        1
+                        2
+                        3
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testTimestampIntervalInWithEmptyIntervalSet() throws Exception {
         // 2024-01-02 is a Tuesday, so '2024-01-02#Mon' holds no interval. Its term once compiled to
         // no operand at all, and the OR over it read an operand that was not there, crashing the JVM.

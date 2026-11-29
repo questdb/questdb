@@ -47,6 +47,16 @@ public interface FunctionFactory {
     }
 
     /**
+     * The argument a comparison of TIMESTAMP values compares argument {@code index} with, or -1 when the call compares
+     * that argument with no TIMESTAMP operand, as any call other than a comparison or BETWEEN. Text, and a value finer
+     * than the operand, reaches the comparison at the operand's precision, rounded as {@link #isTimestampRoundedUp} says:
+     * {@link FunctionResolver} wraps runtime-constant text so, and the binder converts constants so.
+     */
+    default int getComparedTimestampIndex(int index) {
+        return -1;
+    }
+
+    /**
      * The row of a group whose argument the group by function the factory builds reports, when the rows of the group
      * ascend by its only argument and hold no NULL in it. The planner answers such a function from that row alone, e.g.
      * min() or first() of the designated timestamp from the first row of a table scan, max() or last() from the last.
@@ -292,6 +302,16 @@ public interface FunctionFactory {
      *
      * @return true if the first argument of the function names a table
      */
+    /**
+     * Whether a comparison reads argument {@code index}, when it is text or finer than the TIMESTAMP operand it compares
+     * the argument with, see {@link #getComparedTimestampIndex}, as the first operand value not before it rather than
+     * the last one not after it: true for the inclusive lower bound of {@code >=} and BETWEEN and the exclusive upper
+     * bound of {@code <}.
+     */
+    default boolean isTimestampRoundedUp(int index) {
+        return false;
+    }
+
     default boolean isTableNameFunction() {
         return false;
     }

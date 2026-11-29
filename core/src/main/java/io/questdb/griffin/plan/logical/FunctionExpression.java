@@ -231,13 +231,16 @@ public final class FunctionExpression extends BoundExpression {
         of(expression.overload, expression.arguments, expression.argumentPositions,
                 expression.getDataType(), expression.getFunctionFlags(), position);
         copyFacts(expression);
+        timestampArgumentIndex = expression.timestampArgumentIndex;
+        orderArgumentIndex = expression.orderArgumentIndex;
+        isOrderIdentity = expression.isOrderIdentity;
         return this;
     }
 
-    public FunctionExpression of(FunctionExpression expression, ObjList<BoundExpression> arguments) {
-        return of(expression, arguments, expression.getFunctionFlags());
-    }
-
+    /**
+     * The call over other arguments; the order facts, which depend on the arguments, stay unrecorded, see
+     * {@link #setOrderFacts}.
+     */
     public FunctionExpression of(FunctionExpression expression, ObjList<BoundExpression> arguments, int functionFlags) {
         of(expression.overload, arguments, expression.argumentPositions,
                 expression.getDataType(), functionFlags, expression.getPosition());
@@ -295,8 +298,5 @@ public final class FunctionExpression extends BoundExpression {
         isPolicyPredicate = expression.isPolicyPredicate;
         isSetOperation = expression.isSetOperation;
         isProjectedOffset = expression.isProjectedOffset;
-        orderArgumentIndex = expression.orderArgumentIndex;
-        isOrderIdentity = expression.isOrderIdentity;
-        timestampArgumentIndex = expression.timestampArgumentIndex;
     }
 }

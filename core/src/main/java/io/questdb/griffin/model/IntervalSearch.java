@@ -35,9 +35,9 @@ import org.jetbrains.annotations.Nullable;
 /**
  * The intervals an interval IN searches, {@code key IN '<interval>'}, parsed once from the constant text at the key's
  * precision: the intervals themselves, or the compiled tick expression of a text with a date variable, which yields
- * them for each "now". The binder parses the text, and the Java filter and the JIT both read the result, so they
- * search the same intervals. Every function built from the binding shares the result and reads it without changing
- * it.
+ * them for each "now". The binder parses the text, and the Java filter, the JIT and interval extraction all read the
+ * result, so they search the same intervals. Every function and interval model built from the binding shares the
+ * result and reads it without changing it.
  */
 public final class IntervalSearch {
     private final CompiledTickExpression compiledExpr;
