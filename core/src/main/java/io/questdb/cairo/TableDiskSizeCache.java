@@ -97,6 +97,13 @@ import java.util.concurrent.locks.ReentrantLock;
  * and so the cache entry, looking unchanged. File systems that report no modification time for
  * directories leave every partition uncached.
  * <p>
+ * The cache does not keep a size either within {@link #RACY_WINDOW_MILLIS} of the call that first
+ * saw the partition's {@code _txn} entry change. A commit that merges late rows into a partition
+ * in place reserves file space, commits {@code _txn} and only then gives back the space it did
+ * not write, so a size measured right after the commit carries the entry of the commit and files
+ * that are about to shrink. A partition that got such a write is walked on every call inside the
+ * window and once more after it.
+ * <p>
  * Callers measuring the same table serialize on a per-table lock; different tables proceed in
  * parallel.
  * <p>
@@ -253,12 +260,15 @@ public class TableDiskSizeCache {
         private long expiryJitter;
         // time of the measurement of the cached size
         private long measuredAt;
-        private long rowCount;
+        // row count of the partition's _txn entry at the last measurement, -1 before the first one
+        private long rowCount = -1;
         // cached size, -1 when there is none
         private long size = -1;
+        // time of the measurement that first saw the current _txn entry replace another one
+        private long txnEntryChangedAt = Long.MIN_VALUE / 2;
         // index of the partition in the _txn snapshot of the current measurement round
         private int txnIndex;
-        // fourth word of the partition's _txn entry, see TxReader#getPartitionVersionWord
+        // fourth word of the partition's _txn entry at the last measurement, see TxReader#getPartitionVersionWord
         private long versionWord;
     }
 
@@ -428,11 +438,20 @@ public class TableDiskSizeCache {
             final long versionWord = txReader.getPartitionVersionWord(index);
             final long dirMtime = ff.getLastModified(path.$());
             final long now = clock.getTicks();
+            if (partition.rowCount != rowCount || partition.versionWord != versionWord) {
+                if (partition.rowCount > -1) {
+                    // A commit changed the partition's files in place. The writer may still give back
+                    // the space the commit reserved and did not write, which it does right after the
+                    // commit and which nothing shows, so the cache keeps no size until the window passes.
+                    partition.txnEntryChangedAt = now;
+                }
+                partition.rowCount = rowCount;
+                partition.versionWord = versionWord;
+                partition.size = -1;
+            }
             if (
                     partition.size > -1
                             && partition.dirMtime == dirMtime
-                            && partition.rowCount == rowCount
-                            && partition.versionWord == versionWord
                             // the current TTL applies, a configuration reload may have changed it
                             && now - partition.measuredAt < ttl - partition.expiryJitter % (ttl / 2 + 1)
             ) {
@@ -440,10 +459,12 @@ public class TableDiskSizeCache {
             }
 
             final long size = ff.getDirSize(path);
-            if (dirMtime > 0 && now - dirMtime >= RACY_WINDOW_MILLIS) {
+            if (
+                    dirMtime > 0
+                            && now - dirMtime >= RACY_WINDOW_MILLIS
+                            && now - partition.txnEntryChangedAt >= RACY_WINDOW_MILLIS
+            ) {
                 partition.dirMtime = dirMtime;
-                partition.rowCount = rowCount;
-                partition.versionWord = versionWord;
                 partition.size = size;
                 partition.measuredAt = now;
                 // spread expiry over [ttl/2, ttl] to avoid re-walking all partitions in one call
