@@ -1038,9 +1038,9 @@ final class OperatorPlanning implements Mutable {
             final LogicalPlan input = LogicalPlans.skipRenames(aggregate.getChild());
             final int baseTimestampIndex = timestampIndex(base);
             final int timestampIndex = base != input ? PlanToFactoryRules.projectedTimestampIndex((ProjectPlan) input, baseTimestampIndex) : baseTimestampIndex;
-            PhysicalProperties.scanDirection(base, proofPins);
+            final boolean isAscending = scanDirection(base, proofPins) == PhysicalProperties.ScanDirection.FORWARD;
             validateTimestampAggregates(aggregate.getAggregates(), aggregate.getChild().getOutput(), timestampIndex,
-                    baseTimestampIndex == timestampIndex && scanDirection(base) == PhysicalProperties.ScanDirection.FORWARD);
+                    baseTimestampIndex == timestampIndex && isAscending);
         } else if (LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates())) {
             PhysicalProperties.scanDirection(base, proofPins);
         }

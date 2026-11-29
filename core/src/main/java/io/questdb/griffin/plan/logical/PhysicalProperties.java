@@ -615,10 +615,6 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the factory serves time-frame cursors: a forward table scan over page frames with random access, a
-     * designated timestamp and no filter, or a factory that passes such a scan through.
-     */
-    /**
      * Whether the factory of the plan serves the time frames that parallel WINDOW and HORIZON JOINs read from its page
      * frames, see {@link RecordCursorFactory#supportsConcurrentTimeFrameCursor()}: its time frames, unless a window join
      * pads them with empty values, which only its records hold.
@@ -627,6 +623,10 @@ public final class PhysicalProperties {
         return supportsTimeFrameCursor(plan, null, true);
     }
 
+    /**
+     * Whether the factory serves time-frame cursors: a forward table scan over page frames with random access, a
+     * designated timestamp and no filter, or a factory that passes such a scan through.
+     */
     public static Capability supportsTimeFrameCursor(LogicalPlan plan) {
         return supportsTimeFrameCursor(plan, null, false);
     }

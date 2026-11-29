@@ -291,7 +291,7 @@ public final class PlanToFactoryRules {
      * {@link #fullFatTemporalRejectedColumn}; it reads an input again for each row of another for a nested loop, see
      * {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again, see
      * {@link JoinInput#isMasterRewound()}, unless a rewind does not read that input again, see
-     * {@link #isSlaveRereadOnRewind}. A sort whose algorithm keeps row ids, see {@link SortPlan.Algorithm#isRowIdRead},
+     * {@link #isSlaveRereadOnRewind}. A sort whose algorithm keeps row ids, see {@link SortPlan.Algorithm#isInputReadByRowId},
      * reads its input by row id, as a UNION ALL reads its right input when it sorts that branch so; a light cached
      * window and a time-series DISTINCT read their input by row id. A serial HORIZON JOIN, or the aggregate that builds
      * one, see {@link #horizonRead}, reads the master by row id; a fill reads its input by row id for PREV values, see
@@ -307,9 +307,9 @@ public final class PlanToFactoryRules {
                     ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
             case AggregatePlan aggregate when horizonRead(aggregate) != null ->
                     aggregate.getAlgorithm() == AggregatePlan.Algorithm.SERIAL ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
-            case SortPlan sort -> isRowIdRead(sort.getAlgorithm()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+            case SortPlan sort -> isInputReadByRowId(sort.getAlgorithm()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
             case SetOperationPlan operation ->
-                    index == 1 && isRowIdRead(operation.getRightBranchSort()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
+                    index == 1 && isInputReadByRowId(operation.getRightBranchSort()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
             case WindowPlan window ->
                     window.getAlgorithm() == WindowPlan.Algorithm.CACHED_LIGHT ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
             case DistinctPlan distinct ->
@@ -1004,8 +1004,8 @@ public final class PlanToFactoryRules {
                 && limit.getHi() == null && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) == 1;
     }
 
-    private static boolean isRowIdRead(@Nullable SortPlan.Algorithm algorithm) {
-        return algorithm != null && algorithm.isRowIdRead();
+    private static boolean isInputReadByRowId(@Nullable SortPlan.Algorithm algorithm) {
+        return algorithm != null && algorithm.isInputReadByRowId();
     }
 
     private static InputAccess joinInputAccess(ObjList<JoinInput> ordered, int index) {
