@@ -244,8 +244,10 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
-        // Whether the cursor is a reclaimer of memoryTracker.
-        private boolean isReclaimable;
+        // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyHolder.
+        // A thread that took the cursor from the tracker before stopReclaims() removed it may call reclaim() later, and
+        // finds it off.
+        private volatile boolean isReclaimable;
         private @Nullable MemoryTracker memoryTracker;
         // A thread that frees the copy writes it under copyHolder, as the owner does while the cursor is a reclaimer.
         // The owner reads it without the lock to choose its path, and again under the lock before it touches the copy.
@@ -358,7 +360,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
             lockCopy(thread);
             try {
-                if (state == STATE_COPYING) {
+                if (isReclaimable && state == STATE_COPYING) {
                     freeCopy();
                 }
             } finally {
@@ -447,17 +449,25 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
+        // Turned on before the tracker hands the cursor out. The owner copies meanwhile, so a thread may free the copy
+        // as soon as it finds reclaims on.
         private void startReclaims() {
             assert !isReclaimable;
-            isReclaimable = memoryTracker != null && memoryTracker.addReclaimer(this);
+            if (memoryTracker != null) {
+                isReclaimable = true;
+                if (!memoryTracker.addReclaimer(this)) {
+                    isReclaimable = false;
+                }
+            }
         }
 
-        // No thread frees the copy once this returns: one that is freeing it finishes first.
+        // No thread frees the copy once this returns: one that is freeing it finishes first, and one that took the cursor
+        // from the tracker before the removal finds reclaims off.
         private void stopReclaims() {
             if (isReclaimable) {
-                isReclaimable = false;
                 memoryTracker.removeReclaimer(this);
                 lockCopy(Thread.currentThread());
+                isReclaimable = false;
                 copyHolder.set(null);
             }
         }

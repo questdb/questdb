@@ -1614,34 +1614,11 @@ public class StreamGroupByTest extends AbstractCairoTest {
     public void testRewindAndRerunKeepDoubleSums() throws Exception {
         // Floating-point sums depend on the order of their additions. The frames wholly inside a bucket add up in the
         // span maps of their lanes, so a rewind or another run adds up the same rows in the same order, however the
-        // workers share the frames, and returns the same sums.
-        run((engine, compiler, context) -> {
-            engine.execute("CREATE TABLE t AS (SELECT rnd_double() d, rnd_int(1, 2, 0) k, timestamp_sequence('2024-01-01', 7_000_000) ts"
-                    + " FROM long_sequence(" + 200 * frameRows + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
-            for (String sql : new String[]{
-                    "SELECT timestamp_floor('1h', ts) bucket, k, sum(d), avg(d) FROM t",
-                    "SELECT ts, k, sum(d), avg(d) FROM t SAMPLE BY 1h",
-                    "SELECT ts, k, sum(d), avg(d) FROM t WHERE d > 0.01 SAMPLE BY 1h",
-                    "SELECT ts, k, sum(d), avg(d) FROM t SAMPLE BY 1h ORDER BY ts DESC"
-            }) {
-                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    assertStream(factory, true);
-                    final String expected = sortedLines(read(factory, context));
-                    final StringSink sink = new StringSink();
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        for (int i = 0; i < 20; i++) {
-                            sink.clear();
-                            CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
-                            Assert.assertEquals(sql, expected, sortedLines(sink));
-                            cursor.toTop();
-                        }
-                    }
-                    for (int i = 0; i < 5; i++) {
-                        Assert.assertEquals(sql, expected, sortedLines(read(factory, context)));
-                    }
-                }
-            }
-        });
+        // workers share the frames, and returns the same sums: on fiber workers, as the server runs by default, as on
+        // worker threads.
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            run(mode, (engine, compiler, context) -> assertDoubleSumsRepeat(engine, compiler, context, mode));
+        }
     }
 
     @Test
@@ -4236,8 +4213,18 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             nextFrameReducer.compareAndSet(null, Thread.currentThread());
                         }
                         // The owner publishes the frames, which it may not do while it holds one, so only a worker holds
-                        // a frame, and one that leaves room for frame h + 2L in the table.
-                        if (frame > 0 && frame + 2L * laneCount <= 64 && Thread.currentThread() != owner && heldFrame.compareAndSet(-1, frame)) {
+                        // a frame, and one that leaves room for frame h + 2L in the table. An owner that takes such a frame
+                        // while the workers sleep goes on with it only once a worker holds another, so that one does.
+                        final boolean isHoldable = frame > 0 && frame + 2L * laneCount <= 64;
+                        if (isHoldable && Thread.currentThread() == owner) {
+                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                            while (heldFrame.get() < 0) {
+                                if (System.nanoTime() > deadline) {
+                                    throw new AssertionError("no worker held a frame");
+                                }
+                                Os.pause();
+                            }
+                        } else if (isHoldable && heldFrame.compareAndSet(-1, frame)) {
                             holder.set(Thread.currentThread());
                             final long dispatchable = frame + 2L * laneCount;
                             final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -4480,29 +4467,22 @@ public class StreamGroupByTest extends AbstractCairoTest {
         return count;
     }
 
-    // Opens a cursor of HELD_FRAME_SQL and reads its first row while a worker holds frame h and the owner stages frame h + L
-    // behind it. The owner may reduce the first frames of the lanes itself, and then no worker holds one: the run starts
-    // over. The caller releases frame h.
+    // Opens a cursor of HELD_FRAME_SQL and reads its first row while a worker holds frame h, which keeps frame h + L staged
+    // behind it. The caller releases frame h.
     private static RecordCursor openWithHeldFrame(RecordCursorFactory factory, SqlExecutionContext context, FrameHolder holder) throws SqlException {
         final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
-        for (int run = 0; run < 100; run++) {
-            holder.arm(stream.getAtom().getLaneCount());
-            final RecordCursor cursor = factory.getCursor(context);
-            try {
-                Assert.assertTrue(cursor.hasNext());
-                final long heldFrame = holder.getHeldFrame();
-                if (heldFrame > 0 && stream.getStagedFrame(holder.getHeldLane()) == heldFrame + holder.getLaneCount()) {
-                    return cursor;
-                }
-            } catch (Throwable th) {
-                holder.release();
-                cursor.close();
-                throw th;
-            }
+        holder.arm(stream.getAtom().getLaneCount());
+        final RecordCursor cursor = factory.getCursor(context);
+        try {
+            Assert.assertTrue(cursor.hasNext());
+            holder.awaitHeldFrame();
+            Assert.assertEquals(holder.getHeldFrame() + holder.getLaneCount(), stream.getStagedFrame(holder.getHeldLane()));
+            return cursor;
+        } catch (Throwable th) {
             holder.release();
             cursor.close();
+            throw th;
         }
-        throw new AssertionError("no worker held a frame");
     }
 
     private static void convertFirstDayToParquet(CairoEngine engine, SqlExecutionContext context) throws Exception {
@@ -4732,6 +4712,35 @@ public class StreamGroupByTest extends AbstractCairoTest {
         return String.join("\n", lines);
     }
 
+    private void assertDoubleSumsRepeat(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, WorkerPoolMode mode) throws Exception {
+        engine.execute("DROP TABLE IF EXISTS t", context);
+        engine.execute("CREATE TABLE t AS (SELECT rnd_double() d, rnd_int(1, 2, 0) k, timestamp_sequence('2024-01-01', 7_000_000) ts"
+                + " FROM long_sequence(" + 200 * frameRows + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
+        for (String sql : new String[]{
+                "SELECT timestamp_floor('1h', ts) bucket, k, sum(d), avg(d) FROM t",
+                "SELECT ts, k, sum(d), avg(d) FROM t SAMPLE BY 1h",
+                "SELECT ts, k, sum(d), avg(d) FROM t WHERE d > 0.01 SAMPLE BY 1h",
+                "SELECT ts, k, sum(d), avg(d) FROM t SAMPLE BY 1h ORDER BY ts DESC"
+        }) {
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                assertStream(factory, true);
+                final String expected = sortedLines(read(factory, context));
+                final StringSink sink = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    for (int i = 0; i < 20; i++) {
+                        sink.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                        Assert.assertEquals(mode + ": " + sql, expected, sortedLines(sink));
+                        cursor.toTop();
+                    }
+                }
+                for (int i = 0; i < 5; i++) {
+                    Assert.assertEquals(mode + ": " + sql, expected, sortedLines(read(factory, context)));
+                }
+            }
+        }
+    }
+
     private void assertFirstFrameCapacityMatchesGroups(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
@@ -4755,12 +4764,18 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     private void run(CustomisableRunnable runnable) throws Exception {
-        assertMemoryLeak(() -> TestUtils.execute(workers == 0 ? null : new TestWorkerPool(workers), runnable, configuration, LOG));
+        run(WorkerPoolMode.LEGACY, runnable);
+    }
+
+    private void run(WorkerPoolMode workerPoolMode, CustomisableRunnable runnable) throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(workers == 0 ? null : new TestWorkerPool(workers, workerPoolMode), runnable, configuration, LOG));
     }
 
     // Makes the first worker that starts one of the frames 1 to L - 1, the first frames of their lanes, hold it, as frame h,
-    // until release(). Frame h keeps its lane busy, so the owner stages frame h + L once it dispatches that far, see
-    // PageFrameSequence.stagedTasks, and meanwhile returns the first row of the query from frame 0.
+    // until release(). Frame h keeps its lane busy, so the owner stages frame h + L as it dispatches the first frames, see
+    // PageFrameSequence.stagedTasks, and meanwhile returns the first row of the query from frame 0. An owner that steals
+    // one of these frames while the workers sleep goes on with it only once a worker holds another, so a worker always
+    // holds one: the owner takes them one at a time, and L - 1 is at least 2 here.
     private static final class FrameHolder implements TestLatchedCounterFunctionFactory.Callback {
         private final int frameRows;
         private final AtomicLong heldFrame = new AtomicLong(-1);
@@ -4777,7 +4792,12 @@ public class StreamGroupByTest extends AbstractCairoTest {
         public boolean onGet(Record rec, int count) {
             final long x = rec.getLong(1);
             final long frame = (x - 1) / frameRows;
-            if ((x - 1) % frameRows == 0 && frame > 0 && frame < laneCount && Thread.currentThread() != owner && heldFrame.compareAndSet(-1, frame)) {
+            if ((x - 1) % frameRows != 0 || frame < 1 || frame >= laneCount) {
+                return true;
+            }
+            if (Thread.currentThread() == owner) {
+                awaitHeldFrame();
+            } else if (heldFrame.compareAndSet(-1, frame)) {
                 final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                 while (!isReleased.get()) {
                     if (System.nanoTime() > deadline) {
@@ -4799,6 +4819,16 @@ public class StreamGroupByTest extends AbstractCairoTest {
             this.laneCount = laneCount;
             isReleased.set(false);
             heldFrame.set(-1);
+        }
+
+        void awaitHeldFrame() {
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            while (heldFrame.get() < 0) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("no worker held a frame");
+                }
+                Os.pause();
+            }
         }
 
         // No frame is held from now on.

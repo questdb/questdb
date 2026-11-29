@@ -55,6 +55,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -296,12 +297,13 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testCrossJoinCopiesNegativeLimitThatStreams() throws Exception {
-        // Under the query memory limit, the copy under LIMIT -100 gives up and streams its base, so each rewind runs
-        // the stream GROUP BY again. The join keeps its own copy of the limit's rows, so the stream runs as often
-        // under one outer row as under five, and every outer row joins the same 100 rows. Small pages let the
-        // copy of 100 rows fit the limit that the copy of 10,000 rows breaches. Workers allocate frame results against
-        // the same limit meanwhile, and one that reaches it frees the copy rather than fail the query.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 65_536);
+        // Under the memory limit, the copy under LIMIT -100 gives up and streams its base, so each rewind runs the
+        // stream GROUP BY again. The join keeps its own copy of the limit's rows, so the stream runs as often under one
+        // outer row as under five, and every outer row joins the same 100 rows. Small pages let the copy of 100 rows
+        // fit the limit that the copy of 10,000 rows breaches. Workers allocate frame results against the same limit
+        // meanwhile, and one that reaches it frees the copy rather than fail the query. The query registry keeps a
+        // tracker of the MAT_VIEW_REFRESH workload, where it would put one of its own in place of a QUERY tracker.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 65_536);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4096);
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -314,19 +316,29 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             );
             final String sql = "SELECT count() n, sum(s.c) c, sum(s.s) s FROM %s o CROSS JOIN "
                     + "(SELECT ts, count() c, sum(v) s FROM big WHERE test_latched_counter() GROUP BY ts LIMIT -100) s";
-            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
+            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                 context.setMemoryTracker(tracker);
+                final AtomicLong maxUsed = new AtomicLong();
+                final TestLatchedCounterFunctionFactory.Callback usageSampler = new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        maxUsed.accumulateAndGet(tracker.getUsed(), Math::max);
+                        return true;
+                    }
+                };
                 try {
                     // The last 100 buckets hold one row each, v = 9_901 to 10_000.
                     final int oneRowReads = countFilterCalls(engine, context, sql.formatted("(SELECT * FROM m WHERE x = 1)"), """
                             n\tc\ts
                             100\t100\t995050
-                            """);
+                            """, usageSampler);
                     final int fiveRowReads = countFilterCalls(engine, context, sql.formatted("m"), """
                             n\tc\ts
                             500\t500\t4975250
-                            """);
+                            """, usageSampler);
                     Assert.assertEquals(oneRowReads, fiveRowReads);
+                    // The queries charged the tracker, and gave back all they charged.
+                    Assert.assertTrue(maxUsed.get() > 0);
                     Assert.assertEquals(0, tracker.getUsed());
                 } finally {
                     context.setMemoryTracker(null);
@@ -509,6 +521,30 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             Assert.assertFalse(cursor.hasNext());
             Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
             Assert.assertEquals(copyBytes, tracker.getUsed());
+        }));
+    }
+
+    @Test
+    public void testLaxCopyKeepsCopyForReclaimerCalledLate() throws Exception {
+        // A thread that took the copy from the tracker as a reclaimer right before the owner stopped reclaims may call it
+        // later. The copy must stay then: a free that landed while the owner replays the copy after a rewind would cut
+        // the replay short, and the rewind would miss rows.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            Assert.assertEquals(1, tracker.getReclaimerCount());
+            final MemoryTracker.Reclaimer reclaimer = (MemoryTracker.Reclaimer) cursor;
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            // The copy holds every base row, so the owner stopped reclaims.
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            final long copyBytes = tracker.getUsed();
+            reclaimer.reclaim();
+            Assert.assertEquals(copyBytes, tracker.getUsed());
+            cursor.toTop();
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            // The rewind replayed the copy, and the base was read once.
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
         }));
     }
 
@@ -908,7 +944,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testMemoryLimitStreamsExactRows() throws Exception {
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 65_536);
+        // The query registry keeps a tracker of the MAT_VIEW_REFRESH workload, where it would put one of its own in place of
+        // a QUERY tracker, so the assertions below read the tracker that the queries charged.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 65_536);
         run((engine, compiler, context) -> {
             createTables(engine, context);
             engine.execute(
@@ -919,7 +957,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     context
             );
             final String sub = "SELECT ts, count() c, sum(v) s FROM big GROUP BY ts";
-            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
+            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                 context.setMemoryTracker(tracker);
                 try {
                     assertQuery("SELECT count() n, sum(s.c) c, sum(s.s) s, min(s.ts) lo, max(s.ts) hi, "
@@ -927,7 +965,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(context)
                             .noLeakCheck()
-                            .failsWith("query memory limit exceeded [workload=QUERY");
+                            .failsWith("query memory limit exceeded [workload=MAT_VIEW_REFRESH");
                     Assert.assertEquals(0, tracker.getUsed());
                     assertQuery("SELECT count() n, sum(c) c, sum(s) s, min(ts) lo, max(ts) hi FROM (" + sub + " ORDER BY ts LIMIT -9000)")
                             .withEngine(engine)
@@ -1254,7 +1292,17 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     // Runs the query once and returns how often its filter ran, after checking the result.
     private static int countFilterCalls(CairoEngine engine, SqlExecutionContext context, String sql, String expected) throws SqlException {
-        TestLatchedCounterFunctionFactory.reset(null);
+        return countFilterCalls(engine, context, sql, expected, null);
+    }
+
+    private static int countFilterCalls(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            String sql,
+            String expected,
+            @Nullable TestLatchedCounterFunctionFactory.Callback callback
+    ) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(callback);
         final String actual = TestUtils.printSqlToString(engine, context, sql, new StringSink());
         final int calls = TestLatchedCounterFunctionFactory.getCount();
         TestUtils.assertEquals(sql, expected, actual);
