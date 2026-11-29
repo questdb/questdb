@@ -66,7 +66,11 @@ import org.junit.Test;
  *       fuzz harness propagates as a test failure;</li>
  *   <li>asserts the WAL and parallel-WAL tables match the single-threaded non-WAL
  *       reference row-for-row AND index-for-index (assertRandomIndexes), so a
- *       posting/covering index returning wrong rows fails immediately.</li>
+ *       posting/covering index returning wrong rows fails immediately;</li>
+ *   <li>plants one-shot faults on the posting seal purge log, which the
+ *       PostingSealPurgeJob of the pool meets in its own writes: it drains and
+ *       purges without the log, reopens it on its retry schedule and writes its
+ *       queue back, while the index reads keep matching.</li>
  * </ul>
  * Reproduce a failure by replacing {@code generateRandom(LOG)} with
  * {@code generateRandom(LOG, s0, s1)} using the {@code random seeds: ...} log line.
@@ -77,6 +81,8 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingO3NativeSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Native-only (no parquet): exercises O3CopyJob.updateIndex on per-partition
         // O3Basket indexers + the writer-thread covering reseal sweep
         // (sealPostingIndexForPartition: discardForRebuild -> index -> commitDense ->
@@ -116,6 +122,8 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingParquetO3SpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Parquet rewrite: O3PartitionJob.updateParquetIndexes runs on the workers
         // and each calls back into TableWriter.deferParquetPostingSealPurges under
         // parquetSealPurgeLock; several partitions in flight contend on the shared
@@ -159,7 +167,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 prepareReplaceOnParquetList(rnd, tableNameNoWal, tableNameWal, tableNameWalParallel)
         );
         counts.log(LOG, getTestName());
-        // The follow-up list writes into a parquet partition's day on both WAL tables. A replace
+        // The follow-up list writes into a parquet partition on both WAL tables. A replace
         // that drops whole days can remove that partition before any write reaches it, and the
         // later rows then build a native partition in its place.
         Assert.assertTrue("no parquet O3 ran: " + counts, counts.getWritten() + counts.getReplaceRemoval() > 0);
@@ -169,6 +177,8 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingSquashSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Maximal split/squash churn: split-min-size=1, max-splits=1 means every O3
         // insert into a partition splits it and the next commit squashes, repeatedly
         // reseal-ing the merged partition's covering index under spill pressure.
@@ -367,7 +377,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
             Assert.assertTrue("no parquet partition in " + tableNames.getQuick(i), countParquetPartitions(tableNames.getQuick(i)) > 0);
         }
 
-        // The list's rows go into one Parquet partition's day. The table's partitions need not
+        // The list's rows go into one Parquet partition. The table's partitions need not
         // be contiguous (TTL, drops, truncate), so a list spread over [min, max] can miss them
         // all. A replace range reaches about 7.4 h past its rows, so neighbours are hit too.
         final long startTimestamp;
@@ -383,7 +393,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
             // FuzzRunner.generateTransactions() takes micros whatever the table's timestamp type
             final TimestampDriver driver = ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType());
             startTimestamp = driver.toMicros(reader.getPartitionTimestampByIndex(partitionIndex));
-            endTimestamp = MicrosTimestampDriver.INSTANCE.addDays(startTimestamp, 1);
+            endTimestamp = MicrosTimestampDriver.INSTANCE.getPartitionAddMethod(reader.getPartitionedBy()).calculate(startTimestamp, 1);
             LOG.info().$("follow-up list targets parquet [table=").$(tableNameWal)
                     .$(", partitions=").$(reader.getPartitionCount())
                     .$(", parquetPartitions=").$(parquetPartitions.size())
