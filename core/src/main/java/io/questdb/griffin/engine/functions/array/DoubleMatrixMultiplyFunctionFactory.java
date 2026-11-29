@@ -74,9 +74,9 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
         return new Func(configuration, leftArg, rightArg, leftArgPos, rightArgPos);
     }
 
-    // A bind variable reports unknown (-1) dimensionality until a non-NULL value is bound.
+    // A bind variable, or a column that carries one, has no known dimensionality; getArray() checks each row's array.
     private static void validateDimensionality(Function arg, int argPos, String side) throws SqlException {
-        if (ColumnType.decodeWeakArrayDimensionality(arg.getType()) > 2) {
+        if (ColumnType.decodeKnownArrayDimensionality(arg.getType()) > 2) {
             throw SqlException.position(argPos).put(side).put(" array is not one or two-dimensional");
         }
     }
@@ -128,11 +128,15 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
                 leftDerived.of(left);
                 leftDerived.prependDimensions(1);
                 left = leftDerived;
+            } else if (left.getDimCount() != 2) {
+                throw CairoException.nonCritical().position(leftArgPos).put("left array is not one or two-dimensional");
             }
             if (right.getDimCount() == 1) {
                 rightDerived.of(right);
                 rightDerived.appendDimensions(1);
                 right = rightDerived;
+            } else if (right.getDimCount() != 2) {
+                throw CairoException.nonCritical().position(rightArgPos).put("right array is not one or two-dimensional");
             }
             int commonDimLen = left.getDimLen(1);
             if (right.getDimLen(0) != commonDimLen) {

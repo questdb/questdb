@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.array;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
@@ -80,12 +81,18 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         return new ArrayIndexOfFunc(arrayArg, arrayArgPos, valueArg);
     }
 
+    private static void checkOneDimensional(ArrayView array, int position) {
+        if (array.getDimCount() != 1) {
+            throw CairoException.nonCritical().position(position).put("array is not one-dimensional");
+        }
+    }
+
     private static int linearSearchNaN(ArrayView array) {
         if (array.isNull() || array.isEmpty()) {
             return Numbers.INT_NULL;
         }
         final int stride = array.getStride(0);
-        for (int i = 0, index = 0, dimLen = array.getDimLen(0); i < dimLen; i++, index += stride) {
+        for (int i = 0, index = 0, n = array.getDimLen(0); i < n; i++, index += stride) {
             if (Numbers.isNull(array.getDouble(index))) {
                 return i;
             }
@@ -131,6 +138,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
             if (array.isNull()) {
                 return Numbers.INT_NULL;
             }
+            checkOneDimensional(array, arrayArgPos);
             double value = valueArg.getDouble(rec);
             int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
             return Numbers.INT_NULL == index ? Numbers.INT_NULL : index + 1;
@@ -149,7 +157,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-            if (ColumnType.decodeWeakArrayDimensionality(arrayArg.getType()) > 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(arrayArg.getType()) > 1) {
                 throw SqlException.position(arrayArgPos).put("array is not one-dimensional");
             }
         }
@@ -182,6 +190,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
             if (arr.isNull()) {
                 return Numbers.INT_NULL;
             }
+            checkOneDimensional(arr, arrayArgPos);
             int pos = linearSearchValue(arr, value);
             return Numbers.INT_NULL == pos ? Numbers.INT_NULL : pos + 1;
         }
@@ -194,7 +203,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             UnaryFunction.super.init(symbolTableSource, executionContext);
-            if (ColumnType.decodeWeakArrayDimensionality(arrayArg.getType()) > 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(arrayArg.getType()) > 1) {
                 throw SqlException.position(arrayArgPos).put("array is not one-dimensional");
             }
         }
@@ -220,14 +229,15 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
             if (arr.isNull()) {
                 return Numbers.INT_NULL;
             }
-            final int index = linearSearchNaN(arr);
-            return Numbers.INT_NULL == index ? Numbers.INT_NULL : index + 1;
+            checkOneDimensional(arr, arrayArgPos);
+            final int pos = linearSearchNaN(arr);
+            return Numbers.INT_NULL == pos ? Numbers.INT_NULL : pos + 1;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             UnaryFunction.super.init(symbolTableSource, executionContext);
-            if (ColumnType.decodeWeakArrayDimensionality(arrayArg.getType()) > 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(arrayArg.getType()) > 1) {
                 throw SqlException.position(arrayArgPos).put("array is not one-dimensional");
             }
         }

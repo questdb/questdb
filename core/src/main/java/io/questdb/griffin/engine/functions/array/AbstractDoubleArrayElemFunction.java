@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.array;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
@@ -85,11 +86,15 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
      */
     protected int[] inputShape;
     /**
+     * Dimensionality the arguments' types give in init(), or -1 when none of them knows it.
+     */
+    private int knownDims;
+    /**
      * Scratch: per-dimension max across all inputs (size nDims).
      */
     protected int[] maxShape;
     /**
-     * Number of array dimensions; 0 until resolved from weak dims.
+     * Number of array dimensions of the current row's output; 0 until a row resolves it.
      */
     protected int nDims;
     /**
@@ -98,13 +103,10 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
     protected int[] outStrides;
 
     protected AbstractDoubleArrayElemFunction(CairoConfiguration configuration, int position, ObjList<Function> args, int type) {
-        this.position = position;
         this.args = args;
+        this.position = position;
         this.arrayOut = new DirectArray(configuration);
-        this.type = type;
-        if (!ColumnType.isArrayWithWeakDims(type)) {
-            ofDims(type);
-        }
+        resolveType(ColumnType.decodeKnownArrayDimensionality(type));
     }
 
     @Override
@@ -120,15 +122,19 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
 
     @Override
     public ArrayView getArray(Record rec) {
-        boolean canUseFlatPath = scanInputs(rec);
+        final int rowDims = scanInputs(rec);
+        if (rowDims < 0) {
+            return ArrayConstant.NULL;
+        }
+        setDims(rowDims);
+        final boolean canUseFlatPath = computeMaxShape();
 
         long totalFlatLen = 1;
         for (int d = 0; d < nDims; d++) {
             arrayOut.setDimLen(d, maxShape[d]);
             totalFlatLen *= maxShape[d];
         }
-        // nDims stays 0 only when every argument is a NULL bind variable
-        if (nDims == 0 || totalFlatLen == 0) {
+        if (totalFlatLen == 0) {
             return ArrayConstant.NULL;
         }
         arrayOut.applyShape();
@@ -152,11 +158,15 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         MultiArgFunction.super.init(symbolTableSource, executionContext);
-        final int resolvedType = resolveType(position, args);
-        if (!ColumnType.isArrayWithWeakDims(resolvedType)) {
-            this.type = resolvedType;
-            ofDims(resolvedType);
+        int resolvedDims = -1;
+        for (int i = 0, n = args.size(); i < n; i++) {
+            int d = ColumnType.decodeKnownArrayDimensionality(args.getQuick(i).getType());
+            if (d > 0) {
+                resolvedDims = d;
+                break;
+            }
         }
+        resolveType(resolvedDims);
     }
 
     @Override
@@ -216,39 +226,25 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
         }
     }
 
-    private void ofDims(int type) {
-        final int dims = ColumnType.decodeArrayDimensionality(type);
-        nDims = dims;
-        arrayOut.setType(type);
-        maxShape = new int[dims];
-        coords = new int[dims];
-        inputShape = new int[dims];
-        outStrides = new int[dims];
-    }
-
     /**
-     * Evaluates all arguments once, caching views in {@link #cachedViews}.
-     * Populates {@link #maxShape} with the per-dimension max across non-null inputs.
-     * Checks whether the flat fast path is usable: all non-null inputs must be
-     * vanilla row-major with inner dimensions (d &ge; 1) matching the output's.
+     * Populates {@link #maxShape} with the per-dimension max across the non-null inputs
+     * that {@link #scanInputs} cached. Checks whether the flat fast path is usable: all
+     * non-null inputs must be vanilla row-major with inner dimensions (d &ge; 1) matching
+     * the output's.
      *
      * @return true if the flat path can be used, false if coordinate path is needed
      */
-    private boolean scanInputs(Record rec) {
+    private boolean computeMaxShape() {
         for (int d = 0; d < nDims; d++) {
             maxShape[d] = 0;
         }
-        int n = args.size();
-        cachedViews.clear();
-        cachedViews.setPos(n);
+        int n = cachedViews.size();
         boolean canUseFlatPath = true;
         for (int i = 0; i < n; i++) {
-            ArrayView a = args.getQuick(i).getArray(rec);
-            if (a == null || a.isNull()) {
-                cachedViews.setQuick(i, null);
+            ArrayView a = cachedViews.getQuick(i);
+            if (a == null) {
                 continue;
             }
-            cachedViews.setQuick(i, a);
             for (int d = 0; d < nDims; d++) {
                 maxShape[d] = Math.max(maxShape[d], a.getDimLen(d));
             }
@@ -272,6 +268,56 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
         return canUseFlatPath;
     }
 
+    private void resolveType(int dims) {
+        knownDims = dims > 0 ? dims : -1;
+        if (dims > 0) {
+            type = ColumnType.encodeArrayType(ColumnType.DOUBLE, dims);
+            setDims(dims);
+        } else {
+            type = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true);
+        }
+    }
+
+    /**
+     * Evaluates all arguments once, caching views in {@link #cachedViews}, and checks
+     * that the non-null ones share the dimensionality of the output.
+     *
+     * @return the dimensionality of the row's output, or -1 if every input is NULL
+     */
+    private int scanInputs(Record rec) {
+        int rowDims = knownDims;
+        boolean hasValue = false;
+        int n = args.size();
+        cachedViews.clear();
+        cachedViews.setPos(n);
+        for (int i = 0; i < n; i++) {
+            ArrayView a = args.getQuick(i).getArray(rec);
+            if (a.isNull()) {
+                cachedViews.setQuick(i, null);
+                continue;
+            }
+            if (rowDims < 0) {
+                rowDims = a.getDimCount();
+            } else if (a.getDimCount() != rowDims) {
+                throw CairoException.nonCritical().position(position).put("dimension mismatch");
+            }
+            cachedViews.setQuick(i, a);
+            hasValue = true;
+        }
+        return hasValue ? rowDims : -1;
+    }
+
+    private void setDims(int dims) {
+        if (nDims != dims) {
+            nDims = dims;
+            maxShape = new int[dims];
+            coords = new int[dims];
+            inputShape = new int[dims];
+            outStrides = new int[dims];
+            arrayOut.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, dims));
+        }
+    }
+
     /**
      * Validates that all arguments are DOUBLE[] with consistent dimensionality.
      *
@@ -292,10 +338,6 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
                 throw SqlException.$(argPositions.getQuick(i), "expected DOUBLE[] argument");
             }
         }
-        return resolveType(position, args);
-    }
-
-    private static int resolveType(int position, ObjList<Function> args) throws SqlException {
         final int type = ResultTypes.doubleArrayElementwise(ResultTypes.argTypes(args));
         if (type == ColumnType.UNDEFINED) {
             throw SqlException.$(position, "dimension mismatch");

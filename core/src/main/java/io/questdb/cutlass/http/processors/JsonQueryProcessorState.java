@@ -113,7 +113,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final ObjList<StateResumeAction> resumeActions = new ObjList<>();
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
-    private final long statementTimeout;
     private byte apiVersion = DEFAULT_API_VERSION;
     private long clientWaitAccumNanos;
     // -1 when not parked; doubles as the isParked flag.
@@ -177,7 +176,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         resumeActions.extendAndSet(QUERY_ERROR_SUFFIX, (response, _) -> querySuffix(response));
         resumeActions.extendAndSet(QUERY_RECORD_ERROR_SUFFIX, (response, _) -> querySuffix(response));
         this.nanosecondClock = nanosecondClock;
-        this.statementTimeout = httpConnectionContext.getRequestHeader().getStatementTimeout();
         this.keepAliveHeader = keepAliveHeader;
     }
 
@@ -353,7 +351,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     public long getStatementTimeout() {
-        return statementTimeout;
+        return httpConnectionContext.getRequestHeader().getStatementTimeout();
     }
 
     public LogRecord info() {
