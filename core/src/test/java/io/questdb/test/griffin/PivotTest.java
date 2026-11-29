@@ -4131,6 +4131,10 @@ public class PivotTest extends AbstractSqlParserTest {
                     .fails(47, "PIVOT IN values 2.0E-10 and 0.0 are too close to tell apart");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9e-10))")
                     .fails(45, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.99999988792e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.99999988792E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9999999439600002e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.9999999439600002E-10 are too close to tell apart");
             final String apart = """
                     a\tb
                     5\t10
@@ -4155,6 +4159,22 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("INSERT INTO vals VALUES (0.0), (1.2e-10)");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (SELECT d FROM vals))")
                     .fails(40, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+            execute("CREATE TABLE apart (d DOUBLE)");
+            execute("INSERT INTO apart VALUES (NULL), (0.0), (NULL), (-0.0), (2.0000001e-10)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (SELECT d FROM apart))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            NULL\t0.0\t2.0000001E-10
+                            null\t5\t10
+                            """);
+            assertQuery("SELECT sum(CASE WHEN d = NULL THEN v END) a, sum(CASE WHEN d = 0.0 THEN v END) b, sum(CASE WHEN d = 2.0000001e-10 THEN v END) c FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            null\t5\t10
+                            """);
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (9007199254740992 AS a, 9007199254740993 AS b))")
                     .noRandomAccess()
                     .expectSize()
@@ -4706,6 +4726,35 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("CREATE TABLE us (s SYMBOL, sym SYMBOL)");
             assertExceptionNoLeakCheck("SELECT * FROM t JOIN us ON t.s = us.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
                     137, "Ambiguous column [name=sym]");
+        });
+    }
+
+    @Test
+    public void testPivotWindowJoinOverJoinedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createWindowJoinTables();
+            execute("CREATE TABLE u (s SYMBOL, w INT)");
+            execute("INSERT INTO u VALUES ('a', 1), ('b', 2)");
+            final String pivot = """
+                    SELECT * FROM t JOIN u ON t.s = u.s
+                    WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    PIVOT (sum(px) FOR w IN (1, 2))
+                    """;
+            assertSqlCursors("""
+                    SELECT sum(CASE WHEN w = 1 THEN px END) "1", sum(CASE WHEN w = 2 THEN px END) "2"
+                    FROM (
+                        SELECT w, sum(px) px FROM t JOIN u ON t.s = u.s
+                        WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    )
+                    """, pivot);
+            assertQuery(pivot)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            1\t2
+                            250.0\t45.0
+                            """);
         });
     }
 

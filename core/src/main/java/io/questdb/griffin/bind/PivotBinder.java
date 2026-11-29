@@ -150,16 +150,19 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Whether a key value of a FLOAT key, or of a DOUBLE key, equals both {@code a} and {@code b} as = finds it: the
-     * value of the key's type nearest to the middle of the two, or one next to it.
+     * Whether a key value of a FLOAT key, or of a DOUBLE key, equals both {@code a} and {@code b} as = finds it. The
+     * values that equal both lie around the middle of the two, so the values of the key's type nearest the middle
+     * decide: the middle itself for a DOUBLE key, and the FLOAT values below and above it for a FLOAT key.
      */
     private static boolean hasCommonKey(double a, double b, boolean isFloat) {
         final double middle = a + (b - a) / 2;
-        if (isFloat) {
-            final float key = (float) middle;
-            return isEqualToBoth(key, a, b) || isEqualToBoth(Math.nextUp(key), a, b) || isEqualToBoth(Math.nextDown(key), a, b);
+        if (!isFloat) {
+            return isEqualToBoth(middle, a, b);
         }
-        return isEqualToBoth(middle, a, b) || isEqualToBoth(Math.nextUp(middle), a, b) || isEqualToBoth(Math.nextDown(middle), a, b);
+        final float nearest = (float) middle;
+        final float below = nearest <= middle ? nearest : Math.nextDown(nearest);
+        final float above = nearest >= middle ? nearest : Math.nextUp(nearest);
+        return isEqualToBoth(below, a, b) || isEqualToBoth(above, a, b);
     }
 
     /**
