@@ -64,8 +64,8 @@ import org.jetbrains.annotations.Nullable;
  * from the table metadata, the counts from {@code _txn} (from a table reader when the table holds
  * Delta data), and the disk size from the engine's
  * {@link TableDiskSizeCache}. {@code SELECT tableName, rowCount FROM table_storage()} never walks
- * a table directory, and a filter on the table name walks only the directories of the tables
- * that pass it.
+ * a table directory, a filter on the table name walks only the directories of the tables
+ * that pass it, and only a query that reads a count opens a table reader.
  * <p>
  * The cursor lists only the tables whose names resolve: a table that CREATE or RENAME has not
  * finished registering shows up on the next call. A table dropped or renamed after the cursor
@@ -73,10 +73,11 @@ import org.jetbrains.annotations.Nullable;
  */
 public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final int DISK_SIZE = 5;
+    private static final int LOADED_COUNTS = 8;
     private static final int LOADED_DISK_SIZE = 4;
     private static final int LOADED_METADATA = 1;
     private static final int LOADED_TXN = 2;
-    private static final int LOADED_ALL = LOADED_METADATA | LOADED_TXN | LOADED_DISK_SIZE;
+    private static final int LOADED_ALL = LOADED_METADATA | LOADED_TXN | LOADED_DISK_SIZE | LOADED_COUNTS;
     private static final RecordMetadata METADATA;
     private static final int PARTITION_BY = 2;
     private static final int PARTITION_COUNT = 3;
@@ -230,11 +231,11 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             public long getLong(int col) {
                 return switch (col) {
                     case PARTITION_COUNT -> {
-                        loadTxn();
+                        loadCounts();
                         yield partitionCount;
                     }
                     case ROW_COUNT -> {
-                        loadTxn();
+                        loadCounts();
                         yield rowCount;
                     }
                     case DISK_SIZE -> {
@@ -289,6 +290,27 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 return current == null || !current.equals(token);
             }
 
+            // Replaces the counts of _txn with those of a table reader when the table holds Delta data,
+            // whose rows _txn does not count. Only the count columns pay for the reader.
+            private void loadCounts() {
+                loadTxn();
+                if ((loaded & LOADED_COUNTS) == 0) {
+                    loaded |= LOADED_COUNTS;
+                    if (txReader.hasAnyDelta()) {
+                        // Both values must describe the snapshot whose Delta catalogs we read.
+                        try (TableReader reader = executionContext.getReader(token)) {
+                            rowCount = reader.getLogicalRowCount();
+                            partitionCount = reader.getPartitionCount();
+                        } catch (CairoException | TableReferenceOutOfDateException e) {
+                            if (!hasTableVanished()) {
+                                throw e;
+                            }
+                            setTableGone();
+                        }
+                    }
+                }
+            }
+
             private void loadDiskSize() {
                 loadTxn();
                 if ((loaded & LOADED_DISK_SIZE) == 0) {
@@ -330,13 +352,6 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                         TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
                         rowCount = txReader.getRowCount();
                         partitionCount = txReader.getPartitionCount();
-                        if (txReader.hasAnyDelta()) {
-                            // Both values must describe the snapshot whose Delta catalogs we read.
-                            try (TableReader reader = executionContext.getReader(token)) {
-                                rowCount = reader.getLogicalRowCount();
-                                partitionCount = reader.getPartitionCount();
-                            }
-                        }
                     } catch (CairoException | TableReferenceOutOfDateException e) {
                         if (!hasTableVanished()) {
                             throw e;
