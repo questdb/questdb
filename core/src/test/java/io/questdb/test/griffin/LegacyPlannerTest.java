@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -44,8 +45,8 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.ops.Operation;
+import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Os;
@@ -56,7 +57,6 @@ import io.questdb.test.tools.FaultInjectingConfiguration;
 import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
-import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -92,7 +92,144 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                                 Frame forward scan on: u
             """;
     private static final CountingSqlCompilerFactory COMPILER_FACTORY = new CountingSqlCompilerFactory();
+    private static final Set<String> CONTROL_STATEMENTS = Set.of("catch", "for", "if", "switch", "synchronized", "try", "while");
     private static final String PLAN_SQL = "EXPLAIN SELECT t.x + 1 FROM t JOIN u ON t.x = u.v";
+    // Every stability and determinism answer a shared function declares, which the legacy planner reads to plan and to
+    // accept materialized view SQL. A changed or new answer changes the legacy planner too, so it keeps master's answer
+    // the way the legacy planner keeps these three, or follows on purpose as for the last:
+    // - CursorFunction declares none, where master asked its factory; LegacyCursorFunction asks it.
+    // - ScalarSubQueryTimestampFunction reports itself stable, where master asked its factory; the legacy
+    //   WhereClauseParser asks the sub-query before wrapping it.
+    // - ScalarSubQueryTimestampFunction reports its factory's determinism from the constructor the legacy planner calls.
+    // - list(), rnd_bin(lo, hi, nullRate) and rnd_interval() report themselves non-deterministic, where master reported
+    //   them deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
+    private static final String SHARED_FUNCTION_STABILITY = """
+            cairo.sql.Function.isNonDeterministic: return false;
+            cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic();
+            griffin.engine.functions.BinaryFunction.isNonDeterministic: return getLeft().isNonDeterministic() || getRight().isNonDeterministic();
+            griffin.engine.functions.BinaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getRight().isStableWithinExecution();
+            griffin.engine.functions.MultiArgFunction.isNonDeterministic: final ObjList<Function> args = args(); for (int i = 0, n = args.size(); i < n; i++) { final Function function = args.getQuick(i); if (function.isNonDeterministic()) { return true; } } return false;
+            griffin.engine.functions.MultiArgFunction.isStableWithinExecution: final ObjList<Function> args = args(); for (int i = 0, n = args.size(); i < n; i++) { if (!args.getQuick(i).isStableWithinExecution()) { return false; } } return true;
+            griffin.engine.functions.QuaternaryFunction.isNonDeterministic: return getFunc0().isNonDeterministic() || getFunc1().isNonDeterministic() || getFunc2().isNonDeterministic() || getFunc3().isNonDeterministic();
+            griffin.engine.functions.QuaternaryFunction.isStableWithinExecution: return getFunc0().isStableWithinExecution() && getFunc1().isStableWithinExecution() && getFunc2().isStableWithinExecution() && getFunc3().isStableWithinExecution();
+            griffin.engine.functions.ScalarSubQueryBoundRefFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.ScalarSubQueryTimestampFunction.isNonDeterministic: return isFactoryDeterminismReported && factory.isNonDeterministic();
+            griffin.engine.functions.ScalarSubQueryTimestampFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.TernaryFunction.isNonDeterministic: return getLeft().isNonDeterministic() || getCenter().isNonDeterministic() || getRight().isNonDeterministic();
+            griffin.engine.functions.TernaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getCenter().isStableWithinExecution() && getRight().isStableWithinExecution();
+            griffin.engine.functions.UnaryFunction.isNonDeterministic: return getArg().isNonDeterministic();
+            griffin.engine.functions.UnaryFunction.isStableWithinExecution: return getArg().isStableWithinExecution();
+            griffin.engine.functions.bind.BinBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.BinBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.BooleanBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.BooleanBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.ByteBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.ByteBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.CharBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.CharBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.CompiledFilterSymbolBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.CompiledFilterSymbolBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.DateBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.DateBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.DecimalBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.DecimalBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.DoubleBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.DoubleBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.FloatBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.FloatBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.GeoHashBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.GeoHashBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.IPv4BindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.IPv4BindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.IndexedParameterLinkFunction.isNonDeterministic: return true;
+            griffin.engine.functions.bind.IndexedParameterLinkFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.IntBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.IntBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.Long256BindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.Long256BindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.LongBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.LongBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.NamedParameterLinkFunction.isNonDeterministic: return true;
+            griffin.engine.functions.bind.NamedParameterLinkFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.ShortBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.ShortBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.StrBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.StrBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.TimestampBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.TimestampBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.UuidBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.UuidBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bind.VarcharBindVariable.isNonDeterministic: return true;
+            griffin.engine.functions.bind.VarcharBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.date.AbstractDayIntervalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.NowFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
+            griffin.engine.functions.date.NowNanoFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.date.NowNanoFunctionFactory$Func.isStableWithinExecution: return true;
+            griffin.engine.functions.date.SysdateFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.date.SystimestampFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction.isNonDeterministic: return true;
+            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$ConstCenterGeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic();
+            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$GeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic() || centerLatFunc.isNonDeterministic() || centerLonFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinBoxFunctionFactory$ConstBoxGeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinBoxFunctionFactory$GeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || minXFunc.isNonDeterministic() || minYFunc.isNonDeterministic() || maxXFunc.isNonDeterministic() || maxYFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinRadiusFunctionFactory$ConstRadiusGeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinRadiusFunctionFactory$GeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || centerXFunc.isNonDeterministic() || centerYFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
+            griffin.engine.functions.rnd.ListFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndBinCCCFunctionFactory$FixLenFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndBinCCCFunctionFactory$VarLenFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndBinFunctionFactory$FixLenFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndBooleanFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndByteCCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndByteFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndCharFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDateCCCFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDateFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDecimalFunctionFactory$BaseFunc.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDoubleArrayFunctionFactory$FixDimLenFunc.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDoubleArrayFunctionFactory$RndDimLenFunc.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDoubleCCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndDoubleFunctionFactory$RndDoubleFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndFloatCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndFloatFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndByteFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndGeoIntFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndLongFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndShortFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndIPv4CCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndIPv4FunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndIntCCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndIntFunctionFactory$RndIntFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndIntervalFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndLogFunctionFactory$TestLogFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndLong256FunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndLong256NFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndLongCCFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndLongFunctionFactory$RndLongFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndShortCCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndShortFunctionFactory$RndShortFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndStrFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndStrFunctionFactory$FixedFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndStrRndListFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndStringListFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndSymbolFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndSymbolListFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndSymbolWeightedFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndSymbolZipfFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndSymbolZipfNFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndTimestampFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndUuidCCFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndUuidFunctionFactory$RndFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndVarcharFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndVarcharFunctionFactory$RndFixedVarcharFunction.isNonDeterministic: return true;
+            griffin.engine.functions.rnd.RndVarcharListFunctionFactory$RndVarcharListFunction.isNonDeterministic: return true;
+            griffin.engine.functions.table.WaitWalFunction.isNonDeterministic: return true;
+            griffin.model.CompiledTickExpression.isNonDeterministic: return true;
+            griffin.model.TimestampMonotonicInverter.isNonDeterministic: return true;
+            """;
     // only the new planner builds an outer cross join
     private static final Set<String> TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS = Set.of("griffin/engine/join/OuterCrossJoinRecordCursorFactory.java#RightOuterJoinRecord");
 
@@ -739,21 +876,35 @@ public class LegacyPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testNewPlannerCallsNoLegacyOnlyApi() throws Exception {
-        final Path root = Paths.get("src", "main", "java", "io", "questdb", "griffin");
-        Assume.assumeTrue(Files.isDirectory(root));
-        final Pattern legacyOnly = Pattern.compile("\\b(isLegacyStableWithinExecution|supportsNegativeLimitPageFrame)\\(");
+        // Code outside the legacy planner calls an API only the legacy planner may ask solely to delegate it, from a
+        // method of the same name.
+        final Path root = mainSources();
+        final Path legacy = root.resolve("legacy");
+        final Pattern legacyOnly = Pattern.compile("(?:\\.|::)\\s*(isLegacyStableWithinExecution|supportsNegativeLimitPageFrame)\\b");
         final StringSink violations = new StringSink();
-        for (String planner : new String[]{"bind", "codegen", "optimiser", "plan"}) {
-            try (Stream<Path> files = Files.walk(root.resolve(planner))) {
-                for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java"))::iterator) {
-                    final Matcher call = legacyOnly.matcher(Files.readString(file));
-                    if (call.find()) {
-                        violations.put(root.relativize(file).toString().replace(File.separatorChar, '/')).put(" calls ").put(call.group(1)).put('\n');
+        int delegations = 0;
+        try (Stream<Path> files = Files.walk(root)) {
+            for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java") && !f.startsWith(legacy))::iterator) {
+                final String source = stripCommentsAndStrings(Files.readString(file));
+                final Matcher call = legacyOnly.matcher(source);
+                while (call.find()) {
+                    final String method = enclosingMethod(source, call.start());
+                    if (call.group(1).equals(method)) {
+                        delegations++;
+                    } else {
+                        violations.put(root.relativize(file).toString().replace(File.separatorChar, '/'))
+                                .put(" calls ").put(call.group(1)).put(" in ").put(method).put('\n');
                     }
                 }
             }
         }
         TestUtils.assertEquals("", violations);
+        Assert.assertTrue("the scan found none of the delegating overrides", delegations > 0);
+    }
+
+    @Test
+    public void testSharedFunctionsKeepTheStabilityLegacyReads() throws Exception {
+        TestUtils.assertEquals(SHARED_FUNCTION_STABILITY, sharedFunctionAnswers(mainSources()));
     }
 
     @Test
@@ -761,9 +912,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         // A class the legacy planner forks has a legacy copy of another type, so a type check on the shared class in
         // code both planners reach misses what the legacy planner builds. The new planner's own packages, and shared
         // code the legacy planner forks as well, only meet the shared class.
-        final Path root = Paths.get("src", "main", "java", "io", "questdb");
+        final Path root = mainSources();
         final Path legacy = root.resolve("legacy");
-        Assume.assumeTrue(Files.isDirectory(legacy));
         final Map<String, String> forkedByFqn = new HashMap<>();
         final Map<String, List<String>> forkedByPackage = new HashMap<>();
         final Set<String> forkedPaths = new HashSet<>();
@@ -1224,9 +1374,140 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         }
     }
 
+    // The name of the method or constructor whose body holds pos in a source stripped of comments and strings, or null
+    // when no method holds it.
+    private static String enclosingMethod(String source, int pos) {
+        int depth = 0;
+        for (int i = pos - 1; i >= 0; i--) {
+            final char c = source.charAt(i);
+            if (c == '}') {
+                depth++;
+            } else if (c == '{') {
+                if (depth > 0) {
+                    depth--;
+                } else {
+                    final String name = methodNameBefore(source, i);
+                    if (name != null) {
+                        return name;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private static boolean isTypeChecked(String source, String name) {
         return Pattern.compile("instanceof\\s+" + name + "\\b|\\(\\s*" + name + "\\s*\\)\\s*[\\w(]|\\bcase\\s+" + name + "\\s+\\w+\\s*(?:->|:|when)"
                 + "|[!=]=\\s*" + name + "\\.class\\b|\\b" + name + "\\.class\\s*(?:[!=]=|\\.isInstance|\\.isAssignableFrom|\\.cast)").matcher(source).find();
+    }
+
+    private static int skipWhitespaceBackward(String source, int i) {
+        while (i >= 0 && Character.isWhitespace(source.charAt(i))) {
+            i--;
+        }
+        return i;
+    }
+
+    // The source with its comments dropped and its string and character literals emptied.
+    private static String stripCommentsAndStrings(String source) {
+        final StringBuilder stripped = new StringBuilder(source.length());
+        for (int i = 0, n = source.length(); i < n; ) {
+            final char c = source.charAt(i);
+            if (source.startsWith("//", i)) {
+                while (i < n && source.charAt(i) != '\n') {
+                    i++;
+                }
+            } else if (source.startsWith("/*", i)) {
+                final int end = source.indexOf("*/", i + 2);
+                i = end < 0 ? n : end + 2;
+                stripped.append(' ');
+            } else if (source.startsWith("\"\"\"", i)) {
+                for (i += 3; i < n && !source.startsWith("\"\"\"", i); ) {
+                    i += source.charAt(i) == '\\' ? 2 : 1;
+                }
+                i += 3;
+                stripped.append("\"\"");
+            } else if (c == '"' || c == '\'') {
+                for (i++; i < n && source.charAt(i) != c; ) {
+                    i += source.charAt(i) == '\\' ? 2 : 1;
+                }
+                i++;
+                stripped.append(c).append(c);
+            } else {
+                stripped.append(c);
+                i++;
+            }
+        }
+        return stripped.toString();
+    }
+
+    // The binary name of the type that declares a method at pos, which the type holds directly, not in a nested block.
+    private static String declaringType(Path file, String source, List<int[]> typeBodies, List<String> typeNames, int pos) {
+        int inner = -1;
+        for (int i = 0, n = typeBodies.size(); i < n; i++) {
+            final int[] body = typeBodies.get(i);
+            if (body[0] < pos && pos < body[1] && (inner < 0 || body[0] > typeBodies.get(inner)[0])) {
+                inner = i;
+            }
+        }
+        Assert.assertTrue(file + ": no type declares the method at " + pos, inner >= 0);
+        final int[] innerBody = typeBodies.get(inner);
+        int depth = 0;
+        for (int i = innerBody[0] + 1; i < pos; i++) {
+            final char c = source.charAt(i);
+            depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+        }
+        Assert.assertEquals(file + ": " + typeNames.get(inner) + " declares the method at " + pos + " in a nested block, such as an anonymous class", 0, depth);
+        final StringBuilder name = new StringBuilder(typeNames.get(inner));
+        for (int i = inner - 1; i >= 0; i--) {
+            final int[] body = typeBodies.get(i);
+            if (body[0] < innerBody[0] && innerBody[1] < body[1]) {
+                name.insert(0, '$').insert(0, typeNames.get(i));
+            }
+        }
+        return name.toString();
+    }
+
+    // Every isStableWithinExecution() and isNonDeterministic() a function outside the legacy planner declares, one line
+    // each and sorted: the binary name past io.questdb., the method and its body with its whitespace collapsed.
+    private static String sharedFunctionAnswers(Path root) throws Exception {
+        final Path legacy = root.resolve("legacy");
+        final Pattern answer = Pattern.compile("\\bboolean\\s+(isStableWithinExecution|isNonDeterministic)\\s*\\(\\s*\\)\\s*\\{");
+        final Pattern type = Pattern.compile("(?<![.\\w])(class|interface|enum|record)\\s+([A-Za-z_]\\w*)\\s*([(<{]|extends|implements|permits)");
+        final List<String> answers = new ArrayList<>();
+        try (Stream<Path> files = Files.walk(root)) {
+            for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java") && !f.startsWith(legacy))::iterator) {
+                final String source = stripCommentsAndStrings(Files.readString(file));
+                final Matcher method = answer.matcher(source);
+                if (!method.find()) {
+                    continue;
+                }
+                final List<int[]> typeBodies = new ArrayList<>();
+                final List<String> typeNames = new ArrayList<>();
+                final Matcher declaration = type.matcher(source);
+                while (declaration.find()) {
+                    final int open = source.indexOf('{', declaration.start(3));
+                    typeBodies.add(new int[]{open, matchingBrace(source, open)});
+                    typeNames.add(declaration.group(2));
+                }
+                final String directory = root.relativize(file.getParent()).toString().replace(File.separatorChar, '.');
+                final String pkg = directory.isEmpty() ? "io.questdb" : "io.questdb." + directory;
+                do {
+                    final String typeName = declaringType(file, source, typeBodies, typeNames, method.start());
+                    if (Function.class.isAssignableFrom(Class.forName(pkg + '.' + typeName, false, LegacyPlannerTest.class.getClassLoader()))) {
+                        final int open = method.end() - 1;
+                        final String body = source.substring(open + 1, matchingBrace(source, open)).replaceAll("\\s+", " ").trim();
+                        answers.add(pkg.substring("io.questdb.".length()) + '.' + typeName + '.' + method.group(1) + ": " + body);
+                    }
+                } while (method.find());
+            }
+        }
+        answers.sort(String::compareTo);
+        final StringBuilder sorted = new StringBuilder();
+        for (int i = 0, n = answers.size(); i < n; i++) {
+            sorted.append(answers.get(i)).append('\n');
+        }
+        return sorted.toString();
     }
 
     // The class or interface of the source that extends or implements the named type, past type parameters and arguments.
@@ -1244,6 +1525,76 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             }
         }
         return null;
+    }
+
+    // The main sources of io.questdb, found from the working directory or the test classes, so a scan never passes
+    // for want of sources.
+    private static Path mainSources() throws Exception {
+        final Path workingDirectory = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
+        final Path testClasses = Paths.get(LegacyPlannerTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        for (Path start : new Path[]{workingDirectory, testClasses}) {
+            for (Path dir = start; dir != null; dir = dir.getParent()) {
+                for (Path module : new Path[]{dir, dir.resolve("core")}) {
+                    final Path sources = module.resolve(Paths.get("src", "main", "java", "io", "questdb"));
+                    if (Files.isRegularFile(sources.resolve(Paths.get("legacy", "package-info.java")))) {
+                        return sources;
+                    }
+                }
+            }
+        }
+        throw new AssertionError("no main sources above " + workingDirectory + " or " + testClasses);
+    }
+
+    private static int matchingBrace(String source, int open) {
+        int depth = 0;
+        for (int i = open, n = source.length(); i < n; i++) {
+            final char c = source.charAt(i);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}' && --depth == 0) {
+                return i;
+            }
+        }
+        throw new AssertionError("unbalanced braces");
+    }
+
+    // The name of the method or constructor whose body opens at brace, or null when the brace opens another block: a
+    // type, a lambda, an anonymous class, a control statement or an initializer.
+    private static String methodNameBefore(String source, int brace) {
+        int i = skipWhitespaceBackward(source, brace - 1);
+        int clauseStart = i;
+        while (clauseStart >= 0 && (Character.isJavaIdentifierPart(source.charAt(clauseStart)) || Character.isWhitespace(source.charAt(clauseStart))
+                || source.charAt(clauseStart) == '.' || source.charAt(clauseStart) == ',')) {
+            clauseStart--;
+        }
+        if (source.substring(clauseStart + 1, i + 1).trim().startsWith("throws ")) {
+            i = skipWhitespaceBackward(source, clauseStart);
+        }
+        if (i < 0 || source.charAt(i) != ')') {
+            return null;
+        }
+        for (int parens = 0; i >= 0; i--) {
+            final char c = source.charAt(i);
+            if (c == ')') {
+                parens++;
+            } else if (c == '(' && --parens == 0) {
+                break;
+            }
+        }
+        final int nameEnd = skipWhitespaceBackward(source, i - 1);
+        int nameStart = nameEnd;
+        while (nameStart >= 0 && Character.isJavaIdentifierPart(source.charAt(nameStart))) {
+            nameStart--;
+        }
+        final String name = source.substring(nameStart + 1, nameEnd + 1);
+        if (name.isEmpty() || CONTROL_STATEMENTS.contains(name)) {
+            return null;
+        }
+        final int previous = skipWhitespaceBackward(source, nameStart);
+        if (previous >= 2 && source.startsWith("new", previous - 2) && (previous == 2 || !Character.isJavaIdentifierPart(source.charAt(previous - 3)))) {
+            return null;
+        }
+        return name;
     }
 
     private static String packageOf(String path) {
