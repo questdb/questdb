@@ -115,6 +115,19 @@ public final class PreparedFunctions implements Mutable {
     }
 
     /**
+     * Closes the roots prepared since {@code mark} for an expression the binder abandons before any consumer adopts
+     * it; the roots prepared earlier stay with their consumers.
+     */
+    public void closeAbandoned(int mark) {
+        for (int i = mark, n = prepared.size(); i < n; i++) {
+            final Entry entry = prepared.getQuick(i);
+            if (isOwned(entry)) {
+                Misc.free(detach(entry));
+            }
+        }
+    }
+
+    /**
      * Closes the roots prepared since {@code mark} when their binding fails; the parser owns its partial roots and
      * the roots prepared earlier stay with their consumers.
      */
