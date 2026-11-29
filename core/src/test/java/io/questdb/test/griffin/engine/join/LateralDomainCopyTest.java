@@ -464,7 +464,6 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             4\t0
                             """);
             assertQuery("SELECT m.v, l.c FROM (SELECT x * 60 v FROM long_sequence(4) WHERE x > 1) m CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.v) l ORDER BY m.v")
-                    .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .returns("""

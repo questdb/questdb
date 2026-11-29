@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -167,13 +168,33 @@ public final class PhysicalProperties {
     }
 
     /**
-     * True when the slave of the markout horizon step emits its offsets ascending, as the plan proves it, see
-     * {@link #orderOf}, so the markout join emits the rows of each master row in horizon order. Adds to {@code proof},
-     * when true, the steps the proof relies on.
+     * True when the slave of the markout horizon step emits its offsets ascending, so the markout join emits the rows of
+     * each master row in horizon order: the plan proves the order of the offset column, see {@link #orderOf}, or of the
+     * column the projections over the slave compute the offsets from by LONG arithmetic that keeps the order of that
+     * column while it does not wrap around, see {@link ArithmeticFunctionFactory#orderArgumentIndexBeforeWrap}, as the
+     * documented {@code 1_000_000 * (x - 601)} over long_sequence() does. No other order fact reads through such
+     * arithmetic, as its values wrap around at the bounds of the type; this one may, as the {@code markout_horizon} hint
+     * asks for the join explicitly and its offsets, a horizon of time offsets, stay far inside those bounds. Adds to
+     * {@code proof}, when true, the steps the proof relies on.
      */
     public static boolean isMarkoutOffsetOrdered(JoinInput step, OrderProof proof) {
-        final LogicalPlan slave = step.getInput();
-        return isOrdered(slave, slave.getOutput().getColumnIndexById(step.getMarkoutSequenceColumnId()), ScanDirection.FORWARD, proof);
+        LogicalPlan slave = step.getInput();
+        int columnIndex = slave.getOutput().getColumnIndexById(step.getMarkoutSequenceColumnId());
+        while (slave instanceof ProjectPlan project && columnIndex >= 0) {
+            BoundExpression offset = project.getExpressions().getQuick(columnIndex);
+            while (offset instanceof FunctionExpression call && ArithmeticFunctionFactory.orderArgumentIndexBeforeWrap(call) >= 0) {
+                offset = call.argumentAt(ArithmeticFunctionFactory.orderArgumentIndexBeforeWrap(call));
+            }
+            if (!(offset instanceof ColumnExpression column)) {
+                break;
+            }
+            slave = project.getChild();
+            columnIndex = slave.getOutput().getColumnIndexById(column.getColumnId());
+            if (columnIndex >= 0 && slave.getOutput().getColumnType(columnIndex) != column.getDataType()) {
+                columnIndex = -1;
+            }
+        }
+        return isOrdered(slave, columnIndex, ScanDirection.FORWARD, proof);
     }
 
     /**

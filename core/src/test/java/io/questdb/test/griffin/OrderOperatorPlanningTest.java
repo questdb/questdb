@@ -915,32 +915,29 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             2\t1
                             3\t1
                             """);
-            for (String kept : new String[]{"x + 5", "5 + x", "x - 5", "x * 2", "2 * x", "1_000_000 * (x - 601)"}) {
-                assertQuery("SELECT " + kept + " y FROM long_sequence(3) ORDER BY y")
+            // LONG arithmetic wraps around at the bounds of the type, so no order passes through it.
+            for (String arithmetic : new String[]{"x + 5", "5 + x", "x - 5", "x * 2", "2 * x", "1_000_000 * (x - 601)", "5 - x", "x * -2",
+                    "-2 * x", "x * 0", "x * x", "x + x"}) {
+                assertQuery("SELECT " + arithmetic + " y FROM long_sequence(3) ORDER BY y")
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanNotContaining("sort", "Sort")
-                        .returns(longSequenceRows(kept));
-            }
-            for (String reordered : new String[]{"5 - x", "x * -2", "-2 * x", "x * 0", "x * x", "x + x"}) {
-                assertQuery("SELECT " + reordered + " y FROM long_sequence(3) ORDER BY y")
-                        .noLeakCheck()
-                        .expectSize()
-                        .withPlanContaining("sort")
-                        .returns(longSequenceRows(reordered));
+                        .withPlanContaining("keys: [y]")
+                        .returns(longSequenceRows(arithmetic));
             }
             execute("CREATE TABLE n (v LONG)");
-            execute("INSERT INTO n VALUES (3), (NULL), (1)");
-            assertQuery("SELECT v + 1 w FROM (SELECT v FROM n ORDER BY v LIMIT 10) ORDER BY w")
+            execute("INSERT INTO n VALUES (3), (NULL), (1), (9_223_372_036_854_775_800), (9_223_372_036_854_775_805)");
+            assertQuery("SELECT v + 10 w FROM (SELECT v FROM n ORDER BY v LIMIT 10) ORDER BY w")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("keys: [v]")
-                    .withPlanNotContaining("keys: [w]")
+                    .withPlanContaining("keys: [w]")
                     .returns("""
                             w
                             null
-                            2
-                            4
+                            -9223372036854775806
+                            -9223372036854775801
+                            11
+                            13
                             """);
             assertQuery("SELECT v * -1 w FROM (SELECT v FROM n ORDER BY v LIMIT 10) ORDER BY w DESC")
                     .noLeakCheck()
@@ -950,6 +947,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             w
                             -1
                             -3
+                            -9223372036854775800
+                            -9223372036854775805
                             null
                             """);
             assertQuery("SELECT coalesce(ts, ts) d, x FROM t ORDER BY d")

@@ -28,12 +28,13 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.std.Numbers;
 
 /**
  * Declared by a factory of integer arithmetic whose built function computes one operation over its arguments, in their
  * order, and returns NULL when one is NULL: answers, from a bound call alone, which operation the call computes and,
- * for a LONG result, the order its values keep, see {@link #orderArgumentIndex}.
+ * for a LONG result, the order its values keep until they wrap around, see {@link #orderArgumentIndexBeforeWrap}. The
+ * order facts of a call, see {@link FunctionExpression#getOrderArgumentIndex}, never read it: integer arithmetic wraps
+ * around at the bounds of its type.
  */
 public interface ArithmeticFunctionFactory {
 
@@ -54,14 +55,15 @@ public interface ArithmeticFunctionFactory {
     }
 
     /**
-     * The argument whose order the values of a call with a LONG result keep, -1 for none: they never decrease as it
-     * grows while the other argument, a constant other than NULL, stays the same. Adding a constant, subtracting one and
-     * multiplying by a positive one keep the order. A NULL argument gives a NULL result, the smallest LONG, which keeps
-     * the order; an operation that reverses it, such as multiplying by a negative constant, would move NULL from the
-     * least to the greatest value, so it keeps none. Like every LONG result, the values wrap around at the bounds of
-     * the type, where they keep no order.
+     * The argument whose order the values of a call with a LONG result keep while they do not wrap around, -1 for
+     * none: they never decrease as it grows while the other argument, an integer constant other than NULL, stays the
+     * same. Adding a constant, subtracting one and multiplying by a positive one keep the order. A NULL argument gives
+     * a NULL result, the smallest LONG, which keeps the order; an operation that reverses it, such as multiplying by a
+     * negative constant, would move NULL from the least to the greatest value, so it keeps none. A value that passes
+     * a bound of the type wraps around to the other, where the order breaks, so only a reader that knows its values
+     * stay far inside the bounds may take it.
      */
-    static int orderArgumentIndex(FunctionExpression call, MonotonicTimestampFunctionFactory.ConstantArguments arguments) {
+    static int orderArgumentIndexBeforeWrap(FunctionExpression call) {
         final Operation operation = operationOf(call);
         if (operation == null || call.getDataType() != ColumnType.LONG || call.getArgumentCount() != 2) {
             return -1;
@@ -71,14 +73,19 @@ public interface ArithmeticFunctionFactory {
             return -1;
         }
         final int orderIndex = isLeftConstant ? 1 : 0;
-        final long constant = arguments.constant(call.argumentAt(1 - orderIndex)).getLong(null);
-        if (constant == Numbers.LONG_NULL) {
+        final ConstantExpression constant = (ConstantExpression) call.argumentAt(1 - orderIndex);
+        final boolean isIntegerConstant = switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+            default -> false;
+        };
+        if (!isIntegerConstant || constant.isNull()) {
             return -1;
         }
+        final long value = constant.getLongValue();
         return switch (operation) {
             case ADD -> orderIndex;
             case SUBTRACT -> isLeftConstant ? -1 : orderIndex;
-            case MULTIPLY -> constant > 0 ? orderIndex : -1;
+            case MULTIPLY -> value > 0 ? orderIndex : -1;
             case NEGATE -> -1;
         };
     }
