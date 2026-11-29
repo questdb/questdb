@@ -44,7 +44,6 @@ import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TypeConstant;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
@@ -131,6 +130,7 @@ import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
+import io.questdb.legacy.griffin.engine.functions.LegacyCursorFunction;
 import io.questdb.legacy.griffin.model.ExpressionNode;
 import io.questdb.legacy.griffin.model.ScalarSubQueryCompileCache;
 import io.questdb.log.Log;
@@ -1068,7 +1068,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 sqlExecutionContext.pushWindowContext();
                 hasPushedWindowContext = true;
             }
-            final CursorFunction function = new CursorFunction(sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext));
+            final LegacyCursorFunction function = new LegacyCursorFunction(sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext));
             // Reject only sub-queries reading a source outside the database. Genuinely
             // non-deterministic functions (now(), sysdate(), rnd_*) inside the sub-query are already
             // rejected while the sub-query is generated, by the guard above, which names the offending

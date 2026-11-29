@@ -827,6 +827,184 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubQueryStabilityMatchesMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE si (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO si VALUES
+                        ('2024-01-01T11:30', 1), ('2024-01-01T12:00', 2), ('2024-01-01T12:10', 4),
+                        ('2024-01-01T12:50', 8), ('2024-01-02T03:20', 16)
+                    """);
+            execute("CREATE TABLE su (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO su VALUES ('2024-01-01T12:00', 1), ('2024-01-02T00:00', 4)");
+            execute("CREATE TABLE sw (y LONG)");
+            execute("INSERT INTO sw VALUES (1), (2)");
+            setCurrentMicros(1_704_196_800_000_000L);
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            // a sub-query over rnd_* or a cross join may yield another value on each open, so it neither prunes a
+            // monotonic bound nor lets SAMPLE BY stream; one over a plain scan does both
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT rnd_timestamp('2024-01-01'::TIMESTAMP, '2024-01-02'::TIMESTAMP, 0))")
+                    .assertsPlan("""
+                            Async Filter workers: 1
+                              filter: dateadd('h',1,ts) [thread-safe] >= cursor\s
+                                VirtualRecord
+                                  functions: [memoize(rnd_timestamp(1704067200000000,1704153600000000,0))]
+                                    long_sequence count: 1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: si
+                            """);
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(su.ts) FROM su CROSS JOIN sw)")
+                    .withPlan("""
+                            Async Filter workers: 1
+                              filter: dateadd('h',1,ts) [thread-safe] >= cursor\s
+                                GroupBy vectorized: false
+                                  values: [max(ts)]
+                                    SelectedRecord
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: su
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sw
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: si
+                            """)
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2024-01-02T03:20:00.000000Z\t16
+                            """);
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM su)")
+                    .withPlan("""
+                            Async Filter workers: 1
+                              filter: dateadd('h',1,ts)>=scalar_subquery_bound
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: si
+                                      intervals: [("2024-01-01T23:00:00.000000Z","294247-01-10T03:00:54.775807Z")]
+                            """)
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2024-01-02T03:20:00.000000Z\t16
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM si WHERE ts > dateadd('d', -1, now()) AND v > (SELECT rnd_long(0, 3, 0)) SAMPLE BY 1h")
+                    .assertsPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: v [thread-safe] > cursor\s
+                                    VirtualRecord
+                                      functions: [memoize(rnd_long(0,3,0))]
+                                        long_sequence count: 1
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: si
+                                          intervals: [("2024-01-01T12:00:00.000001Z","MAX")]
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM si WHERE ts > dateadd('d', -1, now()) AND v > (SELECT max(su.x) FROM su CROSS JOIN sw) SAMPLE BY 1h")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: v [thread-safe] > cursor\s
+                                    GroupBy vectorized: false
+                                      values: [max(x)]
+                                        SelectedRecord
+                                            Cross Join
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: su
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sw
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: si
+                                          intervals: [("2024-01-01T12:00:00.000001Z","MAX")]
+                            """)
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            2024-01-01T12:00:00.000000Z\t8
+                            2024-01-02T03:00:00.000000Z\t16
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM si WHERE ts > dateadd('d', -1, now()) AND v > (SELECT max(x) FROM su) SAMPLE BY 1h")
+                    .withPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('1h',ts)]
+                              values: [sum(v)]
+                              filter: v [thread-safe] > cursor\s
+                                Async Group By workers: 1
+                                  vectorized: true
+                                  values: [max(x)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: su
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: si
+                                      intervals: [("2024-01-01T12:00:00.000001Z","MAX")]
+                            """)
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            2024-01-01T12:00:00.000000Z\t8
+                            2024-01-02T03:00:00.000000Z\t16
+                            """);
+            // a sub-query bound of the designated timestamp itself prunes either way, but SAMPLE BY streams only
+            // over a stable one
+            assertQuery("SELECT ts, sum(v) FROM si WHERE ts >= (SELECT max(su.ts) FROM su CROSS JOIN sw) SAMPLE BY 1h")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: si
+                                          intervals: [("2024-01-02T00:00:00.000000Z","MAX")]
+                            """)
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            2024-01-02T03:00:00.000000Z\t16
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM si WHERE ts = (SELECT max(ts) FROM su) SAMPLE BY 1h")
+                    .withPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('1h',ts)]
+                              values: [sum(v)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: si
+                                      intervals: [("2024-01-02T00:00:00.000000Z","2024-01-02T00:00:00.000000Z")]
+                            """)
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("ts\tsum\n");
+        });
+    }
+
+    @Test
     public void testSubsampleKeepFlagFusion() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_keep (id INT, flag BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts)");

@@ -1767,23 +1767,6 @@ public final class WhereClauseParser implements Mutable {
                 return false;
             }
 
-            // A scalar SUBQUERY bound (e.g. >= (SELECT ...)) is compiled twice: once for this
-            // pruning inverter and once for the retained residual filter. If the sub-query's two
-            // cursor opens are not PROVABLY going to yield the same value within this execution,
-            // pruning could drop rows the residual filter would keep, so skip pruning and let the
-            // residual filter be the single source of truth.
-            // Function.isStableWithinExecution() is the purpose-built property and is fail-safe:
-            // unknown sub-query shapes report unstable and never prune. Provably deterministic
-            // sub-query bounds (e.g. max(ts) over a plain scan) prune, and so do execution-scoped
-            // runtime constants - (SELECT now()), (SELECT $1::timestamp) - because both opens
-            // re-read the same frozen SqlExecutionContext snapshot. Traversal-unstable sources
-            // such as (SELECT rnd_timestamp(...)) remain residual-only. The finally below frees
-            // loBound/hiBound/head (ownership has not yet transferred to the inverter).
-            if ((loBound instanceof ScalarSubQueryTimestampFunction && !loBound.isStableWithinExecution())
-                    || (hiBound instanceof ScalarSubQueryTimestampFunction && !hiBound.isStableWithinExecution())) {
-                return false;
-            }
-
             // A constant end of a mixed BETWEEN is carried into the inverter (as a point) rather than
             // applied statically, so both ends are resolved and normalized together at scan open.
             final int soundness = foldInvertProbe(head);
@@ -1812,7 +1795,7 @@ public final class WhereClauseParser implements Mutable {
             model.intersectMonotonicTimestamp(inverter);
             // a runtime bound may not be invertible when the scan opens, so it only prunes
             // and the predicate stays a residual filter. Unstable scalar SUBQUERY bounds (e.g.
-            // rnd_*) are handled above (pruning skipped, residual only); execution-stable bounds
+            // rnd_*) are declined by resolveScalarBound (pruning skipped, residual only); execution-stable bounds
             // (bind variables, now(), deterministic sub-queries) prune safely, and non-deterministic
             // direct FUNCTION bounds (systimestamp/sysdate) are rejected by resolveScalarBound
             // before reaching here.
@@ -3916,7 +3899,18 @@ public final class WhereClauseParser implements Mutable {
             scalarBoundSpeculated = true;
             Function owner = parseScalarSubQueryBound(boundNode, functionParser, metadata, executionContext);
             try {
-                if (checkCursorFunctionReturnsSingleTimestamp(owner)) {
+                // The bound is compiled twice: once for the pruning inverter and once for the
+                // retained residual filter. If the sub-query's two cursor opens are not PROVABLY
+                // going to yield the same value within this execution, pruning could drop rows the
+                // residual filter would keep, so decline and let the residual filter be the single
+                // source of truth. Function.isStableWithinExecution() is fail-safe: unknown
+                // sub-query shapes report unstable and never prune. Provably deterministic
+                // sub-queries (e.g. max(ts) over a plain scan) prune, and so do execution-scoped
+                // runtime constants - (SELECT now()), (SELECT $1::timestamp) - because both opens
+                // re-read the same frozen SqlExecutionContext snapshot. Traversal-unstable sources
+                // such as (SELECT rnd_timestamp(...)) remain residual-only. The sub-query is asked
+                // before it is wrapped, because ScalarSubQueryTimestampFunction reports itself stable.
+                if (checkCursorFunctionReturnsSingleTimestamp(owner) && owner.isStableWithinExecution()) {
                     owner = new ScalarSubQueryTimestampFunction(owner, boundNode.position);
                     resolvedBoundFunc = owner;
                     owner = null;
