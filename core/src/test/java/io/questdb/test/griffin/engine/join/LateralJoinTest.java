@@ -376,7 +376,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [a]
                                 VirtualRecord
-                                  functions: [t0.a,coalesce(l1.cnt,0)]
+                                  functions: [t0.a,coalesce(l1.cnt,0L)]
                                     Hash Left Outer Join Light
                                       condition: l1.__qdb_outer_ref__0_a=t0.a
                                         PageFrame
@@ -2739,7 +2739,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                         Hash
                                             Union All
                                                 VirtualRecord
-                                                  functions: [coalesce(c,0),__qdb_outer_ref__0.__qdb_outer_ref__0_k,__qdb_outer_ref__0.__qdb_outer_ref__0_id]
+                                                  functions: [coalesce(c,0L),__qdb_outer_ref__0.__qdb_outer_ref__0_k,__qdb_outer_ref__0.__qdb_outer_ref__0_id]
                                                     Hash Left Outer Join Light
                                                       condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k
                                                         Async Group By workers: 1
@@ -2758,7 +2758,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                                                         Frame forward scan on: a
                                                 SelectedRecord
                                                     VirtualRecord
-                                                      functions: [coalesce(c,0),__qdb_outer_ref__0_1.__qdb_outer_ref__0_id,__qdb_outer_ref__0_1.__qdb_outer_ref__0_k]
+                                                      functions: [coalesce(c,0L),__qdb_outer_ref__0_1.__qdb_outer_ref__0_id,__qdb_outer_ref__0_1.__qdb_outer_ref__0_k]
                                                         Hash Left Outer Join Light
                                                           condition: __qdb_outer_ref__0_id=__qdb_outer_ref__0_id
                                                             SelectedRecord
@@ -3914,7 +3914,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k]
                                 VirtualRecord
-                                  functions: [t1.k,coalesce(l.c,0)]
+                                  functions: [t1.k,coalesce(l.c,0L)]
                                     Hash Left Outer Join Light
                                       condition: l.__qdb_outer_ref__0_k=t1.k
                                         PageFrame
@@ -4707,7 +4707,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k, n]
                                 VirtualRecord
-                                  functions: [t1.k,t1.n,case([__lateral_limit(t1.k-1,9223372036854775807L)>=1,coalesce(l.c,0),nullL])]
+                                  functions: [t1.k,t1.n,case([__lateral_limit(t1.k-1,9223372036854775807L)>=1,coalesce(l.c,0L),nullL])]
                                     Hash Left Outer Join Light
                                       condition: l.__qdb_outer_ref__0_k=t1.k
                                       filter: true
@@ -4892,7 +4892,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             VirtualRecord
-                              functions: [o.ok,coalesce(b.c,0),q.qk]
+                              functions: [o.ok,coalesce(b.c,0L),q.qk]
                                 Hash Join Light
                                   condition: q.qk=o.ok
                                     Hash Left Outer Join Light
@@ -19809,7 +19809,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [o.id,coalesce(sub.cnt,0)]
+                                  functions: [o.id,coalesce(sub.cnt,0L)]
                                     Hash Left Outer Join Light
                                       condition: sub.__qdb_outer_ref__0_id=o.id
                                       filter: true
@@ -19874,7 +19874,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [o.id,coalesce(sub.cnt,0)]
+                                  functions: [o.id,coalesce(sub.cnt,0L)]
                                     Hash Left Outer Join Light
                                       condition: sub.__qdb_outer_ref__0_id=o.id
                                       filter: true
@@ -19953,7 +19953,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [t1.id,t2.category,coalesce(sub.cnt,0)]
+                                  functions: [t1.id,t2.category,coalesce(sub.cnt,0L)]
                                     Hash Left Outer Join Light
                                       condition: sub.__qdb_outer_ref__0_id=t1.id and sub.__qdb_outer_ref__0_category=t2.category
                                       symbolKeyJoin: true
@@ -20048,7 +20048,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [t1.id,t2.val,coalesce(sub.cnt,0)]
+                                  functions: [t1.id,t2.val,coalesce(sub.cnt,0L)]
                                     Hash Left Outer Join Light
                                       condition: sub.__qdb_outer_ref__0_id=t1.id and sub.__qdb_outer_ref__0_val1=t2.val
                                         Filter filter: t2.val<t1.val

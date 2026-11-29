@@ -6422,7 +6422,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           keys: [name]
                             GroupBy vectorized: false
                               keys: [name]
-                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0])),sum(case([(year=2000 and country='NL'),count_dis,0])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0])),sum(case([(year=2000 and country='US'),count_dis,0])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0])),sum(case([(year=2010 and country='NL'),count_dis,0])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0])),sum(case([(year=2010 and country='US'),count_dis,0]))]
+                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),sum(case([(year=2000 and country='NL'),count_dis,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),sum(case([(year=2000 and country='US'),count_dis,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),sum(case([(year=2010 and country='NL'),count_dis,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L])),sum(case([(year=2010 and country='US'),count_dis,0L]))]
                                 Async Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population),count_distinct(population)]
@@ -6460,7 +6460,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           keys: [name]
                             GroupBy vectorized: false
                               keys: [name]
-                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0]))]
+                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L]))]
                                 Async Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population)]

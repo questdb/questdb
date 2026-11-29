@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.CallBinder;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -117,6 +118,13 @@ final class OptimiserContext implements Mutable {
      */
     BoundExpression bindCall(CharSequence name, int position, BoundExpression left, BoundExpression right, OutputSchema input) throws SqlException {
         return callBinder.bindCall(name, position, left, right, input, executionContext);
+    }
+
+    /**
+     * Binds the value an aggregate of {@code type} reports over no rows, see {@link CallBinder#bindEmptyGroupValue}.
+     */
+    BoundExpression bindEmptyGroupValue(FunctionFactory.EmptyGroupValue value, int type, int position, OutputSchema input) throws SqlException {
+        return callBinder.bindEmptyGroupValue(value, type, position, input, executionContext);
     }
 
     /**

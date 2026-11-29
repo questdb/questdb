@@ -274,6 +274,23 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return bindCall(name, position, input, executionContext);
     }
 
+    @Override
+    public BoundExpression bindEmptyGroupValue(
+            FunctionFactory.EmptyGroupValue value,
+            int type,
+            int position,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ConstantExpression constant = switch (value) {
+            case NULL -> ctx.planNodes.constants.next().ofNull(position);
+            case ZERO -> ctx.planNodes.constants.next().ofInt(0, position);
+            case TRUE -> ctx.planNodes.constants.next().ofBoolean(true, position);
+        };
+        return constant.getDataType() == type ? constant
+                : bindCall("cast", position, constant, ctx.planNodes.types.next().of(type, position), input, executionContext);
+    }
+
     /**
      * Binds a scalar expression whose root binds as the overload it selects, an aggregate included, see
      * {@link BindingRole#CLASSIFYING_ROOT}. Input schema and alias are borrowed only for this call.

@@ -67,6 +67,18 @@ public interface CallBinder {
     ) throws SqlException;
 
     /**
+     * Binds the value an aggregate of {@code type} reports over no rows, as its factory declares it, see
+     * {@link FunctionFactory#getEmptyGroupValue()}: the NULL, the zero or the true of that type.
+     */
+    BoundExpression bindEmptyGroupValue(
+            FunctionFactory.EmptyGroupValue value,
+            int type,
+            int position,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException;
+
+    /**
      * The bound constant that holds the value of the constant {@code function}.
      */
     ConstantExpression constant(Function function, int position);

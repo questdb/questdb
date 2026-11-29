@@ -430,7 +430,8 @@ final class PivotBinder implements Mutable {
                 fillerNodes.add(node);
                 fillerValues.add(index < keyCount
                         ? pivotKeySubstitute(index, type, node.position, output, columns, groupByCount, executionContext)
-                        : emptyGroupConstant(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position, output, executionContext));
+                        : ctx.functionBinder.bindEmptyGroupValue(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position, output,
+                        executionContext));
             }
         } finally {
             scope.substitutionNodes.clear();
@@ -448,11 +449,7 @@ final class PivotBinder implements Mutable {
                                                 FunctionFactory.EmptyGroupValue emptyValue, int position, SqlExecutionContext executionContext) throws SqlException {
         final int valueType = value.getDataType();
         final BoundExpression widened = widenNarrowMeasure(value, position, measured, executionContext);
-        final BoundExpression otherwise = switch (emptyValue) {
-            case NULL -> ctx.planNodes.constants.next().ofNull(position);
-            case ZERO -> ctx.planNodes.constants.next().ofInt(0, position);
-            case TRUE -> ctx.planNodes.constants.next().ofBoolean(true, position);
-        };
+        final BoundExpression otherwise = ctx.functionBinder.bindEmptyGroupValue(emptyValue, widened.getDataType(), position, measured, executionContext);
         final BoundExpression choice;
         if (columns.getColumnCount() == 1 && columns.getValue(0, ctx.scope().pivotIndexes.getQuick(0)) instanceof ConstantExpression) {
             final BoundExpression key = pivotForKey(measured, groupByCount, position);
@@ -684,21 +681,6 @@ final class PivotBinder implements Mutable {
 
     private ColumnExpression copyColumn(ColumnExpression column, int position) {
         return ctx.planNodes.columns.next().of(column.getColumnId(), column.getDataType(), position);
-    }
-
-    /**
-     * The value an aggregate of {@code type} reports over no rows, as its factory declares it, see
-     * {@link FunctionFactory#getEmptyGroupValue()}: a NULL of that type, its zero, or true.
-     */
-    private BoundExpression emptyGroupConstant(FunctionFactory.EmptyGroupValue value, int type, int position, OutputSchema output,
-                                               SqlExecutionContext executionContext) throws SqlException {
-        return switch (value) {
-            case NULL -> ctx.functionBinder.bindCall("cast", position, ctx.planNodes.constants.next().ofNull(position),
-                    ctx.planNodes.types.next().of(type, position), output, executionContext);
-            case ZERO -> ColumnType.tagOf(type) == ColumnType.DOUBLE
-                    ? ctx.planNodes.constants.next().ofDouble(0.0, position) : ctx.planNodes.constants.next().ofLong(0, position);
-            case TRUE -> ctx.planNodes.constants.next().ofBoolean(true, position);
-        };
     }
 
     /**
@@ -1156,7 +1138,8 @@ final class PivotBinder implements Mutable {
                 if (aggregateIndex < 0) {
                     filler = bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), executionContext);
                 } else if (groupBy.size() == 0 && emptyValue != FunctionFactory.EmptyGroupValue.NULL) {
-                    filler = emptyGroupConstant(emptyValue, measuredOutput.getColumnType(measureIndex), position, pivoted.getOutput(), executionContext);
+                    filler = ctx.functionBinder.bindEmptyGroupValue(emptyValue, measuredOutput.getColumnType(measureIndex), position, pivoted.getOutput(),
+                            executionContext);
                 }
                 if (filler != null && isNullOverNoRows(filler)) {
                     filler = null;

@@ -34,6 +34,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
@@ -229,6 +230,11 @@ public final class FunctionBindingHarness implements Closeable {
 
     public BoundExpression bindCall(CharSequence name, int position, ObjList<? extends BoundExpression> args, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return binder.bindCall(name, position, args, input, executionContext);
+    }
+
+    public BoundExpression bindEmptyGroupValue(FunctionFactory.EmptyGroupValue value, int type, OutputSchema input, SqlExecutionContext executionContext)
+            throws SqlException {
+        return binder.bindEmptyGroupValue(value, type, 0, input, executionContext);
     }
 
     public BoundExpression bindGroupByExpression(ExpressionNode node, OutputSchema input, CharSequence inputAlias, SqlExecutionContext executionContext) throws SqlException {

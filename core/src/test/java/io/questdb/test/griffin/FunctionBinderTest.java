@@ -1091,6 +1091,31 @@ public class FunctionBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyGroupValueTakesTheTypeOfTheAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema();
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                for (int type : new int[]{ColumnType.LONG, ColumnType.INT, ColumnType.SHORT, ColumnType.DOUBLE, ColumnType.FLOAT}) {
+                    final ConstantExpression zero = (ConstantExpression) binder.bindEmptyGroupValue(FunctionFactory.EmptyGroupValue.ZERO, type, input, sqlExecutionContext);
+                    Assert.assertEquals(ColumnType.nameOf(type), type, zero.getDataType());
+                    Assert.assertFalse(ColumnType.nameOf(type), zero.isNull());
+                    Assert.assertEquals(ColumnType.nameOf(type), 0.0, type == ColumnType.DOUBLE ? zero.getDoubleValue()
+                            : type == ColumnType.FLOAT ? zero.getFloatValue() : zero.getLongValue(), 0.0);
+                }
+                for (int type : new int[]{ColumnType.LONG, ColumnType.INT, ColumnType.DOUBLE, ColumnType.TIMESTAMP, ColumnType.STRING, ColumnType.SYMBOL}) {
+                    final ConstantExpression value = (ConstantExpression) binder.bindEmptyGroupValue(FunctionFactory.EmptyGroupValue.NULL, type, input, sqlExecutionContext);
+                    Assert.assertEquals(ColumnType.nameOf(type), type, value.getDataType());
+                    Assert.assertTrue(ColumnType.nameOf(type), value.isNull());
+                }
+                final ConstantExpression isTrue = (ConstantExpression) binder.bindEmptyGroupValue(FunctionFactory.EmptyGroupValue.TRUE, ColumnType.BOOLEAN, input,
+                        sqlExecutionContext);
+                Assert.assertEquals(ColumnType.BOOLEAN, isTrue.getDataType());
+                Assert.assertEquals(1, isTrue.getLongValue());
+            }
+        });
+    }
+
+    @Test
     public void testFailingParentClosesConstructedChildOnceAndBinderRecovers() throws Exception {
         assertMemoryLeak(() -> {
             final int[] closes = {0};
