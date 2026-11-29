@@ -273,8 +273,12 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
-    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        runtimeIntervalBuilder.subtractRuntimeIntervals(intervalFunction, functionPosition);
+    /**
+     * @param isExpiryPolicy whether the function is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link RuntimeIntervalModelBuilder#subtractRuntimeIntervals(Function, int, boolean)}
+     */
+    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        runtimeIntervalBuilder.subtractRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }

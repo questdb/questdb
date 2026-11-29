@@ -32,6 +32,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -43,6 +45,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -57,8 +60,8 @@ import java.util.Collection;
  * A read of a materialized view evaluates its EXPIRE ROWS policy as the keep-filter of the view, and
  * the reader can change neither the policy nor the rows of the view. A TICK range of the policy that
  * starts after it ends at the time of the read holds no instant: IN expires no row and NOT IN every
- * row. A row value of the policy that does not parse acts as null. The cleanup job evaluates the
- * policy the same way. The ranges and values that the reader writes still fail the read.
+ * row. A row value of the policy that does not parse acts as null, as does a value that the policy
+ * computes as the read runs. The ranges and values that the reader writes still fail the read.
  * <p>
  * The expected rows come from a model of the policies in plain Java, see {@link Expiry}.
  */
@@ -190,6 +193,173 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                     }
                 }
                 restarted.releaseInactive();
+            }
+        });
+    }
+
+    @Test
+    public void testPolicyComputedValues() throws Exception {
+        // A policy can compute its TICK value as the read runs, from now(). A computed value that does
+        // not parse acts as null, as a row value does: IN expires no row, in the interval scan that
+        // subtracts it, in a row filter and in the window of a window policy, and NOT IN expires every
+        // row. A computed interval subtracts in the interval scan: at 03:00 the three hours before "now"
+        // hold the row at 01:00. A value that the reader computes still fails the read, at the function.
+        // CREATE VIEW opens the query of a view to check it, without running it for anyone, so it creates
+        // views with such a value, whose reads then fail.
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        assertMemoryLeak(() -> {
+            setCurrentMicros(NOW_0300);
+            execute("CREATE TABLE cbase (ts " + timestampType.getTypeName() + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO cbase VALUES
+                    ('2024-01-01T12:00:00.000000Z', 1),
+                    ('2024-01-02T01:00:00.000000Z', 2),
+                    ('2024-01-02T10:00:00.000000Z', 3)
+                    """);
+            final String value = "concat('not a tick ', to_str(now(), 'yyyy'))";
+            final String error = "Invalid date: not a tick 2024";
+            // a policy and the values of v that it keeps
+            final String[][] policies = {
+                    {"ts IN " + value, "v\n1\n2\n3\n"},
+                    {"v < 0 OR ts IN " + value, "v\n1\n2\n3\n"},
+                    {"ts IN " + value + " OR v > max(v) OVER ()", "v\n1\n2\n3\n"},
+                    {"ts NOT IN " + value, "v\n"},
+                    {"ts IN interval(dateadd('h', -3, now()), now())", "v\n1\n3\n"}
+            };
+            for (int i = 0; i < policies.length; i++) {
+                execute("CREATE MATERIALIZED VIEW cmv" + i + " AS (SELECT * FROM cbase) EXPIRE ROWS WHEN " + policies[i][0]);
+            }
+            drainWalAndMatViewQueues();
+            try {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                    for (int i = 0; i < policies.length; i++) {
+                        assertQuery("SELECT v FROM cmv" + i)
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .inferTimestamp()
+                                .sizeMayVary()
+                                .returns(policies[i][1]);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+            }
+            // the interval scan subtracts the value and the interval, and the window of the read
+            // evaluates the value
+            assertPlanContains("SELECT v FROM cmv0", "Interval forward scan on: cmv0");
+            assertPlanContains("SELECT v FROM cmv2", "case([(ts in concat(");
+            assertPlanContains("SELECT v FROM cmv4", "Interval forward scan on: cmv4");
+
+            for (String sql : new String[]{
+                    "SELECT v FROM cmv0 WHERE ts IN " + value,
+                    "SELECT v FROM cbase WHERE ts NOT IN " + value,
+                    "SELECT v FROM cbase WHERE v < 0 OR ts IN " + value
+            }) {
+                assertReadFails(sql, error, sql.indexOf("concat"));
+            }
+            execute("CREATE VIEW cv0 AS (SELECT v FROM cbase WHERE ts IN " + value + ")");
+            execute("CREATE VIEW cv1 AS (SELECT v FROM cbase WHERE v < 0 OR ts IN " + value + ")");
+            drainViewQueue();
+            for (String view : new String[]{"cv0", "cv1"}) {
+                // the position points into the query of the view, which the read does not hold
+                try (RecordCursorFactory factory = select("SELECT v FROM " + view); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.drainCursor(cursor);
+                    Assert.fail("the read should fail: " + view);
+                } catch (CairoException | SqlException e) {
+                    TestUtils.assertEquals(view, error, e.getFlyweightMessage());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPolicyInEveryWorkerOfParallelRead() throws Exception {
+        // Each worker of a parallel read compiles the filter of the read anew, the policy included, and
+        // evaluates the policy as the read does: a row value that does not parse acts as null, and at
+        // 03:00 the range from 09:30 to "now", which starts after it ends, holds no instant. Small page
+        // frames spread the rows over many frames, and every frame holds values that do not parse.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 20);
+        assertMemoryLeak(() -> {
+            setCurrentMicros(NOW_0300);
+            execute("CREATE TABLE wbase (ts " + timestampType.getTypeName() + ", v INT, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // a row every 10 minutes from 2024-01-01T00:10, for x from 1 to 1,000: a row with x % 4 = 1
+            // holds its own day, which ts IN s expires, a row with x % 4 = 0 a value that does not parse,
+            // and the others a day before the rows
+            execute("""
+                    INSERT INTO wbase SELECT
+                        (1_704_067_200_000_000 + x * 600_000_000)::timestamp,
+                        x::int,
+                        CASE x % 4
+                            WHEN 1 THEN to_str((1_704_067_200_000_000 + x * 600_000_000)::timestamp, 'yyyy-MM-dd')
+                            WHEN 0 THEN 'not a tick'
+                            ELSE '1970-01-01'
+                        END
+                    FROM long_sequence(1_000)
+                    """);
+            execute("CREATE MATERIALIZED VIEW wmv0 AS (SELECT * FROM wbase) EXPIRE ROWS WHEN ts IN s");
+            execute("CREATE MATERIALIZED VIEW wmv1 AS (SELECT * FROM wbase) EXPIRE ROWS WHEN ts NOT IN '$today + 570m..$now'");
+            drainWalAndMatViewQueues();
+
+            final TestWorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, new BindVariableServiceImpl(configuration), 4)) {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    context.setJitMode(mode);
+                    setCurrentMicros(NOW_0300);
+                    context.initNow();
+                    // the 750 rows with x % 4 != 1, whose x sum to 500,500 - 124,750
+                    assertQuery("SELECT count(), sum(v) FROM wmv0")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    count\tsum
+                                    750\t375750
+                                    """);
+                    assertQuery("SELECT v FROM wmv0 WHERE v > 990")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    v
+                                    991
+                                    992
+                                    994
+                                    995
+                                    996
+                                    998
+                                    999
+                                    1000
+                                    """);
+                    // NOT IN a range that holds no instant holds for every row
+                    assertQuery("SELECT count() FROM wmv1")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    count
+                                    0
+                                    """);
+                    setCurrentMicros(NOW_1200);
+                    context.initNow();
+                    // the rows from 09:30 to 12:00 on 2024-01-02, x from 201 to 216
+                    assertQuery("SELECT count(), sum(v) FROM wmv1")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    count\tsum
+                                    16\t3336
+                                    """);
+                }
+            } finally {
+                pool.halt();
             }
         });
     }
@@ -517,6 +687,62 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                     .inferTimestamp()
                     .sizeMayVary()
                     .returns("v\n3\n4\n5\n");
+        });
+    }
+
+    @Test
+    public void testRowValuePolicyReadShapes() throws Exception {
+        // A read applies a policy over row values wherever the read sits in the query, so a value that
+        // does not parse acts as null in each of these queries too. Table rref holds the rows that
+        // ts IN s keeps, which the test marks in column expired: a day or an hour that holds the
+        // timestamp of the row, $today included, expires the row, and another day, '', NULL and a value
+        // that does not parse keep it.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(NOW_0300);
+            execute("CREATE TABLE rbase (ts " + timestampType.getTypeName() + ", v INT, s STRING, expired BOOLEAN) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO rbase VALUES
+                    ('2024-01-01T08:00:00.000000Z', 1, '2024-01-01', true),
+                    ('2024-01-01T09:00:00.000000Z', 2, 'not a tick', false),
+                    ('2024-01-01T10:00:00.000000Z', 3, '', false),
+                    ('2024-01-01T11:00:00.000000Z', 4, NULL, false),
+                    ('2024-01-02T01:00:00.000000Z', 5, '2024-01-01', false),
+                    ('2024-01-02T02:00:00.000000Z', 6, '$today', true),
+                    ('2024-01-02T03:00:00.000000Z', 7, 'garbage', false),
+                    ('2024-01-02T04:00:00.000000Z', 8, '2024-01-02T04', true)
+                    """);
+            drainWalQueue();
+            execute("CREATE TABLE rref AS (SELECT * FROM rbase WHERE NOT expired) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW rmv AS (SELECT * FROM rbase) EXPIRE ROWS WHEN ts IN s");
+            drainWalAndMatViewQueues();
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 2);
+            // %1$s stands for the view and for the table that holds the rows it keeps
+            final String[] queries = {
+                    "SELECT * FROM %1$s",
+                    "SELECT count() FROM %1$s",
+                    "SELECT * FROM %1$s WHERE v > $1",
+                    "WITH c AS (SELECT * FROM %1$s) SELECT ts, v FROM c WHERE v > 1",
+                    "SELECT ts, v FROM (SELECT * FROM %1$s ORDER BY ts DESC LIMIT 3)",
+                    "SELECT a.v, b.v FROM %1$s a JOIN rbase b ON a.v = b.v",
+                    "SELECT a.v, b.v FROM rbase a JOIN %1$s b ON a.v = b.v",
+                    "SELECT a.v, b.v FROM %1$s a LEFT JOIN %1$s b ON a.v = b.v + 1",
+                    "SELECT a.v, b.v FROM %1$s a ASOF JOIN rbase b",
+                    "SELECT a.v, b.v FROM rbase a ASOF JOIN %1$s b",
+                    "SELECT v FROM %1$s UNION ALL SELECT v FROM %1$s",
+                    "SELECT v FROM %1$s EXCEPT SELECT v FROM rbase WHERE v = 2",
+                    "SELECT v FROM %1$s INTERSECT SELECT v FROM rbase",
+                    "SELECT s, count() FROM %1$s GROUP BY s ORDER BY s",
+                    "SELECT ts, count() FROM %1$s SAMPLE BY 1d",
+                    "SELECT ts, v FROM %1$s LATEST ON ts PARTITION BY expired",
+                    "SELECT * FROM %1$s ORDER BY v DESC LIMIT 2",
+                    "SELECT * FROM %1$s LIMIT -2",
+                    "SELECT ts, v, sum(v) OVER (ORDER BY ts) FROM %1$s"
+            };
+            for (String query : queries) {
+                assertSqlCursors(String.format(query, "rref"), String.format(query, "rmv"));
+            }
+            bindVariableService.clear();
         });
     }
 

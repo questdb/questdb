@@ -944,7 +944,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(1, f.closeCount);
 
         f = new CloseCountingFunction();
-        builder.subtractRuntimeIntervals(f, 0);
+        builder.subtractRuntimeIntervals(f, 0, false);
         Assert.assertEquals(1, f.closeCount);
 
         // The union of the empty set with a runtime timestamp is that timestamp, so the model

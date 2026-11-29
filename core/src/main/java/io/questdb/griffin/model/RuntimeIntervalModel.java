@@ -551,7 +551,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
      * interval, as in a literal, and a value that does not parse, or that has more intervals than
      * the limit, which nothing checked before, acts as a null value: the method returns false. Null
      * is the only answer that NOT IN agrees with in every plan, since a row filter computes NOT IN
-     * as the negation of IN.
+     * as the negation of IN. A value of an EXPIRE ROWS policy evaluates that way in every context:
+     * the hi of its entry is 1, see
+     * {@link RuntimeIntervalModelBuilder#subtractRuntimeIntervals(Function, int, boolean)}.
      */
     private boolean parseStrInterval(
             CharSequence strInterval,
@@ -563,6 +565,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     ) throws SqlException {
         final int outStart = outIntervals.size();
         final int functionPosition = (int) IntervalUtils.decodeIntervalLo(intervals, index);
+        final boolean isFunctionLenient = isLenient || IntervalUtils.decodeIntervalHi(intervals, index) != 0;
         try {
             IntervalUtils.parseTickExprAndIntersect(
                     timestampDriver,
@@ -572,11 +575,11 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     functionPosition,
                     sink,
                     now,
-                    isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL
+                    isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL
             );
             return true;
         } catch (SqlException e) {
-            if (isLenient) {
+            if (isFunctionLenient) {
                 outIntervals.setPos(outStart);
                 return false;
             }

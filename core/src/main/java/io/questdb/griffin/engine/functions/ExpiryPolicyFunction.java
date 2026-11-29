@@ -31,9 +31,10 @@ package io.questdb.griffin.engine.functions;
  * the policy as its keep-filter, and the reader can change neither the policy nor the rows of the
  * table, so the policy does not fail the read for the time of the read or for a row: a range of the
  * policy that starts after it ends at the time of the read adds no interval, and a row value of the
- * policy that does not parse acts as null, as when the cleanup job evaluates the policy. A literal of
- * the policy still fails the read on more intervals than the limit, as the statement that set the
- * policy checked it against the limit.
+ * policy, or a value that it computes as the read runs, that does not parse acts as null, as where
+ * {@link io.questdb.griffin.model.IntervalUtils#isTickEvaluationLenient} holds. A literal of the
+ * policy still fails the read on more intervals than the limit, as the statement that set the policy
+ * checked it against the limit.
  * <p>
  * {@link io.questdb.griffin.FunctionParser} marks the functions that it creates from the nodes of a
  * policy, and the code that compiles a TICK literal of a policy by other means marks the expression.

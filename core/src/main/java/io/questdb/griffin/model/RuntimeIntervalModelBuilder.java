@@ -660,7 +660,17 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
+    /**
+     * Subtracts the intervals of the value of a function from the model as the query runs.
+     *
+     * @param isExpiryPolicy whether the function is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link io.questdb.griffin.engine.functions.ExpiryPolicyFunction}: a value of
+     *                       the policy that does not parse acts as null, see
+     *                       {@link RuntimeIntervalModel}. Only this method takes it, as a read applies a
+     *                       policy as the NOT of its keep-filter, so the interval scan only ever
+     *                       subtracts the values of a policy.
+     */
+    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
         if (isEmptySet()) {
             // the model is already an empty set, but this builder owns the incoming function
             Misc.free(intervalFunction);
@@ -670,8 +680,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         try {
             final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
             reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            // the lo of the entry carries the position of the function, for its parse errors
-            IntervalUtils.encodeInterval(functionPosition, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
+            // the lo of the entry carries the position of the function, for its parse errors, and the
+            // hi whether the function belongs to an EXPIRE ROWS policy
+            IntervalUtils.encodeInterval(functionPosition, isExpiryPolicy ? 1L : 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
             addDynamicFunction(intervalFunction, functionPosition, isCursor);
             intervalApplied = true;
         } catch (Throwable th) {

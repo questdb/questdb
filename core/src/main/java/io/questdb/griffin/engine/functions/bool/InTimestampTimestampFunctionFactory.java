@@ -385,8 +385,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             BinaryFunction.super.init(symbolTableSource, executionContext);
             // a value resolves its date variables against the "now" of the query, as a literal does
             now = executionContext.getNow(timestampDriver.getTimestampType());
-            // the values of an EXPIRE ROWS policy evaluate as the cleanup job evaluates them, see
-            // ExpiryPolicyFunction
+            // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction
             isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
             // the interval limit still applies, as nothing checked the value before
             checks = isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
@@ -504,13 +503,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     private static class InTimestampRuntimeConstIntervalFunction extends NegatableBooleanFunction
-            implements BinaryFunction {
+            implements BinaryFunction, ExpiryPolicyFunction {
         private final TimestampDriver driver;
         private final Function intervalFunc;
         private final int intervalFuncPos;
         private final LongList intervals = new LongList();
         private final Function left;
         private final StringSink sink = new StringSink();
+        // see setExpiryPolicy()
+        private boolean isExpiryPolicy;
 
         public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int timestampType, int intervalFuncPos) {
             this.left = left;
@@ -553,9 +554,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     // inspect a query, see IntervalUtils.isTickEvaluationLenient(), a range that
                     // starts after it ends adds no interval, and a value that does not parse acts as
                     // null rather than failing: WAL apply would otherwise suspend the table on an
-                    // UPDATE that the client was told succeeded. The interval limit still applies,
+                    // UPDATE that the client was told succeeded. So does a value that an EXPIRE ROWS
+                    // policy computes, see ExpiryPolicyFunction. The interval limit still applies,
                     // as nothing checked the value.
-                    final boolean isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
+                    final boolean isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
                     final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
                     final long now = executionContext.getNow(driver.getTimestampType());
                     final int checks = isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
@@ -583,6 +585,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            this.isExpiryPolicy = isExpiryPolicy;
         }
 
         @Override
