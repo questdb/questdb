@@ -682,6 +682,7 @@ public class CopyExportTest extends AbstractCairoTest {
                         "SELECT * FROM %s WHERE s = 'a' ORDER BY ts DESC",
                         "SELECT * FROM %s WHERE x > 1 ORDER BY ts DESC LIMIT 3",
                         "SELECT * FROM %s WHERE s IN ('a', 'b') ORDER BY ts DESC",
+                        "SELECT * FROM %s WHERE s IN (SELECT s FROM k) ORDER BY ts DESC",
                         "SELECT * FROM %s ORDER BY ts DESC LIMIT -2",
                         "SELECT a.* FROM (SELECT * FROM %s ORDER BY ts DESC) a CROSS JOIN long_sequence(1)",
                 };
@@ -7799,7 +7800,6 @@ public class CopyExportTest extends AbstractCairoTest {
                         // NULLs of other_ts sort last
                         new RetypedExportShape("SELECT * FROM %s ORDER BY other_ts DESC", null),
                         new RetypedExportShape("SELECT * FROM (SELECT x, other_ts, ts FROM %s WHERE other_ts IS NOT NULL ORDER BY other_ts) timestamp(other_ts)", "other_ts"),
-                        new RetypedExportShape("SELECT * FROM %s WHERE s IN (SELECT s FROM k) ORDER BY ts DESC", null),
                         new RetypedExportShape("SELECT a.ts, a.s, first(b.y) fy FROM %s a WINDOW JOIN d b RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", "ts"),
                         new RetypedExportShape("SELECT * FROM vrl", "SELECT * FROM nr LATEST ON ts PARTITION BY s", "ts", true),
                         // the rows of these come in no order the query fixes
