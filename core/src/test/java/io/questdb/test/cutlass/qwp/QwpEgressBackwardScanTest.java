@@ -285,11 +285,13 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
 
     @Test
     public void testBackwardScanDoesNotAskForFramesInMemory() throws Exception {
-        // Past its first frame, a backward scan asks the OS for no frame that is in memory: it
-        // checks the frames, those its first batch reaches included, and trusts small ones after
-        // a streak, until its thread reads from storage. A stream that waits for its client
-        // trusts on whichever worker thread it resumes, so it checks no frame after the streak,
-        // however often it parks. Every query starts afresh: its first frame goes out unchecked.
+        // Past its first window, a backward scan asks the OS for no window that is in memory: it
+        // checks the windows, those its first batch reaches included, and trusts them after a
+        // streak, small frames and large ones alike, reading each trusted window itself, until
+        // its thread reads from storage. A stream that waits for its client trusts on whichever
+        // worker thread it resumes, so it checks no window after the streak, however often it
+        // parks, between trusted windows of a frame too. Every query starts afresh: its first
+        // window goes out unchecked.
         TestUtils.assertMemoryLeak(() -> {
             final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(true) {
                 @Override
@@ -308,18 +310,24 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 serverMain.execute("CREATE TABLE t (x LONG, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 // 60 days of 1,000 rows, a small frame a day
                 serverMain.execute("INSERT INTO t SELECT x, x * 0.5, ((x - 1) * 86_400_000L)::TIMESTAMP FROM long_sequence(60_000)");
+                serverMain.execute("CREATE TABLE large (x LONG, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                // 10 days of 20,000 rows, 160,000 bytes a column: a large frame a day
+                serverMain.execute("INSERT INTO large SELECT x, x * 0.5, ((x - 1) * 4_320_000L)::TIMESTAMP FROM long_sequence(200_000)");
                 serverMain.awaitTable("t");
+                serverMain.awaitTable("large");
                 final QwpEgressMetrics metrics = serverMain.getEngine().getMetrics().qwpEgressMetrics();
                 final String desc = "SELECT x, d FROM t ORDER BY ts DESC";
                 // the last day, whose rows go out first, at 16 bytes a row; the first batch
                 // reaches 17 days
                 final long firstFrameBytes = 1_000 * 16L;
-                // a column at a time, the frames of the streak before the stream trusted, and none after
+                // a column at a time, the windows of the streak before the stream trusted, and none after
                 final long streakChecks = 2L * QwpBackwardReadAhead.TRUST_STREAK;
+                // the frames after the first and the streak, which the stream reads itself
+                final long trustedBytes = (60 - 1 - QwpBackwardReadAhead.TRUST_STREAK) * firstFrameBytes;
                 try (QwpQueryClient client = connect("")) {
                     for (int run = 0; run < 2; run++) {
                         final long checks = ff.residencyCheckCount();
-                        assertReadAhead(ff, metrics, true, firstFrameBytes, () -> Assert.assertEquals(descendingLongs(60_000, 1), column(qwpRows(client, desc), 0)));
+                        assertReadAhead(ff, metrics, true, firstFrameBytes, trustedBytes, () -> Assert.assertEquals(descendingLongs(60_000, 1), column(qwpRows(client, desc), 0)));
                         Assert.assertEquals(streakChecks, ff.residencyCheckCount() - checks);
                     }
                 }
@@ -329,10 +337,34 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     client.connect();
                     final long checks = ff.residencyCheckCount();
                     final long parks = metrics.creditSuspensionsCount();
-                    assertReadAhead(ff, metrics, true, firstFrameBytes, () -> Assert.assertEquals(descendingLongs(60_000, 1), column(qwpRows(client, desc), 0)));
+                    assertReadAhead(ff, metrics, true, firstFrameBytes, trustedBytes, () -> Assert.assertEquals(descendingLongs(60_000, 1), column(qwpRows(client, desc), 0)));
                     // a park before each of the 8,571 batches after the first, at least
                     final long streamParks = metrics.creditSuspensionsCount() - parks;
                     Assert.assertTrue("parks=" + streamParks, streamParks >= 60_000 / 7);
+                    Assert.assertEquals(streakChecks, ff.residencyCheckCount() - checks);
+                }
+
+                // Large frames, checked in windows of 16,384 and 3,616 rows: the first window goes out
+                // unchecked, and the window of the fifth frame that completes the streak is the eighth
+                // the stream checks. It reads the rest of that frame, rows [0, 3,616), and the five
+                // frames after it itself, in trusted windows.
+                final String largeDesc = "SELECT x, d FROM large ORDER BY ts DESC";
+                final long firstWindowBytes = 16_384 * 16L;
+                final long largeTrustedBytes = (3_616 + 5 * 20_000) * 16L;
+                try (QwpQueryClient client = connect("")) {
+                    final long checks = ff.residencyCheckCount();
+                    assertReadAhead(ff, metrics, true, firstWindowBytes, largeTrustedBytes, () -> Assert.assertEquals(descendingLongs(200_000, 1), column(qwpRows(client, largeDesc), 0)));
+                    Assert.assertEquals(streakChecks, ff.residencyCheckCount() - checks);
+                }
+                // parked after every 1,000-row batch, inside the trusted windows of a frame and between them
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";max_batch_rows=1000;")
+                        .withInitialCredit(1)) {
+                    client.connect();
+                    final long checks = ff.residencyCheckCount();
+                    final long parks = metrics.creditSuspensionsCount();
+                    assertReadAhead(ff, metrics, true, firstWindowBytes, largeTrustedBytes, () -> Assert.assertEquals(descendingLongs(200_000, 1), column(qwpRows(client, largeDesc), 0)));
+                    final long streamParks = metrics.creditSuspensionsCount() - parks;
+                    Assert.assertTrue("parks=" + streamParks, streamParks >= 200_000 / 1_000 - 1);
                     Assert.assertEquals(streakChecks, ff.residencyCheckCount() - checks);
                 }
             }
@@ -1356,6 +1388,12 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
     // windows, which ask the OS for them and which the metric counts, or through windows the
     // stream reads itself, which ask for nothing and count nothing.
     private static void assertReadAhead(ReadAheadFilesFacade ff, QwpEgressMetrics metrics, boolean isWillNeed, long expectedBytes, ThrowingRunnable query) throws Exception {
+        assertReadAhead(ff, metrics, isWillNeed, expectedBytes, 0, query);
+    }
+
+    // As above, for a stream that also reads trustedBytes itself, in the windows it trusts to be in
+    // memory: it asks the OS for none of them, so the metric counts none of them either.
+    private static void assertReadAhead(ReadAheadFilesFacade ff, QwpEgressMetrics metrics, boolean isWillNeed, long expectedBytes, long trustedBytes, ThrowingRunnable query) throws Exception {
         final long before = metrics.readAheadBytesCount();
         final long advisedBefore = ff.advisedBytes();
         final long touchedBefore = ff.touchedBytes();
@@ -1363,7 +1401,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
         final long advisedBytes = isWillNeed ? expectedBytes : 0;
         Assert.assertEquals(ff.toString(), advisedBytes, metrics.readAheadBytesCount() - before);
         Assert.assertEquals(ff.toString(), advisedBytes, ff.advisedBytes() - advisedBefore);
-        Assert.assertEquals(ff.toString(), expectedBytes - advisedBytes, ff.touchedBytes() - touchedBefore);
+        Assert.assertEquals(ff.toString(), expectedBytes - advisedBytes + trustedBytes, ff.touchedBytes() - touchedBefore);
     }
 
     private void assertBackwardScan(TestServerMain serverMain, QwpQueryClient client, String table, String where) throws Exception {

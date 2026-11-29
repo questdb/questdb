@@ -33,7 +33,6 @@ import io.questdb.std.CarrierLocal;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
-import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -64,21 +63,25 @@ import org.jetbrains.annotations.TestOnly;
  * partitions the first batch reaches thousands of frames, and a request for each of their
  * columns would cost more than the walk. After a window with missing pages it advises the
  * next 1, 3, 7, up to 63 windows without asking, so a cold stream pays for almost no
- * checks. A check costs about as much as a request, so on small frames, whose short ranges
- * keep a wrong guess cheap, see {@link #SMALL_FRAME_RANGE_BYTES}, the stream stops checking
- * after {@link #TRUST_STREAK} frames in a row turn out to be in memory, and trusts the next
- * ones to be. Before each trusted frame it reads the byte its walk reads first, and goes
- * back to checking as soon as its thread has taken a major page fault, a read from
- * storage, see {@link FilesFacade#getThreadMajorFaults()}. The OS counts the faults of each
- * thread, and a stream that waits for its client resumes on any worker: the stream compares
- * the faults of the thread it leaves when it parks, see {@link #park()}, and counts those of
- * the thread it resumes on from there, see {@link #resume()}, so it trusts on across the
- * move, and the faults a thread takes for other work while the stream waits are not the
- * stream's. A stream that runs on another thread without parking, as a query fiber may
- * after a yield, goes back to checking. A trusted frame that is not in memory
- * after all costs synchronous reads of each range the stream did not ask for, see
- * {@link #SMALL_FRAME_RANGE_BYTES}, and the frames the stream must find in memory before
- * it trusts again double each time.
+ * checks. A check costs about as much as a request, one for each range of the window, so
+ * after {@link #TRUST_STREAK} windows in a row turn out to be in memory the stream stops
+ * checking, and trusts the next ones to be, in windows that take at most
+ * {@link #SMALL_FRAME_RANGE_BYTES} of any range, which keeps a wrong guess cheap. Before its
+ * walk reads a trusted window down, it reads the window forward, a byte of each page, see
+ * {@link FilesFacade#touchPages(long, long)}: a page in memory costs a load, and a range
+ * that is not comes in as one forward read, not a page at a time. Then it reads the major
+ * page faults of its thread, see {@link FilesFacade#getThreadMajorFaults()}, and goes back
+ * to checking as soon as the thread has taken one, a read from storage. The OS counts the
+ * faults of each thread, and a stream that waits for its client resumes on any worker: the
+ * stream compares the faults of the thread it leaves when it parks, see {@link #park()}, and
+ * counts those of the thread it resumes on from there, see {@link #resume()}, so it trusts
+ * on across the move, and the faults a thread takes for other work while the stream waits
+ * are not the stream's. A stream that runs on another thread without parking, as a query
+ * fiber may after a yield, goes back to checking. A trusted window that is not in memory
+ * after all costs a synchronous read of each of its ranges, which the stream would
+ * otherwise have asked for ahead of the walk, and the windows the stream must find in
+ * memory before it trusts again double each time. The stream checks a window of long
+ * values whose slice alone takes more than a trusted window may, trusting or not.
  * <p>
  * Elsewhere the stream reads the same windows itself, each forward, see
  * {@link FilesFacade#touchPages(long, long)}: the OS reads them in large requests, and the
@@ -96,13 +99,14 @@ public class QwpBackwardReadAhead implements Mutable {
     // The rows of the first batch: the egress fills a batch with at most this many rows.
     public static final long INITIAL_WINDOW_ROWS = QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH;
     public static final long MAX_WINDOW_BYTES = 16L * 1024 * 1024;
-    // A frame is small when no range it publishes, of values, aux entries or data, holds more
-    // than this many bytes. Under the default mapping, a walk that faults on a small range
-    // reads all of it in one IO: Linux reads half of its default 128 KiB fault read-around
-    // below the faulting page. Under MADV_SEQUENTIAL, as QWP egress maps the partitions it
-    // opens, Linux reads from the faulting page up, so the walk down reads a page per IO.
+    // A frame is small, and goes in one window, when no range it publishes, of values, aux
+    // entries or data, holds more than this many bytes. A window the stream trusts takes at
+    // most this many bytes of any range: the stream reads it forward, so a range of it that
+    // is not in memory comes in as one read, Linux reading 128 KiB ahead by default. The
+    // walk down would read it a page at a time under MADV_SEQUENTIAL, as QWP egress maps
+    // the partitions it opens.
     public static final long SMALL_FRAME_RANGE_BYTES = 64 * 1024;
-    // small frames in a row that must turn out to be in memory before the stream trusts the next ones
+    // windows in a row that must turn out to be in memory before the stream trusts the next ones
     public static final int TRUST_STREAK = 8;
     // An object per carrier, the OS thread that runs the stream, see CarrierLocal. A query fiber
     // can resume on another carrier after a yield, and compiled code can then still see the
@@ -140,8 +144,6 @@ public class QwpBackwardReadAhead implements Mutable {
     // advise the next window once the stream appends a row below this one
     private long marker;
     private long maxWindowRows;
-    // the byte the walk of the current small frame reads first
-    private long probeAddress;
     // rows of the frames the stream has navigated to
     private long streamRows;
     // Sum of the bytes the stream loads itself. Storing it keeps the JIT from dropping loads
@@ -151,7 +153,9 @@ public class QwpBackwardReadAhead implements Mutable {
     private Object trustedCarrier;
     // the major faults of the trusted carrier when the stream started trusting, or resumed on it
     private long trustedMajorFaults;
-    // small frames in a row found in memory, and how many the stream needs to trust the next ones
+    // the most rows of the frame a trusted window holds: no more than SMALL_FRAME_RANGE_BYTES of values or aux entries
+    private long trustedWindowRows;
+    // windows in a row found in memory, and how many the stream needs to trust the next ones
     private int trustStreak;
     private int trustStreakNeeded = TRUST_STREAK;
     // windows left to advise without checking
@@ -185,6 +189,22 @@ public class QwpBackwardReadAhead implements Mutable {
             return 0;
         }
         final boolean isFirstWindow = advisedLo == frameRows;
+        // A stream that trusts its windows to be in memory reads the next one itself, which asks
+        // the OS for nothing, unless the slice alone takes more than a trusted window may.
+        if (isTrusted) {
+            // only a check earns trust, and the stream checks no window where the OS does not read
+            // advised pages, nor before its first window, the top rows of the frame that holds its
+            // top row, has gone out
+            assert isWillNeedSupported && !(isFirstWindow && frameStreamLo == 0);
+            final long trustedLo = trustedWindowLo(lo);
+            if (trustedLo > -1 && readTrustedWindow(trustedLo, advisedLo)) {
+                advisedLo = trustedLo;
+                auxAdvisedLo = Math.min(auxAdvisedLo, trustedLo);
+                // the stream reads no window ahead of the walk: the next one goes when the walk reaches it
+                marker = trustedLo;
+                return 0;
+            }
+        }
         if (!isFirstWindow) {
             windowRows = Math.min(maxWindowRows, windowRows * 2);
         }
@@ -201,8 +221,7 @@ public class QwpBackwardReadAhead implements Mutable {
         final long maxWindowLo = isSmallFrame || varSizeColumns.size() == 0
                 ? rowLo
                 : Math.max(rowLo, Math.min(lo, advisedLo - MIN_WINDOW_ROWS));
-        // a window the stream trusts to be in memory advises nothing, and starts at rowLo
-        windowLo = rowLo;
+        // adviseRows() sets windowLo, where the window starts
         final long bytes = adviseWindow(rowLo, advisedLo, maxWindowLo);
         if (windowLo > rowLo) {
             // the next windows double from the rows this one holds
@@ -230,7 +249,7 @@ public class QwpBackwardReadAhead implements Mutable {
 
     /**
      * Returns the sum of the bytes the stream loaded itself: of the windows it read, where
-     * the OS does not read advised pages, and of the bytes it read before trusted frames.
+     * the OS does not read advised pages, and of the windows it trusted.
      */
     @TestOnly
     public long getTouchSink() {
@@ -289,13 +308,13 @@ public class QwpBackwardReadAhead implements Mutable {
     /**
      * Call on the thread that ran the stream when the stream parks to wait for its client, after
      * which any thread can resume it, see {@link #resume()}. The OS counts the major faults of each
-     * thread, so a stream that trusts its frames compares the faults of the thread it leaves here:
+     * thread, so a stream that trusts its windows compares the faults of the thread it leaves here:
      * a read from storage since its last check ends the trust and doubles the streak, as the check
-     * of its next frame would have; without one, the stream trusts on, and counts the faults of the
-     * thread that resumes it from there.
+     * of its next window would have; without one, the stream trusts on, and counts the faults of
+     * the thread that resumes it from there.
      */
     public void park() {
-        // a stream that trusts no frame reads no faults, and one that parked trusting compared them
+        // a stream that trusts no window reads no faults, and one that parked trusting compared them
         if (!isTrusted || trustedCarrier == null) {
             return;
         }
@@ -304,7 +323,7 @@ public class QwpBackwardReadAhead implements Mutable {
                 trustedCarrier = null;
                 return;
             }
-            // the walk of a trusted frame read from storage
+            // a trusted window read from storage
             doubleTrustStreak();
         }
         // a stream that moved to another carrier without parking cannot tell whether it read from storage
@@ -314,12 +333,12 @@ public class QwpBackwardReadAhead implements Mutable {
 
     /**
      * Call on the thread that resumes a parked stream, before the stream reads a row. A stream that
-     * parked trusting its frames counts the major faults of this thread from here: the faults the
+     * parked trusting its windows counts the major faults of this thread from here: the faults the
      * thread took for other work, before or while the stream was parked, are not the stream's.
      */
     public void resume() {
         // Only a park tells that the stream read nothing from storage on the thread it left: a
-        // stream that moved without parking checks its next frame, see adviseSmallFrame().
+        // stream that moved without parking checks its next window, see readTrustedWindow().
         if (isTrusted && trustedCarrier == null) {
             trustFromHere();
         }
@@ -435,38 +454,6 @@ public class QwpBackwardReadAhead implements Mutable {
         return advised;
     }
 
-    // Advises a small frame, unless the stream trusts it to be in memory, and decides whether
-    // to trust the next ones.
-    private long adviseSmallFrame() {
-        if (isTrusted) {
-            // The OS counts the faults of each OS thread, and a stream can move to another one: a
-            // parked stream resumes on any worker, see park() and resume(), and a query fiber on
-            // any carrier after a yield.
-            if (CARRIER.get() == trustedCarrier) {
-                // Read the byte the walk reads first: when the frame is not in memory, this
-                // faults, a read from storage that the major faults of the thread count.
-                touchSink += Unsafe.getByte(probeAddress);
-                if (ff.getThreadMajorFaults() == trustedMajorFaults) {
-                    return 0;
-                }
-                // this frame, or the walk of an earlier one, read from storage
-                doubleTrustStreak();
-            }
-            // A stream that moved to another carrier other than through park() and resume() cannot
-            // tell whether it read from storage, nor can one that went on after park() without resume().
-            isTrusted = false;
-            trustStreak = 0;
-        }
-        final boolean isChecked = uncheckedWindows == 0;
-        final long bytes = adviseUnlessResident(0, frameRows, 0);
-        if (!isChecked || hasMissingPages) {
-            trustStreak = 0;
-        } else if (++trustStreak >= trustStreakNeeded) {
-            trustFromHere();
-        }
-        return bytes;
-    }
-
     // Advises the ranges of the frame's rows [rowLo, rowHi) that are not in memory. After a
     // window with missing pages, advises the next windows without checking, twice as many
     // after each such window in a row.
@@ -489,15 +476,18 @@ public class QwpBackwardReadAhead implements Mutable {
     private long adviseWindow(long rowLo, long rowHi, long maxWindowLo) {
         // The first batch goes out as soon as its rows are in memory: the stream's first window,
         // the top rows of the frame that holds its top row, asks for them unchecked. The stream
-        // checks every other window, those of the first batch included: a batch whose rows take
-        // more than a window, of long values or wide rows, spans several windows, and a batch
-        // over small frames reaches thousands of frames, whose checks and trust cost far less
-        // than a request for each of their columns. A stream that reads its windows itself
-        // checks none: a page in memory costs it a load.
+        // checks every other window it does not trust, those of the first batch included: a
+        // batch whose rows take more than a window, of long values or wide rows, spans several
+        // windows, and a batch over small frames reaches thousands of frames, whose checks and
+        // trust cost far less than a request for each of their columns. A stream that reads its
+        // windows itself checks none: a page in memory costs it a load.
         if (!isWillNeedSupported || (rowHi == frameRows && frameStreamLo == 0)) {
             return adviseRows(rowLo, rowHi, maxWindowLo, false);
         }
-        return isSmallFrame ? adviseSmallFrame() : adviseUnlessResident(rowLo, rowHi, maxWindowLo);
+        final boolean isChecked = uncheckedWindows == 0;
+        final long bytes = adviseUnlessResident(rowLo, rowHi, maxWindowLo);
+        countCheckedWindow(isChecked);
+        return bytes;
     }
 
     private void clearFrame() {
@@ -516,6 +506,24 @@ public class QwpBackwardReadAhead implements Mutable {
         trustStreakNeeded = TRUST_STREAK;
         coldRun = 0;
         uncheckedWindows = 0;
+    }
+
+    // A window the stream checked and found in memory extends the streak towards trusting the next
+    // windows; one with missing pages, or one the stream advised without checking, ends it. The
+    // stream checks a window while it trusts when the slice alone takes more than a trusted window
+    // may: pages missing there end the trust, before the walk reads them, so the streak needed to
+    // trust again stays as it was.
+    private void countCheckedWindow(boolean isChecked) {
+        if (isTrusted) {
+            if (hasMissingPages) {
+                isTrusted = false;
+                trustStreak = 0;
+            }
+        } else if (!isChecked || hasMissingPages) {
+            trustStreak = 0;
+        } else if (++trustStreak >= trustStreakNeeded) {
+            trustFromHere();
+        }
     }
 
     // a read from storage that the stream took while it trusted: it needs a streak twice as long to trust again
@@ -544,53 +552,118 @@ public class QwpBackwardReadAhead implements Mutable {
         return hi;
     }
 
-    // bytes a row takes in the columns whose size the type tells: fixed-size values and aux
-    // entries; zero when the frame stores no column
+    // Bytes a row takes in the columns whose size the type tells: fixed-size values and aux
+    // entries; zero when the frame stores no column. Sets trustedWindowRows from the most bytes
+    // a row takes in one of them.
     private long fixedRowBytes(PageFrame frame) {
         long bytes = 0;
+        long widestBytes = 1;
         for (int ci = 0, n = columnTypes.size(); ci < n; ci++) {
             final int columnType = columnTypes.getQuick(ci);
             if (ColumnType.isVarSize(columnType)) {
                 if (frame.getAuxPageAddress(ci) != 0 && frame.getAuxPageSize(ci) > 0) {
                     final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
-                    bytes += driver.getAuxVectorOffset(1) - driver.getAuxVectorOffset(0);
+                    final long entryBytes = driver.getAuxVectorOffset(1) - driver.getAuxVectorOffset(0);
+                    bytes += entryBytes;
+                    widestBytes = Math.max(widestBytes, entryBytes);
                 }
             } else if (frame.getPageAddress(ci) != 0 && frame.getPageSize(ci) > 0) {
-                bytes += Math.max(0, ColumnType.sizeOf(columnType));
+                final long valueBytes = Math.max(0, ColumnType.sizeOf(columnType));
+                bytes += valueBytes;
+                widestBytes = Math.max(widestBytes, valueBytes);
             }
         }
+        trustedWindowRows = SMALL_FRAME_RANGE_BYTES / widestBytes;
         return bytes;
     }
 
     // Whether no range the frame publishes, of values, aux entries or data, holds more than
-    // SMALL_FRAME_RANGE_BYTES; a column top publishes none. Points probeAddress at the last
-    // byte of the first range of values or aux entries, which the walk down reads first. A
-    // frame with row bytes publishes one.
+    // SMALL_FRAME_RANGE_BYTES; a column top publishes none.
     private boolean isSmall(PageFrame frame) {
-        probeAddress = 0;
         for (int ci = 0, n = columnTypes.size(); ci < n; ci++) {
             final long pageAddress = frame.getPageAddress(ci);
-            final long pageSize = frame.getPageSize(ci);
-            if (pageAddress != 0 && pageSize > SMALL_FRAME_RANGE_BYTES) {
+            if (pageAddress != 0 && frame.getPageSize(ci) > SMALL_FRAME_RANGE_BYTES) {
                 return false;
             }
-            if (ColumnType.isVarSize(columnTypes.getQuick(ci))) {
-                final long auxAddress = frame.getAuxPageAddress(ci);
-                final long auxSize = frame.getAuxPageSize(ci);
-                if (auxAddress != 0 && auxSize > SMALL_FRAME_RANGE_BYTES) {
-                    return false;
-                }
-                if (probeAddress == 0 && auxAddress != 0 && auxSize > 0) {
-                    probeAddress = auxAddress + auxSize - 1;
-                }
-            } else if (probeAddress == 0 && pageAddress != 0 && pageSize > 0) {
-                probeAddress = pageAddress + pageSize - 1;
+            if (ColumnType.isVarSize(columnTypes.getQuick(ci))
+                    && frame.getAuxPageAddress(ci) != 0
+                    && frame.getAuxPageSize(ci) > SMALL_FRAME_RANGE_BYTES) {
+                return false;
             }
         }
         return true;
     }
 
-    // Trusts the next small frames from the major faults the calling thread has taken so far.
+    // Reads the frame's rows [rowLo, rowHi) forward, a byte of each page of their values, aux
+    // entries and data, as adviseRows() would ask for them; returns the sum of the bytes it loaded.
+    private long readRows(long rowLo, long rowHi) {
+        long sum = 0;
+        for (int ci = 0, n = columnTypes.size(); ci < n; ci++) {
+            final int columnType = columnTypes.getQuick(ci);
+            final long pageAddress = frame.getPageAddress(ci);
+            final long pageSize = frame.getPageSize(ci);
+            if (ColumnType.isVarSize(columnType)) {
+                final long auxAddress = frame.getAuxPageAddress(ci);
+                final long auxSize = frame.getAuxPageSize(ci);
+                // a column top publishes no aux entries: the frame stores nothing for it
+                if (auxAddress == 0 || auxSize <= 0) {
+                    continue;
+                }
+                final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                final long auxLo = driver.getAuxVectorOffset(rowLo);
+                final long auxHi = rowHi < frameRows ? Math.min(auxSize, driver.getAuxVectorOffset(rowHi)) : auxSize;
+                if (auxHi > auxLo) {
+                    sum += ff.touchPages(auxAddress + auxLo, auxHi - auxLo);
+                }
+                // values that all sit inline in the aux vector leave no data
+                if (pageAddress == 0 || pageSize <= 0) {
+                    continue;
+                }
+                final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, rowLo);
+                final long dataHi = rowHi < frameRows ? dataOffset(driver, auxAddress, auxSize, pageSize, rowHi) : pageSize;
+                // trustedWindowLo() trusts no window whose aux entries do not tell where its data starts
+                assert dataLo > -1 && dataHi > -1;
+                // rows that hold no data, NULL, empty or inline, leave nothing to read
+                if (dataHi > dataLo) {
+                    sum += ff.touchPages(pageAddress + dataLo, dataHi - dataLo);
+                }
+            } else if (pageAddress != 0 && pageSize > 0) {
+                // a type without a size, or rows past the published extent, leave nothing to read
+                final int size = ColumnType.sizeOf(columnType);
+                final long lo = rowLo * size;
+                final long hi = Math.min(pageSize, rowHi * size);
+                if (hi > lo) {
+                    sum += ff.touchPages(pageAddress + lo, hi - lo);
+                }
+            }
+        }
+        return sum;
+    }
+
+    // Reads the trusted window of the frame's rows [rowLo, rowHi) forward, so that what is not in
+    // memory comes in as forward reads before the walk reads the rows down, then tells whether the
+    // stream trusts on: whether the thread has taken no major fault since the trust started, in
+    // this read or in the walk of an earlier window.
+    private boolean readTrustedWindow(long rowLo, long rowHi) {
+        // The OS counts the faults of each OS thread, and a stream can move to another one: a
+        // parked stream resumes on any worker, see park() and resume(), and a query fiber on
+        // any carrier after a yield.
+        if (CARRIER.get() == trustedCarrier) {
+            touchSink += readRows(rowLo, rowHi);
+            if (ff.getThreadMajorFaults() == trustedMajorFaults) {
+                return true;
+            }
+            // this window, or the walk of an earlier one, read from storage
+            doubleTrustStreak();
+        }
+        // A stream that moved to another carrier other than through park() and resume() cannot
+        // tell whether it read from storage, nor can one that went on after park() without resume().
+        isTrusted = false;
+        trustStreak = 0;
+        return false;
+    }
+
+    // Trusts the next windows from the major faults the calling thread has taken so far.
     private void trustFromHere() {
         final long majorFaults = ff.getThreadMajorFaults();
         isTrusted = majorFaults >= 0;
@@ -601,6 +674,62 @@ public class QwpBackwardReadAhead implements Mutable {
             // without the thread's faults the stream cannot tell when to stop trusting
             trustStreakNeeded = MAX_TRUST_STREAK;
         }
+    }
+
+    // Where a trusted window that ends at advisedLo starts: as low as it can while no range of it
+    // takes more than SMALL_FRAME_RANGE_BYTES, but holding the rows of the slice below advisedLo;
+    // -1 when their data alone takes more, when the window would hold no row, the one row below
+    // advisedLo taking more, or when an aux entry does not tell where the data of its row starts.
+    private long trustedWindowLo(long lo) {
+        final long rowHi = advisedLo;
+        // A slice holds at most QwpEgressProcessorState.PAGE_FRAME_SLICE_ROWS rows, fewer than a
+        // trusted window holds: no value or aux entry takes more than 32 bytes.
+        assert rowHi - lo <= trustedWindowRows;
+        // the rows of the slice below rowHi, none when the walk has not reached rowHi yet
+        final long sliceLo = Math.min(lo, rowHi);
+        long rowLo = Math.max(0, Math.min(sliceLo, rowHi - trustedWindowRows));
+        if (varSizeColumns.size() > 0 && varDataBytes(rowLo, rowHi) > SMALL_FRAME_RANGE_BYTES) {
+            if (varDataBytes(sliceLo, rowHi) > SMALL_FRAME_RANGE_BYTES) {
+                return -1;
+            }
+            // the bytes fall as the window starts higher: the rows from rowLo up take more than
+            // the cap, those from sliceLo up fit
+            long tooLow = rowLo;
+            long fits = sliceLo;
+            while (fits - tooLow > 1) {
+                final long mid = (tooLow + fits) >>> 1;
+                if (varDataBytes(mid, rowHi) <= SMALL_FRAME_RANGE_BYTES) {
+                    fits = mid;
+                } else {
+                    tooLow = mid;
+                }
+            }
+            rowLo = fits;
+        }
+        return rowLo < rowHi ? rowLo : -1;
+    }
+
+    // The most bytes of data the frame's rows [rowLo, rowHi) take in one var-size column, or
+    // Long.MAX_VALUE when an aux entry does not tell where the data of its row starts.
+    private long varDataBytes(long rowLo, long rowHi) {
+        long bytes = 0;
+        for (int i = 0, n = varSizeColumns.size(); i < n; i++) {
+            final int ci = varSizeColumns.getQuick(i);
+            final long pageAddress = frame.getPageAddress(ci);
+            final long pageSize = frame.getPageSize(ci);
+            final long auxAddress = frame.getAuxPageAddress(ci);
+            final long auxSize = frame.getAuxPageSize(ci);
+            if (pageAddress != 0 && pageSize > 0 && auxAddress != 0 && auxSize > 0) {
+                final ColumnTypeDriver driver = ColumnType.getDriver(columnTypes.getQuick(ci));
+                final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, rowLo);
+                final long dataHi = rowHi < frameRows ? dataOffset(driver, auxAddress, auxSize, pageSize, rowHi) : pageSize;
+                if (dataLo < 0 || dataHi < 0) {
+                    return Long.MAX_VALUE;
+                }
+                bytes = Math.max(bytes, dataHi - dataLo);
+            }
+        }
+        return bytes;
     }
 
     // Bytes the frame's rows [rowLo, rowHi) take over all columns, as adviseRows() asks for them:

@@ -73,10 +73,10 @@ import java.util.function.LongUnaryOperator;
  * frame, the rows of the first batch; the next ones double up to a byte cap; every row of
  * every column that is not in memory is asked for once, before the stream reads it. After
  * its first window, the top rows of its first frame, the stream checks whether a window is
- * in memory, backs off checking while windows are not, and trusts small frames after a
- * streak in memory until its thread reads from storage. Without MADV_WILLNEED the stream
- * reads the same windows itself, each when the walk reaches it, checks nothing, and asks the
- * OS for nothing, so it counts none of those bytes as read ahead.
+ * in memory, backs off checking while windows are not, and trusts its windows after a
+ * streak in memory, reading each one forward, until its thread reads from storage. Without
+ * MADV_WILLNEED the stream reads the same windows itself, each when the walk reaches it,
+ * checks nothing, and asks the OS for nothing, so it counts none of those bytes as read ahead.
  */
 public class QwpBackwardReadAheadTest {
     // frames a stream walks in a round of an allocation measurement, and before the first round
@@ -147,6 +147,62 @@ public class QwpBackwardReadAheadTest {
                     Assert.assertEquals(frame.frameBytes(), walk(readAhead, frame));
                     Assert.assertEquals(checks + 2 * TRUST_STREAK + 2, ff.residencyChecks);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testFaultInATrustedWindowEndsTheTrust() throws Exception {
+        // A major fault since the stream started trusting, in the walk of a trusted window or in
+        // the read of the next one, ends the trust at that next window: the stream reads it, finds
+        // the fault, then checks a window from there and asks for its missing pages. It trusts
+        // again only after twice the streak, here nine frames of two checked windows later.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestFrame frame = new TestFrame(new int[]{ColumnType.LONG, ColumnType.DOUBLE}, false, 0, 20_000)) {
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                walk(readAhead, frame);
+                // the DOUBLE values of rows [5,000, 6,000) are not in memory
+                final long[] missing = frame.rowRange(1, 5_000, 6_000);
+                ff.miss(missing[0], missing[1]);
+                ff.clear();
+                final int checks = ff.residencyChecks;
+                final int faultReads = ff.faultReads;
+                readAhead.ofFrame(frame, frame.rows);
+                // the first slice reads the trusted window of rows [11,808, 20,000)
+                Assert.assertEquals(0, readAhead.advise(frame.rows - SLICE_ROWS, 0));
+                Assert.assertEquals(faultReads + 1, ff.faultReads);
+                Assert.assertEquals(2, ff.trustedReadCount());
+                // the walk of that window reads from storage
+                ff.majorFaults++;
+                long advised = 0;
+                for (long emitted = SLICE_ROWS; emitted < frame.rows; emitted += SLICE_ROWS) {
+                    advised += readAhead.advise(Math.max(0, frame.rows - emitted - SLICE_ROWS), 0);
+                }
+                // the stream read the window of rows [3,616, 11,808) and the faults, ended the trust,
+                // then checked rows [0, 11,808) and asked for the DOUBLE values there
+                Assert.assertEquals(faultReads + 2, ff.faultReads);
+                Assert.assertEquals(4, ff.trustedReadCount());
+                final long[] read = frame.rowRange(0, 3_616, 11_808);
+                Assert.assertEquals(read[1] - read[0], ff.trustedCoveredWithin(read[0], read[1]));
+                Assert.assertEquals(checks + 2, ff.residencyChecks);
+                final long[] asked = frame.rowRange(1, 0, 11_808);
+                Assert.assertTrue(ff.contains(asked[0], asked[1]));
+                Assert.assertEquals(asked[1] - asked[0], advised);
+                ff.clearMisses();
+                // a cold check: the next window goes out unchecked, then 16 windows in memory, two a frame
+                int frames = 0;
+                while (ff.faultReads == faultReads + 2) {
+                    Assert.assertTrue(frames < 20);
+                    walk(readAhead, frame);
+                    frames++;
+                }
+                Assert.assertEquals(9, frames);
+                // the window after the fault, then the doubled streak, of two columns each
+                Assert.assertEquals(checks + 2 + 2 * (2 * TRUST_STREAK), ff.residencyChecks);
             }
         });
     }
@@ -374,30 +430,49 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
-    public void testLargeFramesAreNeverTrusted() throws Exception {
-        // A fault in a frame with a range past SMALL_FRAME_RANGE_BYTES reads at most 64 KiB of
-        // it at a time, not the whole range, so the stream checks each window of such a frame,
-        // however many before it were in memory.
+    public void testLargeFramesAreTrustedWindowByWindow() throws Exception {
+        // A frame whose ranges take more than SMALL_FRAME_RANGE_BYTES earns trust as small frames
+        // do, window by window: after TRUST_STREAK windows in a row in memory, the stream checks
+        // no window and asks for none. It reads each trusted window forward instead, in windows of
+        // at most SMALL_FRAME_RANGE_BYTES of any range, and the faults of its thread once a window.
         TestUtils.assertMemoryLeak(() -> {
-            // 20,000 LONG rows, 160,000 bytes: windows of 16,384 and 3,616 rows
+            // 20,000 LONG rows, 160,000 bytes: windows of 16,384 and 3,616 rows while the stream
+            // checks them, of 8,192, 64 KiB, once it trusts them
             try (TestFrame frame = new TestFrame(new int[]{ColumnType.LONG}, false, 0, 20_000)) {
                 final RecordingFacade ff = new RecordingFacade(true);
                 ff.isResident = true;
                 final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
                 readAhead.of(frame.metadata());
-                // the first window goes out unchecked, the second starts at row 16,384
+                // the first window goes out unchecked, the second is checked
                 Assert.assertEquals(16_384 * 8L, walk(readAhead, frame));
                 Assert.assertEquals(1, ff.residencyChecks);
-                for (int f = 1; f < 50; f++) {
+                // two checked windows a frame: the first window of the fifth frame completes the streak
+                for (int f = 1; f < 4; f++) {
                     Assert.assertEquals(0, walk(readAhead, frame));
                     Assert.assertEquals(1 + 2 * f, ff.residencyChecks);
                 }
-                Assert.assertEquals(1, ff.requestCount());
                 Assert.assertEquals(0, ff.faultReads);
+                Assert.assertEquals(0, walk(readAhead, frame));
+                Assert.assertEquals(TRUST_STREAK, ff.residencyChecks);
+                // the faults the trust starts from, and those before the trusted window of rows [0, 3,616)
+                Assert.assertEquals(2, ff.faultReads);
+                final long[] column = frame.rowRange(0, 0, frame.rows);
+                ff.assertTrustedTiles("fifth frame", column[0], column[0] + 3_616 * 8L);
+                for (int f = 0; f < 50; f++) {
+                    ff.clear();
+                    final int faultReads = ff.faultReads;
+                    Assert.assertEquals(0, walk(readAhead, frame));
+                    // windows of rows [11,808, 20,000), [3,616, 11,808) and [0, 3,616), each read once
+                    Assert.assertEquals(faultReads + 3, ff.faultReads);
+                    Assert.assertEquals(3, ff.trustedReadCount());
+                    ff.assertTrustedTiles("frame " + f, column[0], column[1]);
+                    Assert.assertEquals(QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES, ff.trustedReadMaxLength());
+                }
+                Assert.assertEquals(TRUST_STREAK, ff.residencyChecks);
+                Assert.assertEquals(0, ff.requestCount());
             }
         });
     }
-
     @Test
     public void testLargeWindowsInMemoryAreNotAskedFor() throws Exception {
         // The stream checks each window after its first one and asks for none that is in
@@ -415,6 +490,64 @@ public class QwpBackwardReadAheadTest {
                 Assert.assertEquals(1, ff.requestCount());
                 Assert.assertEquals(3, ff.residencyChecks);
                 Assert.assertEquals(0, ff.faultReads);
+            }
+        });
+    }
+
+    @Test
+    public void testLongValuesAreCheckedWhileTrusted() throws Exception {
+        // A slice of 2,000-byte VARCHARs takes more data than a trusted window may: while it
+        // trusts, the stream checks such a window as it would without trust, and trusts on when
+        // it is in memory. Missing pages there end the trust before the walk reads them, so the
+        // stream trusts again after the usual streak, not a doubled one.
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    MemoryCARWImpl longAux = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl longData = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl shortAux = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl shortData = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+            ) {
+                final int rows = 1_000;
+                final String longValue = "x".repeat(2_000);
+                final String shortValue = "y".repeat(50);
+                for (int r = 0; r < rows; r++) {
+                    VarcharTypeDriver.appendValue(longAux, longData, new Utf8String(longValue));
+                    VarcharTypeDriver.appendValue(shortAux, shortData, new Utf8String(shortValue));
+                }
+                final GenericRecordMetadata metadata = metadata(new int[]{ColumnType.VARCHAR});
+                final AddressedFrame longs = new AddressedFrame(1, rows);
+                setVarSizeColumn(longs, 0, VarcharTypeDriver.INSTANCE, longAux, longData, 0, rows);
+                final AddressedFrame shorts = new AddressedFrame(1, rows);
+                setVarSizeColumn(shorts, 0, VarcharTypeDriver.INSTANCE, shortAux, shortData, 0, rows);
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(metadata);
+                walkUntilTrusting(readAhead, ff, shorts, rows);
+                Assert.assertEquals(0, walk(readAhead, shorts, rows));
+                final int faultReads = ff.faultReads;
+                final int checks = ff.residencyChecks;
+                // the window of long values: checked, aux entries and data, and in memory
+                Assert.assertEquals(0, walk(readAhead, longs, rows));
+                Assert.assertEquals(checks + 2, ff.residencyChecks);
+                Assert.assertEquals(faultReads, ff.faultReads);
+                // still trusted: the short values go in a trusted window
+                Assert.assertEquals(0, walk(readAhead, shorts, rows));
+                Assert.assertEquals(checks + 2, ff.residencyChecks);
+                Assert.assertEquals(faultReads + 1, ff.faultReads);
+
+                // the data of the long values is not in memory: the stream asks for it
+                ff.miss(longs.getPageAddress(0), longs.getPageAddress(0) + longs.getPageSize(0));
+                Assert.assertEquals(longs.getPageSize(0), walk(readAhead, longs, rows));
+                ff.clearMisses();
+                // the frame after a cold check goes out unchecked, then TRUST_STREAK checked frames earn the trust
+                int frames = 0;
+                while (ff.faultReads == faultReads + 1) {
+                    Assert.assertTrue(frames < 4 * TRUST_STREAK);
+                    walk(readAhead, shorts, rows);
+                    frames++;
+                }
+                Assert.assertEquals(1 + TRUST_STREAK, frames);
             }
         });
     }
@@ -720,17 +853,26 @@ public class QwpBackwardReadAheadTest {
 
     @Test
     public void testSmallFrameBounds() throws Exception {
-        // A frame is small, and the stream trusts it after a streak in memory, when no range it
-        // publishes holds more than SMALL_FRAME_RANGE_BYTES: values, aux entries and data
-        // alike. A column top publishes no range, whatever size it hints at.
+        // A frame is small when no range it publishes holds more than SMALL_FRAME_RANGE_BYTES:
+        // values, aux entries and data alike. The stream checks a small frame in one window, and
+        // trusts it in one window; one row more takes two trusted windows. A column top publishes
+        // no range, whatever size it hints at.
         TestUtils.assertMemoryLeak(() -> {
             final int limit = (int) QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES;
             try (
                     TestFrame atLimit = new TestFrame(new int[]{ColumnType.LONG}, false, 0, limit / 8);
-                    TestFrame pastLimit = new TestFrame(new int[]{ColumnType.LONG}, false, 0, limit / 8 + 1)
+                    TestFrame pastLimit = new TestFrame(new int[]{ColumnType.LONG}, false, 0, limit / 8 + 1);
+                    // more rows than the first window holds: a small frame of them goes in one window
+                    TestFrame bytesAtLimit = new TestFrame(new int[]{ColumnType.BYTE}, false, 0, limit);
+                    TestFrame bytesPastLimit = new TestFrame(new int[]{ColumnType.BYTE}, false, 0, limit + 1)
             ) {
-                Assert.assertTrue(isTrustedAfterStreak(atLimit, atLimit.metadata()));
-                Assert.assertFalse(isTrustedAfterStreak(pastLimit, pastLimit.metadata()));
+                Assert.assertEquals(1, trustedWindowsOfFrame(atLimit, atLimit.metadata()));
+                Assert.assertEquals(2, trustedWindowsOfFrame(pastLimit, pastLimit.metadata()));
+                Assert.assertEquals(1, checkedWindowsOfFrame(bytesAtLimit, bytesAtLimit.metadata()));
+                // windows of 16,384, 32,768 and 16,385 rows
+                Assert.assertEquals(3, checkedWindowsOfFrame(bytesPastLimit, bytesPastLimit.metadata()));
+                Assert.assertEquals(1, trustedWindowsOfFrame(bytesAtLimit, bytesAtLimit.metadata()));
+                Assert.assertEquals(2, trustedWindowsOfFrame(bytesPastLimit, bytesPastLimit.metadata()));
             }
             // VARCHAR values that sit inline in their 16-byte aux entries leave no data
             assertVarSizeBounds(ColumnType.VARCHAR, 16, "v");
@@ -744,11 +886,10 @@ public class QwpBackwardReadAheadTest {
                 final AddressedFrame frame = new AddressedFrame(2, 1_000);
                 frame.set(0, 0, limit + 1, 0, 0);
                 frame.set(1, longs.addressOf(0), 8_000, 0, 0);
-                Assert.assertTrue(isTrustedAfterStreak(frame, metadata(new int[]{ColumnType.LONG, ColumnType.LONG})));
+                Assert.assertEquals(1, trustedWindowsOfFrame(frame, metadata(new int[]{ColumnType.LONG, ColumnType.LONG})));
             }
         });
     }
-
     @Test
     public void testSmallFrameGoesInOneWindow() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -769,11 +910,11 @@ public class QwpBackwardReadAheadTest {
     @Test
     public void testSmallFramesInMemoryAreTrusted() throws Exception {
         // After the stream's first frame, TRUST_STREAK small frames in a row found in memory
-        // make the stream trust the next ones: it no longer checks them or asks for them, and
-        // before each it reads the byte its walk reads first, and the major faults of its thread.
+        // make the stream trust the next ones: it no longer checks them or asks for them. Before
+        // each it reads the frame forward, every byte its walk reads, and the major faults of its
+        // thread.
         TestUtils.assertMemoryLeak(() -> {
             try (TestFrame frame = smallFrame()) {
-                Unsafe.putByte(frame.getPageAddress(0) + frame.getPageSize(0) - 1, (byte) 3);
                 final RecordingFacade ff = new RecordingFacade(true);
                 ff.isResident = true;
                 ff.majorFaults = 5;
@@ -787,22 +928,32 @@ public class QwpBackwardReadAheadTest {
                 Assert.assertEquals(2 * TRUST_STREAK, ff.residencyChecks);
                 // the last frame of the streak reads the faults the trust starts from
                 Assert.assertEquals(1, ff.faultReads);
+                Assert.assertEquals(0, ff.trustedReadCount());
                 final long sink = readAhead.getTouchSink();
                 for (int f = 0; f < 100; f++) {
                     Assert.assertEquals(0, walk(readAhead, frame));
+                    // a read of each column, the frame in one window
+                    Assert.assertEquals(2 * (f + 1), ff.trustedReadCount());
                 }
                 Assert.assertEquals(2 * TRUST_STREAK, ff.residencyChecks);
                 Assert.assertEquals(101, ff.faultReads);
-                Assert.assertEquals(sink + 100 * 3, readAhead.getTouchSink());
+                Assert.assertEquals(100 * frame.frameBytes(), ff.trustedReadBytes());
+                // the facade reads nothing and returns the bytes it was asked to read
+                Assert.assertEquals(sink + 100 * frame.frameBytes(), readAhead.getTouchSink());
                 Assert.assertEquals(2, ff.requestCount());
+                ff.clear();
+                Assert.assertEquals(0, walk(readAhead, frame));
+                for (int ci = 0; ci < frame.getColumnCount(); ci++) {
+                    final long[] range = frame.rowRange(ci, 0, frame.rows);
+                    ff.assertTrustedTiles("column " + ci, range[0], range[1]);
+                }
             }
         });
     }
-
     @Test
     public void testStreamAllocatesNothingPerFrame() throws Exception {
         // The read-ahead runs on the egress data path, frame after frame: once warm, it allocates
-        // nothing, whether it checks windows, trusts small frames or reads its windows itself,
+        // nothing, whether it checks windows, trusts and reads them, or reads its windows itself,
         // whether the stream parks after every frame or not, on a worker thread, which binds as a
         // carrier, and on a thread that does not.
         TestUtils.assertMemoryLeak(() -> {
@@ -833,9 +984,9 @@ public class QwpBackwardReadAheadTest {
                                 Assert.assertEquals(context, 0, (long) (isCarrier ? runOn(carrier, stream) : stream.call()));
                                 if (!isWillNeedSupported) {
                                     Assert.assertEquals(context, 0, ff.residencyCheckCount());
-                                } else if (Os.isLinux() && frame == small) {
-                                    // The stream trusted the frames in memory, parked or not: fewer checks than
-                                    // frames, where a stream that checked every frame would ask about both
+                                } else if (Os.isLinux()) {
+                                    // The stream trusted the windows in memory, parked or not: fewer checks than
+                                    // frames, where a stream that checked every window would ask about both
                                     // columns of each.
                                     final long frames = ALLOCATION_WARM_UP_FRAMES + (long) ALLOCATION_ROUNDS * ALLOCATION_ROUND_FRAMES;
                                     Assert.assertTrue(context + ", checks=" + ff.residencyCheckCount(), ff.residencyCheckCount() < frames);
@@ -1226,8 +1377,8 @@ public class QwpBackwardReadAheadTest {
     @Test
     public void testTrustEndsAtAMajorFault() throws Exception {
         // A major fault of the thread since the stream started trusting, in the walk of a
-        // trusted frame or in the read of the next one's first byte, ends the trust: the stream
-        // checks that next frame, and trusts again only after twice the streak it needed.
+        // trusted frame or in the read of the next one, ends the trust: the stream checks that
+        // next frame, and trusts again only after twice the streak it needed.
         TestUtils.assertMemoryLeak(() -> {
             try (TestFrame frame = smallFrame()) {
                 final RecordingFacade ff = new RecordingFacade(true);
@@ -1388,6 +1539,47 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
+    public void testTrustSurvivesAParkInsideAFrame() throws Exception {
+        // A stream parks between batches, which can fall between two trusted windows of a frame:
+        // the stream that resumes on another thread trusts the rest of the frame, and the frames
+        // after it, without a check. A read from storage after it resumed still ends the trust.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestFrame frame = new TestFrame(new int[]{ColumnType.LONG, ColumnType.DOUBLE}, false, 0, 20_000)) {
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                walk(readAhead, frame);
+                final int checks = ff.residencyChecks;
+                final int faultReads = ff.faultReads;
+                readAhead.ofFrame(frame, frame.rows);
+                // the trusted window of rows [11,808, 20,000), then a park after the first slice
+                Assert.assertEquals(0, readAhead.advise(frame.rows - SLICE_ROWS, 0));
+                readAhead.park();
+                Assert.assertEquals(faultReads + 2, ff.faultReads);
+                // the other thread has read from storage for other work
+                ff.majorFaults = 3;
+                onAnotherThread(() -> {
+                    readAhead.resume();
+                    for (long emitted = SLICE_ROWS; emitted < frame.rows; emitted += SLICE_ROWS) {
+                        Assert.assertEquals(0, readAhead.advise(Math.max(0, frame.rows - emitted - SLICE_ROWS), 0));
+                    }
+                    // the faults read at the resume, and before the windows of rows [3,616, 11,808) and [0, 3,616)
+                    Assert.assertEquals(faultReads + 5, ff.faultReads);
+                    Assert.assertEquals(0, walk(readAhead, frame));
+                    Assert.assertEquals(faultReads + 8, ff.faultReads);
+                    Assert.assertEquals(checks, ff.residencyChecks);
+                    // the walk of that frame read from storage: the stream checks its next window
+                    ff.majorFaults++;
+                    Assert.assertEquals(0, walk(readAhead, frame));
+                    Assert.assertTrue(ff.residencyChecks > checks);
+                });
+            }
+        });
+    }
+
+    @Test
     public void testTrustSurvivesAParkWhenTheFiberMovesCarrier() throws Exception {
         // A query fiber whose stream parks before the fiber yields keeps the trust on whichever
         // carrier the fiber resumes: resume() reads the faults of the carrier that runs it, which
@@ -1505,44 +1697,244 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
-    public void testTrustedFrameReadsTheByteItsWalkReadsFirst() throws Exception {
-        // Before each trusted frame the stream reads the last byte of the first range the
-        // frame publishes, which its walk down reads first: of a fixed-size column the top
-        // value, of a var-size column the top aux entry. Column tops and empty ranges publish
-        // nothing to read.
+    public void testTrustedWindowsAreReadForward() throws Exception {
+        // Before its walk reads a trusted window down, the stream reads every range of it
+        // forward: values of a fixed-size column, aux entries and data of a var-size one. Column
+        // tops, empty ranges and values inline in their aux entries leave nothing to read.
         TestUtils.assertMemoryLeak(() -> {
             try (
                     MemoryCARWImpl longs = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
                     MemoryCARWImpl vcAux = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
-                    MemoryCARWImpl vcData = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+                    MemoryCARWImpl vcData = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl inlineAux = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl inlineData = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
             ) {
                 final int rows = 1_000;
                 for (int r = 0; r < rows; r++) {
                     longs.putLong(r);
-                    VarcharTypeDriver.appendValue(vcAux, vcData, new Utf8String("v" + (r % 10)));
+                    VarcharTypeDriver.appendValue(vcAux, vcData, new Utf8String("a varchar too long to inline " + r));
+                    VarcharTypeDriver.appendValue(inlineAux, inlineData, new Utf8String("v" + (r % 10)));
                 }
-                Unsafe.putByte(longs.addressOf(8L * rows - 1), (byte) 7);
-                final GenericRecordMetadata longFirst = metadata(new int[]{ColumnType.LONG, ColumnType.VARCHAR});
-                final GenericRecordMetadata varcharFirst = metadata(new int[]{ColumnType.VARCHAR, ColumnType.LONG});
-
-                final AddressedFrame frame = new AddressedFrame(2, rows);
+                final GenericRecordMetadata metadata = metadata(new int[]{ColumnType.LONG, ColumnType.VARCHAR, ColumnType.VARCHAR});
+                final AddressedFrame frame = new AddressedFrame(3, rows);
                 frame.set(0, longs.addressOf(0), 8L * rows, 0, 0);
                 setVarSizeColumn(frame, 1, VarcharTypeDriver.INSTANCE, vcAux, vcData, 0, rows);
-                Unsafe.putByte(frame.getAuxPageAddress(1) + frame.getAuxPageSize(1) - 1, (byte) 5);
-                Assert.assertEquals(7, trustedFrameTouch(frame, longFirst));
+                setVarSizeColumn(frame, 2, VarcharTypeDriver.INSTANCE, inlineAux, inlineData, 0, rows);
+                Assert.assertEquals(0, frame.getPageAddress(2));
+                final long dataSize = frame.getPageSize(1);
+                Assert.assertTrue(dataSize > 0);
+
+                RecordingFacade ff = trustedFrameReads(frame, metadata);
+                ff.assertTrustedTiles("values", longs.addressOf(0), longs.addressOf(8L * rows));
+                ff.assertTrustedTiles("aux entries", vcAux.addressOf(0), vcAux.addressOf(16L * rows));
+                ff.assertTrustedTiles("data", vcData.addressOf(0), vcData.addressOf(dataSize));
+                ff.assertTrustedTiles("inline aux entries", inlineAux.addressOf(0), inlineAux.addressOf(16L * rows));
+                Assert.assertEquals(4, ff.trustedReadCount());
+
                 // a column top, or a published address with no bytes, publishes no range
                 frame.set(0, 0, 8L * rows, 0, 0);
-                Assert.assertEquals(5, trustedFrameTouch(frame, longFirst));
+                ff = trustedFrameReads(frame, metadata);
+                Assert.assertEquals(3, ff.trustedReadCount());
+                Assert.assertEquals(16L * rows + dataSize + 16L * rows, ff.trustedReadBytes());
                 frame.set(0, longs.addressOf(0), 0, 0, 0);
-                Assert.assertEquals(5, trustedFrameTouch(frame, longFirst));
+                ff = trustedFrameReads(frame, metadata);
+                Assert.assertEquals(3, ff.trustedReadCount());
+                Assert.assertEquals(0, ff.trustedCoveredWithin(longs.addressOf(0), longs.addressOf(8L * rows)));
+                // a var-size column top, and data that sits in an empty extent
+                frame.set(0, longs.addressOf(0), 8L * rows, 0, 0);
+                frame.set(1, 0, 0, 0, 0);
+                ff = trustedFrameReads(frame, metadata);
+                Assert.assertEquals(2, ff.trustedReadCount());
+                Assert.assertEquals(8L * rows + 16L * rows, ff.trustedReadBytes());
+                frame.set(1, vcData.addressOf(0), 0, vcAux.addressOf(0), 16L * rows);
+                ff = trustedFrameReads(frame, metadata);
+                Assert.assertEquals(3, ff.trustedReadCount());
+                Assert.assertEquals(0, ff.trustedCoveredWithin(vcData.addressOf(0), vcData.addressOf(dataSize)));
+                // data whose aux entries the frame publishes an address but no bytes for: nothing tells its rows apart
+                frame.set(1, vcData.addressOf(0), dataSize, vcAux.addressOf(0), 0);
+                ff = trustedFrameReads(frame, metadata);
+                Assert.assertEquals(2, ff.trustedReadCount());
+                Assert.assertEquals(8L * rows + 16L * rows, ff.trustedReadBytes());
+            }
+        });
+    }
+    @Test
+    public void testTrustedWindowsReadNothingOutsideThePublishedExtents() throws Exception {
+        // A frame source that publishes fewer bytes than the frame's rows take cannot steer the
+        // reads of trusted windows out of bounds: they read the published bytes the rows cover,
+        // once, and nothing else. Aux entries that do not tell where the data of their rows
+        // starts keep the windows that hold those rows from being trusted, so the stream checks
+        // them as before.
+        TestUtils.assertMemoryLeak(() -> {
+            final int rows = 40_000;
+            final int[] types = {ColumnType.LONG, ColumnType.VARCHAR, ColumnType.VARCHAR, ColumnType.VARCHAR};
+            try (
+                    MemoryCARWImpl longs = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl inlineAux = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl inlineData = new MemoryCARWImpl(4_096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl emptyAux = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl emptyData = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl vcAux = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                    MemoryCARWImpl vcData = new MemoryCARWImpl(1 << 20, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+            ) {
+                longs.jumpTo(8 * 100);
+                for (int r = 0; r < rows; r++) {
+                    VarcharTypeDriver.appendValue(inlineAux, inlineData, new Utf8String("v" + (r % 10)));
+                    VarcharTypeDriver.appendValue(emptyAux, emptyData, new Utf8String("a varchar too long to inline " + r));
+                    VarcharTypeDriver.appendValue(vcAux, vcData, new Utf8String("a varchar too long to inline " + r));
+                }
+                final AddressedFrame frame = new AddressedFrame(types.length, rows);
+                // values of the first 100 rows only
+                frame.set(0, longs.addressOf(0), 8L * 100, 0, 0);
+                // inline values whose aux entries the frame publishes for the first 10 rows only
+                frame.set(1, 0, 0, inlineAux.addressOf(0), 16L * 10);
+                // a data address with an empty data extent
+                frame.set(2, emptyData.addressOf(0), 0, emptyAux.addressOf(0), 16L * rows);
+                setVarSizeColumn(frame, 3, VarcharTypeDriver.INSTANCE, vcAux, vcData, 0, rows);
+                final long dataSize = frame.getPageSize(3);
 
-                setVarSizeColumn(frame, 0, VarcharTypeDriver.INSTANCE, vcAux, vcData, 0, rows);
-                frame.set(1, longs.addressOf(0), 8L * rows, 0, 0);
-                Assert.assertEquals(5, trustedFrameTouch(frame, varcharFirst));
-                frame.set(0, 0, 0, 0, 0);
-                Assert.assertEquals(7, trustedFrameTouch(frame, varcharFirst));
-                frame.set(0, 0, 0, vcAux.addressOf(0), 0);
-                Assert.assertEquals(7, trustedFrameTouch(frame, varcharFirst));
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(metadata(types));
+                walkUntilTrusting(readAhead, ff, frame, rows);
+                walk(readAhead, frame, rows);
+                ff.clear();
+                final int checks = ff.residencyChecks;
+                Assert.assertEquals(0, walk(readAhead, frame, rows));
+                Assert.assertEquals(checks, ff.residencyChecks);
+                ff.assertWithinExtents("short extents", frame);
+                ff.assertTrustedTiles("values", longs.addressOf(0), longs.addressOf(8L * 100));
+                ff.assertTrustedTiles("inline aux entries", inlineAux.addressOf(0), inlineAux.addressOf(16L * 10));
+                // the empty data extent publishes no data to read, though its aux entries tell where it would sit
+                ff.assertTrustedTiles("aux entries over an empty data extent", emptyAux.addressOf(0), emptyAux.addressOf(16L * rows));
+                Assert.assertEquals(0, ff.trustedCoveredWithin(emptyData.addressOf(0), emptyData.addressOf(emptyData.getAppendOffset())));
+                ff.assertTrustedTiles("aux entries", vcAux.addressOf(0), vcAux.addressOf(16L * rows));
+                ff.assertTrustedTiles("data", vcData.addressOf(0), vcData.addressOf(dataSize));
+                Assert.assertEquals(
+                        8L * 100 + 16L * 10 + 2 * 16L * rows + dataSize,
+                        ff.trustedReadBytes()
+                );
+                Assert.assertTrue(ff.trustedReadMaxLength() <= QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES);
+            }
+
+            // aux entries of the upper half of the rows point past the data extent: the stream
+            // checks the windows that start or end in that half, and trusts windows below it
+            try (SyntheticFrame frame = new SyntheticFrame(new int[]{ColumnType.LONG, ColumnType.VARCHAR}, 20_000)) {
+                final long dataSize = 20_000L * 100;
+                frame.offsets(1, dataSize, r -> r < 10_000 ? r * 100 : dataSize + 1_000_000);
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                ff.clear();
+                final int checks = ff.residencyChecks;
+                Assert.assertEquals(0, walk(readAhead, frame, frame.rows));
+                Assert.assertTrue(ff.residencyChecks > checks);
+                Assert.assertTrue(ff.trustedReadCount() > 0);
+                ff.assertWithinExtents("aux entries that point away", frame);
+                // trusted windows read data of the lower half of the rows only, whose aux entries tell where it starts
+                final long data = frame.getPageAddress(1);
+                final long dataRead = ff.trustedCoveredWithin(data, data + dataSize);
+                Assert.assertTrue(dataRead > 0);
+                Assert.assertEquals(dataRead, ff.trustedCoveredWithin(data, data + 10_000L * 100));
+            }
+
+            // data without aux entries to tell its rows apart, with no aux address or one with no
+            // bytes: trusted windows read none of it, and fit to the LONG values only
+            try (SyntheticFrame frame = new SyntheticFrame(new int[]{ColumnType.LONG, ColumnType.VARCHAR, ColumnType.VARCHAR}, 20_000)) {
+                final long dataSize = 20_000L * 3_000;
+                frame.dataWithoutAux(1, dataSize, false);
+                frame.dataWithoutAux(2, dataSize, true);
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                walk(readAhead, frame, frame.rows);
+                ff.clear();
+                final int faultReads = ff.faultReads;
+                Assert.assertEquals(0, walk(readAhead, frame, frame.rows));
+                // windows of 8,192, 8,192 and 3,616 rows of LONG values
+                Assert.assertEquals(faultReads + 3, ff.faultReads);
+                Assert.assertEquals(3, ff.trustedReadCount());
+                ff.assertTrustedTiles("values", frame.getPageAddress(0), frame.getPageAddress(0) + 8L * 20_000);
+                ff.assertWithinExtents("data without aux entries", frame);
+            }
+
+            // rows that hold no data, NULLs at the bottom of the frame: the window that holds only
+            // them reads aux entries and values, and no data
+            try (SyntheticFrame frame = new SyntheticFrame(new int[]{ColumnType.LONG, ColumnType.VARCHAR}, 10_000)) {
+                frame.values(1, 0, r -> r < 5_000 ? 0 : 10);
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                walk(readAhead, frame, frame.rows);
+                ff.clear();
+                Assert.assertEquals(0, walk(readAhead, frame, frame.rows));
+                // windows of rows [5,904, 10,000), [1,808, 5,904) and [0, 1,808): a read of the LONG
+                // values and the aux entries each, and of the data of the two windows that hold any
+                Assert.assertEquals(3 + 3 + 2, ff.trustedReadCount());
+                final long data = frame.getPageAddress(1);
+                ff.assertTrustedTiles("data", data, data + 5_000L * 10);
+                ff.assertTrustedTiles("aux entries", frame.getAuxPageAddress(1), frame.getAuxPageAddress(1) + 16L * 10_000);
+                ff.assertTrustedTiles("values", frame.getPageAddress(0), frame.getPageAddress(0) + 8L * 10_000);
+            }
+        });
+    }
+
+    @Test
+    public void testTrustedWindowsStayWithinTheCap() throws Exception {
+        // Trusted windows take at most SMALL_FRAME_RANGE_BYTES of any range: as many rows as fit
+        // the widest value, a LONG256 here, and fewer where the data of a var-size column would
+        // take more. A model of that rule predicts how many windows a frame takes, and the reads
+        // cover every byte of every range once.
+        TestUtils.assertMemoryLeak(() -> {
+            final int[] fixedTypes = {ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.UUID, ColumnType.LONG256};
+            try (TestFrame frame = new TestFrame(fixedTypes, true, 0, 40_000)) {
+                final long cap = QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES;
+                final long capRows = cap / 32;
+                // the model: each window ends where the one above it starts, and starts as low as
+                // the cap allows; the walk's slices hold fewer rows than any window
+                int windows = 0;
+                for (long rowHi = frame.rows; rowHi > 0; windows++) {
+                    long rowLo = Math.max(0, rowHi - capRows);
+                    while (varDataBytes(frame, rowLo, rowHi) > cap) {
+                        rowLo++;
+                    }
+                    rowHi = rowLo;
+                }
+                Assert.assertTrue("windows=" + windows, windows > frame.rows / capRows + 1);
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkUntilTrusting(readAhead, ff, frame, frame.rows);
+                walk(readAhead, frame);
+                ff.clear();
+                final int checks = ff.residencyChecks;
+                final int faultReads = ff.faultReads;
+                Assert.assertEquals(0, walk(readAhead, frame));
+                Assert.assertEquals(checks, ff.residencyChecks);
+                Assert.assertEquals(0, ff.requestCount());
+                Assert.assertEquals(windows, ff.faultReads - faultReads);
+                Assert.assertTrue(ff.trustedReadMaxLength() <= cap);
+                for (int ci = 0; ci < frame.getColumnCount(); ci++) {
+                    final long[] range = frame.rowRange(ci, 0, frame.rows);
+                    if (range[1] > range[0]) {
+                        ff.assertTrustedTiles("column " + ci, range[0], range[1]);
+                    }
+                    if (frame.isVarSize(ci)) {
+                        final long[] dataRange = frame.dataRange(ci, 0, frame.rows);
+                        if (dataRange[1] > dataRange[0]) {
+                            ff.assertTrustedTiles("data of column " + ci, dataRange[0], dataRange[1]);
+                        }
+                    }
+                }
+                ff.assertWithinExtents("trusted windows", frame);
             }
         });
     }
@@ -1575,6 +1967,45 @@ public class QwpBackwardReadAheadTest {
                     Assert.assertEquals(0, walk(readAhead, frame));
                     Assert.assertEquals(2 * TRUST_STREAK + 2, ff.residencyChecks);
                 });
+            }
+        });
+    }
+
+    @Test
+    public void testWideFramesInMemoryNeedNoChecksOnceTrusted() throws Exception {
+        // Partitions of a few thousand rows of a wide table, here a LONG and 30 INTs over 9,000
+        // rows, a 72,000-byte LONG range: the stream checks each such frame in one window, a check
+        // a column, 31 a frame, until it trusts them; then it reads each in two windows of at most
+        // 64 KiB a range, with a read of the faults of its thread each, and checks nothing.
+        TestUtils.assertMemoryLeak(() -> {
+            final int[] types = new int[31];
+            types[0] = ColumnType.LONG;
+            for (int i = 1; i < types.length; i++) {
+                types[i] = ColumnType.INT;
+            }
+            try (TestFrame frame = new TestFrame(types, false, 0, 9_000)) {
+                final RecordingFacade ff = new RecordingFacade(true);
+                ff.isResident = true;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                walkFirstFrame(readAhead, frame);
+                for (int f = 0; f < TRUST_STREAK; f++) {
+                    Assert.assertEquals(0, walk(readAhead, frame));
+                    Assert.assertEquals(31 * (f + 1), ff.residencyChecks);
+                }
+                Assert.assertEquals(1, ff.faultReads);
+                for (int f = 0; f < 10; f++) {
+                    ff.clear();
+                    Assert.assertEquals(0, walk(readAhead, frame));
+                    // windows of rows [808, 9,000) and [0, 808)
+                    Assert.assertEquals(2 + 2 * f, ff.faultReads - 1);
+                    Assert.assertEquals(2 * 31, ff.trustedReadCount());
+                    for (int ci = 0; ci < types.length; ci++) {
+                        final long[] range = frame.rowRange(ci, 0, frame.rows);
+                        ff.assertTrustedTiles("column " + ci, range[0], range[1]);
+                    }
+                }
+                Assert.assertEquals(31 * TRUST_STREAK, ff.residencyChecks);
             }
         });
     }
@@ -1821,8 +2252,8 @@ public class QwpBackwardReadAheadTest {
         return bytes;
     }
 
-    // a column of the type takes bytesPerRow in its widest range: one frame of it at the limit
-    // is small, one row more is not
+    // a column of the type takes bytesPerRow in its widest range: a trusted window holds one frame
+    // of it at the limit, and two of one row more
     private static void assertVarSizeBounds(int columnType, int bytesPerRow, String value) {
         final int rowsAtLimit = (int) (QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES / bytesPerRow);
         for (int rows : new int[]{rowsAtLimit, rowsAtLimit + 1}) {
@@ -1844,7 +2275,7 @@ public class QwpBackwardReadAheadTest {
                 setVarSizeColumn(frame, 0, ColumnType.getDriver(columnType), aux, data, 0, rows);
                 final String context = ColumnType.nameOf(columnType) + " rows=" + rows;
                 Assert.assertEquals(context, (long) rows * bytesPerRow, Math.max(frame.getPageSize(0), frame.getAuxPageSize(0)));
-                Assert.assertEquals(context, rows == rowsAtLimit, isTrustedAfterStreak(frame, metadata(new int[]{columnType})));
+                Assert.assertEquals(context, rows == rowsAtLimit ? 1 : 2, trustedWindowsOfFrame(frame, metadata(new int[]{columnType})));
             }
         }
     }
@@ -2019,6 +2450,22 @@ public class QwpBackwardReadAheadTest {
         }
     }
 
+    // the windows a stream that never trusts checks a frame in memory in: its checks, a column at a time
+    private static int checkedWindowsOfFrame(TestFrame frame, GenericRecordMetadata metadata) {
+        final RecordingFacade ff = new RecordingFacade(true);
+        ff.isResident = true;
+        // without the faults of its thread, the stream trusts nothing
+        ff.majorFaults = -1;
+        final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+        readAhead.of(metadata);
+        // the first window of the first frame goes out unchecked
+        walk(readAhead, frame);
+        final int checks = ff.residencyChecks;
+        Assert.assertEquals(0, walk(readAhead, frame));
+        Assert.assertEquals(0, (ff.residencyChecks - checks) % frame.getColumnCount());
+        return (ff.residencyChecks - checks) / frame.getColumnCount();
+    }
+
     private static void close(FiberRuntime runtime) {
         runtime.beginQuiesce();
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -2027,24 +2474,6 @@ public class QwpBackwardReadAheadTest {
         }
         Assert.assertTrue(runtime.awaitClosed(deadline));
         runtime.closeAfterDrained();
-    }
-
-    // whether, after its first frame and TRUST_STREAK frames in memory, a stream of the frame trusts the next one
-    private static boolean isTrustedAfterStreak(PageFrame frame, GenericRecordMetadata metadata) {
-        final RecordingFacade ff = new RecordingFacade(true);
-        ff.isResident = true;
-        final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
-        readAhead.of(metadata);
-        final long rows = frame.getPartitionHi() - frame.getPartitionLo();
-        // the first frame goes out unchecked
-        walk(readAhead, frame, rows);
-        Assert.assertEquals(0, ff.residencyChecks);
-        for (int f = 0; f < TRUST_STREAK; f++) {
-            walk(readAhead, frame, rows);
-        }
-        final int checks = ff.residencyChecks;
-        Assert.assertEquals(0, walk(readAhead, frame, rows));
-        return ff.residencyChecks == checks;
     }
 
     // The fewest bytes the calling thread allocates in a round of frames of the stream, after
@@ -2143,21 +2572,50 @@ public class QwpBackwardReadAheadTest {
         Assert.assertTrue(carrier.awaitTermination(30, TimeUnit.SECONDS));
     }
 
-    // how much a trusted frame adds to the touch sink: the byte its walk reads first
-    private static long trustedFrameTouch(PageFrame frame, GenericRecordMetadata metadata) {
-        Assert.assertTrue(isTrustedAfterStreak(frame, metadata));
+    // The reads of the next frame of a stream that trusts its windows: the stream walks the frame
+    // until it trusts it, then once more, and the facade records the reads of that last walk.
+    private static RecordingFacade trustedFrameReads(PageFrame frame, GenericRecordMetadata metadata) {
         final RecordingFacade ff = new RecordingFacade(true);
         ff.isResident = true;
         final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
         readAhead.of(metadata);
         final long rows = frame.getPartitionHi() - frame.getPartitionLo();
-        // the first frame goes out unchecked, the next TRUST_STREAK earn the trust
-        for (int f = 0; f <= TRUST_STREAK; f++) {
-            walk(readAhead, frame, rows);
-        }
-        final long sink = readAhead.getTouchSink();
+        walkUntilTrusting(readAhead, ff, frame, rows);
         walk(readAhead, frame, rows);
-        return readAhead.getTouchSink() - sink;
+        ff.clear();
+        final int checks = ff.residencyChecks;
+        Assert.assertEquals(0, walk(readAhead, frame, rows));
+        Assert.assertEquals(checks, ff.residencyChecks);
+        Assert.assertEquals(0, ff.requestCount());
+        return ff;
+    }
+
+    // the windows a stream that trusts its windows reads a frame in memory in, a read of the thread's faults each
+    private static int trustedWindowsOfFrame(PageFrame frame, GenericRecordMetadata metadata) {
+        final RecordingFacade ff = new RecordingFacade(true);
+        ff.isResident = true;
+        final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+        readAhead.of(metadata);
+        final long rows = frame.getPartitionHi() - frame.getPartitionLo();
+        walkUntilTrusting(readAhead, ff, frame, rows);
+        walk(readAhead, frame, rows);
+        final int checks = ff.residencyChecks;
+        final int faultReads = ff.faultReads;
+        Assert.assertEquals(0, walk(readAhead, frame, rows));
+        Assert.assertEquals(checks, ff.residencyChecks);
+        return ff.faultReads - faultReads;
+    }
+
+    // the most bytes of data the rows [rowLo, rowHi) of the frame take in one var-size column
+    private static long varDataBytes(TestFrame frame, long rowLo, long rowHi) {
+        long bytes = 0;
+        for (int ci = 0; ci < frame.getColumnCount(); ci++) {
+            if (frame.isVarSize(ci) && frame.getAuxPageAddress(ci) != 0) {
+                final long[] dataRange = frame.dataRange(ci, rowLo, rowHi);
+                bytes = Math.max(bytes, dataRange[1] - dataRange[0]);
+            }
+        }
+        return bytes;
     }
 
     // navigates to the frame and advises it slice by slice, top slice first, as the egress does
@@ -2243,6 +2701,18 @@ public class QwpBackwardReadAheadTest {
         Assert.assertEquals(0, walk(readAhead, frame));
         Assert.assertEquals(2 * TRUST_STREAK, ff.residencyChecks);
         Assert.assertEquals(2, ff.faultReads);
+    }
+
+    // Walks frames of a new stream until it starts to trust its windows, which reads the faults of
+    // its thread for the first time; returns the frames it walked.
+    private static int walkUntilTrusting(QwpBackwardReadAhead readAhead, RecordingFacade ff, PageFrame frame, long rows) {
+        int frames = 0;
+        while (ff.faultReads == 0) {
+            Assert.assertTrue("never trusted", frames < 4 * TRUST_STREAK);
+            walk(readAhead, frame, rows);
+            frames++;
+        }
+        return frames;
     }
 
     // yields the fiber that runs the code, and records the carrier it resumes on
@@ -2361,6 +2831,8 @@ public class QwpBackwardReadAheadTest {
         private final LongList missingRanges = new LongList();
         // [lo, hi) address pairs the stream advised, or read itself, in request order
         private final LongList ranges = new LongList();
+        // [lo, hi) address pairs of the windows the stream read itself while it trusted them, in read order
+        private final LongList trustedReads = new LongList();
         int faultReads;
         boolean isResident;
         long majorFaults;
@@ -2406,30 +2878,112 @@ public class QwpBackwardReadAheadTest {
         }
 
         // Records the range without reading it, so a frame can stand for data at an address that
-        // maps nothing, and returns its length, which the stream adds to its touch sink.
+        // maps nothing, and returns its length, which the stream adds to its touch sink. Where the
+        // OS reads advised pages, the stream reads only the windows it trusts.
         @Override
         public long touchPages(long address, long len) {
             Assert.assertTrue("len=" + len, len > 0);
-            Assert.assertFalse("read a window the OS reads ahead", isWillNeedSupported);
-            ranges.add(address, address + len);
+            (isWillNeedSupported ? trustedReads : ranges).add(address, address + len);
             return len;
         }
 
-        // every request lies inside one of the frame's published page or aux extents
-        void assertWithinExtents(String context, PageFrame frame) {
-            for (int i = 0, n = ranges.size(); i < n; i += 2) {
-                final long lo = ranges.getQuick(i);
-                final long hi = ranges.getQuick(i + 1);
-                boolean isInside = false;
-                for (int ci = 0, cn = frame.getColumnCount(); ci < cn && !isInside; ci++) {
-                    isInside = isInside(lo, hi, frame.getPageAddress(ci), frame.getPageSize(ci))
-                            || isInside(lo, hi, frame.getAuxPageAddress(ci), frame.getAuxPageSize(ci));
-                }
-                Assert.assertTrue(context + ": request [" + lo + ", " + hi + ") outside the frame", isInside);
-            }
+        // bytes of [lo, hi) the requests, or the reads of trusted windows, cover
+        long anyCoveredWithin(long lo, long hi) {
+            final LongList all = new LongList();
+            all.add(ranges);
+            all.add(trustedReads);
+            return coveredWithin(all, lo, hi);
         }
 
         void assertTiles(String context, long lo, long hi) {
+            assertTiles(context, ranges, lo, hi);
+        }
+
+        // the reads of trusted windows within [lo, hi) cover it once, without gaps or overlaps
+        void assertTrustedTiles(String context, long lo, long hi) {
+            assertTiles(context + ", trusted", trustedReads, lo, hi);
+        }
+
+        // every request, and every read of a trusted window, lies inside one of the frame's published page or aux extents
+        void assertWithinExtents(String context, PageFrame frame) {
+            assertWithinExtents(context, frame, ranges);
+            assertWithinExtents(context + ", trusted", frame, trustedReads);
+        }
+
+        void clear() {
+            ranges.clear();
+            trustedReads.clear();
+        }
+
+        // reports nothing out of memory any more, beyond what isResident says
+        void clearMisses() {
+            missingRanges.clear();
+        }
+
+        boolean contains(long lo, long hi) {
+            for (int i = 0, n = ranges.size(); i < n; i += 2) {
+                if (ranges.getQuick(i) == lo && ranges.getQuick(i + 1) == hi) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // bytes of [lo, hi) the requests cover
+        long coveredWithin(long lo, long hi) {
+            return coveredWithin(ranges, lo, hi);
+        }
+
+        long lowestWithin(long lo, long hi) {
+            long lowest = hi;
+            for (int i = 0, n = ranges.size(); i < n; i += 2) {
+                if (ranges.getQuick(i) >= lo && ranges.getQuick(i + 1) <= hi) {
+                    lowest = Math.min(lowest, ranges.getQuick(i));
+                }
+            }
+            return lowest;
+        }
+
+        // reports [lo, hi) out of memory
+        void miss(long lo, long hi) {
+            missingRanges.add(lo, hi);
+        }
+
+        String rangesToString() {
+            return ranges.toString();
+        }
+
+        int requestCount() {
+            return ranges.size() / 2;
+        }
+
+        long requestedBytes() {
+            return bytes(ranges);
+        }
+
+        // bytes of [lo, hi) the reads of trusted windows cover
+        long trustedCoveredWithin(long lo, long hi) {
+            return coveredWithin(trustedReads, lo, hi);
+        }
+
+        long trustedReadBytes() {
+            return bytes(trustedReads);
+        }
+
+        int trustedReadCount() {
+            return trustedReads.size() / 2;
+        }
+
+        // the longest read of a trusted window
+        long trustedReadMaxLength() {
+            long max = 0;
+            for (int i = 0, n = trustedReads.size(); i < n; i += 2) {
+                max = Math.max(max, trustedReads.getQuick(i + 1) - trustedReads.getQuick(i));
+            }
+            return max;
+        }
+
+        private static void assertTiles(String context, LongList ranges, long lo, long hi) {
             final LongList within = new LongList();
             for (int i = 0, n = ranges.size(); i < n; i += 2) {
                 if (ranges.getQuick(i) >= lo && ranges.getQuick(i + 1) <= hi) {
@@ -2451,31 +3005,28 @@ public class QwpBackwardReadAheadTest {
             Assert.assertEquals(context + ": requests end short", hi, next);
         }
 
-        void clear() {
-            ranges.clear();
-        }
-
-        // reports [lo, hi) out of memory
-        void miss(long lo, long hi) {
-            missingRanges.add(lo, hi);
-        }
-
-        // reports nothing out of memory any more, beyond what isResident says
-        void clearMisses() {
-            missingRanges.clear();
-        }
-
-        boolean contains(long lo, long hi) {
+        private static void assertWithinExtents(String context, PageFrame frame, LongList ranges) {
             for (int i = 0, n = ranges.size(); i < n; i += 2) {
-                if (ranges.getQuick(i) == lo && ranges.getQuick(i + 1) == hi) {
-                    return true;
+                final long lo = ranges.getQuick(i);
+                final long hi = ranges.getQuick(i + 1);
+                boolean isInside = false;
+                for (int ci = 0, cn = frame.getColumnCount(); ci < cn && !isInside; ci++) {
+                    isInside = isInside(lo, hi, frame.getPageAddress(ci), frame.getPageSize(ci))
+                            || isInside(lo, hi, frame.getAuxPageAddress(ci), frame.getAuxPageSize(ci));
                 }
+                Assert.assertTrue(context + ": request [" + lo + ", " + hi + ") outside the frame", isInside);
             }
-            return false;
         }
 
-        // bytes of [lo, hi) the requests cover
-        long coveredWithin(long lo, long hi) {
+        private static long bytes(LongList ranges) {
+            long bytes = 0;
+            for (int i = 0, n = ranges.size(); i < n; i += 2) {
+                bytes += ranges.getQuick(i + 1) - ranges.getQuick(i);
+            }
+            return bytes;
+        }
+
+        private static long coveredWithin(LongList ranges, long lo, long hi) {
             final int n = ranges.size() / 2;
             final long[][] clipped = new long[n][];
             int k = 0;
@@ -2497,32 +3048,6 @@ public class QwpBackwardReadAheadTest {
                 }
             }
             return covered;
-        }
-
-        long lowestWithin(long lo, long hi) {
-            long lowest = hi;
-            for (int i = 0, n = ranges.size(); i < n; i += 2) {
-                if (ranges.getQuick(i) >= lo && ranges.getQuick(i + 1) <= hi) {
-                    lowest = Math.min(lowest, ranges.getQuick(i));
-                }
-            }
-            return lowest;
-        }
-
-        String rangesToString() {
-            return ranges.toString();
-        }
-
-        int requestCount() {
-            return ranges.size() / 2;
-        }
-
-        long requestedBytes() {
-            long bytes = 0;
-            for (int i = 0, n = ranges.size(); i < n; i += 2) {
-                bytes += ranges.getQuick(i + 1) - ranges.getQuick(i);
-            }
-            return bytes;
         }
 
         private static boolean isInside(long lo, long hi, long address, long size) {

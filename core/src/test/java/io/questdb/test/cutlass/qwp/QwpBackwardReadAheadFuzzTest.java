@@ -43,10 +43,13 @@ import org.junit.Test;
  * data out of memory, the stream must ask for every byte of every column once, before the walk
  * reads its row, and no window may take more than the byte cap unless it holds one slice of rows.
  * Over data in memory but for random holes, the stream must ask for every hole before the walk
- * reads it. Where the OS does not read advised pages, the stream must read every byte once itself,
- * before the walk reads its row, in the same windows, read a window only when the slice reaches
- * below the rows it has read, and read no row below the first batch but to hold a slice of rows.
- * None may ask for, or read, anything outside the published extents.
+ * reads it. So must a stream that trusts its windows after a streak in memory, unless it read
+ * the hole itself, in a trusted window that takes at most the trusted cap of any range, while
+ * its thread takes major faults at random. Where the OS does not read advised pages, the stream
+ * must read every byte once itself, before the walk reads its row, in the same windows, read a
+ * window only when the slice reaches below the rows it has read, and read no row below the first
+ * batch but to hold a slice of rows. None may ask for, or read, anything outside the published
+ * extents.
  * <p>
  * The first var-size column of a stream cycles through every type, value shape and kind of data,
  * so every run covers each combination; the rest is random. A run prints its seeds, which
@@ -57,11 +60,13 @@ public class QwpBackwardReadAheadFuzzTest {
     private static final int[] BATCH_ROWS = {7, 100, 1_000, (int) QwpBackwardReadAhead.INITIAL_WINDOW_ROWS};
     private static final int[] FIXED_TYPES = {ColumnType.LONG, ColumnType.INT, ColumnType.SHORT, ColumnType.DOUBLE, ColumnType.UUID};
     private static final long[] FRAME_ROWS = {1, 100, 1_000, 1_023, 3_000, 16_383, 16_384, 20_000, 70_000, 250_000};
-    // Kinds of data: out of memory, in memory but for holes (kind 1), and out of memory where the
-    // OS does not read advised pages, so the stream reads its windows itself.
+    // Kinds of data: out of memory, in memory but for holes (kind 1), out of memory where the OS
+    // does not read advised pages, so the stream reads its windows itself, and in memory but for
+    // holes on a thread whose major faults the OS counts, so the stream trusts its windows.
     private static final int KIND_COLD = 0;
-    private static final int KIND_COUNT = 3;
+    private static final int KIND_COUNT = 4;
     private static final int KIND_READ = 2;
+    private static final int KIND_TRUSTED = 3;
     private static final Log LOG = LogFactory.getLog(QwpBackwardReadAheadFuzzTest.class);
     // value shapes of a var-size column: 17,000 bytes, one slice takes more than the byte cap
     private static final int SHAPE_17_KB = 4;
@@ -110,6 +115,9 @@ public class QwpBackwardReadAheadFuzzTest {
         Assert.assertTrue("holes: " + coverage.holes, coverage.holes > 0);
         Assert.assertTrue("first batches cut short: " + coverage.cutFirstBatches, coverage.cutFirstBatches > 0);
         Assert.assertTrue("holes in first-batch frames after the first: " + coverage.firstBatchHolesAfterFirstFrame, coverage.firstBatchHolesAfterFirstFrame > 0);
+        Assert.assertTrue("reads of trusted windows: " + coverage.trustedReads, coverage.trustedReads > 0);
+        Assert.assertTrue("holes in frames the stream trusted: " + coverage.trustedHoles, coverage.trustedHoles > 0);
+        Assert.assertTrue("faults while the stream trusted: " + coverage.faultsWhileTrusted, coverage.faultsWhileTrusted > 0);
     }
 
     // Adds up to four holes to data in memory, each in a random byte range of a random column of
@@ -167,7 +175,8 @@ public class QwpBackwardReadAheadFuzzTest {
                 final long lo = Math.max(ranges.getQuick(i), holes.getQuick(h));
                 final long hi = Math.min(ranges.getQuick(i + 1), holes.getQuick(h + 1));
                 if (hi > lo) {
-                    Assert.assertEquals(context + ": hole [" + lo + ", " + hi + ")", hi - lo, ff.coveredWithin(lo, hi));
+                    // asked for, or read in a window the stream trusted
+                    Assert.assertEquals(context + ": hole [" + lo + ", " + hi + ")", hi - lo, ff.anyCoveredWithin(lo, hi));
                 }
             }
         }
@@ -192,6 +201,7 @@ public class QwpBackwardReadAheadFuzzTest {
         final int firstShape = (cycle / VAR_TYPES.length) % SHAPE_COUNT;
         final int kind = cycle / (VAR_TYPES.length * SHAPE_COUNT);
         final boolean isRead = kind == KIND_READ;
+        final boolean isTrusting = kind == KIND_TRUSTED;
         // the stream asks for, or reads, every byte of data out of memory
         final boolean isCold = kind == KIND_COLD || isRead;
         for (int i = fixedCount + 1; i < types.length; i++) {
@@ -204,8 +214,8 @@ public class QwpBackwardReadAheadFuzzTest {
         final RecordingFacade ff = new RecordingFacade(!isRead);
         if (!isCold) {
             ff.isResident = true;
-            // without the thread's major faults, the stream never trusts a frame it did not check
-            ff.majorFaults = -1;
+            // without the thread's major faults, the stream never trusts a window it did not check
+            ff.majorFaults = isTrusting ? 0 : -1;
         }
         final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
         // A stream that reads its windows itself, but is not told where the first batch ends: the
@@ -215,7 +225,10 @@ public class QwpBackwardReadAheadFuzzTest {
         long batchLeft = batchRows;
         // rows of the stream appended so far
         long streamRows = 0;
-        for (int f = 0, frames = 1 + rnd.nextInt(3); f < frames; f++) {
+        // reads of trusted windows so far: a fault after one ends the trust
+        long streamTrustedReads = 0;
+        // a trusting stream walks more frames, so that it earns the trust in more streams
+        for (int f = 0, frames = isTrusting ? 3 + rnd.nextInt(6) : 1 + rnd.nextInt(3); f < frames; f++) {
             final int frameRowsIndex = rnd.nextInt(FRAME_ROWS.length);
             final long rows = FRAME_ROWS[frameRowsIndex];
             coverage.frameRows.add(frameRowsIndex);
@@ -237,7 +250,19 @@ public class QwpBackwardReadAheadFuzzTest {
                 if (shadowFf != null) {
                     shadowFf.clear();
                 }
-                final LongList holes = isCold ? null : addHoles(rnd, frame, ff);
+                if (isTrusting) {
+                    // the stream walks the frame in memory a few times first, as it streams partitions
+                    // in memory, which earns it the trust more often than not
+                    for (int w = 0, n = rnd.nextInt(10); w < n; w++) {
+                        walk(readAhead, frame, rows);
+                    }
+                    ff.clear();
+                }
+                // a trusting stream walks half of its frames without holes, which extend its streak
+                final LongList holes = isCold ? null : (isTrusting && rnd.nextBoolean() ? new LongList() : addHoles(rnd, frame, ff));
+                if (isTrusting && streamTrustedReads > 0) {
+                    coverage.trustedHoles += holes.size() / 2;
+                }
                 if (holes != null) {
                     coverage.holes += holes.size() / 2;
                     if (f > 0 && streamRows < QwpBackwardReadAhead.INITIAL_WINDOW_ROWS) {
@@ -318,6 +343,13 @@ public class QwpBackwardReadAheadFuzzTest {
                     emitted += slice;
                     batchLeft -= slice;
                     streamRows += slice;
+                    if (isTrusting && rnd.nextInt(64) == 0) {
+                        // the walk read from storage
+                        ff.majorFaults++;
+                        if (streamTrustedReads + ff.trustedReadCount() > 0) {
+                            coverage.faultsWhileTrusted++;
+                        }
+                    }
                     if (shadow != null && isWindowChecked && streamRows == batchRows
                             && ff.lowestWithin(values, values + valueSize * rows) > shadowFf.lowestWithin(values, values + valueSize * rows)) {
                         // the first batch ends having read less than the stream that is not told where it ends
@@ -328,7 +360,20 @@ public class QwpBackwardReadAheadFuzzTest {
                     frame.assertTiled(context, ff);
                 }
                 ff.assertWithinExtents(context, frame);
+                Assert.assertTrue(context + ": trusted read of " + ff.trustedReadMaxLength() + " bytes", ff.trustedReadMaxLength() <= QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES);
+                streamTrustedReads += ff.trustedReadCount();
+                coverage.trustedReads += ff.trustedReadCount();
             }
+        }
+    }
+
+    // navigates to the frame and advises it slice by slice, top slice first, as the egress does after its first batch
+    private static void walk(QwpBackwardReadAhead readAhead, SyntheticFrame frame, long rows) {
+        readAhead.ofFrame(frame, rows);
+        for (long emitted = 0; emitted < rows; ) {
+            final long slice = Math.min(SLICE_ROWS, rows - emitted);
+            readAhead.advise(rows - emitted - slice, 0);
+            emitted += slice;
         }
     }
 
@@ -339,9 +384,14 @@ public class QwpBackwardReadAheadFuzzTest {
         final IntHashSet frameRows = new IntHashSet();
         // streams whose first batch read less than whole windows would have
         long cutFirstBatches;
+        // faults of the thread after the stream read a trusted window
+        long faultsWhileTrusted;
         // holes in the frames after the first whose top rows go out in the first batch
         long firstBatchHolesAfterFirstFrame;
         long holes;
+        // holes in frames of a stream that had read a trusted window
+        long trustedHoles;
+        long trustedReads;
         long windowsNearCap;
         long windowsOfOneSliceOverCap;
     }
