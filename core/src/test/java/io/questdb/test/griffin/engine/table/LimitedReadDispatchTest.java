@@ -33,6 +33,9 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
@@ -204,6 +207,93 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     Assert.assertFalse(cursor.hasNext());
                     // 10 rows at 1 row, as none was found, per 100 frames
                     Assert.assertEquals(1_000, dispatchLimitOf(factory).getAsInt());
+                    // rewinding after reading every frame lifts the dispatch cap
+                    cursor.toTop();
+                    Assert.assertEquals(Integer.MAX_VALUE, dispatchLimitOf(factory).getAsInt());
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNestedLoopRightJoinLiftsLimitAfterFirstFullScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE u AS (SELECT (x * 2_500) y FROM long_sequence(4))");
+
+            // Java filter, JIT filter (when supported) and HORIZON JOIN projection on the rescanned master
+            final String[] queries = {
+                    "SELECT a.x, b.y FROM (SELECT x FROM t WHERE abs(v) = 0) a RIGHT JOIN u b ON a.x < b.y",
+                    "SELECT a.x, b.y FROM (SELECT x FROM t WHERE v = 0) a RIGHT JOIN u b ON a.x < b.y",
+                    "SELECT a.x, b.y FROM (SELECT a.x, h.offset, b.y qy FROM t a HORIZON JOIN q b LIST (0s) AS h WHERE a.v = 0) a RIGHT JOIN u b ON a.x < b.y"
+            };
+            for (String query : queries) {
+                try (RecordCursorFactory factory = select(query + " LIMIT 1_000_000")) {
+                    final IntSupplier limit = dispatchLimitInPlan(factory);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                        // scan 1 for y = 2_500 matches x = 1_000 and 2_000 from frames 0 and 1
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1_000, cursor.getRecord().getLong(0));
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(2_000, cursor.getRecord().getLong(0));
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+
+                        // row 3 advances to y = 5_000 after scan 1 exhausted all 100 frames and rewound
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1_000, cursor.getRecord().getLong(0));
+                        Assert.assertEquals(5_000, cursor.getRecord().getLong(1));
+                        Assert.assertEquals(Integer.MAX_VALUE, limit.getAsInt());
+
+                        int remaining = 0;
+                        while (cursor.hasNext()) {
+                            remaining++;
+                            Assert.assertEquals(Integer.MAX_VALUE, limit.getAsInt());
+                        }
+                        // y = 2_500 (2), 5_000 (4), 7_500 (7), 10_000 (9): 22 rows total, 3 already read
+                        Assert.assertEquals(19, remaining);
+                    }
+                    // reopening the factory resets the limit back to INITIAL_LIMIT
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                    }
+                }
+            }
+
+            // a LIMIT filled on scan 1 never exhausts the master and stays capped across toTop()
+            try (RecordCursorFactory factory = select("SELECT a.x, b.y FROM (SELECT x FROM t WHERE v = 0) a RIGHT JOIN u b ON a.x < b.y LIMIT 2")) {
+                final IntSupplier limit = dispatchLimitInPlan(factory);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(2, reducedFrameCount.get());
+                    Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+
+                    cursor.toTop();
+                    Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                }
+            }
+
+            // a rescanned inner LIMIT that stops early keeps its dispatch cap on every pass
+            try (RecordCursorFactory factory = select(
+                    "SELECT m.k, b.x FROM (SELECT x k FROM long_sequence(3)) m"
+                            + " CROSS JOIN (SELECT x FROM t WHERE v = 0 LIMIT 0, 2) b"
+            )) {
+                final IntSupplier limit = dispatchLimitInPlan(factory);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                    }
+                    Assert.assertEquals(6, count);
                 }
             }
         });
@@ -316,6 +406,29 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             Assert.assertTrue(cursor.hasNext());
             Assert.assertEquals(i * 1_000L, cursor.getRecord().getLong(0));
         }
+    }
+
+    private static IntSupplier dispatchLimitInPlan(RecordCursorFactory factory) {
+        final IntSupplier[] found = new IntSupplier[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
+                    Assert.assertNull("one parallel cursor", found[0]);
+                    found[0] = jitFilter::getDispatchLimit;
+                } else if (p instanceof AsyncFilteredRecordCursorFactory filter) {
+                    Assert.assertNull("one parallel cursor", found[0]);
+                    found[0] = filter::getDispatchLimit;
+                } else if (p instanceof AsyncHorizonJoinProjectionRecordCursorFactory horizon) {
+                    Assert.assertNull("one parallel cursor", found[0]);
+                    found[0] = horizon::getDispatchLimit;
+                }
+                return super.child(p);
+            }
+        };
+        sink.of(factory, sqlExecutionContext);
+        Assert.assertNotNull("no parallel cursor under " + factory.getClass().getName(), found[0]);
+        return found[0];
     }
 
     private static IntSupplier dispatchLimitOf(RecordCursorFactory factory) {

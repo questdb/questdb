@@ -98,6 +98,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     private PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence;
     private long frameTimestampAddress;
     private boolean isAllFramesActive;
+    private boolean isExhausted;
     private boolean isOpen;
     private boolean isSlaveTimeFrameCacheBuilt;
     private long masterTimestamp;
@@ -298,6 +299,9 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
             if (!isAllFramesActive) {
                 throw buildInterruptionException();
             }
+            if (frameLimit > -1 && frameIndex == frameLimit) {
+                isExhausted = true;
+            }
             return false;
         }
     }
@@ -342,7 +346,8 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         }
         frameSequence.toTop();
         frameSequence.getAtom().toTop();
-        dispatchLimit.toTop();
+        dispatchLimit.toTop(isExhausted);
+        isExhausted = false;
         // Keep frameLimit: the frame sequence prepares for dispatch only once.
         frameIndex = -1;
         frameRowCount = 0;
@@ -546,6 +551,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         chunkHi = 0;
         filteredRows = null;
         isAllFramesActive = true;
+        isExhausted = false;
         isSlaveTimeFrameCacheBuilt = false;
         dispatchLimit.of(Long.MAX_VALUE);
         for (int s = 0; s < slaveCount; s++) {

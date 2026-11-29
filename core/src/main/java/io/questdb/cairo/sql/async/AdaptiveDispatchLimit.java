@@ -167,4 +167,17 @@ public final class AdaptiveDispatchLimit {
         collectedFrameCount = 0;
         collectedRowCount = 0;
     }
+
+    /**
+     * Restarts the read from the first frame. When {@code isFullScanCompleted} is true, the
+     * previous pass read every frame without stopping early, so subsequent passes within the
+     * same execution dispatch without a limit; otherwise the read stays limited and restarts
+     * from the initial limit.
+     */
+    public void toTop(boolean isFullScanCompleted) {
+        if (isFullScanCompleted) {
+            isLimitedRead = false;
+        }
+        toTop();
+    }
 }

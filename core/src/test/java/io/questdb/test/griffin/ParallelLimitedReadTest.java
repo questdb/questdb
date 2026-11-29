@@ -208,6 +208,40 @@ public class ParallelLimitedReadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedLoopRightJoinLimitRescansMaster() throws Exception {
+        withWorkers((engine, ctx) -> {
+            // y = 500, 3_000, 5_500, 8_000, 10_500: y = 500 matches no t row and emits a NULL-extended row
+            engine.execute("CREATE TABLE u AS (SELECT ((x - 1) * 2_500 + 500) y FROM long_sequence(5))", ctx);
+            engine.execute(
+                    """
+                            CREATE TABLE q AS (
+                                SELECT x y, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(100_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
+                    ctx
+            );
+            final String allRows = nestedLoopRightJoinRows(0, 25);
+            final String subQuery = "SELECT a.x, b.y FROM (SELECT x FROM t WHERE v = 0) a RIGHT JOIN u b ON a.x < b.y";
+            assertRowsNoRandomAccess(engine, ctx, subQuery + " LIMIT 1_000_000", allRows);
+            assertRowsNoRandomAccess(engine, ctx, subQuery + " LIMIT 5, 1_000_000", nestedLoopRightJoinRows(5, 25));
+            assertRowsNoRandomAccess(engine, ctx, subQuery + " LIMIT 2", nestedLoopRightJoinRows(0, 2));
+            assertRowsNoRandomAccess(
+                    engine,
+                    ctx,
+                    "WITH f AS (SELECT x FROM t WHERE abs(v) = 0) SELECT f.x, b.y FROM f RIGHT JOIN u b ON f.x < b.y LIMIT 1_000_000",
+                    allRows
+            );
+            assertRowsNoRandomAccess(
+                    engine,
+                    ctx,
+                    "SELECT a.x, b.y FROM (SELECT a.x, h.offset, b.y qy FROM t a HORIZON JOIN q b LIST (0s) AS h WHERE a.v = 0) a"
+                            + " RIGHT JOIN u b ON a.x < b.y LIMIT 1_000_000",
+                    allRows
+            );
+        });
+    }
+
+    @Test
     public void testRightAndFullJoinLimitsReadPastTheRampFrames() throws Exception {
         withWorkers((engine, ctx) -> {
             // s holds every second row of t with v = 0
@@ -261,6 +295,31 @@ public class ParallelLimitedReadTest extends AbstractCairoTest {
         final StringBuilder sb = new StringBuilder("x\toffset\ty\n");
         for (long k = lo + 1; k <= Math.min(hi, 100); k++) {
             sb.append(k * 1_000).append("\t0\t").append(k * 1_000).append('\n');
+        }
+        return sb.toString();
+    }
+
+    // Rows lo (inclusive) to hi (exclusive) of (SELECT x FROM t WHERE v = 0) RIGHT JOIN u ON a.x < b.y,
+    // where u holds y = 500, 3_000, 5_500, 8_000, 10_500.
+    private static String nestedLoopRightJoinRows(int lo, int hi) {
+        final StringBuilder sb = new StringBuilder("x\ty\n");
+        int index = 0;
+        for (int i = 0; i < 5; i++) {
+            final long y = i * 2_500L + 500L;
+            boolean matched = false;
+            for (long x = 1_000L; x < y; x += 1_000L) {
+                matched = true;
+                if (index >= lo && index < hi) {
+                    sb.append(x).append('\t').append(y).append('\n');
+                }
+                index++;
+            }
+            if (!matched) {
+                if (index >= lo && index < hi) {
+                    sb.append("null\t").append(y).append('\n');
+                }
+                index++;
+            }
         }
         return sb.toString();
     }

@@ -231,6 +231,39 @@ public class AdaptiveDispatchLimitTest {
     }
 
     @Test
+    public void testToTopAfterFullScanLiftsTheLimit() {
+        final AdaptiveDispatchLimit limit = limitedRead();
+        collect(limit, 6, 1);
+        Assert.assertEquals(INITIAL_LIMIT, limit.get());
+
+        // a partial-scan rewind keeps the read limited
+        limit.toTop(false);
+        Assert.assertTrue(limit.isLimitedRead());
+        Assert.assertEquals(INITIAL_LIMIT, limit.get());
+
+        // a rewind after exhausting every frame lifts the cap for subsequent passes
+        collect(limit, 6, 1);
+        limit.toTop(true);
+        Assert.assertFalse(limit.isLimitedRead());
+        Assert.assertEquals(Integer.MAX_VALUE, limit.get());
+        // a later partial rewind stays unlimited until the next execution opens with of()
+        limit.toTop(false);
+        Assert.assertFalse(limit.isLimitedRead());
+        Assert.assertEquals(Integer.MAX_VALUE, limit.get());
+
+        // reopening with of() restores the limit for a cursor-owned LIMIT too
+        final AdaptiveDispatchLimit cursorLimit = new AdaptiveDispatchLimit(INITIAL_LIMIT);
+        cursorLimit.of(10);
+        collect(cursorLimit, 4, 1);
+        cursorLimit.toTop(true);
+        Assert.assertFalse(cursorLimit.isLimitedRead());
+        Assert.assertEquals(Integer.MAX_VALUE, cursorLimit.get());
+        cursorLimit.of(10);
+        Assert.assertTrue(cursorLimit.isLimitedRead());
+        Assert.assertEquals(INITIAL_LIMIT, cursorLimit.get());
+    }
+
+    @Test
     public void testToTopRestartsALimitedRead() {
         final AdaptiveDispatchLimit limit = limitedRead();
         limit.onSkip(0, 0, 100);

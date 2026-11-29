@@ -67,6 +67,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     private long frameRowCount;
     private long frameRowIndex;
     private PageFrameSequence<?> frameSequence;
+    private boolean isExhausted;
     private boolean isOpen;
     private boolean isRampingUpLimitedReads;
     // The OG rows remaining, used to reset the counter when re-running cursor from top().
@@ -254,6 +255,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         if (!allFramesActive) {
             throw buildInterruptionException();
         }
+        if (frameLimit > -1 && frameIndex == frameLimit) {
+            isExhausted = true;
+        }
         return false;
     }
 
@@ -341,6 +345,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                 throw buildInterruptionException();
             }
         }
+        if (allFramesActive && frameLimit > -1 && frameIndex == frameLimit && rowsRemaining > 0) {
+            isExhausted = true;
+        }
     }
 
     @Override
@@ -352,7 +359,8 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
             frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
         }
         frameSequence.toTop();
-        dispatchLimit.toTop();
+        dispatchLimit.toTop(isExhausted);
+        isExhausted = false;
         rowsRemaining = ogRowsRemaining;
         // Don't reset frameLimit here since its value is used to prepare frame sequence for dispatch only once.
         frameIndex = -1;
@@ -482,6 +490,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         this.frameRowIndex = -1;
         this.frameRowCount = -1;
         this.allFramesActive = true;
+        this.isExhausted = false;
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
         ((AsyncFilterAtom) frameSequence.getAtom()).setParentUsedColumns(null);
         frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
