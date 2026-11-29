@@ -142,12 +142,7 @@ final class PivotBinder implements Mutable, WhereConjuncts {
         // A sub-query IN value binds a PIVOT of its own, which stacks its arguments above these.
         final int base = inArguments.size();
         try {
-            if (key.type == ExpressionNode.LITERAL) {
-                final int columnIndex = ctx.bindColumnIndex(key, output, alias);
-                inArguments.add(ctx.planNodes.columns.next().of(output.getColumnId(columnIndex), output.getColumnType(columnIndex), key.position));
-            } else {
-                inArguments.add(ctx.functionBinder.bindValue(key, output, alias, executionContext));
-            }
+            inArguments.add(bindPivotKey(key, output, alias, executionContext));
             for (int k = 0; k < valueCount; k++) {
                 inArguments.add(pivotInValue(column, k, output, executionContext));
             }
@@ -157,15 +152,10 @@ final class PivotBinder implements Mutable, WhereConjuncts {
                     throw SqlException.$(value.getPosition(), "constant expected");
                 }
             }
-            final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
-            arguments.clear();
-            for (int k = base, m = inArguments.size(); k < m; k++) {
-                arguments.add(inArguments.getQuick(k));
-            }
+            return bindStackedCall("IN", key.position, base, output, executionContext);
         } finally {
             inArguments.setPos(base);
         }
-        return ctx.functionBinder.bindCall("IN", key.position, output, executionContext);
     }
 
     @Override
@@ -302,15 +292,8 @@ final class PivotBinder implements Mutable, WhereConjuncts {
         }
         bindScope.pivotKeyIndexes.add(grouped.getGroupingExpressions().size());
         final OutputSchema scope = grouped.getChild().getOutput();
-        BoundExpression bound;
-        final int index;
-        if (key.type == ExpressionNode.LITERAL) {
-            index = ctx.bindColumnIndex(key, scope, input);
-            bound = ctx.planNodes.columns.next().of(scope.getColumnId(index), scope.getColumnType(index), key.position);
-        } else {
-            index = -1;
-            bound = ctx.functionBinder.bindValue(key, scope, sourceAlias(input), executionContext);
-        }
+        BoundExpression bound = bindPivotKey(key, scope, sourceAlias(input), executionContext);
+        final int index = bound instanceof ColumnExpression column ? scope.getColumnIndexById(column.getColumnId()) : -1;
         final int keyType = ColumnType.tagOf(bound.getDataType());
         if (forColumn != null && (keyType == ColumnType.DOUBLE || keyType == ColumnType.FLOAT)) {
             bound = snapToInValue(bound, forColumn, scope, executionContext);
@@ -609,6 +592,33 @@ final class PivotBinder implements Mutable, WhereConjuncts {
             bindPivotWindowCalls(ast, source, window, pivot, windowScope, executionContext);
         }
         return window == null ? source : window;
+    }
+
+    /**
+     * Binds {@code key}, a GROUP BY or FOR key of the PIVOT, over {@code scope}, whose source {@code alias} names: a
+     * column reads the column, and any other expression binds as a value.
+     */
+    private BoundExpression bindPivotKey(ExpressionNode key, OutputSchema scope, CharSequence alias, SqlExecutionContext executionContext)
+            throws SqlException {
+        if (key.type == ExpressionNode.LITERAL) {
+            final int index = ctx.bindColumnIndex(key, scope, alias);
+            return ctx.planNodes.columns.next().of(scope.getColumnId(index), scope.getColumnType(index), key.position);
+        }
+        return ctx.functionBinder.bindValue(key, scope, alias, executionContext);
+    }
+
+    /**
+     * Binds call {@code name} over the arguments {@link #inArguments} stacks from {@code base} on, which it pops.
+     */
+    private BoundExpression bindStackedCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext)
+            throws SqlException {
+        final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
+        arguments.clear();
+        for (int k = base, n = inArguments.size(); k < n; k++) {
+            arguments.add(inArguments.getQuick(k));
+        }
+        inArguments.setPos(base);
+        return ctx.functionBinder.bindCall(name, position, input, executionContext);
     }
 
     private BoundExpression bindUnaryCall(CharSequence name, int position, BoundExpression argument, OutputSchema input,
@@ -963,15 +973,10 @@ final class PivotBinder implements Mutable, WhereConjuncts {
                 inArguments.add(copy.getDataType() == keyType ? copy : castTo(copy, keyType, position, scope, executionContext));
             }
             inArguments.add(ctx.expressionRewriter.copy(key));
-            final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
-            arguments.clear();
-            for (int k = whenBase, n = inArguments.size(); k < n; k++) {
-                arguments.add(inArguments.getQuick(k));
-            }
+            return bindStackedCall("switch", position, whenBase, scope, executionContext);
         } finally {
             inArguments.setPos(base);
         }
-        return ctx.functionBinder.bindCall("switch", position, scope, executionContext);
     }
 
     /**

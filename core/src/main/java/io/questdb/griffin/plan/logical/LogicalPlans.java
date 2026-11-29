@@ -35,6 +35,7 @@ import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Stateless plan-node predicates, walkers and plan-property utilities shared by the binder, the optimiser and the plan generator.
@@ -560,17 +561,27 @@ public final class LogicalPlans {
      * True when the aggregate only counts its input rows, which the generator does without reading them.
      */
     public static boolean isCount(AggregatePlan aggregate) {
+        return aggregate.getAggregates().size() == 0 ? aggregate.isSingleGroup() : isCount(aggregate, null);
+    }
+
+    /**
+     * True when the aggregate computes, of the aggregates whose output columns {@code readColumnIds} holds, or of all of
+     * them for null, only the count of its input rows.
+     */
+    public static boolean isCount(AggregatePlan aggregate, @Nullable IntHashSet readColumnIds) {
         if (!aggregate.isSingleGroup()) {
             return false;
         }
-        final ObjList<FunctionExpression> aggregates = aggregate.getAggregates();
-        if (aggregates.size() == 0) {
-            return true;
+        FunctionExpression count = null;
+        for (int i = 0, n = aggregate.getAggregates().size(); i < n; i++) {
+            if (readColumnIds == null || readColumnIds.contains(aggregate.getOutput().getColumnId(i))) {
+                if (count != null) {
+                    return false;
+                }
+                count = aggregate.getAggregates().getQuick(i);
+            }
         }
-        if (aggregates.size() != 1) {
-            return false;
-        }
-        return aggregates.getQuick(0).isRowCount();
+        return count != null && count.isRowCount();
     }
 
     /**

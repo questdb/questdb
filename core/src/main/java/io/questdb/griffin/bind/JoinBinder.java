@@ -849,15 +849,16 @@ final class JoinBinder implements Mutable {
     /**
      * Binds LATEST ON over the first input, which owns its timestamp, before the join: the conjuncts of WHERE, the
      * conjuncts the caller adds to it, and those of the INNER ON clauses that read only the first input and can filter
-     * it before the join run before LATEST ON. Returns the rest of WHERE; {@link #isLatestConjunct} tells the added
-     * conjuncts that run before LATEST ON.
+     * it before the join run before LATEST ON, see {@link #isLatestFilteredWhere} and {@link #isLatestFilteredOn}.
+     * Returns the rest of WHERE.
      */
     private ExpressionNode bindLatestInput(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                            int modelBase, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinInput> inputs = join.getInputs();
         final int lastInput = inputs.size() - 1;
+        final boolean isWhereFiltered = isLatestFilteredWhere(join, source);
         ExpressionNode latestFilter = null;
-        if (LogicalPlans.canPushJoinFilter(join.getInputs(), 0, lastInput)) {
+        if (isWhereFiltered) {
             splitJoinTerms(where, JoinTerms.LATEST_FILTER, join, 0);
             latestFilter = selectedTerms;
             where = rejectedTerms;
@@ -869,8 +870,8 @@ final class JoinBinder implements Mutable {
             }
         }
         BoundExpression latestConjuncts = null;
-        for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
-            if (isLatestConjunct(conjuncts, i, join, source)) {
+        for (int i = 0, n = isWhereFiltered && conjuncts != null ? conjuncts.getConjunctCount() : 0; i < n; i++) {
+            if (isLatestFilterTerm(conjuncts.getConjunctColumns(i), join)) {
                 final BoundExpression conjunct = conjuncts.bindConjunct(i, join.getOutput(), sourceAlias(source), executionContext);
                 latestConjuncts = ctx.expressionRewriter.combineConjunction(latestConjuncts, conjunct, conjunct.getPosition());
             }
@@ -962,12 +963,13 @@ final class JoinBinder implements Mutable {
 
     /**
      * Binds into the graph, as conjuncts of WHERE, the conjuncts the caller adds to WHERE that do not run before the
-     * LATEST ON of the first input, see {@link #isLatestConjunct}.
+     * LATEST ON of the first input, see {@link #bindLatestInput}.
      */
     private void bindWhereConjuncts(JoinPlan join, JoinGraph graph, QueryModel source, @Nullable WhereConjuncts conjuncts,
                                     SqlExecutionContext executionContext) throws SqlException {
+        final boolean isWhereFiltered = isLatestFilteredWhere(join, source);
         for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
-            if (isLatestConjunct(conjuncts, i, join, source)) {
+            if (isWhereFiltered && isLatestFilterTerm(conjuncts.getConjunctColumns(i), join)) {
                 continue;
             }
             final BoundExpression conjunct = conjuncts.bindConjunct(i, join.getOutput(), sourceAlias(source), executionContext);
@@ -1411,12 +1413,11 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Whether conjunct {@code index} of the conjuncts the caller adds to WHERE runs before the LATEST ON of the first
-     * input, as a WHERE conjunct that reads only that input does, see {@link #bindLatestInput}.
+     * Whether the conjuncts of WHERE, and those the caller adds to it, that read only the first input run before LATEST
+     * ON: the first input carries LATEST ON, and no input of the join keeps a filter of the first from moving below it.
      */
-    private boolean isLatestConjunct(WhereConjuncts conjuncts, int index, JoinPlan join, QueryModel source) {
-        return binder.isLatestOverLeadingInput(source) && LogicalPlans.canPushJoinFilter(join.getInputs(), 0, join.getInputs().size() - 1)
-                && isLatestFilterTerm(conjuncts.getConjunctColumns(index), join);
+    private boolean isLatestFilteredWhere(JoinPlan join, QueryModel source) {
+        return binder.isLatestOverLeadingInput(source) && LogicalPlans.canPushJoinFilter(join.getInputs(), 0, join.getInputs().size() - 1);
     }
 
     /**
