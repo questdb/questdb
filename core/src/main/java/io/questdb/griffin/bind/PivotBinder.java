@@ -26,6 +26,7 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.conditional.DoubleKeyIndex;
+import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
@@ -62,6 +64,7 @@ import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.StringSink;
@@ -82,19 +85,11 @@ final class PivotBinder implements Mutable {
     private final BindContext ctx;
     private final ObjList<ExpressionNode> fillerNodes = new ObjList<>();
     private final ObjList<BoundExpression> fillerValues = new ObjList<>();
-    private final ObjList<CharSequence> inAliases = new ObjList<>();
+    // the FOR columns of each PIVOT this compile binds, with their IN values; a PIVOT nested in another takes its own
+    private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4);
     private final ObjList<BoundExpression> inArguments = new ObjList<>();
-    private final IntList inBases = new IntList();
-    /**
-     * The FOR columns whose values an IN sub-query returned in this compile, the most recent last: each reads
-     * {@link #inCounts} values of {@link #inValues}, which {@link #inAliases} name, from {@link #inBases} on. The FOR
-     * columns of a PIVOT nested in another are its own, so neither reads the values of the other.
-     */
-    private final ObjList<PivotForColumn> inColumns = new ObjList<>();
-    private final IntList inCounts = new IntList();
     // the IN values of a floating-point key or IN sub-query that = tells apart, see snapToInValue()
     private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
-    private final ObjList<ConstantExpression> inValues = new ObjList<>();
     private final JoinBinder joinBinder;
     private final StringSink pivotValueSink;
     private final CharSequenceHashSet pivotValues;
@@ -103,7 +98,6 @@ final class PivotBinder implements Mutable {
     private final ObjList<ColumnExpression> windowColumns = new ObjList<>();
     private final ObjectPool<WindowJoinPivotAggregate> windowJoinPivotAggregatePool;
     private final ObjList<ExpressionNode> windowNodes = new ObjList<>();
-    private final ObjectPool<ForFilters> forFilters = new ObjectPool<>(ForFilters::new, 4);
 
     PivotBinder(
             BindContext ctx,
@@ -135,14 +129,9 @@ final class PivotBinder implements Mutable {
         cellPresences.clear();
         fillerNodes.clear();
         fillerValues.clear();
-        forFilters.clear();
-        inAliases.clear();
+        forColumnsPool.clear();
         inArguments.clear();
-        inBases.clear();
-        inColumns.clear();
-        inCounts.clear();
         inKeys.clear();
-        inValues.clear();
         windowColumns.clear();
         windowJoinPivotAggregatePool.clear();
         windowNodes.clear();
@@ -216,10 +205,10 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Adds grouping key {@code key} of the PIVOT, a GROUP BY key or the key of FOR column {@code forColumn}, to the
-     * inner aggregation, unless the aggregation already groups by it.
+     * Adds grouping key {@code key} of the PIVOT, a GROUP BY key or, when {@code forColumn} is not negative, the key of
+     * that FOR column of {@code columns}, to the inner aggregation, unless the aggregation already groups by it.
      */
-    private void addPivotKey(AggregatePlan grouped, ExpressionNode key, @Nullable PivotForColumn forColumn, CharSequence alias, QueryModel input,
+    private void addPivotKey(AggregatePlan grouped, ExpressionNode key, ForColumns columns, int forColumn, CharSequence alias, QueryModel input,
                              SqlExecutionContext executionContext) throws SqlException {
         final BindScope bindScope = ctx.scope();
         final CharSequence name = SqlUtil.toColumnName(alias);
@@ -227,6 +216,9 @@ final class PivotBinder implements Mutable {
         final int existing = aggregateBinder.findGroupingExpression(key, input, grouped);
         if (existing >= 0) {
             bindScope.pivotKeyIndexes.add(existing);
+            if (forColumn >= 0) {
+                columns.readValuesAs(forColumn, grouped.getGroupingExpressions().getQuick(existing).getDataType(), executionContext);
+            }
             return;
         }
         bindScope.pivotKeyIndexes.add(grouped.getGroupingExpressions().size());
@@ -234,8 +226,11 @@ final class PivotBinder implements Mutable {
         BoundExpression bound = bindPivotKey(key, scope, sourceAlias(input), executionContext);
         final int index = bound instanceof ColumnExpression column ? scope.getColumnIndexById(column.getColumnId()) : -1;
         final int keyType = ColumnType.tagOf(bound.getDataType());
-        if (forColumn != null && (keyType == ColumnType.DOUBLE || keyType == ColumnType.FLOAT)) {
-            bound = snapToInValue(bound, forColumn, scope, executionContext);
+        if (forColumn >= 0) {
+            columns.readValuesAs(forColumn, bound.getDataType(), executionContext);
+            if (keyType == ColumnType.DOUBLE || keyType == ColumnType.FLOAT) {
+                bound = snapToInValue(bound, columns, forColumn, scope, executionContext);
+            }
         }
         bindScope.groupingNodes.add(key);
         grouped.getGroupingExpressions().add(bound);
@@ -263,7 +258,12 @@ final class PivotBinder implements Mutable {
         project.getOutput().add(ctx.planNodes.nextColumnId(), name, expression.getDataType(), metadata, true);
     }
 
-    private void addPivotSubqueryValues(PivotForColumn column, int combinations, int limit, SqlExecutionContext executionContext) throws SqlException {
+    /**
+     * Adds to {@code columns} the IN values that the IN sub-query of {@code column} returns, each once, named by the
+     * text of the value.
+     */
+    private void addPivotSubqueryValues(ForColumns columns, PivotForColumn column, int combinations, int limit, SqlExecutionContext executionContext)
+            throws SqlException {
         final BindScope scope = ctx.scope();
         final ExpressionNode subquery = column.getSelectSubqueryExpr();
         final int position = subquery.position;
@@ -280,7 +280,7 @@ final class PivotBinder implements Mutable {
             final int tag = ColumnType.tagOf(type);
             final Function value = FunctionResolver.createColumn(position, 0, tag == ColumnType.ARRAY_STRING ? ColumnType.STRING : type, false);
             final boolean isFloating = tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT;
-            final int base = inValues.size();
+            final int base = columns.values.size();
             boolean hasNull = false;
             pivotValues.clear();
             inKeys.clear();
@@ -300,20 +300,17 @@ final class PivotBinder implements Mutable {
                     final CharSequence alias = SqlUtil.createExprColumnAlias(ctx.characterStore, text, scope.aliases,
                             scope.aliasSequences, configuration.getColumnAliasGeneratedMaxSize(), true);
                     scope.aliases.add(alias);
-                    inValues.add(pivotInConstant(value, record, isNull, position));
-                    inAliases.add(alias);
-                    final long count = inValues.size() - base;
+                    columns.values.add(pivotInConstant(value, record, isNull, position));
+                    columns.aliases.add(alias);
+                    final long count = columns.values.size() - base;
                     if (combinations * count > limit) {
                         throw SqlException.$(position, "PIVOT produces too many columns: ").put(combinations * count).put(", limit is ").put(limit);
                     }
                 }
             }
-            if (inValues.size() == base) {
+            if (columns.values.size() == base) {
                 throw SqlException.$(position, "PIVOT IN subquery returned empty result set");
             }
-            inColumns.add(column);
-            inBases.add(base);
-            inCounts.add(inValues.size() - base);
         } finally {
             executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
         }
@@ -361,27 +358,21 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Binds the filter of FOR column {@code column} over {@code output}, whose source {@code alias} names: its key is IN
-     * the list of its IN values.
+     * Binds the filter of FOR column {@code column} of {@code columns} over {@code output}, whose source {@code alias}
+     * names: its key is IN the list of its IN values.
      */
-    private BoundExpression bindForFilter(PivotForColumn column, OutputSchema output, CharSequence alias, SqlExecutionContext executionContext)
+    private BoundExpression bindForFilter(ForColumns columns, int column, OutputSchema output, CharSequence alias, SqlExecutionContext executionContext)
             throws SqlException {
-        final ExpressionNode key = column.getInExpr();
-        final int valueCount = pivotInCount(column);
-        // A sub-query IN value binds a PIVOT of its own, which stacks its arguments above these.
+        final ExpressionNode keyNode = columns.getColumn(column).getInExpr();
+        final BoundExpression key = bindPivotKey(keyNode, output, alias, executionContext);
+        columns.readValuesAs(column, key.getDataType(), executionContext);
         final int base = inArguments.size();
         try {
-            inArguments.add(bindPivotKey(key, output, alias, executionContext));
-            for (int k = 0; k < valueCount; k++) {
-                inArguments.add(pivotInValue(column, k, output, executionContext));
+            inArguments.add(key);
+            for (int k = 0, n = columns.getValueCount(column); k < n; k++) {
+                inArguments.add(columns.copyValue(column, k));
             }
-            for (int k = 0; k < valueCount; k++) {
-                final BoundExpression value = inArguments.getQuick(base + k + 1);
-                if ((value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == 0) {
-                    throw SqlException.$(value.getPosition(), "constant expected");
-                }
-            }
-            return bindStackedCall("IN", key.position, base, output, executionContext);
+            return bindStackedCall("IN", keyNode.position, base, output, executionContext);
         } finally {
             inArguments.setPos(base);
         }
@@ -391,13 +382,12 @@ final class PivotBinder implements Mutable {
      * Binds the condition that selects the rows of {@code measured} in the cell of the current combination of IN
      * values: each FOR key, which follows the GROUP BY keys, equals its IN value.
      */
-    private BoundExpression bindPivotCellCondition(ObjList<PivotForColumn> forColumns, OutputSchema measured, int groupByCount, int position,
+    private BoundExpression bindPivotCellCondition(ForColumns columns, OutputSchema measured, int groupByCount, int position,
                                                    SqlExecutionContext executionContext) throws SqlException {
         BoundExpression condition = null;
-        for (int i = 0, n = forColumns.size(); i < n; i++) {
+        for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
             final BoundExpression key = pivotForKey(measured, groupByCount + i, position);
-            final BoundExpression equals = ctx.functionBinder.bindCall("=", position, key, pivotInValue(forColumns, i, measured, executionContext),
-                    measured, executionContext);
+            final BoundExpression equals = ctx.functionBinder.bindCall("=", position, key, pivotInValue(columns, i), measured, executionContext);
             condition = condition == null ? equals : ctx.functionBinder.bindCall("and", position, condition, equals, measured, executionContext);
         }
         return condition;
@@ -408,9 +398,9 @@ final class PivotBinder implements Mutable {
      * aggregate of the PIVOT: false over a group with no such row, including the one group of a PIVOT without GROUP BY
      * over no rows.
      */
-    private FunctionExpression bindPivotCellPresence(ObjList<PivotForColumn> forColumns, OutputSchema measured, int groupByCount, int position,
+    private FunctionExpression bindPivotCellPresence(ForColumns columns, OutputSchema measured, int groupByCount, int position,
                                                      SqlExecutionContext executionContext) throws SqlException {
-        final BoundExpression condition = bindPivotCellCondition(forColumns, measured, groupByCount, position, executionContext);
+        final BoundExpression condition = bindPivotCellCondition(columns, measured, groupByCount, position, executionContext);
         return (FunctionExpression) bindUnaryCall("bool_or", position, condition, measured, executionContext);
     }
 
@@ -420,7 +410,7 @@ final class PivotBinder implements Mutable {
      * GROUP BY key reads the column of the PIVOT, and a FOR key the IN value of the current combination.
      */
     private BoundExpression bindPivotFiller(QueryColumn measure, QueryModel input, AggregatePlan grouped, @Nullable WindowJoinPlan windowJoin,
-                                            OutputSchema output, ObjList<PivotForColumn> forColumns, int groupByCount,
+                                            OutputSchema output, ForColumns columns, int groupByCount,
                                             SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final ExpressionNode ast = measure.getAst();
@@ -439,7 +429,7 @@ final class PivotBinder implements Mutable {
                 final int type = groupedOutput.getColumnType(index);
                 fillerNodes.add(node);
                 fillerValues.add(index < keyCount
-                        ? pivotKeySubstitute(index, type, node.position, output, forColumns, groupByCount, executionContext)
+                        ? pivotKeySubstitute(index, type, node.position, output, columns, groupByCount, executionContext)
                         : emptyGroupConstant(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position, output, executionContext));
             }
         } finally {
@@ -452,9 +442,9 @@ final class PivotBinder implements Mutable {
     /**
      * Binds the aggregate of the PIVOT that merges {@code value}, the measure of the current combination of IN values,
      * from the rows of {@code measured}: a cell matches at most one row, and the merge reads {@code emptyValue} where
-     * none does.
+     * none does. A switch picks the value of a lone FOR key with a constant IN value, and CASE that of any other cell.
      */
-    private FunctionExpression bindPivotMeasure(ObjList<PivotForColumn> forColumns, OutputSchema measured, int groupByCount, BoundExpression value,
+    private FunctionExpression bindPivotMeasure(ForColumns columns, OutputSchema measured, int groupByCount, BoundExpression value,
                                                 FunctionFactory.EmptyGroupValue emptyValue, int position, SqlExecutionContext executionContext) throws SqlException {
         final int valueType = value.getDataType();
         final BoundExpression widened = widenNarrowMeasure(value, position, measured, executionContext);
@@ -464,9 +454,9 @@ final class PivotBinder implements Mutable {
             case TRUE -> ctx.planNodes.constants.next().ofBoolean(true, position);
         };
         final BoundExpression choice;
-        if (forColumns.size() == 1) {
+        if (columns.getColumnCount() == 1 && columns.getValue(0, ctx.scope().pivotIndexes.getQuick(0)) instanceof ConstantExpression) {
             final BoundExpression key = pivotForKey(measured, groupByCount, position);
-            final BoundExpression inValue = pivotInValue(forColumns, 0, measured, executionContext);
+            final BoundExpression inValue = pivotInValue(columns, 0);
             final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
             arguments.clear();
             arguments.add(key);
@@ -475,7 +465,7 @@ final class PivotBinder implements Mutable {
             arguments.add(otherwise);
             choice = ctx.functionBinder.bindCall("switch", position, measured, executionContext);
         } else {
-            final BoundExpression condition = bindPivotCellCondition(forColumns, measured, groupByCount, position, executionContext);
+            final BoundExpression condition = bindPivotCellCondition(columns, measured, groupByCount, position, executionContext);
             final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
             arguments.clear();
             arguments.add(condition);
@@ -723,11 +713,11 @@ final class PivotBinder implements Mutable {
     /**
      * Advances the IN value index of each FOR column to the next combination, the last column fastest.
      */
-    private void nextPivotCombination(ObjList<PivotForColumn> forColumns) {
+    private void nextPivotCombination(ForColumns columns) {
         final IntList indexes = ctx.scope().pivotIndexes;
-        for (int i = forColumns.size() - 1; i >= 0; i--) {
+        for (int i = columns.getColumnCount() - 1; i >= 0; i--) {
             final int next = indexes.getQuick(i) + 1;
-            if (next < pivotInCount(forColumns.getQuick(i))) {
+            if (next < columns.getValueCount(i)) {
                 indexes.setQuick(i, next);
                 return;
             }
@@ -748,14 +738,6 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * The alias that names IN value {@code value} of FOR column {@code column} in the columns of the PIVOT.
-     */
-    private CharSequence pivotInAlias(PivotForColumn column, int value) {
-        final int index = pivotInIndex(column);
-        return index < 0 ? column.getValueAliases().getQuick(value) : inAliases.getQuick(inBases.getQuick(index) + value);
-    }
-
-    /**
      * The literal of the value {@code value} reads from {@code record}, a row of an IN sub-query, which stands for the
      * literal an IN list spells: text, as a text literal binds, is a STRING, and a NULL is untyped.
      */
@@ -768,40 +750,11 @@ final class PivotBinder implements Mutable {
         return constant.markLiteral();
     }
 
-    private int pivotInCount(PivotForColumn column) {
-        final int index = pivotInIndex(column);
-        return index < 0 ? column.getValueList().size() : inCounts.getQuick(index);
-    }
-
     /**
-     * The index of {@code column} in {@link #inColumns}, or -1 for a FOR column of an IN list.
+     * A copy of the IN value of FOR column {@code column} of {@code columns} in the current combination of IN values.
      */
-    private int pivotInIndex(PivotForColumn column) {
-        for (int i = inColumns.size() - 1; i >= 0; i--) {
-            if (inColumns.getQuick(i) == column) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Binds the IN value of FOR column {@code forColumn} in the current combination of IN values.
-     */
-    private BoundExpression pivotInValue(ObjList<PivotForColumn> forColumns, int forColumn, OutputSchema input,
-                                         SqlExecutionContext executionContext) throws SqlException {
-        return pivotInValue(forColumns.getQuick(forColumn), ctx.scope().pivotIndexes.getQuick(forColumn), input, executionContext);
-    }
-
-    /**
-     * Binds IN value {@code value} of FOR column {@code column}: an expression of its IN list, or a value its IN
-     * sub-query returned, see {@link #inColumns}.
-     */
-    private BoundExpression pivotInValue(PivotForColumn column, int value, OutputSchema input, SqlExecutionContext executionContext)
-            throws SqlException {
-        final int index = pivotInIndex(column);
-        return index < 0 ? ctx.functionBinder.bindValue(column.getValueList().getQuick(value), input, null, executionContext)
-                : ctx.expressionRewriter.copy(inValues.getQuick(inBases.getQuick(index) + value));
+    private BoundExpression pivotInValue(ForColumns columns, int column) {
+        return columns.copyValue(column, ctx.scope().pivotIndexes.getQuick(column));
     }
 
     /**
@@ -809,7 +762,7 @@ final class PivotBinder implements Mutable {
      * the column of a GROUP BY key, or the IN value of the current combination for a FOR key, as a value of the key's
      * {@code type}.
      */
-    private BoundExpression pivotKeySubstitute(int index, int type, int position, OutputSchema output, ObjList<PivotForColumn> forColumns,
+    private BoundExpression pivotKeySubstitute(int index, int type, int position, OutputSchema output, ForColumns columns,
                                                int groupByCount, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final int key = scope.pivotKeyIndexes.indexOf(index, 0, scope.pivotKeyIndexes.size());
@@ -817,22 +770,37 @@ final class PivotBinder implements Mutable {
         if (key < groupByCount) {
             return ctx.planNodes.columns.next().of(output.getColumnId(key), output.getColumnType(key), position);
         }
-        final BoundExpression value = pivotInValue(forColumns, key - groupByCount, output, executionContext);
-        return value.getDataType() == type ? value
-                : ctx.functionBinder.bindCall("cast", position, value, ctx.planNodes.types.next().of(type, position), output, executionContext);
+        final BoundExpression value = pivotInValue(columns, key - groupByCount);
+        return value.getDataType() == type ? value : castTo(value, type, position, output, executionContext);
     }
 
-    private int preparePivotValues(QueryModel pivot, SqlExecutionContext executionContext) throws SqlException {
+    /**
+     * Binds the IN values of each FOR column into {@code columns}, once: an expression of an IN list, which must be
+     * constant or constant within an execution, or a value an IN sub-query returns. Returns how many combinations of
+     * IN values the PIVOT has.
+     */
+    private int preparePivotValues(QueryModel pivot, ForColumns columns, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<PivotForColumn> forColumns = pivot.getPivotForColumns();
         final int limit = configuration.getSqlPivotMaxProducedColumns();
         int combinations = 1;
         for (int i = 0, n = forColumns.size(); i < n; i++) {
             final PivotForColumn column = forColumns.getQuick(i);
-            if (!column.isValueList()) {
-                addPivotSubqueryValues(column, combinations, limit, executionContext);
+            if (column.isValueList()) {
+                final ObjList<ExpressionNode> list = column.getValueList();
+                for (int k = 0, m = list.size(); k < m; k++) {
+                    final BoundExpression value = ctx.functionBinder.bindValue(list.getQuick(k), ctx.emptySchema, null, executionContext);
+                    if ((value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == 0) {
+                        throw SqlException.$(value.getPosition(), "constant expected");
+                    }
+                    columns.values.add(value);
+                    columns.aliases.add(column.getValueAliases().getQuick(k));
+                }
+            } else {
+                addPivotSubqueryValues(columns, column, combinations, limit, executionContext);
                 pivot.setCacheable(false);
             }
-            combinations *= pivotInCount(column);
+            columns.endColumn();
+            combinations *= columns.getValueCount(i);
             if (combinations > limit) {
                 throw SqlException.$(column.getInExpr().position, "PIVOT produces too many columns: ").put(combinations)
                         .put(", limit is ").put(limit);
@@ -896,54 +864,58 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Binds {@code key}, the DOUBLE or FLOAT key of FOR column {@code column}, as the first IN value it equals, of the
-     * key's type, or as itself where it equals none: = compares such keys within a tolerance, so distinct keys can equal
-     * one IN value, and the cell of the value reads the rows of all of them as one group. The switch looks each IN
-     * value up as a DOUBLE, as = compares it with the key, see {@link DoubleKeyIndex}; an IN value equal to an earlier
-     * one never matches a key first, so it stays out, and the switch never finds two of its WHEN values equal. = is not
-     * transitive, so a key can equal two IN values that = tells apart, and the snap would leave the rows of the key out
-     * of the cell of the second: such IN values are rejected.
+     * Binds {@code key}, the DOUBLE or FLOAT key of FOR column {@code column} of {@code columns}, as the first IN value
+     * it equals, of the key's type, or as itself where it equals none: = compares such keys within a tolerance, so
+     * distinct keys can equal one IN value, and the cell of the value reads the rows of all of them as one group. Each
+     * IN value compares with the key as a DOUBLE, as = compares them. Over constant IN values a switch picks the value,
+     * see {@link DoubleKeyIndex}, and otherwise the searched form of CASE, which takes the first branch that holds as
+     * the switch does. A constant IN value equal to an earlier one never matches a key first, so it stays out, and the
+     * switch never finds two of its WHEN values equal. = is not transitive, so a key can equal two IN values that =
+     * tells apart, and the snap would leave the rows of the key out of the cell of the second: such constant IN values
+     * are rejected. A value that is only constant within an execution escapes that check.
      */
-    private BoundExpression snapToInValue(BoundExpression key, PivotForColumn column, OutputSchema scope, SqlExecutionContext executionContext)
+    private BoundExpression snapToInValue(BoundExpression key, ForColumns columns, int column, OutputSchema scope, SqlExecutionContext executionContext)
             throws SqlException {
         final int position = key.getPosition();
         final int keyType = key.getDataType();
+        final int valueCount = columns.getValueCount(column);
+        boolean isSwitch = true;
+        for (int k = 0; k < valueCount; k++) {
+            isSwitch &= columns.getValue(column, k) instanceof ConstantExpression;
+        }
         final int base = inArguments.size();
         try {
-            // Every IN value binds before the index takes any: a value can bind a PIVOT of its own, which uses the index.
-            for (int k = 0, n = pivotInCount(column); k < n; k++) {
-                inArguments.add(pivotInValue(column, k, scope, executionContext));
+            if (isSwitch) {
+                inArguments.add(key);
             }
-            final int whenBase = inArguments.size();
-            inArguments.add(key);
             inKeys.clear();
-            for (int k = base; k < whenBase; k++) {
-                final BoundExpression value = inArguments.getQuick(k);
+            for (int k = 0; k < valueCount; k++) {
+                final BoundExpression value = columns.copyValue(column, k);
                 final int valueTag = ColumnType.tagOf(value.getDataType());
                 final BoundExpression when = valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
                         ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext);
-                if (!(when instanceof ConstantExpression constant)) {
-                    throw SqlException.$(value.getPosition(), "constant expected");
+                assert !isSwitch || when instanceof ConstantExpression : "a cast of a constant folds to a constant";
+                if (when instanceof ConstantExpression constant) {
+                    if (constant.isNull()) {
+                        continue;
+                    }
+                    final double inKey = valueTag == ColumnType.FLOAT ? constant.getFloatValue() : constant.getDoubleValue();
+                    if (inKeys.indexOf(inKey) > -1) {
+                        continue;
+                    }
+                    final int indistinct = inKeys.indexOfIndistinct(inKey, ColumnType.tagOf(keyType) == ColumnType.FLOAT);
+                    if (indistinct > -1) {
+                        throw SqlException.$(value.getPosition(), "PIVOT IN values ").put(inKeys.getKey(indistinct)).put(" and ").put(inKey)
+                                .put(" are too close to tell apart");
+                    }
+                    inKeys.add(inKey);
                 }
-                if (constant.isNull()) {
-                    continue;
-                }
-                final double inKey = valueTag == ColumnType.FLOAT ? constant.getFloatValue() : constant.getDoubleValue();
-                if (inKeys.indexOf(inKey) > -1) {
-                    continue;
-                }
-                final int indistinct = inKeys.indexOfIndistinct(inKey, ColumnType.tagOf(keyType) == ColumnType.FLOAT);
-                if (indistinct > -1) {
-                    throw SqlException.$(value.getPosition(), "PIVOT IN values ").put(inKeys.getKey(indistinct)).put(" and ").put(inKey)
-                            .put(" are too close to tell apart");
-                }
-                inKeys.add(inKey);
-                inArguments.add(when);
                 final BoundExpression copy = ctx.expressionRewriter.copy(when);
+                inArguments.add(isSwitch ? when : ctx.functionBinder.bindCall("=", position, ctx.expressionRewriter.copy(key), when, scope, executionContext));
                 inArguments.add(copy.getDataType() == keyType ? copy : castTo(copy, keyType, position, scope, executionContext));
             }
-            inArguments.add(ctx.expressionRewriter.copy(key));
-            return bindStackedCall("switch", position, whenBase, scope, executionContext);
+            inArguments.add(isSwitch ? ctx.expressionRewriter.copy(key) : key);
+            return bindStackedCall(isSwitch ? "switch" : "case", position, base, scope, executionContext);
         } finally {
             inArguments.setPos(base);
         }
@@ -1059,21 +1031,21 @@ final class PivotBinder implements Mutable {
         final QueryModel windowScope = scope.namedWindowScope != null && scope.namedWindowScope.getNestedModel() == pivot
                 ? scope.namedWindowScope : pivot;
         final QueryModel input = pivot.getNestedModel();
-        final int combinations = preparePivotValues(pivot, executionContext);
+        final ForColumns columns = forColumnsPool.next().of(pivot.getPivotForColumns());
+        final int combinations = preparePivotValues(pivot, columns, executionContext);
         validatePivotColumnNames(pivot);
         final ExpressionNode where = binder.copyWhereClause(input);
-        final ForFilters filters = forFilters.next().of(pivot.getPivotForColumns());
         LogicalPlan source;
         WindowJoinPlan windowJoin = null;
         if (joinIndex(input, QueryModel.JOIN_WINDOW) > 0) {
-            source = windowJoin = temporalJoinBinder.bindWindowJoin(pivot, null, input, where, filters, executionContext);
+            source = windowJoin = temporalJoinBinder.bindWindowJoin(pivot, null, input, where, columns, executionContext);
         } else if (joinIndex(input, QueryModel.JOIN_HORIZON) > 0) {
-            source = temporalJoinBinder.bindHorizonJoin(pivot, input, where, filters, executionContext);
+            source = temporalJoinBinder.bindHorizonJoin(pivot, input, where, columns, executionContext);
         } else if (input.getJoinModels().size() > 1) {
-            source = joinBinder.bindJoins(input, where, filters, executionContext);
+            source = joinBinder.bindJoins(input, where, columns, executionContext);
         } else {
             source = binder.bindSource(input, executionContext);
-            final BoundExpression filter = binder.bindWhereConjuncts(filters, source.getOutput(), sourceAlias(input), executionContext);
+            final BoundExpression filter = binder.bindWhereConjuncts(columns, source.getOutput(), sourceAlias(input), executionContext);
             source = input.getLatestBy().size() > 0 ? binder.bindLatestBy(source, where, filter, input, executionContext)
                     : binder.bindWhere(where, filter, source, null, input, executionContext);
         }
@@ -1092,16 +1064,15 @@ final class PivotBinder implements Mutable {
             if (windowJoin != null) {
                 temporalJoinBinder.rejectWindowJoinReads(key, windowJoin);
             }
-            addPivotKey(grouped, key, null, pivotAlias(key), input, executionContext);
+            addPivotKey(grouped, key, columns, -1, pivotAlias(key), input, executionContext);
         }
         scope.pivotForAliases.clear();
-        final ObjList<PivotForColumn> forColumns = pivot.getPivotForColumns();
-        for (int i = 0, n = forColumns.size(); i < n; i++) {
-            final PivotForColumn forColumn = forColumns.getQuick(i);
-            final ExpressionNode expression = forColumn.getInExpr();
+        final int forCount = columns.getColumnCount();
+        for (int i = 0; i < forCount; i++) {
+            final ExpressionNode expression = columns.getColumn(i).getInExpr();
             final CharSequence alias = pivotAlias(expression);
             scope.pivotForAliases.add(alias);
-            addPivotKey(grouped, expression, forColumn, alias, input, executionContext);
+            addPivotKey(grouped, expression, columns, i, alias, input, executionContext);
         }
         final int keyCount = grouped.getGroupingExpressions().size();
         final ObjList<QueryColumn> measures = pivot.getPivotGroupByColumns();
@@ -1145,7 +1116,7 @@ final class PivotBinder implements Mutable {
         }
 
         LogicalPlan measured = grouped;
-        final int firstMeasureIndex = groupBy.size() + forColumns.size();
+        final int firstMeasureIndex = groupBy.size() + forCount;
         if (!isDirect) {
             final ProjectPlan project = ctx.planNodes.projects.next().of(grouped, pivot.getModelPosition());
             for (int i = 0, n = scope.pivotKeyIndexes.size(); i < n; i++) {
@@ -1167,7 +1138,7 @@ final class PivotBinder implements Mutable {
         final int fillerBase = cellFillers.size();
         final int presenceBase = cellPresences.size();
         boolean hasFiller = false;
-        scope.pivotIndexes.setAll(forColumns.size(), 0);
+        scope.pivotIndexes.setAll(forCount, 0);
         for (int combination = 0; combination < combinations; combination++) {
             FunctionExpression presence = null;
             for (int k = 0, m = measures.size(); k < m; k++) {
@@ -1181,7 +1152,7 @@ final class PivotBinder implements Mutable {
                         ? emptyGroupValue(grouped, aggregateIndex, windowJoin) : FunctionFactory.EmptyGroupValue.NULL;
                 BoundExpression filler = null;
                 if (aggregateIndex < 0) {
-                    filler = bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), forColumns, groupBy.size(), executionContext);
+                    filler = bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), executionContext);
                 } else if (groupBy.size() == 0 && emptyValue != FunctionFactory.EmptyGroupValue.NULL) {
                     filler = emptyGroupConstant(emptyValue, measuredOutput.getColumnType(measureIndex), position, pivoted.getOutput(), executionContext);
                 }
@@ -1192,28 +1163,28 @@ final class PivotBinder implements Mutable {
                 if (filler != null) {
                     hasFiller = true;
                     if (presence == null) {
-                        presence = bindPivotCellPresence(forColumns, measuredOutput, groupBy.size(), pivot.getModelPosition(), executionContext);
+                        presence = bindPivotCellPresence(columns, measuredOutput, groupBy.size(), pivot.getModelPosition(), executionContext);
                     }
                 }
                 final WindowJoinPivotAggregate aggregate = windowJoin != null && isDirect ? scope.windowJoinPivotAggregates.getQuick(k) : null;
                 final BoundExpression value = aggregate != null
                         ? windowJoinPivotValue(aggregate, measuredOutput, measureIndex, position, executionContext)
                         : pivotForKey(measuredOutput, measureIndex, position);
-                pivoted.getAggregates().add(bindPivotMeasure(forColumns, measuredOutput, groupBy.size(), value,
+                pivoted.getAggregates().add(bindPivotMeasure(columns, measuredOutput, groupBy.size(), value,
                         filler != null ? FunctionFactory.EmptyGroupValue.NULL : emptyValue, position, executionContext));
             }
             cellPresences.add(presence);
-            nextPivotCombination(forColumns);
+            nextPivotCombination(columns);
         }
-        scope.pivotIndexes.setAll(forColumns.size(), 0);
+        scope.pivotIndexes.setAll(forCount, 0);
         for (int combination = 0; combination < combinations; combination++) {
             for (int k = 0, m = measures.size(); k < m; k++) {
                 final CharacterStoreEntry name = ctx.characterStore.newEntry();
-                for (int i = 0, n = forColumns.size(); i < n; i++) {
+                for (int i = 0; i < forCount; i++) {
                     if (i > 0) {
                         name.put('_');
                     }
-                    name.put(SqlUtil.toColumnName(pivotInAlias(forColumns.getQuick(i), scope.pivotIndexes.getQuick(i))));
+                    name.put(SqlUtil.toColumnName(columns.getAlias(i, scope.pivotIndexes.getQuick(i))));
                 }
                 if (!pivot.isPivotGroupByColumnHasNoAlias()) {
                     name.put('_').put(SqlUtil.toColumnName(measures.getQuick(k).getAlias()));
@@ -1225,7 +1196,7 @@ final class PivotBinder implements Mutable {
                     pivoted.getOutput().protectName(pivoted.getOutput().getColumnCount() - 1);
                 }
             }
-            nextPivotCombination(forColumns);
+            nextPivotCombination(columns);
         }
         try {
             return hasFiller ? projectPivotFillers(pivoted, groupBy.size(), measures.size(), fillerBase, presenceBase, executionContext) : pivoted;
@@ -1236,19 +1207,30 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * The filters of the FOR columns of one PIVOT, which the binders of its source place as conjuncts of its WHERE.
+     * The FOR columns of one PIVOT, with the IN values of each, bound once, and the aliases that name them in the
+     * columns of the PIVOT. The binders of its source place the filters of the FOR columns as conjuncts of its WHERE.
      */
-    private final class ForFilters implements WhereConjuncts, Mutable {
+    private final class ForColumns implements WhereConjuncts, Mutable {
+        private final ObjList<CharSequence> aliases = new ObjList<>();
+        // the index in values of the first IN value of each FOR column, then the count of all of them
+        private final IntList bases = new IntList();
+        // per FOR column, the type of its key, which its IN values read as once the key binds, see readValuesAs()
+        private final IntList keyTypes = new IntList();
+        private final ObjList<BoundExpression> values = new ObjList<>();
         private ObjList<PivotForColumn> forColumns;
 
         @Override
         public BoundExpression bindConjunct(int index, OutputSchema output, CharSequence alias, SqlExecutionContext executionContext)
                 throws SqlException {
-            return bindForFilter(forColumns.getQuick(index), output, alias, executionContext);
+            return bindForFilter(this, index, output, alias, executionContext);
         }
 
         @Override
         public void clear() {
+            aliases.clear();
+            bases.clear();
+            keyTypes.clear();
+            values.clear();
             forColumns = null;
         }
 
@@ -1267,9 +1249,88 @@ final class PivotBinder implements Mutable {
             return "PIVOT FOR key";
         }
 
-        ForFilters of(ObjList<PivotForColumn> forColumns) {
+        /**
+         * A copy of IN value {@code value} of FOR column {@code column}, which its reader owns.
+         */
+        BoundExpression copyValue(int column, int value) {
+            return ctx.expressionRewriter.copy(getValue(column, value));
+        }
+
+        /**
+         * Ends the IN values of the FOR column the PIVOT prepares, see {@link #preparePivotValues}.
+         */
+        void endColumn() {
+            bases.add(values.size());
+            keyTypes.add(ColumnType.UNDEFINED);
+        }
+
+        CharSequence getAlias(int column, int value) {
+            return aliases.getQuick(bases.getQuick(column) + value);
+        }
+
+        PivotForColumn getColumn(int column) {
+            return forColumns.getQuick(column);
+        }
+
+        int getColumnCount() {
+            return forColumns.size();
+        }
+
+        /**
+         * IN value {@code value} of FOR column {@code column}, which its readers copy, see {@link #copyValue}.
+         */
+        BoundExpression getValue(int column, int value) {
+            return values.getQuick(bases.getQuick(column) + value);
+        }
+
+        int getValueCount(int column) {
+            return bases.getQuick(column + 1) - bases.getQuick(column);
+        }
+
+        ForColumns of(ObjList<PivotForColumn> forColumns) {
             this.forColumns = forColumns;
+            bases.add(0);
             return this;
+        }
+
+        /**
+         * Reads the IN values of FOR column {@code column} as values of its key, of {@code keyType}, from the first bind
+         * of the key on: a text value of a TIMESTAMP or DATE key converts to the instant it spells, so that the FOR
+         * filter, which reads a lone text value as intervals, and the cells select the rows of one instant. A constant
+         * text converts as = converts it, and fails at its position when it spells no instant; a text constant within
+         * an execution converts as a cast to the key's type does.
+         */
+        void readValuesAs(int column, int keyType, SqlExecutionContext executionContext) throws SqlException {
+            final int knownType = keyTypes.getQuick(column);
+            if (knownType != ColumnType.UNDEFINED) {
+                assert knownType == keyType : "a FOR key binds to one type";
+                return;
+            }
+            keyTypes.setQuick(column, keyType);
+            final boolean isDate = ColumnType.tagOf(keyType) == ColumnType.DATE;
+            if (!isDate && !ColumnType.isTimestamp(keyType)) {
+                return;
+            }
+            for (int i = bases.getQuick(column), n = bases.getQuick(column + 1); i < n; i++) {
+                final BoundExpression value = values.getQuick(i);
+                final int type = value.getDataType();
+                if (!ColumnType.isVarcharOrString(type) && !ColumnType.isSymbol(type)) {
+                    continue;
+                }
+                final int position = value.getPosition();
+                if (!(value instanceof ConstantExpression constant)) {
+                    values.setQuick(i, castTo(value, keyType, position, ctx.emptySchema, executionContext));
+                } else if (!constant.isNull()) {
+                    final CharSequence text = constant.getText();
+                    try {
+                        final Function instant = isDate ? DateConstant.newInstance(MillisTimestampDriver.floor(text))
+                                : FunctionResolver.timestampConstant(text, keyType);
+                        values.setQuick(i, ctx.functionBinder.constant(instant, position).markLiteral());
+                    } catch (NumericException e) {
+                        throw SqlException.invalidDate(text, position);
+                    }
+                }
+            }
         }
     }
 
