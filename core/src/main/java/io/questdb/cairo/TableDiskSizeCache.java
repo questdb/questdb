@@ -52,8 +52,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * <ul>
  *     <li>the directory name, which carries the partition name transaction: a partition rewrite
  *     (O3 merge, squash, conversion) produces a new directory, which is a different cache key;</li>
- *     <li>the partition row count or Parquet file size recorded in {@code _txn}, which catches
- *     in-place appends;</li>
+ *     <li>the partition row count or the fourth word of the partition's entry in {@code _txn},
+ *     which catches in-place writes. The word holds the file size of a Parquet partition, the
+ *     geometry pointer of a composite one or the last transaction that wrote any other native one,
+ *     and the writer of a WAL table changes it in every commit that changes the files of the
+ *     partition: in-place appends and merges, UPDATE. A non-WAL table records no transaction
+ *     there, so the row count and the modification time are all it has;</li>
  *     <li>the modification time of the partition directory, which the file system updates
  *     whenever a file is created, deleted or renamed in it: new column versions, purges of
  *     superseded files. It does not change while a file grows or shrinks in place;</li>
@@ -70,9 +74,9 @@ import java.util.concurrent.locks.ReentrantLock;
  *     <li>the age of the cached size, which {@link CairoConfiguration#getTableStorageCacheTTL()}
  *     bounds, so that changes invisible to the checks above eventually show up: in-place edits
  *     by external tools, writes that grow a file and then roll back, column files that UPDATE
- *     rewrites until the purge of their superseded versions, and a replace commit that removes
- *     the last partition when a partition with the same timestamp replaces it before the next
- *     call.</li>
+ *     rewrites in a non-WAL table until the purge of their superseded versions, and a replace
+ *     commit that removes the last partition when a partition with the same timestamp replaces
+ *     it before the next call.</li>
  * </ul>
  * The cache measures on every call: the partitions the writer may hold open for appends, the
  * files in the table root, and the directories {@code _txn} does not list (WAL segments, the
@@ -249,12 +253,13 @@ public class TableDiskSizeCache {
         private long expiryJitter;
         // time of the measurement of the cached size
         private long measuredAt;
-        private long parquetFileSize;
         private long rowCount;
         // cached size, -1 when there is none
         private long size = -1;
         // index of the partition in the _txn snapshot of the current measurement round
         private int txnIndex;
+        // fourth word of the partition's _txn entry, see TxReader#getPartitionVersionWord
+        private long versionWord;
     }
 
     private static class TableEntry {
@@ -420,14 +425,14 @@ public class TableDiskSizeCache {
             }
 
             final long rowCount = txReader.getPartitionSize(index);
-            final long parquetFileSize = txReader.isPartitionParquet(index) ? txReader.getPartitionParquetFileSize(index) : -1;
+            final long versionWord = txReader.getPartitionVersionWord(index);
             final long dirMtime = ff.getLastModified(path.$());
             final long now = clock.getTicks();
             if (
                     partition.size > -1
                             && partition.dirMtime == dirMtime
                             && partition.rowCount == rowCount
-                            && partition.parquetFileSize == parquetFileSize
+                            && partition.versionWord == versionWord
                             // the current TTL applies, a configuration reload may have changed it
                             && now - partition.measuredAt < ttl - partition.expiryJitter % (ttl / 2 + 1)
             ) {
@@ -438,7 +443,7 @@ public class TableDiskSizeCache {
             if (dirMtime > 0 && now - dirMtime >= RACY_WINDOW_MILLIS) {
                 partition.dirMtime = dirMtime;
                 partition.rowCount = rowCount;
-                partition.parquetFileSize = parquetFileSize;
+                partition.versionWord = versionWord;
                 partition.size = size;
                 partition.measuredAt = now;
                 // spread expiry over [ttl/2, ttl] to avoid re-walking all partitions in one call
