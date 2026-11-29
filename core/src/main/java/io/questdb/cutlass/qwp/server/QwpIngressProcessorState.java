@@ -789,7 +789,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                             block.getTableNameUtf8(),
                             block.getSchema(),
                             block,
-                            configuration.getQwpMaxTablesPerConnection()
+                            configuration.getQwpMaxTablesPerConnection(),
+                            isStrictMessage()
                     );
                     if (tud == null) {
                         rejectMsg.clear();
@@ -1912,7 +1913,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         tableBlock.getTableNameUtf8(),
                         tableBlock.getSchema(),
                         tableBlock,
-                        configuration.getQwpMaxTablesPerConnection()
+                        configuration.getQwpMaxTablesPerConnection(),
+                        isStrict
                 );
                 if (tud == null) {
                     rejectMsg.clear();

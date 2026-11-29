@@ -2870,7 +2870,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     @Override
                     public WalTableUpdateDetails getTableUpdateDetails(
                             SecurityContext secCtx, Utf8Sequence tableName,
-                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables) {
+                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables, boolean isStrict) {
                         throw CairoException.critical(0).put("simulated critical error");
                     }
                 });
@@ -2908,7 +2908,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     @Override
                     public WalTableUpdateDetails getTableUpdateDetails(
                             SecurityContext secCtx, Utf8Sequence tableName,
-                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables) {
+                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables, boolean isStrict) {
                         throw CairoException.schemaMismatch().put("type coercion from VARCHAR to IPV4 is not supported");
                     }
                 });
@@ -2945,7 +2945,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     @Override
                     public WalTableUpdateDetails getTableUpdateDetails(
                             SecurityContext secCtx, Utf8Sequence tableName,
-                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables) {
+                            ObjList<QwpColumnDef> schema, QwpTableBlockCursor cursor, int maxTables, boolean isStrict) {
                         throw CairoException.nonCritical().put("table is busy");
                     }
                 });
@@ -6451,6 +6451,211 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                         engine.getTableSequencerAPI().getTxnTracker(token).getSeqTxn()
                 );
             }
+        });
+    }
+
+    @Test
+    public void testStrictLookupAfterRenameAndRecreateDiscardsBufferedRowsAndRefuses() throws Exception {
+        // A strict transaction commits as one or not at all: evicting a renamed table's
+        // stale entry on a FLAG_STRICT lookup discards its buffered rows and refuses,
+        // instead of salvaging them into the renamed table on its own.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE strict_sal_src (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(lineConfig);
+            int[] consumerNotifications = {0};
+            try (QwpTudCache cache = new QwpTudCache(
+                    engine, true, true, defaultColumnTypes, PartitionBy.DAY)
+            ) {
+                cache.setCommittedTxnConsumer((_, _, _) -> consumerNotifications[0]++);
+                WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                        AllowAllSecurityContext.INSTANCE, new Utf8String("strict_sal_src"), null, null, 1, true
+                );
+                Assert.assertNotNull(tud);
+                tud.getWriter().newRow(1_000_000L).append();
+                Assert.assertFalse(tud.isFirstRow());
+
+                execute("RENAME TABLE strict_sal_src TO strict_sal_dst");
+                execute("CREATE TABLE strict_sal_src (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                try {
+                    cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE, new Utf8String("strict_sal_src"), null, null, 1, true
+                    );
+                    Assert.fail("strict lookup must discard buffered rows and refuse instead of salvaging");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(
+                            "renamed table discarded buffered rows, cannot acknowledge: strict_sal_src",
+                            e.getFlyweightMessage()
+                    );
+                }
+                Assert.assertEquals(0, cache.size());
+                Assert.assertEquals("consumer must not fire when strict rows go discarded", 0, consumerNotifications[0]);
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM strict_sal_dst")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n0\n");
+            assertQuery("SELECT count() FROM strict_sal_src")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testStrictLookupAfterRenameAndRecreateWithNoBufferedRowsRebuilds() throws Exception {
+        // Between committed strict transactions the cached entry holds no buffered rows,
+        // so evicting it after a rename+recreate swaps in the new table's writer without
+        // refusing the frame.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE strict_idle_src (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(lineConfig);
+            try (QwpTudCache cache = new QwpTudCache(
+                    engine, true, true, defaultColumnTypes, PartitionBy.DAY)
+            ) {
+                WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                        AllowAllSecurityContext.INSTANCE, new Utf8String("strict_idle_src"), null, null, 1, true
+                );
+                Assert.assertNotNull(tud);
+                TableWriter.Row first = tud.getWriter().newRow(1_000_000L);
+                first.putInt(1, 1);
+                first.append();
+                try {
+                    cache.commitAll();
+                } catch (Throwable th) {
+                    throw new AssertionError(th);
+                }
+                Assert.assertTrue(tud.isFirstRow());
+
+                execute("RENAME TABLE strict_idle_src TO strict_idle_dst");
+                execute("CREATE TABLE strict_idle_src (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                WalTableUpdateDetails rebuilt = cache.getTableUpdateDetails(
+                        AllowAllSecurityContext.INSTANCE, new Utf8String("strict_idle_src"), null, null, 1, true
+                );
+                Assert.assertNotNull(rebuilt);
+                Assert.assertNotSame(tud, rebuilt);
+                Assert.assertEquals(1, cache.size());
+
+                TableWriter.Row second = rebuilt.getWriter().newRow(2_000_000L);
+                second.putInt(1, 2);
+                second.append();
+                try {
+                    cache.commitAll();
+                } catch (Throwable th) {
+                    throw new AssertionError(th);
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT val FROM strict_idle_dst")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("val\n1\n");
+            assertQuery("SELECT val FROM strict_idle_src")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("val\n2\n");
+        });
+    }
+
+    @Test
+    public void testStrictLookupDuringRenameWindowDiscardsBufferedRowsAndRefuses() throws Exception {
+        // The sequencer-before-registry rename race in applyPendingStructureChanges must
+        // also discard buffered rows on a strict lookup instead of salvaging them.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE strict_win_src (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            ObjList<String> committedTableNames = new ObjList<>();
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(lineConfig);
+            try (QwpTudCache cache = new QwpTudCache(
+                    engine, true, true, defaultColumnTypes, PartitionBy.DAY)
+            ) {
+                cache.setCommittedTxnConsumer((tableName, _, _) -> committedTableNames.add(tableName));
+
+                WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                        AllowAllSecurityContext.INSTANCE, new Utf8String("strict_win_src"), null, null, 1, true
+                );
+                Assert.assertNotNull(tud);
+                tud.getWriter().newRow(1_000_000L).append();
+                Assert.assertFalse(tud.isFirstRow());
+
+                TableToken token = engine.verifyTableName("strict_win_src");
+                long renameTxn;
+                try (WalWriter w = engine.getWalWriter(token)) {
+                    renameTxn = w.renameTable("strict_win_src", "strict_win_dst", AllowAllSecurityContext.INSTANCE);
+                }
+
+                try {
+                    cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE, new Utf8String("strict_win_src"), null, null, 1, true
+                    );
+                    Assert.fail("strict lookup during the rename window must refuse");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(
+                            "table is being renamed, cannot ingest [table=strict_win_src]",
+                            e.getFlyweightMessage()
+                    );
+                }
+                Assert.assertEquals(0, cache.size());
+                Assert.assertEquals("consumer must not fire when strict rows go discarded", 0, committedTableNames.size());
+                Assert.assertEquals(
+                        renameTxn,
+                        engine.getTableSequencerAPI().getTxnTracker(token).getSeqTxn()
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testStrictRenameAndRecreateRefusesFrameAndRollsBackEveryTable() throws Exception {
+        // Through QwpIngressProcessorState: a rename+recreate racing a multi-table strict
+        // group refuses the next strict frame for the table and clear() rolls back the
+        // rest of the group, leaving nothing committed in the renamed table either.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE b (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            LineHttpProcessorConfiguration config =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                Assert.assertTrue(processDeferredFrame(state, STRICT_DEFERRED, 3, "a", "b"));
+
+                execute("RENAME TABLE a TO a2");
+                execute("CREATE TABLE a (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                addLongRows(state, STRICT_DEFERRED, 2, "a");
+                state.processMessage();
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                TestUtils.assertEquals(
+                        "renamed table discarded buffered rows, cannot acknowledge: a",
+                        state.getErrorText()
+                );
+                state.clear();
+
+                // A single-frame strict batch after the eviction joins and commits into the new a.
+                addLongRows(state, QwpConstants.FLAG_STRICT, 4, "a");
+                state.prepareMessage();
+                Assert.assertTrue(state.joinCommitBatch(2));
+                Assert.assertTrue(state.commitBatch());
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM a2").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery("SELECT count() FROM b").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery("SELECT count() FROM a").noLeakCheck().noRandomAccess().expectSize().returns("count\n4\n");
         });
     }
 

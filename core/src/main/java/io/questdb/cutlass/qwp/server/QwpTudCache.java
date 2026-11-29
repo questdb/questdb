@@ -654,12 +654,23 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         return minTableNextCommitTime;
     }
 
-    public WalTableUpdateDetails getTableUpdateDetails(
+    public final WalTableUpdateDetails getTableUpdateDetails(
             SecurityContext securityContext,
             Utf8Sequence tableNameUtf8,
             ObjList<QwpColumnDef> schema,
             QwpTableBlockCursor cursor,
             int maxTables
+    ) {
+        return getTableUpdateDetails(securityContext, tableNameUtf8, schema, cursor, maxTables, false);
+    }
+
+    public WalTableUpdateDetails getTableUpdateDetails(
+            SecurityContext securityContext,
+            Utf8Sequence tableNameUtf8,
+            ObjList<QwpColumnDef> schema,
+            QwpTableBlockCursor cursor,
+            int maxTables,
+            boolean isStrict
     ) {
         // Nothing below calls tableKey() again, which would overwrite a non-ASCII name's key.
         final Utf8Sequence tableKey = tableKey(tableNameUtf8);
@@ -669,18 +680,18 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             if (!isTableTokenStale(tud)) {
                 try {
                     throwIfWriterDistressed(tud);
-                    applyPendingStructureChanges(tud);
+                    applyPendingStructureChanges(tud, isStrict);
                 } catch (Throwable th) {
                     // Two ways to get here. (1) The writer is distressed, by an
                     // earlier failure (see throwIfWriterDistressed) or by the
                     // goActive() that just failed. (2) goActive() replayed a
-                    // concurrent RENAME (see applyPendingStructureChanges): buffered
-                    // rows are already salvaged and the entry must not serve another
-                    // lookup under the old name. Either way: evict and free the
-                    // entry -- rolling back any still-uncommitted rows -- and
-                    // rethrow so the QWP layer refuses the frame (the deferred-ack
-                    // clamp holds; the client replays). The next lookup acquires a
-                    // fresh writer from the pool.
+                    // concurrent RENAME (see applyPendingStructureChanges): a
+                    // non-strict lookup already salvaged the buffered rows, and the
+                    // entry must not serve another lookup under the old name. Either
+                    // way: evict and free the entry -- rolling back any
+                    // still-uncommitted rows -- and rethrow so the QWP layer refuses
+                    // the frame (the deferred-ack clamp holds; the client replays).
+                    // The next lookup acquires a fresh writer from the pool.
                     tableUpdateDetails.removeAt(key);
                     onEntryRemoved(tud);
                     Misc.free(tud, th);
@@ -688,7 +699,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 }
                 return tud;
             }
-            evictStaleTud(key, tableNameUtf8, tud);
+            evictStaleTud(key, tableNameUtf8, tud, isStrict);
             key = tableUpdateDetails.keyIndex(tableKey);
         }
 
@@ -1025,10 +1036,10 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * directory-name guard below.
      * When the rename lands concurrently with the lookup -- the registry not
      * yet updated when the guard reads it -- the replay does rebind the
-     * writer; the token comparison around goActive() below catches exactly
-     * that case, salvages and refuses. See the in-method comment.
+     * writer; the token comparison around goActive() below catches that case,
+     * salvages non-strict buffered rows, and refuses. See the in-method comment.
      */
-    private void applyPendingStructureChanges(WalTableUpdateDetails tud) {
+    private void applyPendingStructureChanges(WalTableUpdateDetails tud, boolean isStrict) {
         if (!(tud.getWriter() instanceof WalWriter walWriter)) {
             return;
         }
@@ -1072,7 +1083,10 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // whatever the old name resolves to after the rename -- duplicate
             // delivery across tables, consistent with commitAll's
             // partial-commit replay posture.
-            if (salvageBufferedRows(tud, walWriter)) {
+            // A strict frame never commits buffered rows on its own: skipping
+            // salvage lets the caller's free roll them back so the whole
+            // transaction either replays together or rolls back cleanly.
+            if (!isStrict && salvageBufferedRows(tud, walWriter)) {
                 reportCommittedTxn(tud, committedTxnConsumer);
             }
             throw CairoException.nonCritical()
@@ -1092,14 +1106,16 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // lookup path -- its entry stays cached and every commit through it fails
     // loudly with TableReferenceOutOfDateException; on the UDP fire-and-forget
     // loops that failure latches writerInError, which evicts the entry in the
-    // same commit pass. A dropped table's rows cannot be re-homed and are
-    // discarded; a renamed table's rows are salvaged below instead.
-    private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
+    // same commit pass. This method discards a dropped table's rows, and salvages
+    // a renamed table's rows unless the frame carries FLAG_STRICT, where
+    // committing buffered rows on its own would split the strict transaction.
+    private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud, boolean isStrict) {
         final boolean hadBufferedRows = !tud.isFirstRow();
         final boolean isRenamed = engine.getTableTokenByDirName(tud.getTableToken().getDirName()) != null;
         boolean isSalvaged = false;
         Throwable reportFailure = null;
-        if (hadBufferedRows && isRenamed && tud.getWriter() instanceof WalWriter walWriter) {
+        if (!isStrict && hadBufferedRows && isRenamed) {
+            final WalWriter walWriter = (WalWriter) tud.getWriter();
             // The writer's table is alive under a new name, so its buffered rows
             // are salvageable. goActive() replays the rename into the writer --
             // rebinding its token -- after which the sequencer accepts the commit
