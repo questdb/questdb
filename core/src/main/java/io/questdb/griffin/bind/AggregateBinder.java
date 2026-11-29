@@ -659,10 +659,12 @@ final class AggregateBinder implements Mutable {
         }
     }
 
-    private boolean collectAggregateNode(ExpressionNode expression, boolean isDeduplicationAllowed, boolean isNested) {
+    private boolean collectAggregateNode(ExpressionNode expression, boolean isDeduplicationAllowed, boolean isNested, SqlExecutionContext executionContext)
+            throws SqlException {
         if (!ctx.isAggregate(expression)) {
             return false;
         }
+        ctx.classifyRowCount(expression, executionContext);
         // Without deduplication, an aggregate that also occurs inside an expression still shares its slot.
         if (findAggregate(expression) < 0 || !isDeduplicationAllowed && !isNested && !hasNestedAggregate(expression)) {
             ctx.scope().addAggregateNode(expression);
@@ -1794,11 +1796,11 @@ final class AggregateBinder implements Mutable {
         }
         scope.referenceScope.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            collectAggregateNodes(scope.aggregateSelectExpressions.getQuick(i), !hasSampleByFill);
+            collectAggregateNodes(scope.aggregateSelectExpressions.getQuick(i), !hasSampleByFill, executionContext);
         }
         if (isOrderBound) {
             for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
-                collectAggregateNodes(scope.aggregateOrderExpressions.getQuick(i), true);
+                collectAggregateNodes(scope.aggregateOrderExpressions.getQuick(i), true, executionContext);
             }
         }
 
@@ -1996,8 +1998,8 @@ final class AggregateBinder implements Mutable {
      * Collects the aggregates of the expression in the order the aggregate outputs take: a node's right operand
      * before its left, the left subtree before deferred right subtrees, and n-ary arguments in storage order.
      */
-    void collectAggregateNodes(ExpressionNode expression, boolean isDeduplicationAllowed) {
-        if (expression == null || collectAggregateNode(expression, isDeduplicationAllowed, false)) {
+    void collectAggregateNodes(ExpressionNode expression, boolean isDeduplicationAllowed, SqlExecutionContext executionContext) throws SqlException {
+        if (expression == null || collectAggregateNode(expression, isDeduplicationAllowed, false, executionContext)) {
             return;
         }
         final int base = aggregateNodeStack.size();
@@ -2006,14 +2008,14 @@ final class AggregateBinder implements Mutable {
             if (node == null) {
                 node = aggregateNodeStack.popLast();
             } else if (node.paramCount < 3) {
-                if (node.rhs != null && !collectAggregateNode(node.rhs, isDeduplicationAllowed, true)) {
+                if (node.rhs != null && !collectAggregateNode(node.rhs, isDeduplicationAllowed, true, executionContext)) {
                     aggregateNodeStack.add(node.rhs);
                 }
-                node = node.lhs == null || collectAggregateNode(node.lhs, isDeduplicationAllowed, true) ? null : node.lhs;
+                node = node.lhs == null || collectAggregateNode(node.lhs, isDeduplicationAllowed, true, executionContext) ? null : node.lhs;
             } else {
                 for (int i = 0, n = node.args.size(); i < n; i++) {
                     final ExpressionNode argument = node.args.getQuick(i);
-                    if (!collectAggregateNode(argument, isDeduplicationAllowed, true)) {
+                    if (!collectAggregateNode(argument, isDeduplicationAllowed, true, executionContext)) {
                         aggregateNodeStack.add(argument);
                     }
                 }
@@ -2022,8 +2024,22 @@ final class AggregateBinder implements Mutable {
         }
     }
 
+    /**
+     * The index of the aggregate of the block that is {@code expression} or computes the same value: the same node, an
+     * equal expression tree, or another row count, see {@link BindContext#isRowCount}; -1 when there is none.
+     */
     int findAggregate(ExpressionNode expression) {
-        return ctx.scope().findAggregateNode(expression);
+        final BindScope scope = ctx.scope();
+        final int index = scope.findAggregateNode(expression);
+        if (index >= 0 || !ctx.isRowCount(expression)) {
+            return index;
+        }
+        for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
+            if (ctx.isRowCount(scope.aggregateNodes.getQuick(i))) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     int findGroupingExpression(ExpressionNode expression, QueryModel source, GroupingPlan aggregate) throws SqlException {

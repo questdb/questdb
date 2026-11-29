@@ -1053,7 +1053,7 @@ final class PivotBinder implements Mutable {
             if (windowPosition >= 0) {
                 throw WindowBinder.windowInAggregation(windowPosition);
             }
-            aggregateBinder.collectAggregateNodes(measure, true);
+            aggregateBinder.collectAggregateNodes(measure, true, executionContext);
         }
         if (windowJoin != null) {
             bindWindowJoinPivotAggregates(pivot, windowJoin, executionContext);

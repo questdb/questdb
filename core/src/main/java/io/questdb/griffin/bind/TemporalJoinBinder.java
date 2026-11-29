@@ -1063,7 +1063,7 @@ final class TemporalJoinBinder {
 
         bindScope.clearAggregateNodes();
         for (int i = 0, n = aggregateColumns == null ? 0 : aggregateColumns.size(); i < n; i++) {
-            aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true);
+            aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true, executionContext);
         }
         bindScope.windowJoinAggregateSteps.clear();
         for (int i = 0, n = bindScope.aggregateNodes.size(); i < n; i++) {

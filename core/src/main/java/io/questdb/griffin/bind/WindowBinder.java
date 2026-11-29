@@ -996,7 +996,8 @@ final class WindowBinder {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode selected = model.getColumns().getQuick(i).getAst();
             final ExpressionNode ast = copyWindowSyntax(selected, selected);
-            if (ast.windowExpression != null && isConstantCount(ast)) {
+            ctx.classifyRowCount(ast, executionContext);
+            if (ast.windowExpression != null && ctx.isConstantRowCount(ast)) {
                 ast.rhs = null;
                 ast.paramCount = 0;
             }

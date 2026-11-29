@@ -60,6 +60,30 @@ public class CountAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCountOfConstantExpressionCountsRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            for (String count : new String[]{"count(1 + 1)", "count(1 = 1)", "count('x' || 'y')", "count(1e10)", "count(-1)"}) {
+                assertAggregate("SELECT " + count + " AS total FROM lp_count", "total\n4\n", 0);
+                assertAggregate("SELECT " + count + " FROM lp_count WHERE false", "count\n0\n", 0);
+                assertSqlCursors("EXPLAIN SELECT count() total FROM lp_count", "EXPLAIN SELECT " + count + " total FROM lp_count");
+                assertSqlCursors("EXPLAIN SELECT count() a, count() b FROM lp_count", "EXPLAIN SELECT " + count + " a, count() b FROM lp_count");
+                assertSqlCursors("EXPLAIN SELECT id, count() a, count() b FROM lp_count", "EXPLAIN SELECT id, " + count + " a, count() b FROM lp_count");
+                assertSqlCursors("EXPLAIN SELECT count() c FROM lp_count", "EXPLAIN SELECT count() c FROM lp_count ORDER BY " + count);
+                assertSqlCursors("EXPLAIN SELECT count() OVER () c FROM lp_count", "EXPLAIN SELECT " + count + " OVER () c FROM lp_count");
+            }
+            assertQuery("SELECT count(1e400) FROM lp_count").noLeakCheck().fails(13, "invalid constant: 1e400");
+            assertQuery("SELECT count(1e400::double) FROM lp_count").noLeakCheck().fails(13, "invalid constant: 1e400");
+            assertQuery("SELECT count(1e400) OVER () FROM lp_count").noLeakCheck().fails(13, "invalid constant: 1e400");
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 7);
+            assertAggregate("SELECT count($1) FROM lp_count", "count\n4\n", 0);
+            bindVariableService.setLong(0, Long.MIN_VALUE);
+            assertAggregate("SELECT count($1) FROM lp_count", "count\n0\n", 0);
+        });
+    }
+
+    @Test
     public void testCountRetainsAggregateRowAndFilterBoundary() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

@@ -591,8 +591,8 @@ public final class SqlBinder implements Mutable {
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
                 && bindScope.outerColumnIds.size() == outerColumnBase
-                && isRowCount(model.getColumns().getQuick(0).getAst())
-                && isRowCountOrder(model.getColumns().getQuick(0), source)) {
+                && isRowCountColumn(model.getColumns().getQuick(0), executionContext)
+                && orderBinder.isRowCountOrder(model.getColumns().getQuick(0), source, executionContext)) {
             final LogicalPlan counted = orderBinder.bindRowCount(model, source, input, executionContext);
             return source.getSubsample() == null ? counted : sampleByBinder.bindSubsample(counted, sourcePlan, source, executionContext);
         }
@@ -1030,6 +1030,14 @@ public final class SqlBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the select column counts the rows of its block, see {@link BindContext#isRowCount}.
+     */
+    private boolean isRowCountColumn(QueryColumn column, SqlExecutionContext executionContext) throws SqlException {
+        ctx.classifyRowCount(column.getAst(), executionContext);
+        return ctx.isRowCount(column.getAst());
     }
 
     private LowerCaseCharSequenceObjHashMap<CharSequence> mergeHints(
