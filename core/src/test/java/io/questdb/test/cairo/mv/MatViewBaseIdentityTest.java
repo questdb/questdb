@@ -288,7 +288,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             final int walId;
             final int segmentId;
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                definitionSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false);
+                definitionSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
                 writer.resetMatViewState(state.getLastRefreshBaseTxn(), 1, false, null, Numbers.LONG_NULL, null, -1, baseTableId());
                 walId = writer.getWalId();
                 segmentId = writer.getSegmentId();
@@ -567,7 +567,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             final int stateSegmentId;
             final int unreadableSegmentId;
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                definitionSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false);
+                definitionSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
                 writer.rollSegment();
                 writer.resetMatViewState(state.getLastRefreshBaseTxn(), 77, false, null, Numbers.LONG_NULL, null, -1, 12_345);
                 stateWalId = writer.getWalId();
@@ -636,7 +636,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                 for (int position = 1; position < 5; position++) {
                     if (position == definitionPositions[round]) {
                         try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                            writer.appendMatViewDefinition("base", MAX_SQL, false);
+                            writer.appendMatViewDefinition("base", MAX_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
                         }
                     } else {
                         commitViewRowsWithoutState(1);
@@ -704,7 +704,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             createManualViewWithRefresh();
             final long appliedSeqTxn = viewSeqTxn();
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                writer.appendMatViewDefinition("base", X_SQL, false);
+                writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
             }
             execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra DOUBLE");
             engine.getMatViewStateStore().enqueueInvalidate(viewToken(), "test invalidation");
@@ -2391,7 +2391,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
         final int segmentId;
         try (WalWriter writer = engine.getWalWriter(viewToken())) {
             if (isDefinitionBelow) {
-                writer.appendMatViewDefinition("base", X_SQL, false);
+                writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
                 writer.rollSegment();
             }
             writer.resetMatViewState(state.getLastRefreshBaseTxn(), 1, false, null, Numbers.LONG_NULL, null, -1, baseTableId());

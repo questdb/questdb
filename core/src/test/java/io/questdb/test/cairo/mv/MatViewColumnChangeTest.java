@@ -37,8 +37,10 @@ import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateStoreImpl;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -180,7 +182,36 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
     // its metadata: every removal of the swap file then fails, after the pause when the test races the change, and the
     // apply fails before the change is visible.
     private final AtomicReference<String> removalFailSuffix = new AtomicReference<>();
+    // A test that fails to open a file sets it to the end of the file's path: every open of the file then fails.
+    private final AtomicReference<String> openFailSuffix = new AtomicReference<>();
+    // A test that shortens a table's metadata change log sets it to the end of the path of the log's index, and the
+    // facade keeps the descriptor of the index's last open: its third entry, the end of the second change, reads as
+    // its second, so the log ends after its first change.
+    private final AtomicReference<String> shortenedIndexSuffix = new AtomicReference<>();
+    private final AtomicLong shortenedIndexFd = new AtomicLong(-1);
     private final FilesFacade pausingFf = new TestFilesFacadeImpl() {
+        @Override
+        public long openRO(LPSZ name) {
+            final String failSuffix = openFailSuffix.get();
+            if (failSuffix != null && Utf8s.endsWithAscii(name, failSuffix)) {
+                return -1;
+            }
+            final long fd = super.openRO(name);
+            final String indexSuffix = shortenedIndexSuffix.get();
+            if (indexSuffix != null && Utf8s.endsWithAscii(name, indexSuffix)) {
+                shortenedIndexFd.set(fd);
+            }
+            return fd;
+        }
+
+        @Override
+        public long readNonNegativeLong(long fd, long offset) {
+            if (fd == shortenedIndexFd.get() && offset == 2 * Long.BYTES) {
+                return super.readNonNegativeLong(fd, Long.BYTES);
+            }
+            return super.readNonNegativeLong(fd, offset);
+        }
+
         @Override
         public boolean removeQuiet(LPSZ name) {
             final String suffix = pauseSuffix.get();
@@ -712,6 +743,391 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertViewState("mv", "invalid", COUNT_REASON, 1);
             assertViewRows("mv", COUNT_COLUMN_ROWS);
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAgainstDropAppliedBeforeIt() throws Exception {
+        // ALTER ... AS validates a SQL that reads count bare while the base's DROP of count is committed and not
+        // applied, so the statement reads count as the base column. The base applies the DROP while the view's WAL is
+        // suspended, and the guard checks the view's previous SQL, which calls count(). Once the view's WAL installs the
+        // new SQL, the guard checks it against the DROP and invalidates the view before a refresh calls count() where
+        // the statement read the column. RESUME refuses the SQL, and a FULL refresh rebuilds the view under the call
+        // reading.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute(DROP_COUNT);
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            drainWalAndMatViewQueues();
+            assertColumns("base", BASE_COLUMNS_WITHOUT_COUNT);
+            Assert.assertEquals(COUNT_CALL_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+
+            execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+            drainWalQueue();
+            Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            // published as the view's WAL installed the SQL, before the refresh job ran; the switch is at base txn 2,
+            // the DROP
+            Assert.assertEquals(pendingGuardState("base", 1, 2), describeState(getViewState("mv")));
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "invalid", COUNT_REASON, 1);
+            assertViewRows("mv", COUNT_CALL_ROWS);
+            assertExceptionNoLeakCheck("REFRESH MATERIALIZED VIEW mv RESUME", VIEW_NAME_POSITION, COUNT_COMPILE_REFUSAL);
+
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "valid", "", 2);
+            assertViewRows("mv", COUNT_CALL_ROWS);
+            assertSqlCursors(COUNT_CALL_SQL + " ORDER BY ts, sym", "mv ORDER BY ts, sym");
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAgainstDropAppliedDuringValidation() throws Exception {
+        // The base's DROP of count commits and applies after ALTER ... AS validated a SQL that reads count bare, and
+        // before the statement writes its definition event. The view's WAL installs the SQL after the DROP, and the
+        // guard invalidates the view.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            final AtomicReference<Throwable> seamError = new AtomicReference<>();
+            getViewState("mv").setOnAlterValidatedForTesting(() -> {
+                try {
+                    execute(DROP_COUNT);
+                    drainWalQueue();
+                    assertColumns("base", BASE_COLUMNS_WITHOUT_COUNT);
+                } catch (Throwable th) {
+                    seamError.set(th);
+                }
+            });
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            Assert.assertNull(seamError.get());
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "invalid", COUNT_REASON, 1);
+            assertViewRows("mv", COUNT_CALL_ROWS);
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAgainstRenameAppliedBeforeIt() throws Exception {
+        // ALTER ... AS writes a SQL that reads count bare as the base column, and the base renames count to c2 before the
+        // IMMEDIATE view's WAL installs the SQL. The guard invalidates the view as its WAL installs the SQL, so neither
+        // the refresh that the install wakes nor the base rows that follow call count() in the column's place.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH IMMEDIATE");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute("ALTER TABLE base RENAME COLUMN count TO c2");
+            execute("INSERT INTO base (sym, price, c2, ts) VALUES ('a', 5.0, 9, '2024-01-01T00:50:00.000000Z')");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(COUNT_CALL_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+
+            execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "invalid", COUNT_REASON, 1);
+            execute("INSERT INTO base (sym, price, c2, ts) VALUES ('c', 3.0, 9, '2024-01-01T02:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "invalid", COUNT_REASON, 1);
+            assertViewRows("mv", COUNT_CALL_ROWS);
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAfterRestart() throws Exception {
+        // The view's WAL installs the SQL of ALTER ... AS after a restart, and the guard checks it against the base's
+        // DROP of count, which applied before the restart: the definition event carries the base columns that the
+        // statement validated against.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute(DROP_COUNT);
+            drainWalAndMatViewQueues();
+            assertColumns("base", BASE_COLUMNS_WITHOUT_COUNT);
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    SqlExecutionContext context = TestUtils.createSqlExecutionCtx(restarted)
+            ) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("mv"));
+                Assert.assertNotNull(state);
+                Assert.assertEquals(COUNT_CALL_SQL, state.getViewDefinition().getMatViewSql());
+                restarted.execute("ALTER MATERIALIZED VIEW mv RESUME WAL", context);
+                drainWalAndMatViewQueues(restarted);
+                drainWalAndMatViewQueues(restarted);
+                final MatViewState installedState = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("mv"));
+                Assert.assertNotNull(installedState);
+                Assert.assertEquals(COUNT_VIEW_SQL, installedState.getViewDefinition().getMatViewSql());
+                assertViewStatus(restarted, "mv", "invalid", COUNT_REASON);
+            }
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAgainstChangesAfterValidationOnly() throws Exception {
+        // The base gains the column count, and ALTER ... AS then validates a SQL that reads count bare as that column.
+        // The ADD applied before the statement read the base's columns, so the guard does not count it as a switch when
+        // the view's WAL installs the SQL, and the view stays valid and reads count as the base column.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('a', 1.0, '2024-01-01T00:10:00.000000Z'), ('b', 2.0, '2024-01-01T01:10:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS (" + COUNT_CALL_SQL + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "valid", "", 1);
+            final AtomicBoolean isSwitchRecorded = new AtomicBoolean();
+            getViewState("mv").setOnBareNameSwitchRecordedForTesting(() -> isSwitchRecorded.set(true));
+            execute("ALTER TABLE base ADD COLUMN count LONG");
+            execute("INSERT INTO base VALUES ('a', 3.0, '2024-01-01T00:20:00.000000Z', 7), ('b', 4.0, '2024-01-01T01:20:00.000000Z', 8)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(isSwitchRecorded.get());
+            Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "valid", "", 3);
+            assertViewRows("mv", "ts, sym, count", """
+                    ts\tsym\tcount\tprice
+                    2024-01-01T00:00:00.000000Z\ta\tnull\t1.0
+                    2024-01-01T00:00:00.000000Z\ta\t7\t3.0
+                    2024-01-01T01:00:00.000000Z\tb\tnull\t2.0
+                    2024-01-01T01:00:00.000000Z\tb\t8\t4.0
+                    """);
+            assertSqlCursors(COUNT_VIEW_SQL + " ORDER BY ts, sym, count", "mv ORDER BY ts, sym, count");
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionAgainstOtherColumnChanges() throws Exception {
+        // Three ALTER ... AS statements install a SQL that reads count bare: one with no base column change before the
+        // install, one after an ADD of a column whose name is no function, and one after an ADD of version, the name of
+        // a function that the SQL does not use bare. None switches the reading of count, and the view stays valid and
+        // reads count as the base column.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            final AtomicBoolean isSwitchRecorded = new AtomicBoolean();
+            getViewState("mv").setOnBareNameSwitchRecordedForTesting(() -> isSwitchRecorded.set(true));
+            final String[] changes = {null, "ALTER TABLE base ADD COLUMN amount DOUBLE", "ALTER TABLE base ADD COLUMN version INT"};
+            final String[] sqls = {COUNT_VIEW_SQL, COUNT_VIEW_SQL.replace("last(price)", "first(price)"), COUNT_VIEW_SQL};
+            for (int i = 0; i < changes.length; i++) {
+                execute("ALTER MATERIALIZED VIEW mv AS (" + sqls[i] + ")");
+                execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+                if (changes[i] != null) {
+                    execute(changes[i]);
+                }
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(sqls[i], getViewState("mv").getViewDefinition().getMatViewSql());
+                Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+            }
+            Assert.assertFalse(isSwitchRecorded.get());
+            assertViewValid("mv");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            assertViewValid("mv");
+            assertViewRows("mv", COUNT_COLUMN_ROWS);
+            assertSqlCursors(COUNT_VIEW_SQL + " ORDER BY ts, sym", "mv ORDER BY ts, sym");
+        });
+    }
+
+    @Test
+    public void testGuardChecksDefinitionDespiteFailedInvalidationEnqueue() throws Exception {
+        // The enqueue of the INVALIDATE task fails as the guard invalidates the view whose WAL installed a SQL that reads
+        // count bare after the base's DROP of count. The guard logs the failure, the view's WAL apply goes on, and the
+        // refresh job's retry scan delivers the invalidation.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute(DROP_COUNT);
+            drainWalAndMatViewQueues();
+            final MatViewStateStoreImpl store = (MatViewStateStoreImpl) engine.getMatViewStateStore();
+            final AtomicBoolean isFired = new AtomicBoolean();
+            // the guard's INVALIDATE task is the first task that the store queues after the switch is recorded
+            getViewState("mv").setOnBareNameSwitchRecordedForTesting(() -> store.setOnTaskQueueAppendForTesting(() -> {
+                if (isFired.compareAndSet(false, true)) {
+                    throw new OutOfMemoryError("test invalidation enqueue failure");
+                }
+            }));
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                drainWalQueue();
+                logCapture.waitFor("could not check materialized view definition against base column changes that applied before it [view=mv~");
+            } finally {
+                logCapture.stop();
+                store.setOnTaskQueueAppendForTesting(null);
+            }
+            Assert.assertTrue(isFired.get());
+            Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("mv")));
+            Assert.assertEquals(COUNT_REASON, getViewState("mv").getPendingInvalidationReason());
+            drainWalAndMatViewQueues();
+            assertViewState("mv", "invalid", COUNT_REASON, 1);
+            assertViewRows("mv", COUNT_CALL_ROWS);
+        });
+    }
+
+    @Test
+    public void testGuardChecksMovedViewDefinitionAgainstDropAppliedBeforeIt() throws Exception {
+        // ALTER ... WITH BASE moves the view mv to base2 with a SQL that reads count bare as base2's column, and base2
+        // drops count before the view's WAL installs the move. The guard records the switch of count on base2, and the
+        // view keeps the reason of the base change. RESUME refuses the SQL, which no longer compiles on base2.
+        assertMemoryLeak(() -> {
+            createViewToMoveToBase2();
+            final AtomicBoolean isSwitchRecorded = new AtomicBoolean();
+            getViewState("mv").setOnBareNameSwitchRecordedForTesting(() -> isSwitchRecorded.set(true));
+            execute("ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (" + BASE2_COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute("ALTER TABLE base2 DROP COLUMN count");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(COUNT_CALL_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+
+            execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(BASE2_COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertTrue(isSwitchRecorded.get());
+            assertViewState("mv", "invalid", MatViewRefreshJob.BASE_TABLE_CHANGED_REASON, 1);
+            assertExceptionNoLeakCheck("REFRESH MATERIALIZED VIEW mv RESUME SKIP BACKLOG", VIEW_NAME_POSITION, COUNT_COMPILE_REFUSAL);
+        });
+    }
+
+    @Test
+    public void testGuardChecksNoDefinitionOfDroppedOrReplacedBase() throws Exception {
+        // The base that ALTER ... AS validated a SQL that reads count bare against is dropped before the view's WAL
+        // installs the SQL, and then another table takes its name and drops its own column count. The guard checks the
+        // SQL against neither: the new table's columns say nothing about the reading that the statement validated.
+        assertMemoryLeak(() -> {
+            for (boolean isReplaced : new boolean[]{false, true}) {
+                createRefreshedCallView("REFRESH MANUAL");
+                final AtomicBoolean isSwitchRecorded = new AtomicBoolean();
+                getViewState("mv").setOnBareNameSwitchRecordedForTesting(() -> isSwitchRecorded.set(true));
+                execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+                execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+                execute("DROP TABLE base");
+                if (isReplaced) {
+                    execute(CREATE_COUNT_BASE);
+                    execute(DROP_COUNT);
+                }
+                drainWalAndMatViewQueues();
+                final LogCapture logCapture = new LogCapture();
+                logCapture.start();
+                try {
+                    execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                    drainWalAndMatViewQueues();
+                    logCapture.drain();
+                    Assert.assertEquals(0, logCapture.countLoggedRE("could not check materialized view definition"));
+                } finally {
+                    logCapture.stop();
+                }
+                Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+                Assert.assertFalse(isSwitchRecorded.get());
+                execute("DROP MATERIALIZED VIEW mv");
+                execute("DROP TABLE IF EXISTS base");
+                drainWalAndMatViewQueues();
+            }
+        });
+    }
+
+    @Test
+    public void testGuardChecksNoDefinitionWhenBaseChangesCannotBeRead() throws Exception {
+        // The guard cannot read the base's column changes as the view's WAL installs a SQL that reads count bare after the
+        // base's DROP of count. It logs the failure, and the view's WAL apply goes on with the SQL installed; the view
+        // stays valid, as it would without the check.
+        assertMemoryLeak(pausingFf, () -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute(DROP_COUNT);
+            drainWalAndMatViewQueues();
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                openFailSuffix.set(engine.verifyTableName("base").getDirName() + Files.SEPARATOR + WalUtils.SEQ_DIR + Files.SEPARATOR + WalUtils.TXNLOG_FILE_NAME_META_INX);
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                drainWalQueue();
+                logCapture.waitFor("could not check materialized view definition against base column changes that applied before it [view=mv~");
+            } finally {
+                openFailSuffix.set(null);
+                logCapture.stop();
+            }
+            Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("mv")));
+            Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+            drainWalAndMatViewQueues();
+            assertViewValid("mv");
+        });
+    }
+
+    @Test
+    public void testGuardChecksNoDefinitionPastShortChangeLog() throws Exception {
+        // The base adds amount and drops count after ALTER ... AS validated a SQL that reads count bare, and the base's
+        // change log then holds only the ADD, as a log whose files changed under the sequencer can. The guard reads no
+        // change past the log's end: it finds no switch, and the view's WAL apply goes on with the SQL installed.
+        assertMemoryLeak(pausingFf, () -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute("ALTER TABLE base ADD COLUMN amount DOUBLE");
+            execute(DROP_COUNT);
+            drainWalAndMatViewQueues();
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                shortenedIndexSuffix.set(engine.verifyTableName("base").getDirName() + Files.SEPARATOR + WalUtils.SEQ_DIR + Files.SEPARATOR + WalUtils.TXNLOG_FILE_NAME_META_INX);
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                drainWalQueue();
+                logCapture.drain();
+                Assert.assertEquals(0, logCapture.countLoggedRE("could not check materialized view definition"));
+            } finally {
+                shortenedIndexSuffix.set(null);
+                shortenedIndexFd.set(-1);
+                logCapture.stop();
+            }
+            Assert.assertEquals(COUNT_VIEW_SQL, getViewState("mv").getViewDefinition().getMatViewSql());
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("mv")));
+            Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
+        });
+    }
+
+    @Test
+    public void testGuardChecksNoDefinitionWithoutViewState() throws Exception {
+        // The view's WAL installs a SQL that reads count bare after the base's DROP of count on a node that holds no state
+        // for the view, as a replica, which refreshes no views. The guard skips the view, and the view's WAL apply goes
+        // on with the SQL installed.
+        assertMemoryLeak(() -> {
+            createRefreshedCallView("REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW mv AS (" + COUNT_VIEW_SQL + ")");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute(DROP_COUNT);
+            drainWalAndMatViewQueues();
+            final TableToken viewToken = engine.verifyTableName("mv");
+            engine.getMatViewStateStore().removeViewState(viewToken);
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
+                drainWalQueue();
+                logCapture.drain();
+                Assert.assertEquals(0, logCapture.countLoggedRE("could not check materialized view definition"));
+            } finally {
+                logCapture.stop();
+            }
+            Assert.assertEquals(COUNT_VIEW_SQL, engine.getDependentViewGraph().getViewDefinition(viewToken).getMatViewSql());
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(viewToken));
+            Assert.assertEquals(appliedTxn(viewToken), getSeqTxn(viewToken));
         });
     }
 
@@ -3464,6 +3880,15 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
     // createRefreshedCountView() and the DROP of count, whose switch the guard records for the base table, which a
     // table with the column count then replaces: its txn 1 inserts one row. A FULL refresh rebuilds the view from the
     // new table, below the switch's txn 2, and the view stays valid, as the switch belongs to the dropped table.
+    // createCountBase() and the view mv with the refresh clause, whose SQL calls count(), built at base txn 1.
+    private void createRefreshedCallView(String refreshClause) throws Exception {
+        createCountBase();
+        execute("CREATE MATERIALIZED VIEW mv " + refreshClause + " AS (" + COUNT_CALL_SQL + ") PARTITION BY DAY");
+        drainWalAndMatViewQueues();
+        assertViewState("mv", "valid", "", 1);
+        assertViewRows("mv", COUNT_CALL_ROWS);
+    }
+
     private void createViewRebuiltFromReplacedBase() throws Exception {
         createRefreshedCountView();
         execute(DROP_COUNT);

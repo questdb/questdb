@@ -60,6 +60,11 @@ import org.jetbrains.annotations.NotNull;
  * {@link MatViewState#getPendingDefinitionSeqTxn()}, so that a REFRESH issued right after the statement waits for the
  * new definition, and so does a view ADD COLUMN, DROP COLUMN or ALTER ... AS, which checks itself against it.
  * REFRESH ... RANGE refuses, as those ALTERs do, while the WAL apply of the view is suspended short of the event.
+ * <p>
+ * The event also carries the base table's id and the column structure version that the statement read before it
+ * validated the SQL: a base column change that applies after that read and before the event can switch a bare name of
+ * the SQL between a column and a function call, and the WAL apply checks the installed SQL against such changes, see
+ * {@link MatViewBareNameGuard#afterDefinitionApplied}.
  */
 public final class MatViewAlter {
     private static final Log LOG = LogFactory.getLog(MatViewAlter.class);
@@ -70,9 +75,13 @@ public final class MatViewAlter {
     /**
      * Writes the definition event of a validated {@code ALTER MATERIALIZED VIEW ... AS}; see the class description.
      *
-     * @param baseTableName     the base table name of the new definition: the current one without a base change
-     * @param matViewSql        the new SQL text
-     * @param isBaseTableChange true when the statement moves the view to another base table
+     * @param baseTableName        the base table name of the new definition: the current one without a base change
+     * @param matViewSql           the new SQL text
+     * @param isBaseTableChange    true when the statement moves the view to another base table
+     * @param baseTableId          the id of the base table that the statement validated the SQL against
+     * @param baseStructureVersion the column structure version of that base table that the statement read before it
+     *                             validated the SQL, for the WAL apply's check of the base column changes that apply
+     *                             before the event, see {@link MatViewBareNameGuard#afterDefinitionApplied}
      * @throws SqlException                    a refusal of a base change: a pending FULL refresh, or a latch that
      *                                         stays busy until the statement times out
      * @throws io.questdb.cairo.CairoException a read-only refusal, a cancellation or a failed write
@@ -85,6 +94,8 @@ public final class MatViewAlter {
             @NotNull String baseTableName,
             @NotNull String matViewSql,
             boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion,
             @NotNull MatViewColumnMapping.Summary columnMappingSummary
     ) throws SqlException {
         final MatViewStateStore stateStore = engine.getMatViewStateStore();
@@ -96,10 +107,20 @@ public final class MatViewAlter {
 
         final long seqTxn;
         if (isBaseTableChange) {
-            seqTxn = changeBaseTable(engine, executionContext, viewToken, viewState, viewNamePosition, baseTableName, matViewSql);
+            seqTxn = changeBaseTable(
+                    engine,
+                    executionContext,
+                    viewToken,
+                    viewState,
+                    viewNamePosition,
+                    baseTableName,
+                    matViewSql,
+                    baseTableId,
+                    baseStructureVersion
+            );
         } else {
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
-                seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, false);
+                seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, false, baseTableId, baseStructureVersion);
             }
         }
         // The mapping the validation built, for materialized_views() once the statement returns. It goes in only once
@@ -220,7 +241,9 @@ public final class MatViewAlter {
             MatViewState viewState,
             int viewNamePosition,
             String baseTableName,
-            String matViewSql
+            String matViewSql,
+            int baseTableId,
+            long baseStructureVersion
     ) throws SqlException {
         if (viewState.isPendingFullRefresh()) {
             throw fullRefreshPending(viewToken, viewNamePosition);
@@ -257,7 +280,7 @@ public final class MatViewAlter {
                 if (hasRefreshed) {
                     viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
                 }
-                return MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true);
+                return MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
             }
         } finally {
             // The release wakes the work that published its intent while the statement held the latch, as for RESUME.

@@ -615,12 +615,27 @@ public class WalEventCursor {
 
     /**
      * The event of {@code ALTER MATERIALIZED VIEW ... AS}: the view's base table name, which the statement validated
-     * against, its SQL text, and whether the statement changed the base table.
+     * against, its SQL text, whether the statement changed the base table, and the id and column structure version of
+     * the base table that the statement validated against.
      */
     public class MatViewDefinitionInfo {
         private final StringSink baseTableName = new StringSink();
         private final StringSink matViewSql = new StringSink();
+        private long baseStructureVersion;
+        private int baseTableId;
         private boolean isBaseTableChange;
+
+        /**
+         * Returns the column structure version of the base table that the statement read before it validated the SQL:
+         * the statement's validation saw at least the base column changes up to it.
+         */
+        public long getBaseStructureVersion() {
+            return baseStructureVersion;
+        }
+
+        public int getBaseTableId() {
+            return baseTableId;
+        }
 
         public CharSequence getBaseTableName() {
             return baseTableName;
@@ -640,6 +655,8 @@ public class WalEventCursor {
             matViewSql.clear();
             matViewSql.put(readStr());
             isBaseTableChange = readBool();
+            baseTableId = readInt();
+            baseStructureVersion = readLong();
         }
     }
 

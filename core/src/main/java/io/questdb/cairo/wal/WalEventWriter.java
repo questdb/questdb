@@ -379,12 +379,15 @@ class WalEventWriter implements Closeable {
         return txn++;
     }
 
-    // The event of ALTER MATERIALIZED VIEW ... AS: the base table name the statement validated against, the SQL text
-    // and whether the statement changed the base table.
+    // The event of ALTER MATERIALIZED VIEW ... AS: the base table name the statement validated against, the SQL text,
+    // whether the statement changed the base table, and the id and column structure version of the base table that
+    // the statement validated against.
     int appendMatViewDefinition(
             @NotNull CharSequence baseTableName,
             @NotNull CharSequence matViewSql,
-            boolean isBaseTableChange
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -392,6 +395,8 @@ class WalEventWriter implements Closeable {
         eventMem.putStr(baseTableName);
         eventMem.putStr(matViewSql);
         eventMem.putBool(isBaseTableChange);
+        eventMem.putInt(baseTableId);
+        eventMem.putLong(baseStructureVersion);
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
         eventMem.putInt(-1);
 

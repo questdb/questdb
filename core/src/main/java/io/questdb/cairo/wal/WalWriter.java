@@ -806,16 +806,21 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * text when it applies, see {@link WalTxnType#MAT_VIEW_DEFINITION}. The caller takes the role-switch commit fence,
      * see {@code MatViewCommitFence}.
      *
+     * @param baseTableId          the id of the base table that the statement validated the SQL against
+     * @param baseStructureVersion the column structure version of that base table that the statement read before it
+     *                             validated the SQL
      * @return the sequencer txn of the event
      */
     public long appendMatViewDefinition(
             @NotNull CharSequence baseTableName,
             @NotNull CharSequence matViewSql,
-            boolean isBaseTableChange
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
     ) {
         throwIfCommitPrepared("append a materialized view definition");
         try {
-            lastSegmentTxn = events.appendMatViewDefinition(baseTableName, matViewSql, isBaseTableChange);
+            lastSegmentTxn = events.appendMatViewDefinition(baseTableName, matViewSql, isBaseTableChange, baseTableId, baseStructureVersion);
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
             final long seqTxn = getSequencerTxn();
             // W>0: the private events are already durable. Record the deferred sequencer flush as pending, so

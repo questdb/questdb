@@ -1232,7 +1232,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     // a base other than the current definition's is stale: its statement validated against the definition before a
     // base change, and a RESUME on the new base, got into the view's WAL ahead of it. Applying it would move the view
     // back to the old base and keep the new base's refresh position, so every node skips it, judging by the view's own
-    // WAL alone. A failure to write the definition suspends the view's WAL, so no node goes on without it.
+    // WAL alone. A failure to write the definition suspends the view's WAL, so no node goes on without it. Once the SQL
+    // is installed, the bare-name guard checks it against the base column changes that applied after the statement
+    // validated it, see MatViewBareNameGuard.afterDefinitionApplied().
     private void applyMatViewDefinition(TableWriter writer, int walId, int segmentId, long segmentTxn, long seqTxn) {
         final TableToken viewToken = writer.getTableToken();
         try (WalEventReader eventReader = walEventReader) {
@@ -1258,6 +1260,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         .$(", baseTable=").$safe(info.getBaseTableName())
                         .$(", baseTableChange=").$(info.isBaseTableChange())
                         .I$();
+                // A base column change that applied after the statement validated the SQL can switch a bare name of
+                // the SQL, and nothing checked the SQL against it yet. The guard checks it before the refreshes that
+                // wait for the definition wake below.
+                matViewBareNameGuard.afterDefinitionApplied(
+                        viewToken,
+                        info.getBaseTableName(),
+                        info.getBaseTableId(),
+                        info.getBaseStructureVersion()
+                );
             }
             // The refreshes that deferred on the event, and a FULL that parked on it, can run now. They are woken here,
             // before the rest of the batch, which can fail, or end without the batch end's redelivery.

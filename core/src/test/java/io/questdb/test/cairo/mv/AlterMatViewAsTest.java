@@ -256,6 +256,9 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                 TestUtils.assertEquals("base", definition.getMatViewDefinitionInfo().getBaseTableName());
                 TestUtils.assertEquals(secondSql, definition.getMatViewDefinitionInfo().getMatViewSql());
                 Assert.assertTrue(definition.getMatViewDefinitionInfo().isBaseTableChange());
+                // the base columns the statement validated against: base never changed its columns
+                Assert.assertEquals(engine.verifyTableName("base").getTableId(), definition.getMatViewDefinitionInfo().getBaseTableId());
+                Assert.assertEquals(0, definition.getMatViewDefinitionInfo().getBaseStructureVersion());
             }
             drainWalAndMatViewQueues();
             Assert.assertEquals("base", viewDefinition().getBaseTableName());
@@ -1359,6 +1362,8 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                 TestUtils.assertEquals("base2", definition.getMatViewDefinitionInfo().getBaseTableName());
                 TestUtils.assertEquals(maxSql, definition.getMatViewDefinitionInfo().getMatViewSql());
                 Assert.assertFalse(definition.getMatViewDefinitionInfo().isBaseTableChange());
+                Assert.assertEquals(engine.verifyTableName("base2").getTableId(), definition.getMatViewDefinitionInfo().getBaseTableId());
+                Assert.assertEquals(0, definition.getMatViewDefinitionInfo().getBaseStructureVersion());
             }
             drainWalAndMatViewQueues();
             Assert.assertEquals("base2", viewDefinition().getBaseTableName());
@@ -4594,7 +4599,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             createBaseWithRefreshedView("MANUAL");
             final long committedSeqTxn;
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                committedSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false);
+                committedSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
             }
             execute(ALTER_PREFIX + "AS (" + TEN_TIMES_MAX_SQL + ")");
             final long tornSeqTxn = viewState().getPendingDefinitionSeqTxn();
@@ -4623,8 +4628,8 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             final long firstSeqTxn;
             final long secondSeqTxn;
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
-                firstSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false);
-                secondSeqTxn = writer.appendMatViewDefinition("base", TEN_TIMES_MAX_SQL, false);
+                firstSeqTxn = writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+                secondSeqTxn = writer.appendMatViewDefinition("base", TEN_TIMES_MAX_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
             }
             restartEngine((restarted, context) -> {
                 final TableToken viewToken = restarted.verifyTableName("price_1h");

@@ -25,8 +25,10 @@
 package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
+import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
@@ -79,6 +81,12 @@ import io.questdb.std.QuietCloseable;
  * only from base snapshots that include the change. The check cannot tell a view that holds rows from before the
  * change from one whose refresh position reached the change between the apply and the check, so the latter goes
  * invalid too, and a FULL refresh recovers it.
+ * <p>
+ * ALTER MATERIALIZED VIEW ... AS validates its SQL against the base table as the statement runs, and the view's WAL
+ * installs the SQL later. A base column change that applies in between reaches neither the statement nor the checks
+ * above, which read the view's previous SQL, so the WAL apply job calls {@link #afterDefinitionApplied} once it
+ * installed the SQL, and the guard checks the SQL against the base column changes that applied since the statement
+ * read the base table's columns.
  * <p>
  * The guard runs only on the node that refreshes views; a replica's state store holds no view states. Its
  * notification and the switches it records live in memory, so a crash before the refresh job handles the
@@ -160,6 +168,88 @@ public class MatViewBareNameGuard implements QuietCloseable {
         } finally {
             matchedNames.clear();
             checkedViewSqls.clear();
+        }
+    }
+
+    /**
+     * Checks the SQL that the WAL apply of an ALTER MATERIALIZED VIEW ... AS event has just installed on the view
+     * against the base column changes that applied after the statement read the base table's columns, before it
+     * validated the SQL. The statement refuses a bare name that names no column, so each bare name of the SQL read a
+     * column then, and a change under the name of a zero-argument function that applied since switched it before the
+     * view ran the SQL. Neither the statement nor {@link #beforeColumnChange} and {@link #afterColumnChange}, which read
+     * the view's previous SQL, saw such a change. The guard records each switched name that the SQL uses bare, at the
+     * base table txn that it reads the base's columns at, and invalidates the view, as {@link #beforeColumnChange} does.
+     * A change that applies after that read finds the SQL installed, and {@link #afterColumnChange} checks it. A change
+     * that applied after the read of the statement and that its validation saw already, such as an ADD COLUMN under the
+     * name, invalidates the view too, and a FULL refresh recovers it. The WAL apply job calls it before it wakes the
+     * refreshes that wait for the definition. Errors are logged and swallowed: the definition has applied.
+     *
+     * @param viewToken                 the view whose WAL applied the definition
+     * @param baseTableName             the base table name of the definition
+     * @param baseTableId               the id of the base table that the statement validated the SQL against; a
+     *                                  table of the name with another id is another table, and the check skips it
+     * @param validatedStructureVersion the column structure version of the base table that the statement read
+     *                                  before it validated the SQL
+     */
+    public void afterDefinitionApplied(
+            TableToken viewToken,
+            CharSequence baseTableName,
+            int baseTableId,
+            long validatedStructureVersion
+    ) {
+        matchedNames.clear();
+        try {
+            final MatViewStateStore stateStore = engine.getMatViewStateStore();
+            final MatViewState viewState = stateStore.getViewState(viewToken);
+            if (viewState == null) {
+                // the node refreshes no views, or the view is being dropped
+                return;
+            }
+            final TableToken baseTableToken = engine.getTableTokenIfExists(baseTableName);
+            if (baseTableToken == null || baseTableToken.getTableId() != baseTableId) {
+                // The base table is gone, or another table took its name. The view's refresh finds the base gone or
+                // replaced, and the columns of another table say nothing about the validated reading.
+                return;
+            }
+            // The reader opens after the SQL was installed: a change that it does not see applies after the install,
+            // and afterColumnChange() of that change finds the SQL.
+            final long appliedStructureVersion;
+            final long appliedSeqTxn;
+            try (TableReader baseReader = engine.getReader(baseTableToken)) {
+                appliedStructureVersion = baseReader.getTxFile().getColumnStructureVersion();
+                appliedSeqTxn = baseReader.getSeqTxn();
+            }
+            if (appliedStructureVersion <= validatedStructureVersion) {
+                // no base column change applied since the statement read the base's columns
+                return;
+            }
+            final FunctionFactoryCache functionFactoryCache = engine.getFunctionFactoryCache();
+            try (TableMetadataChangeLog changeLog = engine.getTableSequencerAPI().getMetadataChangeLogSlow(baseTableToken, validatedStructureVersion)) {
+                for (long version = validatedStructureVersion; version < appliedStructureVersion && changeLog.hasNext(); version++) {
+                    final TableMetadataChange change = changeLog.next();
+                    for (int i = 0, n = change.getChangedColumnNameCount(); i < n; i++) {
+                        final CharSequence name = change.getChangedColumnName(i);
+                        if (functionFactoryCache.isValidNoArgFunction(name)) {
+                            matchedNames.add(Chars.toString(name));
+                        }
+                    }
+                }
+            }
+            if (matchedNames.size() == 0) {
+                return;
+            }
+            final CharSequence firstBareName = recordBareNameSwitches(viewState, viewState.getViewDefinition(), baseTableToken, appliedSeqTxn);
+            if (firstBareName != null) {
+                publishInvalidation(stateStore, viewToken, viewState, invalidationReason(firstBareName), baseTableToken, appliedSeqTxn);
+            }
+        } catch (Throwable th) {
+            LOG.error().$("could not check materialized view definition against base column changes that applied before it [view=")
+                    .$(viewToken)
+                    .$(", baseTable=").$safe(baseTableName)
+                    .$(", ex=").$(th)
+                    .I$();
+        } finally {
+            matchedNames.clear();
         }
     }
 

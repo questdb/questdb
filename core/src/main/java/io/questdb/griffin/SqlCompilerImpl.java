@@ -2060,6 +2060,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
         final String matViewSql = query.sql;
         final int matViewSqlPosition = query.sqlPosition;
+        // The base columns as the compile below sees them at the earliest. A base column change that applies after it
+        // and before the view's WAL applies the definition event can switch a bare name of the SQL, which the compile
+        // read as a column, so the event carries the version, see MatViewBareNameGuard.afterDefinitionApplied().
+        final long baseStructureVersion;
+        try (TableReader baseReader = engine.getReader(baseTableToken)) {
+            baseStructureVersion = baseReader.getTxFile().getColumnStructureVersion();
+        }
         final MatViewColumnMapping.Summary columnMappingSummary;
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final AlterMatViewQueryValidator validator = alterMatViewQueryValidator.of(
@@ -2082,6 +2089,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 baseTableName,
                 matViewSql,
                 isBaseTableChange,
+                baseTableToken.getTableId(),
+                baseStructureVersion,
                 columnMappingSummary
         );
         compiledQuery.ofAlterView();

@@ -481,7 +481,7 @@ public class WalWriterPreparedCommitTest extends AbstractCairoTest {
                     w -> w.resetMatViewState(0, 0, false, null, 0, null, 0),
                     w -> w.resetMatViewState(0, 0, false, null, 0, null, 0, MatViewState.BASE_TABLE_ID_UNKNOWN),
                     w -> w.resetMatViewState(0, 0, true, "reason", 0, null, 0, MatViewState.BASE_TABLE_ID_UNKNOWN, "lost"),
-                    w -> w.appendMatViewDefinition("t", "SELECT 1", false),
+                    w -> w.appendMatViewDefinition("t", "SELECT 1", false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0),
                     w -> w.commitRebaseSeed(),
                     w -> w.goActive(),
                     w -> w.goActive(Long.MAX_VALUE),

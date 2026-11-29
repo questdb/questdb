@@ -86,11 +86,13 @@ public final class MatViewCommitFence {
             @NotNull WalWriter walWriter,
             @NotNull CharSequence baseTableName,
             @NotNull CharSequence matViewSql,
-            boolean isBaseTableChange
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
     ) {
         final Lock lock = acquire(engine);
         try {
-            return walWriter.appendMatViewDefinition(baseTableName, matViewSql, isBaseTableChange);
+            return walWriter.appendMatViewDefinition(baseTableName, matViewSql, isBaseTableChange, baseTableId, baseStructureVersion);
         } finally {
             lock.unlock();
         }

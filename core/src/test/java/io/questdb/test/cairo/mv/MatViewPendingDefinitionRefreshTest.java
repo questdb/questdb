@@ -1367,7 +1367,7 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
                 walId = writer.getWalId();
                 segmentId = writer.getSegmentId();
                 writer.rollSegment();
-                definitionSeqTxn = writer.appendMatViewDefinition("base", MAX_SQL, false);
+                definitionSeqTxn = writer.appendMatViewDefinition("base", MAX_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
             }
             Assert.assertEquals(unreadableSeqTxn + 1, definitionSeqTxn);
             try (Path path = new Path()) {
