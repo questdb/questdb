@@ -87,9 +87,7 @@ public class SymbolWrapOverJoinRecord extends OuterJoinRecord {
                 nullRecord,
                 slaveValuesKeysSplit,
                 keyColumnsToMaster,
-                conversions,
-                mapKeyTypes,
-                slaveColumnTypes
+                conversions
         );
     }
 

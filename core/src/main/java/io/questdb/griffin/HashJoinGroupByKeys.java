@@ -121,14 +121,11 @@ public final class HashJoinGroupByKeys {
             symbolAsString.set(key);
         } else if (probeType != buildType) {
             // Both are timestamps of different units, the one pair the gate above still admits;
-            // the coarser side widens to nanos. Two STRING keys fall through to the branch below.
-            type = ColumnType.TIMESTAMP_NANO;
-            if (!ColumnType.isTimestampNano(probeType)) {
-                probeTimestampAsNanos.set(key);
-            }
-            if (!ColumnType.isTimestampNano(buildType)) {
-                buildTimestampAsNanos.set(key);
-            }
+            // both sides encode as exact 128-bit nanos (LONG128) so out-of-range TIMESTAMP never wraps.
+            // Two STRING keys fall through to the branch below.
+            type = ColumnType.LONG128;
+            probeTimestampAsNanos.set(key);
+            buildTimestampAsNanos.set(key);
         } else {
             type = probeType;
         }

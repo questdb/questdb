@@ -211,14 +211,14 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // that the probe translates into the build's domain, so it stays a SYMBOL key.
             assertKeys("ka.sym=kb.sym", "16=16:SYMBOL", true);
             assertKeys("ka.i=kb.i AND ka.sym=kb.sym", "16=16:SYMBOL 0=0:INT", false);
-            assertKeys("ka.str=kb.vc AND ka.ts=kb.tn", "9=10:TIMESTAMP_NS 17=18:VARCHAR", false);
+            assertKeys("ka.str=kb.vc AND ka.ts=kb.tn", "9=10:LONG128 17=18:VARCHAR", false);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 HashJoinGroupByCandidate candidate = candidate(compiler,
                         "SELECT count(*) FROM ka LEFT JOIN kb ON ka.str=kb.vc AND ka.ts=kb.tn");
                 Assert.assertNotNull(candidate);
                 HashJoinGroupByKeys keys = candidate.getKeys();
                 Assert.assertTrue(keys.isProbeTimestampAsNanos(0));
-                Assert.assertFalse(keys.isBuildTimestampAsNanos(0));
+                Assert.assertTrue(keys.isBuildTimestampAsNanos(0));
                 Assert.assertTrue(keys.isProbeStringAsVarchar(1));
                 Assert.assertFalse(keys.isBuildStringAsVarchar(1));
             }
@@ -263,8 +263,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertKeys("ka.dt=kb.dt", "8=8:DATE", false);
             assertKeys("ka.ts=kb.ts", "9=9:TIMESTAMP", false);
             assertKeys("ka.tn=kb.tn", "10=10:TIMESTAMP_NS", false);
-            assertKeys("ka.ts=kb.tn", "9=10:TIMESTAMP_NS", false);
-            assertKeys("ka.tn=kb.ts", "10=9:TIMESTAMP_NS", false);
+            assertKeys("ka.ts=kb.tn", "9=10:LONG128", false);
+            assertKeys("ka.tn=kb.ts", "10=9:LONG128", false);
             assertKeys("ka.ip=kb.ip", "11=11:IPv4", false);
             assertKeys("ka.u=kb.u", "12=12:UUID", false);
             assertKeys("ka.l256=kb.l256", "13=13:LONG256", false);
@@ -499,7 +499,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // The map stores the reconciled type of each key, in the join context's order.
             assertKeySinkLayout("ka.l=kb.l", "LONG");
             assertKeySinkLayout("ka.i=kb.i AND ka.l=kb.l", "LONG,INT");
-            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "TIMESTAMP_NS,VARCHAR");
+            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "LONG128,VARCHAR");
             assertKeySinkLayout("ka.i=kb.i AND ka.sym=kb.sym", "SYMBOL,INT");
             assertKeySinkLayout("ka.g=kb.g AND ka.dec=kb.dec AND ka.u=kb.u", "UUID,DECIMAL(10,2),GEOHASH(8c)");
             // The INT layout reads its key off the record and stages nothing, so it has no sinks.

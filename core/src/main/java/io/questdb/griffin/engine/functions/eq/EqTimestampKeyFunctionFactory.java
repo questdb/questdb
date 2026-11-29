@@ -38,9 +38,9 @@ import io.questdb.std.ObjList;
 
 /**
  * Compares two timestamps the way a join key compares them. SqlOptimiser filters a table with it when
- * join keys imply that a TIMESTAMP and a TIMESTAMP_NS column of the table are equal. Their keys compare
- * nanoseconds, and RecordSinkFactory.widenMicrosToNanos() widens the TIMESTAMP: it keeps NULL, so NULL
- * equals NULL, and it does not fail on a TIMESTAMP outside the TIMESTAMP_NS range, which = does.
+ * join keys imply that a TIMESTAMP and a TIMESTAMP_NS column of the table are equal. Mixed-unit
+ * comparisons compare exact instants without wrapping or failing on a TIMESTAMP outside the
+ * TIMESTAMP_NS range (which {@code =} fails on), and NULL equals NULL.
  */
 public class EqTimestampKeyFunctionFactory implements FunctionFactory {
     public static final String NAME = "__timestamp_key_eq";
@@ -62,34 +62,35 @@ public class EqTimestampKeyFunctionFactory implements FunctionFactory {
         final Function right = args.getQuick(1);
         final int leftType = left.getType();
         final int rightType = right.getType();
-        final boolean isNanos = ColumnType.isTimestampNano(leftType) || ColumnType.isTimestampNano(rightType);
-        return new Func(
-                left,
-                right,
-                isNanos && ColumnType.isTimestampMicro(leftType),
-                isNanos && ColumnType.isTimestampMicro(rightType)
-        );
+        final boolean isLeftMicro = ColumnType.isTimestampMicro(leftType) && ColumnType.isTimestampNano(rightType);
+        final boolean isRightMicro = ColumnType.isTimestampNano(leftType) && ColumnType.isTimestampMicro(rightType);
+        return new Func(left, right, isLeftMicro, isRightMicro);
     }
 
     private static class Func extends BooleanFunction implements BinaryFunction {
-        private final boolean isLeftWidened;
-        private final boolean isRightWidened;
+        private final boolean isLeftMicro;
+        private final boolean isRightMicro;
         private final Function left;
         private final Function right;
 
-        public Func(Function left, Function right, boolean isLeftWidened, boolean isRightWidened) {
+        public Func(Function left, Function right, boolean isLeftMicro, boolean isRightMicro) {
             this.left = left;
             this.right = right;
-            this.isLeftWidened = isLeftWidened;
-            this.isRightWidened = isRightWidened;
+            this.isLeftMicro = isLeftMicro;
+            this.isRightMicro = isRightMicro;
         }
 
         @Override
         public boolean getBool(Record rec) {
             final long l = left.getTimestamp(rec);
             final long r = right.getTimestamp(rec);
-            return (isLeftWidened ? RecordSinkFactory.widenMicrosToNanos(l) : l)
-                    == (isRightWidened ? RecordSinkFactory.widenMicrosToNanos(r) : r);
+            if (isLeftMicro) {
+                return RecordSinkFactory.microsEqualsNanos(l, r);
+            }
+            if (isRightMicro) {
+                return RecordSinkFactory.microsEqualsNanos(r, l);
+            }
+            return l == r;
         }
 
         @Override

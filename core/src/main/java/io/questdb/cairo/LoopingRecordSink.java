@@ -192,9 +192,14 @@ public class LoopingRecordSink implements RecordSink {
             case ColumnType.TIMESTAMP:
                 long ts = r.getTimestamp(idx);
                 if (tsNanos) {
-                    ts = RecordSinkFactory.widenMicrosToNanos(ts);
+                    if (ColumnType.isTimestampNano(type)) {
+                        RecordSinkFactory.putNanosAsExactNanos(w, ts);
+                    } else {
+                        RecordSinkFactory.putMicrosAsExactNanos(w, ts);
+                    }
+                } else {
+                    w.putTimestamp(ts);
                 }
-                w.putTimestamp(ts);
                 break;
             case ColumnType.BYTE:
                 w.putByte(r.getByte(idx));

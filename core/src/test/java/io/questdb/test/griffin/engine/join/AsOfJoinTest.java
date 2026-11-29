@@ -2609,10 +2609,11 @@ public class AsOfJoinTest extends AbstractCairoTest {
     @Test
     public void testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoinTimestamps() throws Exception {
         // As testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoin, for a TIMESTAMP and a
-        // TIMESTAMP_NS column that share q.k. Of one master table, a WHERE clause that drops the unmatched
-        // master rows filters them as their keys compare them. Of two master tables, it keys the INNER or
-        // CROSS join of the later one with their equality. The keys hold NULL, a TIMESTAMP past the
-        // TIMESTAMP_NS range, and 2^61 microseconds, which the keys widen to 0 nanoseconds, as the filter must.
+        // TIMESTAMP_NS column that share q.k (tested as both TIMESTAMP_NS and TIMESTAMP). Of one
+        // master table, a WHERE clause that drops the unmatched master rows filters them as their keys
+        // compare them. Of two master tables, it keys the INNER or CROSS join of the later one with
+        // their equality. The keys hold NULL, a TIMESTAMP past the TIMESTAMP_NS range, 2^60 micros
+        // (which wraps to LONG_NULL in 64-bit nanos), and 2^61 micros (which wraps to 0 in 64-bit nanos).
         assertMemoryLeak(() -> {
             // join, the master columns that share q.k, how a WHERE clause that drops the unmatched master
             // rows rewrites the join
@@ -2637,15 +2638,17 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     {"q.px IS NULL", "false"},
                     {"q.px IS NOT NULL OR t.id > 50", "false"},
             };
-            final String micros = "CASE rnd_int(0, 5, 0) WHEN 0 THEN NULL WHEN 1 THEN 1_000_000::TIMESTAMP WHEN 2 THEN 2_000_000::TIMESTAMP"
-                    + " WHEN 3 THEN 2305843009213693952::TIMESTAMP WHEN 4 THEN '9999-12-31T23:59:59.999999Z'::TIMESTAMP ELSE 3_000_000::TIMESTAMP END";
+            final String micros = "CASE rnd_int(0, 6, 0) WHEN 0 THEN NULL WHEN 1 THEN 0::TIMESTAMP WHEN 2 THEN 1_000_000::TIMESTAMP"
+                    + " WHEN 3 THEN 2305843009213693952::TIMESTAMP WHEN 4 THEN 1152921504606846976::TIMESTAMP"
+                    + " WHEN 5 THEN '9999-12-31T23:59:59.999999Z'::TIMESTAMP ELSE 2_000_000::TIMESTAMP END";
             final String nanos = "CASE rnd_int(0, 5, 0) WHEN 0 THEN NULL WHEN 1 THEN 0::TIMESTAMP_NS WHEN 2 THEN 1_000_000_000::TIMESTAMP_NS"
                     + " WHEN 3 THEN 2_000_000_000::TIMESTAMP_NS WHEN 4 THEN 2_000_000_001::TIMESTAMP_NS ELSE 3_000_000_000::TIMESTAMP_NS END";
-            for (int round = 0; round < 3; round++) {
+            for (int round = 0; round < 4; round++) {
+                final String qKey = (round & 1) == 0 ? nanos : micros;
                 execute("DROP TABLE IF EXISTS t");
                 execute("DROP TABLE IF EXISTS u");
                 execute("DROP TABLE IF EXISTS q");
-                execute("CREATE TABLE q AS (SELECT x id, " + nanos + " k,"
+                execute("CREATE TABLE q AS (SELECT x id, " + qKey + " k,"
                         + " CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_double() END px,"
                         + " CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_int(1, 3, 0) END i,"
                         + " timestamp_sequence(0, 1_000_000) ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY HOUR");
@@ -3391,6 +3394,192 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .expectSize()
                         .returns(expected);
             }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOutOfRangeTimestampKeysDoNotWrap() throws Exception {
+        // Out-of-range TIMESTAMP keys (2^61 micros wrapping to 0 in 64-bit nanos, 2^60 micros
+        // wrapping to LONG_NULL, 9999-12-31 wrapping to -4852116231933723624 nanos, and 1 micro
+        // past TIMESTAMP_NS bounds) must never wrap to match wrong rows in ASOF, LT, SPLICE,
+        // HORIZON, or hash joins, with or without shared keys, WHERE clauses, or bind variables.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ma (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb (v INT, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ma VALUES
+                        (1, 2305843009213693952::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, 0::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 1152921504606846976::TIMESTAMP, NULL, '2024-01-01T00:00:03Z'),
+                        (4, NULL, NULL, '2024-01-01T00:00:04Z'),
+                        (5, (-9223372036854775)::TIMESTAMP, (-9223372036854775000)::TIMESTAMP_NS, '2024-01-01T00:00:05Z'),
+                        (6, 9223372036854775::TIMESTAMP, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:06Z'),
+                        (7, (-9223372036854776)::TIMESTAMP, 9223372036854775616::TIMESTAMP_NS, '2024-01-01T00:00:07Z'),
+                        (8, 9223372036854776::TIMESTAMP, (-9223372036854775616)::TIMESTAMP_NS, '2024-01-01T00:00:08Z')
+                    """);
+            execute("""
+                    INSERT INTO sb VALUES
+                        (10, 0::TIMESTAMP, '2024-01-01T00:00:00.500000Z'),
+                        (20, 0::TIMESTAMP, '2024-01-01T00:00:01.500000Z'),
+                        (30, NULL, '2024-01-01T00:00:02.500000Z'),
+                        (50, (-9223372036854775)::TIMESTAMP, '2024-01-01T00:00:04.500000Z'),
+                        (60, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:05.500000Z')
+                    """);
+
+            final String expectedAll = """
+                    id\tv
+                    1\tnull
+                    2\t20
+                    3\tnull
+                    4\t30
+                    5\t50
+                    6\t60
+                    7\tnull
+                    8\tnull
+                    """;
+            final String expectedWhere = """
+                    id\tv
+                    2\t20
+                    4\t30
+                    5\t50
+                    6\t60
+                    """;
+
+            for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.t", "a.t2 = b.t AND a.t1 = b.t"}) {
+                // ASOF Fast, Light (linear), Dense, and Full-Fat (forced and UNION ALL)
+                for (String hint : new String[]{"", "/*+ asof_linear(a b) */ ", "/*+ asof_dense_search(a b) */ "}) {
+                    assertQuery("SELECT " + hint + "a.id, b.v FROM ma a ASOF JOIN sb b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+                    assertQuery("SELECT " + hint + "a.id, b.v FROM ma a ASOF JOIN sb b ON " + on + " WHERE b.v > 0")
+                            .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                }
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN ((SELECT * FROM sb UNION ALL SELECT * FROM sb WHERE 1 = 0) TIMESTAMP(ts)) b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+
+                // LT Light and Full-Fat
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on + " WHERE b.v > 0")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedAll);
+
+                // Bind variable (PG prepared statement path)
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN sb b ON " + on + " WHERE b.v > $1")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on + " WHERE b.v > $1")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                bindVariableService.clear();
+
+                // HORIZON (single- and multi-slave)
+                assertQuery("SELECT a.id, first(b.v) v FROM ma a HORIZON JOIN sb b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                        .noLeakCheck().expectSize().returns(expectedAll);
+                assertQuery("SELECT a.id, first(b.v) v1, first(c.v) v2 FROM ma a HORIZON JOIN sb b ON " + on
+                        + " HORIZON JOIN sb c ON " + on.replace("b.", "c.") + " LIST (0s) AS h ORDER BY a.id")
+                        .noLeakCheck().expectSize().returns("""
+                                id\tv1\tv2
+                                1\tnull\tnull
+                                2\t20\t20
+                                3\tnull\tnull
+                                4\t30\t30
+                                5\t50\t50
+                                6\t60\t60
+                                7\tnull\tnull
+                                8\tnull\tnull
+                                """);
+            }
+
+            // SPLICE JOIN on the exact D1 2-row trigger (row 1 must not match 10 or 20)
+            execute("CREATE TABLE ma2 AS (SELECT * FROM ma WHERE id <= 2) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb2 AS (SELECT * FROM sb WHERE v <= 20) TIMESTAMP(ts)");
+            assertQuery("SELECT a.id, b.v FROM ma2 a SPLICE JOIN sb2 b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            null\t10
+                            1\tnull
+                            null\t20
+                            2\t20
+                            """);
+            assertQuery("SELECT a.v, b.id FROM sb2 a SPLICE JOIN ma2 b ON a.t = b.t1 AND a.t = b.t2")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            v\tid
+                            10\tnull
+                            null\t1
+                            20\tnull
+                            20\t2
+                            """);
+            // Full 8-row SPLICE JOIN: out-of-range rows 1, 3, 7, 8 must match no slave row
+            assertQuery("SELECT a.id, b.v FROM ma a SPLICE JOIN sb b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            null\t10
+                            1\tnull
+                            null\t20
+                            2\t10
+                            null\t30
+                            3\tnull
+                            4\tnull
+                            null\t50
+                            5\tnull
+                            null\t60
+                            6\t60
+                            7\tnull
+                            8\tnull
+                            """);
+
+            // Two master tables (INNER join gets implied key a.t1 = c.t2 under WHERE b.v > 0)
+            execute("CREATE TABLE m_a AS (SELECT id, t1, ts FROM ma) TIMESTAMP(ts)");
+            execute("CREATE TABLE m_c AS (SELECT id, t2, ts FROM ma) TIMESTAMP(ts)");
+            for (String on : new String[]{"a.t1 = b.t AND c.t2 = b.t", "c.t2 = b.t AND a.t1 = b.t"}) {
+                assertQuery("SELECT a.id, b.v FROM m_a a JOIN m_c c ON a.id = c.id ASOF JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM m_a a JOIN m_c c ON a.id = c.id ASOF JOIN sb b ON " + on + " WHERE b.v > 0")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+            }
+
+            // Single-key mixed precision with year 9999, 2^61, 2^60, and fused HashJoinGroupBy
+            execute("CREATE TABLE ma9 (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb9 (v INT, t TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ma9 VALUES
+                        (1, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, (-4852116231933723624)::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, 2305843009213693952::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 1152921504606846976::TIMESTAMP, NULL, '2024-01-01T00:00:03Z'),
+                        (4, 0::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:04Z')
+                    """);
+            execute("""
+                    INSERT INTO sb9 VALUES
+                        (10, (-4852116231933723624)::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (20, 0::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (30, NULL, '2024-01-01T00:00:02.500000Z')
+                    """);
+            final String expected9 = """
+                    id\tv
+                    1\tnull
+                    2\tnull
+                    3\tnull
+                    4\t20
+                    """;
+            assertQuery("SELECT a.id, b.v FROM ma9 a ASOF JOIN sb9 b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns(expected9);
+            assertQuery("SELECT a.id, b.v FROM ma9 a ASOF JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns(expected9);
+            assertQuery("SELECT a.id, b.v FROM ma9 a JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            4\t20
+                            """);
+            assertQuery("SELECT a.id, b.v FROM ma9 a LEFT JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().returns(expected9);
+            assertQuery("SELECT count(), sum(b.v) FROM ma9 a JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("""
+                            count\tsum
+                            1\t20
+                            """);
         });
     }
 

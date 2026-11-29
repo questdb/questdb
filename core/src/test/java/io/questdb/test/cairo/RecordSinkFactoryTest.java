@@ -76,8 +76,9 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             RecordSinkFactory.SINK_TYPE_LOOPING
     };
     // NULL, 1970-01-01, one microsecond either side of it, the last and the first TIMESTAMP_NS
-    // microsecond, and two values outside the TIMESTAMP_NS range: 9999-12-31T23:59:59.999999Z and
-    // the largest TIMESTAMP
+    // microsecond, one microsecond past each TIMESTAMP_NS bound, 9999-12-31T23:59:59.999999Z,
+    // 2^60 (whose low 64 bits * 1000 equal LONG_NULL), 2^61 (whose low 64 bits * 1000 equal 0),
+    // and the extreme non-NULL TIMESTAMP values
     private static final long[] TIMESTAMP_AS_NANOS_VALUES = {
             Numbers.LONG_NULL,
             0,
@@ -85,7 +86,12 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             -1,
             9_223_372_036_854_775L,
             -9_223_372_036_854_775L,
+            9_223_372_036_854_776L,
+            -9_223_372_036_854_776L,
             253_402_300_799_999_999L,
+            1L << 60,
+            1L << 61,
+            Long.MIN_VALUE + 1,
             Long.MAX_VALUE
     };
 
@@ -714,17 +720,20 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLoopingRecordSinkTimestampAsNanos() {
-        // Test timestamp nanosecond scaling in LoopingRecordSink
+        // Test exact 128-bit nanosecond encoding in LoopingRecordSink for both TIMESTAMP and TIMESTAMP_NS
         ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         columnTypes.add(ColumnType.TIMESTAMP);
         columnTypes.add(ColumnType.TIMESTAMP);
+        columnTypes.add(ColumnType.TIMESTAMP_NANO);
 
         ListColumnFilter columnFilter = new ListColumnFilter();
         columnFilter.add(1);
         columnFilter.add(2);
+        columnFilter.add(3);
 
         BitSet writeTimestampAsNanos = new BitSet();
-        writeTimestampAsNanos.set(0); // First timestamp should be scaled to nanos
+        writeTimestampAsNanos.set(0); // TIMESTAMP encoded as exact 128-bit nanos
+        writeTimestampAsNanos.set(2); // TIMESTAMP_NS encoded as exact 128-bit nanos
 
         io.questdb.cairo.LoopingRecordSink sink = new io.questdb.cairo.LoopingRecordSink(
                 columnTypes,
@@ -735,14 +744,19 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 writeTimestampAsNanos
         );
 
-        // Create record that returns specific timestamp values
-        final long[] recordedTimestamps = new long[2];
+        final LongList recordedLong128 = new LongList();
+        final LongList recordedTimestamps = new LongList();
         TestRecordSink testRecordSink = new TestRecordSink() {
-            int timestampIdx = 0;
+            @Override
+            public void putLong128(long lo, long hi) {
+                recordedLong128.add(lo);
+                recordedLong128.add(hi);
+                super.putLong128(lo, hi);
+            }
 
             @Override
             public void putTimestamp(long value) {
-                recordedTimestamps[timestampIdx++] = value;
+                recordedTimestamps.add(value);
                 super.putTimestamp(value);
             }
         };
@@ -750,9 +764,15 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         TestRecord testRecord = new TestRecord();
         sink.copy(testRecord, testRecordSink);
 
-        // First timestamp should be scaled by 1000 (to nanos), second should not be scaled
-        Assert.assertEquals(1000L, recordedTimestamps[0]); // 1 * 1000
-        Assert.assertEquals(1L, recordedTimestamps[1]);    // not scaled
+        // Column 0 (TIMESTAMP=1): (1000, 0); column 2 (TIMESTAMP_NS=1): (1, 0)
+        Assert.assertEquals(4, recordedLong128.size());
+        Assert.assertEquals(1000L, recordedLong128.getQuick(0));
+        Assert.assertEquals(0L, recordedLong128.getQuick(1));
+        Assert.assertEquals(1L, recordedLong128.getQuick(2));
+        Assert.assertEquals(0L, recordedLong128.getQuick(3));
+        // Column 1 (TIMESTAMP=1, flag not set): written as plain 64-bit timestamp
+        Assert.assertEquals(1, recordedTimestamps.size());
+        Assert.assertEquals(1L, recordedTimestamps.getQuick(0));
     }
 
     @Test
@@ -1101,7 +1121,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             stringAsVarchar.set(columnTypes.getColumnCount());
             addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.STRING, ColumnType.VARCHAR);
             timestampAsNanos.set(columnTypes.getColumnCount());
-            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.TIMESTAMP);
+            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.TIMESTAMP, ColumnType.LONG128);
 
             final RecordSink sink = RecordSinkFactory.getInstance(
                     copierConfiguration(sinkType),
@@ -1199,7 +1219,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         expectedPutTypes.add(ColumnType.INT);
         expectedPutTypes.add(ColumnType.STRING);
         expectedPutTypes.add(ColumnType.VARCHAR);
-        expectedPutTypes.add(ColumnType.TIMESTAMP);
+        expectedPutTypes.add(ColumnType.LONG128);
 
         final int[] copierTypes = {
                 RecordSinkFactory.SINK_TYPE_SINGLE_METHOD,
@@ -1229,47 +1249,58 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             Assert.assertSame(first.getClass(), second.getClass());
 
             for (RecordSink sink : new RecordSink[]{first, second}) {
-                final long[] recordedTimestamp = new long[1];
+                final long[] recordedLong128 = new long[2];
                 TestRecordSink testRecordSink = new TestRecordSink() {
                     @Override
-                    public void putTimestamp(long value) {
-                        recordedTimestamp[0] = value;
-                        super.putTimestamp(value);
+                    public void putLong128(long lo, long hi) {
+                        recordedLong128[0] = lo;
+                        recordedLong128[1] = hi;
+                        super.putLong128(lo, hi);
                     }
                 };
                 sink.copy(new TestRecord(), testRecordSink);
                 Assert.assertEquals("copierType=" + copierType, expectedPutTypes, testRecordSink.recordedTypes);
-                // the test record returns 1 for every timestamp, and the flag scales it to nanos
-                Assert.assertEquals("copierType=" + copierType, 1000L, recordedTimestamp[0]);
+                // the test record returns 1 for every timestamp, and the flag encodes it as exact 128-bit nanos
+                Assert.assertEquals("copierType=" + copierType, 1000L, recordedLong128[0]);
+                Assert.assertEquals("copierType=" + copierType, 0L, recordedLong128[1]);
             }
         }
     }
 
     @Test
     public void testTimestampAsNanosKeepsNull() {
-        // A join key widens a TIMESTAMP column to nanos when its partner is TIMESTAMP_NS. NULL has to
-        // stay NULL: multiplied, it overflows to 0, so a NULL key would match epoch keys instead of
-        // NULL keys. 500 columns make the chunked sink split the copy across two methods.
+        // Mixed TIMESTAMP / TIMESTAMP_NS join keys encode both sides as exact signed 128-bit nanos
+        // (LONG128), with NULL encoded as (LONG_NULL, LONG_NULL). 500 columns make the chunked sink
+        // split the copy across two methods.
         final int columnCount = 500;
         ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         ListColumnFilter columnFilter = new ListColumnFilter();
         BitSet writeTimestampAsNanos = new BitSet();
         final long[] timestamps = new long[columnCount];
-        final long[] expected = new long[columnCount];
+        final LongList expectedLo = new LongList();
+        final LongList expectedHi = new LongList();
         for (int i = 0; i < columnCount; i++) {
-            columnTypes.add(ColumnType.TIMESTAMP);
+            final boolean isNanoCol = (i & 1) == 1 && i < columnCount - 1;
+            columnTypes.add(isNanoCol ? ColumnType.TIMESTAMP_NANO : ColumnType.TIMESTAMP);
             columnFilter.add(i + 1);
             timestamps[i] = switch (i % 3) {
                 case 0 -> Numbers.LONG_NULL;
                 case 1 -> 0;
-                default -> i;
+                default -> (i % 6 == 2) ? -i : i;
             };
-            // the last column stays in micros
+            // the last column stays in plain 64-bit micros
             if (i < columnCount - 1) {
                 writeTimestampAsNanos.set(i);
-                expected[i] = timestamps[i] == Numbers.LONG_NULL ? Numbers.LONG_NULL : timestamps[i] * 1000;
-            } else {
-                expected[i] = timestamps[i];
+                if (timestamps[i] == Numbers.LONG_NULL) {
+                    expectedLo.add(Numbers.LONG_NULL);
+                    expectedHi.add(Numbers.LONG_NULL);
+                } else if (isNanoCol) {
+                    expectedLo.add(timestamps[i]);
+                    expectedHi.add(timestamps[i] >> 63);
+                } else {
+                    expectedLo.add(timestamps[i] * 1000L);
+                    expectedHi.add(Math.multiplyHigh(timestamps[i], 1000L));
+                }
             }
         }
 
@@ -1298,13 +1329,20 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             final String sinkClass = sink.getClass().getName();
             Assert.assertTrue(sinkClass, sinkClass.startsWith(expectedSinkClass));
 
-            final long[] written = new long[columnCount];
+            final LongList writtenLo = new LongList();
+            final LongList writtenHi = new LongList();
+            final LongList writtenPlain = new LongList();
             TestRecordSink testRecordSink = new TestRecordSink() {
-                private int writtenCount;
+                @Override
+                public void putLong128(long lo, long hi) {
+                    writtenLo.add(lo);
+                    writtenHi.add(hi);
+                    super.putLong128(lo, hi);
+                }
 
                 @Override
                 public void putTimestamp(long value) {
-                    written[writtenCount++] = value;
+                    writtenPlain.add(value);
                     super.putTimestamp(value);
                 }
             };
@@ -1316,27 +1354,33 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 }
             };
             sink.copy(testRecord, testRecordSink);
-            Assert.assertArrayEquals(expectedSinkClass, expected, written);
+            Assert.assertEquals(expectedSinkClass, expectedLo, writtenLo);
+            Assert.assertEquals(expectedSinkClass, expectedHi, writtenHi);
+            Assert.assertEquals(1, writtenPlain.size());
+            Assert.assertEquals(expectedSinkClass, timestamps[columnCount - 1], writtenPlain.getQuick(0));
         }
     }
 
     @Test
     public void testTimestampAsNanosValueClasses() {
-        // A join key copier writes a TIMESTAMP column in nanoseconds when the key compares it with a
-        // TIMESTAMP_NS column. NULL must stay NULL: Long.MIN_VALUE * 1000 overflows to 0, the value of
-        // 1970-01-01. Other values convert as before, and a value outside the TIMESTAMP_NS range wraps
-        // instead of failing the query. Column 1 takes two key positions, as a column of two keys does,
-        // and column 2 is not converted.
+        // A join key copier encodes TIMESTAMP and TIMESTAMP_NS columns of a mixed group as exact
+        // signed 128-bit nanoseconds (LONG128). NULL encodes as (LONG_NULL, LONG_NULL), out-of-range
+        // TIMESTAMP values keep their exact high word instead of wrapping, and decoding micros back
+        // recovers every 64-bit value losslessly. Column 1 takes two key positions, column 2 stays
+        // unconverted, and column 3 is TIMESTAMP_NS.
         final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         columnTypes.add(ColumnType.TIMESTAMP);
         columnTypes.add(ColumnType.TIMESTAMP);
+        columnTypes.add(ColumnType.TIMESTAMP_NANO);
         final ListColumnFilter columnFilter = new ListColumnFilter();
         columnFilter.add(1);
         columnFilter.add(2);
         columnFilter.add(1);
+        columnFilter.add(3);
         final BitSet writeTimestampAsNanos = new BitSet();
         writeTimestampAsNanos.set(0);
-        // a forced chunked copier of three columns is a single-method one, see
+        writeTimestampAsNanos.set(2);
+        // a forced chunked copier of four columns is a single-method one, see
         // testTimestampAsNanosValueClassesAcrossChunks() for the chunked copier
         for (int sinkType : new int[]{RecordSinkFactory.SINK_TYPE_SINGLE_METHOD, RecordSinkFactory.SINK_TYPE_LOOPING}) {
             final CairoConfiguration sinkTypeConfiguration = new CairoConfigurationWrapper(configuration) {
@@ -1356,27 +1400,36 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             );
             Assert.assertEquals(sinkType == RecordSinkFactory.SINK_TYPE_LOOPING, sink instanceof io.questdb.cairo.LoopingRecordSink);
             for (long value : TIMESTAMP_AS_NANOS_VALUES) {
-                final long nanos = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000;
+                final long microLo = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000L;
+                final long microHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.multiplyHigh(value, 1000L);
+                final long nanoLo = value;
+                final long nanoHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value >> 63;
                 final LongList written = copyTimestamps(sink, value);
                 final String message = "sinkType=" + sinkType + ", value=" + value;
-                Assert.assertEquals(message, 3, written.size());
-                Assert.assertEquals(message, nanos, written.getQuick(0));
-                Assert.assertEquals(message, value, written.getQuick(1));
-                Assert.assertEquals(message, nanos, written.getQuick(2));
+                // 3 LONG128 writes (6 longs) + 1 plain timestamp write (1 long) = 7 longs
+                Assert.assertEquals(message, 7, written.size());
+                Assert.assertEquals(message, microLo, written.getQuick(0));
+                Assert.assertEquals(message, microHi, written.getQuick(1));
+                Assert.assertEquals(message, value, written.getQuick(2));
+                Assert.assertEquals(message, microLo, written.getQuick(3));
+                Assert.assertEquals(message, microHi, written.getQuick(4));
+                Assert.assertEquals(message, nanoLo, written.getQuick(5));
+                Assert.assertEquals(message, nanoHi, written.getQuick(6));
+                Assert.assertEquals(message, value, RecordSinkFactory.decodeMicrosFromExactNanos(microLo, microHi));
             }
         }
     }
 
     @Test
     public void testTimestampAsNanosValueClassesAcrossChunks() {
-        // 600 converted TIMESTAMP columns exceed one generated method, so the copier splits them across
-        // two chunk methods, and each of them must convert and keep NULL
+        // 600 converted TIMESTAMP/TIMESTAMP_NS columns exceed one generated method, so the copier
+        // splits them across two chunk methods, and each must encode exact 128-bit nanos and NULL
         final int columnCount = 600;
         final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         final ListColumnFilter columnFilter = new ListColumnFilter();
         final BitSet writeTimestampAsNanos = new BitSet();
         for (int i = 0; i < columnCount; i++) {
-            columnTypes.add(ColumnType.TIMESTAMP);
+            columnTypes.add((i & 1) == 0 ? ColumnType.TIMESTAMP : ColumnType.TIMESTAMP_NANO);
             columnFilter.add(i + 1);
             writeTimestampAsNanos.set(i);
         }
@@ -1391,11 +1444,16 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         );
         Assert.assertFalse(sink instanceof io.questdb.cairo.LoopingRecordSink);
         for (long value : TIMESTAMP_AS_NANOS_VALUES) {
-            final long nanos = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000;
+            final long microLo = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000L;
+            final long microHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.multiplyHigh(value, 1000L);
+            final long nanoLo = value;
+            final long nanoHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value >> 63;
             final LongList written = copyTimestamps(sink, value);
-            Assert.assertEquals(columnCount, written.size());
+            Assert.assertEquals(columnCount * 2, written.size());
             for (int i = 0; i < columnCount; i++) {
-                Assert.assertEquals("column=" + i + ", value=" + value, nanos, written.getQuick(i));
+                final boolean isMicro = (i & 1) == 0;
+                Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? microLo : nanoLo, written.getQuick(i * 2));
+                Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? microHi : nanoHi, written.getQuick(i * 2 + 1));
             }
         }
     }
@@ -1490,7 +1548,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         };
     }
 
-    // returns the values that the sink writes for a record whose TIMESTAMP columns all hold value
+    // returns the values that the sink writes for a record whose TIMESTAMP/TIMESTAMP_NS columns all hold value
     private static LongList copyTimestamps(RecordSink sink, long value) {
         final LongList written = new LongList();
         sink.copy(
@@ -1501,6 +1559,12 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                     }
                 },
                 new TestRecordSink() {
+                    @Override
+                    public void putLong128(long lo, long hi) {
+                        written.add(lo);
+                        written.add(hi);
+                    }
+
                     @Override
                     public void putTimestamp(long timestamp) {
                         written.add(timestamp);

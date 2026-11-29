@@ -104,6 +104,11 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinReadsTimestampNanosKeyComparedWithMicros() throws Exception {
+        assertTimestampNanosKeyComparedWithMicros("ASOF");
+    }
+
+    @Test
     public void testAsOfJoinToleranceReadsStringKeyAfterEvacuation() throws Exception {
         // with a threshold of 1, every master row evacuates the join map into the other map
         setProperty(PropertyKey.CAIRO_SQL_ASOF_JOIN_EVACUATION_THRESHOLD, "1");
@@ -178,6 +183,11 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLtJoinReadsTimestampNanosKeyComparedWithMicros() throws Exception {
+        assertTimestampNanosKeyComparedWithMicros("LT");
+    }
+
+    @Test
     public void testProjectionAboveAsOfJoinReadsStringKeyComparedWithVarchar() throws Exception {
         // a1.v is a STRING key compared with VARCHAR a0.c. The row at 2s matches the row at 0s, whose
         // s equals c, and joins t1, so the result projects a1.v of a matched row.
@@ -229,7 +239,7 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
     @Test
     public void testRecordReadsTimestampKeyComparedWithNanosWithEitherAccessor() throws Exception {
         // A record reads a TIMESTAMP column alike through getLong() and getTimestamp(), in microseconds, when
-        // the join map stores it in nanoseconds as well, see assertTimestampKeyComparedWithNanos(): a1.k of the
+        // the join map stores it as exact 128-bit nanos as well, see assertTimestampKeyComparedWithNanos(): a1.k of the
         // rows at 1s and 3s, and NULL for the rows at 5s, 7s and 9s.
         assertMemoryLeak(() -> {
             createTimestampOverNanosTables();
@@ -241,6 +251,49 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)
                     ) {
                         final long[] expected = {1_704_067_200_000_001L, -1L, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL};
+                        final Record record = cursor.getRecord();
+                        int row = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(join + " row " + row, expected[row], record.getTimestamp(1));
+                            Assert.assertEquals(join + " row " + row, expected[row], record.getLong(1));
+                            row++;
+                        }
+                        Assert.assertEquals(expected.length, row);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRecordReadsTimestampNanosKeyComparedWithMicrosWithEitherAccessor() throws Exception {
+        // A record reads a TIMESTAMP_NS column alike through getLong() and getTimestamp(), in nanoseconds,
+        // when the join map stores it as exact 128-bit nanos.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                        ('2024-01-01T00:00:00.000001Z', '1970-01-01T00:00:01Z'),
+                        ('1969-12-31T23:59:59.999999Z', '1970-01-01T00:00:03Z'),
+                        (2305843009213693952::TIMESTAMP, '1970-01-01T00:00:05Z'),
+                        (NULL, '1970-01-01T00:00:07Z')
+                    """);
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000001000Z', '1970-01-01T00:00:00Z'),
+                        ('1969-12-31T23:59:59.999999000Z', '1970-01-01T00:00:02Z'),
+                        (0::TIMESTAMP_NS, '1970-01-01T00:00:04Z'),
+                        (NULL, '1970-01-01T00:00:06Z')
+                    """);
+            for (String join : new String[]{"ASOF", "LT"}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.setFullFatJoins(true);
+                    try (
+                            RecordCursorFactory factory = select(compiler, "SELECT a0.ts, a1.k FROM m a0 " + join + " JOIN s a1 ON a1.k = a0.k", sqlExecutionContext);
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        final long[] expected = {1_704_067_200_000_001_000L, -1000L, Numbers.LONG_NULL, Numbers.LONG_NULL};
                         final Record record = cursor.getRecord();
                         int row = 0;
                         while (cursor.hasNext()) {
@@ -360,6 +413,47 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
             for (String on : new String[]{" a1 ON a1.k = a0.k", " a1 ON a1.k = a0.k AND a1.j = a0.j"}) {
                 final String select = "SELECT a0.ts, a0.k, a1.k, a1.k::LONG k_micros, a1.ts FROM m a0 " + join + " JOIN ";
                 assertConvertedKeyJoin(TIMESTAMP_OVER_NANOS_ROWS, select + "s" + on, select + unionOf("s") + on);
+            }
+        });
+    }
+
+    private void assertTimestampNanosKeyComparedWithMicros(String join) throws Exception {
+        // Right side holds TIMESTAMP_NS while left side holds TIMESTAMP, including out-of-range
+        // TIMESTAMP values (2^61, 2^60, 9999-12-31) that must not wrap to match 0, NULL, or 1816.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k TIMESTAMP, j INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k TIMESTAMP_NS, j INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                        ('2024-01-01T00:00:00.000001Z', 1, '1970-01-01T00:00:01Z'),
+                        ('1969-12-31T23:59:59.999999Z', 1, '1970-01-01T00:00:03Z'),
+                        (2305843009213693952::TIMESTAMP, 1, '1970-01-01T00:00:05Z'),
+                        (1152921504606846976::TIMESTAMP, 1, '1970-01-01T00:00:07Z'),
+                        ('9999-12-31T23:59:59.999999Z', 1, '1970-01-01T00:00:09Z'),
+                        (NULL, 1, '1970-01-01T00:00:11Z'),
+                        (0::TIMESTAMP, 1, '1970-01-01T00:00:13Z')
+                    """);
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000001000Z', 1, '1970-01-01T00:00:00Z'),
+                        ('1969-12-31T23:59:59.999999000Z', 1, '1970-01-01T00:00:02Z'),
+                        (0::TIMESTAMP_NS, 1, '1970-01-01T00:00:04Z'),
+                        (NULL, 1, '1970-01-01T00:00:06Z'),
+                        ((-4852116231933723624)::TIMESTAMP_NS, 1, '1970-01-01T00:00:08Z')
+                    """);
+            final String expected = """
+                    ts\tk\tk1\tk_nanos\tts1
+                    1970-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.000001Z\t2024-01-01T00:00:00.000001000Z\t1704067200000001000\t1970-01-01T00:00:00.000000Z
+                    1970-01-01T00:00:03.000000Z\t1969-12-31T23:59:59.999999Z\t1969-12-31T23:59:59.999999000Z\t-1000\t1970-01-01T00:00:02.000000Z
+                    1970-01-01T00:00:05.000000Z\t75039-04-04T19:00:13.693952Z\t\tnull\t
+                    1970-01-01T00:00:07.000000Z\t38504-08-17T21:30:06.846976Z\t\tnull\t
+                    1970-01-01T00:00:09.000000Z\t9999-12-31T23:59:59.999999Z\t\tnull\t
+                    1970-01-01T00:00:11.000000Z\t\t\tnull\t1970-01-01T00:00:06.000000Z
+                    1970-01-01T00:00:13.000000Z\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000000Z\t0\t1970-01-01T00:00:04.000000Z
+                    """;
+            for (String on : new String[]{" a1 ON a1.k = a0.k", " a1 ON a1.k = a0.k AND a1.j = a0.j"}) {
+                final String select = "SELECT a0.ts, a0.k, a1.k, a1.k::LONG k_nanos, a1.ts FROM m a0 " + join + " JOIN ";
+                assertConvertedKeyJoin(expected, select + "s" + on, select + unionOf("s") + on);
             }
         });
     }

@@ -142,8 +142,8 @@ public class HashJoinGroupByKeysTest {
     public void testTimestampPairs() {
         assertKey(ColumnType.TIMESTAMP, ColumnType.TIMESTAMP, "0=1:TIMESTAMP");
         assertKey(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP_NANO, "0=1:TIMESTAMP_NS");
-        assertKey(ColumnType.TIMESTAMP, ColumnType.TIMESTAMP_NANO, "0=1:TIMESTAMP_NS,probeTimestampAsNanos");
-        assertKey(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP, "0=1:TIMESTAMP_NS,buildTimestampAsNanos");
+        assertKey(ColumnType.TIMESTAMP, ColumnType.TIMESTAMP_NANO, "0=1:LONG128,probeTimestampAsNanos,buildTimestampAsNanos");
+        assertKey(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP, "0=1:LONG128,probeTimestampAsNanos,buildTimestampAsNanos");
     }
 
     @Test
