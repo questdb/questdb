@@ -1024,11 +1024,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
             createTemporalInTable();
             for (String c : new String[]{"dt", "tm", "tn"}) {
                 assertFilterWithAndWithoutJit(c + " IN '2024-01-02'", keys(1, 2), true);
-                // A text folded from an expression, a cast included, runs on the Java filter.
-                assertFilterWithAndWithoutJit(c + " IN '2024-01-02'::VARCHAR", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN ('2024-01-02'::VARCHAR)", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN '2024-01' || '-02'", keys(1, 2), false);
-                assertFilterWithAndWithoutJit(c + " IN ('2024-01' || '-02')", keys(1, 2), false);
+                // A text folded from an expression, a cast included, compiles as the literal does.
+                assertFilterWithAndWithoutJit(c + " IN '2024-01-02'::VARCHAR", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN ('2024-01-02'::VARCHAR)", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN '2024-01' || '-02'", keys(1, 2), true);
+                assertFilterWithAndWithoutJit(c + " IN ('2024-01' || '-02')", keys(1, 2), true);
                 // A bare number in quotes is a year, never a point or an epoch.
                 assertFilterWithAndWithoutJit(c + " IN '2024'", keys(1, 2, 3, 5), true);
                 assertFilterWithAndWithoutJit(c + " NOT IN '2024'", keys(4), true);
