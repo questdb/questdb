@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -472,8 +473,11 @@ public final class BoundExpressionRewriter implements Mutable {
         if (!(expression instanceof FunctionExpression call)) {
             return expression;
         }
-        if (call.isProjectedOffset() && call.argumentAt(2) instanceof ColumnExpression) {
-            return call.argumentAt(2);
+        if (call.isProjectedOffset()) {
+            final BoundExpression timestamp = call.argumentAt(TimestampOffsetFunctionFactory.of(call).getOffsetTimestampIndex());
+            if (timestamp instanceof ColumnExpression) {
+                return timestamp;
+            }
         }
         final ObjList<BoundExpression> args = rewriteArguments.next();
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {

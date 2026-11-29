@@ -40,6 +40,7 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -53,23 +54,15 @@ import io.questdb.std.datetime.CommonUtils;
 /**
  * Factory for the dateadd function: dateadd(char period, int stride, timestamp).
  *
- * <p><b>IMPORTANT - Optimizer Integration:</b></p>
- * <p>The planner intrinsically understands this function and pushes timestamp predicates
- * through it when the timestamp column is wrapped in dateadd. For example:</p>
+ * <p>The factory declares its calls timestamp offsets, see {@link TimestampOffsetFunctionFactory}, so the planner
+ * pushes timestamp predicates through a projected call over the timestamp column. For example:</p>
  * <pre>
  *   SELECT * FROM (SELECT dateadd('h', -1, timestamp) as ts FROM t) WHERE ts > '2022-01-01'
  * </pre>
- * <p>The optimizer detects the dateadd pattern and pushes the predicate down with an offset
- * adjustment, enabling efficient interval scans on the underlying table.</p>
- *
- * <p><b>If this function's signature changes, the optimizer must be updated accordingly.</b></p>
- * <p>Specifically, the following components depend on this function's signature:</p>
- * <ul>
- *   <li>{@code FilterPushdown} - pushes predicates through projected dateadd offsets</li>
- *   <li>{@code IntervalExtractor} - applies the offset during interval extraction</li>
- * </ul>
+ * <p>The optimizer pushes the predicate down with an offset adjustment, enabling efficient interval scans on the
+ * underlying table.</p>
  */
-public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory, TimestampOffsetFunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -79,6 +72,21 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     @Override
     public String getSignature() {
         return "dateadd(AIN)";
+    }
+
+    @Override
+    public int getOffsetStrideIndex() {
+        return 1;
+    }
+
+    @Override
+    public int getOffsetTimestampIndex() {
+        return 2;
+    }
+
+    @Override
+    public int getOffsetUnitIndex() {
+        return 0;
     }
 
     @Override

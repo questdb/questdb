@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParserCallback;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -511,7 +512,8 @@ public final class ExpiryPolicyBinder implements Mutable {
      *     <li>{@code <clock> - c} for a constant {@code c >= 0}: with {@code t >= 0} and
      *         {@code c in [0, Long.MAX_VALUE]}, {@code t - c} can neither overflow nor underflow and
      *         advances exactly as {@code t} does;</li>
-     *     <li>{@code dateadd('<fixed unit>', k, <clock>)} for a constant {@code k <= 0} and a
+     *     <li>a timestamp offset of a clock, see {@link TimestampOffsetFunctionFactory}, such as
+     *         {@code dateadd('<fixed unit>', k, <clock>)}, for a constant {@code k <= 0} and a
      *         fixed-duration unit (n/u/T/s/m/h/d/w), which is {@code <clock> - c} with
      *         {@code c = -k * unit}; the amount is bounded so the scaled offset cannot overflow even
      *         on a nanosecond timeline.</li>
@@ -521,7 +523,7 @@ public final class ExpiryPolicyBinder implements Mutable {
      * arithmetic (e.g. {@code now() - now()::long * 2}) can decrease. Skipping reclamation is safe;
      * accepting one decreasing transform is not.
      */
-    private static boolean isProvenAdvancingClockExpression(ExpressionNode node) {
+    private boolean isProvenAdvancingClockExpression(ExpressionNode node) {
         if (isBareClockFunction(node)) {
             return true;
         }
@@ -538,13 +540,11 @@ public final class ExpiryPolicyBinder implements Mutable {
                 return false;
             }
         }
-        if (node.type == ExpressionNode.FUNCTION
-                && node.paramCount == 3
-                && SqlKeywords.isDateaddKeyword(node.token)) {
-            // function args are stored reversed: [timestamp, amount, unit]
-            final ExpressionNode clockArg = node.args.getQuick(0);
-            final ExpressionNode amountArg = node.args.getQuick(1);
-            final ExpressionNode unitArg = node.args.getQuick(2);
+        final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(ctx.functionFactoryCache, node);
+        if (offset != null) {
+            final ExpressionNode clockArg = TimestampOffsetFunctionFactory.argument(node, offset.getOffsetTimestampIndex());
+            final ExpressionNode amountArg = TimestampOffsetFunctionFactory.argument(node, offset.getOffsetStrideIndex());
+            final ExpressionNode unitArg = TimestampOffsetFunctionFactory.argument(node, offset.getOffsetUnitIndex());
             if (!isBareClockFunction(clockArg)) {
                 return false;
             }

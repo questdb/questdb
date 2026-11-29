@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalOperation;
@@ -290,9 +291,26 @@ public final class IntervalExtractor implements Mutable {
         }
         return left instanceof FunctionExpression l && right instanceof FunctionExpression r
                 && l.isProjectedOffset() && r.isProjectedOffset()
-                && ((ConstantExpression) l.argumentAt(0)).getLongValue() == ((ConstantExpression) r.argumentAt(0)).getLongValue()
-                && ((ConstantExpression) l.argumentAt(1)).getLongValue() == ((ConstantExpression) r.argumentAt(1)).getLongValue()
-                && isSameOffset(l.argumentAt(2), r.argumentAt(2));
+                && offsetUnit(l) == offsetUnit(r) && offsetStride(l) == offsetStride(r)
+                && isSameOffset(offsetTimestamp(l), offsetTimestamp(r));
+    }
+
+    private static TimestampOffsetFunctionFactory offsetLayout(FunctionExpression offset) {
+        final TimestampOffsetFunctionFactory layout = TimestampOffsetFunctionFactory.of(offset);
+        assert layout != null : "projected offset of a call that declares no timestamp offset";
+        return layout;
+    }
+
+    private static long offsetStride(FunctionExpression offset) {
+        return ((ConstantExpression) offset.argumentAt(offsetLayout(offset).getOffsetStrideIndex())).getLongValue();
+    }
+
+    private static BoundExpression offsetTimestamp(FunctionExpression offset) {
+        return offset.argumentAt(offsetLayout(offset).getOffsetTimestampIndex());
+    }
+
+    private static char offsetUnit(FunctionExpression offset) {
+        return (char) ((ConstantExpression) offset.argumentAt(offsetLayout(offset).getOffsetUnitIndex())).getLongValue();
     }
 
     private static boolean isSameResidual(BoundExpression residual, BoundExpression other) {
@@ -966,12 +984,12 @@ public final class IntervalExtractor implements Mutable {
             return predicate;
         }
         FunctionExpression offset = outerOffset;
-        while (offset.argumentAt(2) instanceof FunctionExpression inner) {
+        while (offsetTimestamp(offset) instanceof FunctionExpression inner) {
             offset = inner;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        final char unit = (char) ((ConstantExpression) offset.argumentAt(0)).getLongValue();
-        final int stride = (int) ((ConstantExpression) offset.argumentAt(1)).getLongValue();
+        final char unit = offsetUnit(offset);
+        final int stride = (int) offsetStride(offset);
         final TimestampDriver.TimestampAddMethod addMethod = driver.getAddMethod(unit);
         if (addMethod == null || stride == Numbers.INT_NULL) {
             return predicate;

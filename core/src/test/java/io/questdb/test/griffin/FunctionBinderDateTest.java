@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -198,6 +199,36 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("9_223_372_036_854_775_807"), input, null, sqlExecutionContext)), 0, -1, false);
                 assertOrderFacts(rewriter.substituteColumn(shift, 72, binder.bind(cast(constant("0"), "timestamp"), input, null, sqlExecutionContext)), 0, -1, false);
             }
+        });
+    }
+
+    @Test
+    public void testTimestampOffsetDeclaredByItsFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(71, "i", ColumnType.INT, true).add(72, "ts", ColumnType.TIMESTAMP_MICRO, true);
+            final ObjList<ExpressionNode> arguments = new ObjList<>();
+            arguments.add(constant("'h'"));
+            arguments.add(constant("-1"));
+            arguments.add(literal("ts"));
+            for (String name : new String[]{"dateadd", "DateAdd"}) {
+                final ExpressionNode dateadd = call(name, arguments);
+                final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), dateadd);
+                Assert.assertNotNull(name, offset);
+                Assert.assertEquals("'h'", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetUnitIndex()).token);
+                Assert.assertEquals("-1", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetStrideIndex()).token);
+                Assert.assertEquals("ts", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetTimestampIndex()).token);
+            }
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final BoundExpression bound = binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                Assert.assertNotNull(TimestampOffsetFunctionFactory.of(bound));
+                Assert.assertNull(TimestampOffsetFunctionFactory.of(binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext)));
+            }
+            // The time zone overload adds its stride in local time, and declares no offset.
+            arguments.add(constant("'Europe/Berlin'"));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), call("dateadd", arguments)));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), literal("dateadd")));
+            Assert.assertNull(TimestampOffsetFunctionFactory.of(engine.getFunctionFactoryCache(), null));
         });
     }
 

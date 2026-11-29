@@ -27,8 +27,8 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolKeyExtractor;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -364,17 +364,22 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * A dateadd with a constant unit and INT stride over a plain input column. Over the input's designated timestamp
-     * any unit qualifies; over another column only a fixed-duration unit does.
+     * A timestamp offset, see {@link TimestampOffsetFunctionFactory}, with a constant unit and INT stride over a plain
+     * input column. Over the input's designated timestamp any unit qualifies; over another column only a fixed-duration
+     * unit does.
      */
     private static boolean isTimestampOffset(BoundExpression expression, OutputSchema input) {
-        return expression instanceof FunctionExpression call && call.getArgumentCount() == 3
-                && SqlKeywords.isDateaddKeyword(call.getName())
-                && call.argumentAt(0) instanceof ConstantExpression
-                && call.argumentAt(1) instanceof ConstantExpression stride && stride.isLiteral()
+        final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(expression);
+        if (offset == null) {
+            return false;
+        }
+        final FunctionExpression call = (FunctionExpression) expression;
+        final BoundExpression unit = call.argumentAt(offset.getOffsetUnitIndex());
+        return unit instanceof ConstantExpression
+                && call.argumentAt(offset.getOffsetStrideIndex()) instanceof ConstantExpression stride && stride.isLiteral()
                 && stride.getDataType() == ColumnType.INT
-                && call.argumentAt(2) instanceof ColumnExpression column && column.isDirectReference()
-                && (column.getColumnId() == input.getTimestampColumnId() || LogicalPlans.isFixedDurationDateaddUnit(call.argumentAt(0)));
+                && call.argumentAt(offset.getOffsetTimestampIndex()) instanceof ColumnExpression column && column.isDirectReference()
+                && (column.getColumnId() == input.getTimestampColumnId() || LogicalPlans.isFixedDurationDateaddUnit(unit));
     }
 
     /**
