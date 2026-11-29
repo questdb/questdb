@@ -36,6 +36,7 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -154,6 +155,7 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "commitWithRoleFence" -> InvocationHandler.invokeDefault(proxy, method, args);
                     case "commit" -> {
                         commitCalled.incrementAndGet();
                         yield null;
