@@ -1774,16 +1774,6 @@ public class SqlUtil {
     }
 
     /**
-     * True when the factory, or a factory under it along the base chain, reads long_sequence().
-     */
-    public static boolean isLongSequence(RecordCursorFactory factory) {
-        while (factory != null && !factory.getClass().getSimpleName().contains("LongSequence")) {
-            factory = factory.getBaseFactory();
-        }
-        return factory != null;
-    }
-
-    /**
      * Interpolates between two adjacent sorted values the way percentile_cont() does:
      * {@code lo + (hi - lo) * fraction}. The difference {@code hi - lo} overflows to infinity
      * when {@code lo} and {@code hi} are huge and of opposite signs, although the result lies

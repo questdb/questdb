@@ -271,7 +271,7 @@ public final class FunctionBindingHarness implements Closeable {
         }
     }
 
-    public FunctionExpression commuteEquality(FunctionExpression original) {
+    public FunctionExpression commuteEquality(FunctionExpression original) throws SqlException {
         return rewriter.commuteEquality(original);
     }
 

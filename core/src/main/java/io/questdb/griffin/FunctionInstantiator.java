@@ -773,6 +773,9 @@ public final class FunctionInstantiator implements Mutable {
             } else {
                 FunctionResolver.wrapRuntimeConstants(call, frame.functions);
             }
+            // The resolver empties the argument list once the factory consumes it.
+            final int timestampIndex = call.getTimestampArgumentIndex();
+            final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;
             Function function = resolver.createFunction(overload, call.getPosition(), overload.getName(),
                     count == 0 ? null : frame.functions, count == 0 ? null : frame.positions, executionContext);
             if (hasSharedBound) {
@@ -795,7 +798,7 @@ public final class FunctionInstantiator implements Mutable {
                         && (BoundExpression.functionFlags(function) & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
                     throw new IllegalStateException("bound function semantics have changed");
                 }
-                if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, frame.functions)) {
+                if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
                     throw new IllegalStateException("declared timestamp order differs from the built function");
                 }
                 return function;
@@ -845,24 +848,23 @@ public final class FunctionInstantiator implements Mutable {
 
     /**
      * Whether the timestamp order a monotonic timestamp factory declares for the call holds for the function built for
-     * it over {@code arguments}: the order the binder recorded is the declared one, see
-     * {@link FunctionExpression#getOrderArgumentIndex} and {@link FunctionExpression#isOrderIdentity}, a declared
-     * identity is the built timestamp argument itself, see
-     * {@link MonotonicTimestampFunctionFactory#isIdentity}, a declared order holds for the built function, see
-     * {@link MonotonicTimestampFunctionFactory#preservesTimestampOrder}, and when every argument but the timestamp
-     * argument is a constant, the declaration answers as the built function does.
+     * it, whose timestamp argument the factory received as {@code timestampArgument}: the order facts the binder
+     * recorded are the declared ones, see {@link MonotonicTimestampFunctionFactory#isOrderFactsRecorded}, a declared
+     * identity is the built timestamp argument itself, see {@link MonotonicTimestampFunctionFactory#isIdentity}, a
+     * declared order holds for the built function, see {@link MonotonicTimestampFunctionFactory#preservesTimestampOrder},
+     * and when every argument but the timestamp argument is a constant, the declaration answers as the built function
+     * does.
      */
-    private boolean isDeclaredTimestampOrder(FunctionExpression call, Function function, ObjList<Function> arguments) throws SqlException {
-        if (call.getOrderArgumentIndex() != MonotonicTimestampFunctionFactory.orderArgumentIndex(call, constantArguments)
-                || call.isOrderIdentity() != MonotonicTimestampFunctionFactory.isIdentityCall(call, constantArguments)) {
+    private boolean isDeclaredTimestampOrder(FunctionExpression call, Function function, Function timestampArgument) throws SqlException {
+        if (!MonotonicTimestampFunctionFactory.isOrderFactsRecorded(call, constantArguments)) {
             return false;
         }
         final MonotonicTimestampFunctionFactory factory = MonotonicTimestampFunctionFactory.of(call);
         if (factory == null) {
             return true;
         }
-        final int timestampIndex = factory.getTimestampArgumentIndex(call, constantArguments);
-        if (timestampIndex >= 0 && factory.isIdentity(call, constantArguments) && function != arguments.getQuick(timestampIndex)) {
+        final int timestampIndex = call.getTimestampArgumentIndex();
+        if (call.isOrderIdentity() && function != timestampArgument) {
             return false;
         }
         if (!(function instanceof MonotonicTimestampFunction monotonic)) {

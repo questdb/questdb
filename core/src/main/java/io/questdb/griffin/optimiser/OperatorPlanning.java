@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
-import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -122,6 +121,8 @@ final class OperatorPlanning implements Mutable {
     private final OptimiserContext context;
     private final ObjList<JoinInput> generatedInputs = new ObjList<>();
     private final HashJoinAggregationPlanning hashJoinPlanning;
+    // The steps the order fact a decision reads relies on, which the decision pins once it acts on the fact.
+    private final ObjList<JoinInput> proofPins = new ObjList<>();
     private final IntList readIds;
     private final IntList undecidedInputIndexes = new IntList();
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
@@ -144,6 +145,7 @@ final class OperatorPlanning implements Mutable {
         generatedInputs.clear();
         hashJoinPlanning.clear();
         frameInputLo = 0;
+        proofPins.clear();
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
@@ -217,12 +219,13 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The algorithm of a single-key sort whose input emits its rows in the order of the key, see
-     * {@link #isKeyOrdered}, null for any other sort: the sort keeps the input's order, see
+     * {@link PhysicalProperties#isKeyOrdered}, null for any other sort: the sort keeps the input's order, see
      * {@link SortPlan.Algorithm#INPUT_ORDER}, when it designates no other timestamp than the input, and declares its own
-     * designated timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}.
+     * designated timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}. Adds to
+     * {@code pins} the steps the proof relies on.
      */
-    private static SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort) {
-        if (sort.getColumnIds().size() != 1 || !isKeyOrdered(sort)) {
+    private static SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, ObjList<JoinInput> pins) {
+        if (sort.getColumnIds().size() != 1 || !PhysicalProperties.isKeyOrdered(sort, pins)) {
             return null;
         }
         final int sortedIndex = sort.getOutput().getTimestampIndex();
@@ -320,22 +323,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Whether the plan follows the order advice of its ordered input, see {@link PhysicalProperties#orderedInput}: a
-     * folded filter, a LIMIT its input applies, a projection, a sort that keeps the input order, a window and a window
-     * join whose steps join serially do; a DISTINCT, a HORIZON JOIN, a LATEST BY, a set operation and any other filter,
-     * LIMIT or window join do not.
-     */
-    private static boolean isAdvicePassed(LogicalPlan plan) {
-        return switch (plan) {
-            case FilterPlan filter -> filter.getAlgorithm() != null && filter.getAlgorithm().isFolded();
-            case LimitPlan limit -> limit.getApplication() == LimitPlan.Application.INPUT;
-            case WindowJoinPlan windowJoin -> isSerialWindowJoin(windowJoin);
-            case DistinctPlan _, HorizonJoinPlan _, LatestByPlan _, SetOperationPlan _ -> false;
-            default -> true;
-        };
-    }
-
-    /**
      * True when a consumer that reads the rows of the plan by row id, {@code isRandomAccessRead}, or again, reads a
      * copy of them, see {@link #copyRows}: the plan lacks random access because a stream GROUP BY under it does, see
      * {@link PhysicalProperties#isRandomAccessLostToStream}, or rewinding it computes them again, see
@@ -385,16 +372,6 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return true;
-    }
-
-    /**
-     * True when the input of the sort emits its rows in the order of the sort's first key, see
-     * {@link PhysicalProperties#orderOf}.
-     */
-    private static boolean isKeyOrdered(SortPlan sort) {
-        final LogicalPlan input = sort.getChild();
-        return PhysicalProperties.orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)))
-                == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**
@@ -468,21 +445,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when every step of the window join that joins, see {@link WindowJoinStep.NullExtension#NONE}, joins
-     * serially, so the window join follows the order advice of its master.
-     */
-    private static boolean isSerialWindowJoin(WindowJoinPlan windowJoin) {
-        final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            final WindowJoinStep step = steps.getQuick(i);
-            if (step.getNullExtension() == WindowJoinStep.NullExtension.NONE && step.getAlgorithm() != WindowJoinStep.Algorithm.SERIAL) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * Decides how the generator reads the producer of a domain read: through a shared cursor of the factory it builds
      * once for the producer when the producer's GROUP BY serves them, counting the read as one more consumer of the
      * producer's rows, else from a factory it builds for the producer's plan again.
@@ -513,17 +475,6 @@ final class OperatorPlanning implements Mutable {
      */
     private static LogicalPlan sharedTarget(LogicalPlan source) {
         return LogicalPlans.unwrapColumnProjections(LogicalPlans.leadingBranch(source));
-    }
-
-    /**
-     * The order the input of the sort emits the sort's first key in, as the plan proves it, see
-     * {@link PhysicalProperties#orderOf}, when that key is the input's designated timestamp;
-     * {@link PhysicalProperties.ScanDirection#OTHER} for any other key.
-     */
-    private static PhysicalProperties.ScanDirection timestampKeyOrder(SortPlan sort) {
-        final LogicalPlan input = sort.getChild();
-        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        return keyIndex == PhysicalProperties.timestampIndex(input) ? PhysicalProperties.orderOf(input, keyIndex) : PhysicalProperties.ScanDirection.OTHER;
     }
 
     /**
@@ -696,19 +647,6 @@ final class OperatorPlanning implements Mutable {
         return algorithm;
     }
 
-    private boolean isAdviceFollowed(LogicalPlan plan) {
-        return PhysicalProperties.followsOrderAdvice(plan) == PhysicalProperties.Capability.YES;
-    }
-
-    /**
-     * Reads the order of the master of a join step, the first {@code inputCount} ordered inputs of the join, and
-     * reports whether it emits its rows in ascending designated timestamp order.
-     */
-    private boolean isAscendingMasterRead(JoinPlan join, int inputCount) {
-        readJoinOrder(join, inputCount, false, true);
-        return PhysicalProperties.masterScanDirection(join, inputCount) == PhysicalProperties.ScanDirection.FORWARD;
-    }
-
     /**
      * Whether the generator sorts by encoded keys: sorting by them is enabled, and every key has an encodable type.
      */
@@ -727,13 +665,13 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Whether the fill reads its input in the order the input delivers: ascending by the bucket, see
-     * {@link #isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
+     * {@link PhysicalProperties#isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
      * {@link PlanToFactoryRules#isPrevRowRead}, needs an input with random access as well, or a copy that gives it, see
-     * {@link #copyInput}.
+     * {@link #copyInput}. Adds to {@code pins} the steps the order relies on.
      */
-    static boolean isFillInputOrdered(FillPlan fill) {
+    static boolean isFillInputOrdered(FillPlan fill, ObjList<JoinInput> pins) {
         final LogicalPlan input = fill.getChild();
-        return isFillBucketOrdered(fill)
+        return PhysicalProperties.isFillBucketOrdered(fill, pins)
                 && (!PlanToFactoryRules.isPrevRowRead(fill) || PhysicalProperties.supportsRandomAccess(input) == PhysicalProperties.Capability.YES
                 || isRandomAccessCopyable(input));
     }
@@ -956,10 +894,12 @@ final class OperatorPlanning implements Mutable {
      * Decides whether the GROUP BY streams, see {@link AggregatePlan#getStreamKeyIndex()}, and records it. A GROUP BY
      * keeps its map when its consumer bounds a sort by one LONG column, or a TIMESTAMP column other than the stream
      * key, by a top-K count: the long top-K of the map scans the map in place. A stream GROUP BY scans its input
-     * backward for a consumer that requests the key descending, which only the parallel one can. A consumer that reads
-     * its rows again or by row id reads a copy of them, see {@link #copyRows}.
+     * backward for a consumer that requests the key descending, which only the parallel one can, and pins the steps the
+     * order of its key relies on, see {@link #pinProof}. A consumer that reads its rows again or by row id reads a copy
+     * of them, see {@link #copyRows}.
      */
     private void planStream(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
+        proofPins.clear();
         final int keyIndex = streamKeyIndex(aggregate, base);
         final int keyColumnId = keyIndex < 0 ? -1 : aggregate.getOutput().getColumnId(keyIndex);
         final int requestedColumnId = aggregate.getRequestedOrderColumnId();
@@ -974,12 +914,14 @@ final class OperatorPlanning implements Mutable {
         final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
                 && (algorithm == AggregatePlan.Algorithm.PARALLEL || algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER);
         aggregate.setStreaming(keyIndex, isBackward);
+        pinProof();
     }
 
     /**
      * The index of the grouping expression a stream GROUP BY can finish its groups by, -1 for none: one that never
-     * decreases along the input rows, see {@link #isAscendingKey}, of a serial or parallel GROUP BY without grouping
-     * sets or shared reads that may stream at all, see {@link #isStreamable}.
+     * decreases along the input rows, see {@link PhysicalProperties#isAscendingKey}, of a serial or parallel GROUP BY
+     * without grouping sets or shared reads that may stream at all, see {@link #isStreamable}. Adds to the proof's
+     * pins the steps the order of that key relies on.
      */
     private int streamKeyIndex(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
@@ -990,7 +932,7 @@ final class OperatorPlanning implements Mutable {
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (isAscendingKey(aggregate, keys.getQuick(i), isParallel)) {
+            if (PhysicalProperties.isAscendingKey(aggregate, keys.getQuick(i), isParallel, proofPins)) {
                 return i;
             }
         }
@@ -1027,14 +969,14 @@ final class OperatorPlanning implements Mutable {
      * How the stream GROUP BY that aggregates the buckets of an interpolating SAMPLE BY runs, see
      * {@link SampleByPlan#getPreAggregation()}; null when the interpolating factory aggregates the rows itself. The
      * SAMPLE BY binds a bucket, see {@link SampleByPlan#getBucket()}, that never decreases along the rows of the base
-     * read forward, see {@link #isAscendingKey}, and may stream, see {@link #isStreamable}, with aggregates whose
+     * read forward, see {@link PhysicalProperties#isAscendingKey}, and may stream, see {@link #isStreamable}, with aggregates whose
      * fixed-size states the interpolation copies, see {@link BoundExpression#SCALAR_STATE}. It runs in parallel where a
-     * GROUP BY over the base would.
+     * GROUP BY over the base would. Adds to the proof's pins the steps the order of the bucket relies on.
      */
     private AggregatePlan.Algorithm preAggregation(SampleByPlan sample, LogicalPlan base) throws SqlException {
         final BoundExpression bucket = sample.getBucket();
         if (bucket == null || !LogicalPlans.isStableWithinExecution(bucket) || !isStreamable(sample, base)
-                || !isAscendingKey(sample, bucket, false)) {
+                || !PhysicalProperties.isAscendingKey(sample, bucket, false, proofPins)) {
             return null;
         }
         final ObjList<FunctionExpression> aggregates = sample.getAggregates();
@@ -1053,6 +995,12 @@ final class OperatorPlanning implements Mutable {
         return isStolenFilter(base, FilterConsumer.FRAME_REDUCER) ? AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER : AggregatePlan.Algorithm.SERIAL;
     }
 
+    /**
+     * Decides how the generator builds the aggregate. A GROUP BY whose functions read the designated timestamp of its
+     * base or depend on the order of its rows, see {@link LogicalPlans#hasTimestampAggregate} and
+     * {@link LogicalPlans#hasTableOrderAggregate}, pins the steps the direction of the base relies on, and a stream
+     * GROUP BY those the order of its key relies on, see {@link #pinProof}; any other GROUP BY reads no order.
+     */
     private void planAggregate(AggregatePlan aggregate) throws SqlException {
         final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
         if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
@@ -1080,14 +1028,18 @@ final class OperatorPlanning implements Mutable {
             return;
         }
         final LogicalPlan base = PlanToFactoryRules.aggregateBase(aggregate);
-        readOrder(base, false, true);
+        proofPins.clear();
         if (LogicalPlans.hasTimestampAggregate(aggregate.getAggregates())) {
             final LogicalPlan input = LogicalPlans.skipRenames(aggregate.getChild());
             final int baseTimestampIndex = timestampIndex(base);
             final int timestampIndex = base != input ? PlanToFactoryRules.projectedTimestampIndex((ProjectPlan) input, baseTimestampIndex) : baseTimestampIndex;
+            PhysicalProperties.scanDirection(base, proofPins);
             validateTimestampAggregates(aggregate.getAggregates(), aggregate.getChild().getOutput(), timestampIndex,
                     baseTimestampIndex == timestampIndex && scanDirection(base) == PhysicalProperties.ScanDirection.FORWARD);
+        } else if (LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates())) {
+            PhysicalProperties.scanDirection(base, proofPins);
         }
+        pinProof();
         aggregate.setAlgorithm(aggregateAlgorithm(aggregate, base));
         planStream(aggregate, base);
     }
@@ -1145,15 +1097,17 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides how the fill reads the buckets of its input, and the copy it reads them from, see {@link #copyInput}: in
      * the order the input delivers, see {@link #isFillInputOrdered}, when the input, or a copy of it, also gives row ids
-     * to a fill that reads the rows of PREV values again by them, see {@link PlanToFactoryRules#isPrevRowRead}.
+     * to a fill that reads the rows of PREV values again by them, see {@link PlanToFactoryRules#isPrevRowRead}, pinning
+     * the steps that order relies on, see {@link #pinProof}.
      */
     private void planFill(FillPlan fill) {
         if (isSampleByRowsFill(fill)) {
             fill.setAlgorithm(FillPlan.Algorithm.SAMPLE_BY_ROWS);
         } else {
-            final boolean isInputOrdered = isFillInputOrdered(fill);
+            proofPins.clear();
+            final boolean isInputOrdered = isFillInputOrdered(fill, proofPins);
             if (isInputOrdered) {
-                readOrder(fill.getChild(), false, true);
+                pinProof();
             }
             fill.setAlgorithm(isInputOrdered ? FillPlan.Algorithm.INPUT_ORDER : FillPlan.Algorithm.SORTED);
         }
@@ -1217,32 +1171,33 @@ final class OperatorPlanning implements Mutable {
             final LogicalPlan slave = step.getInput();
             if (step.getJoinType().isRelational()) {
                 planRelationalStep(join, i, step);
-                copyStepInputs(join, i);
-                step.setFilterAlgorithm(joinFilterAlgorithm(step));
-                continue;
-            }
-            switch (step.getJoinType()) {
-                case UNNEST -> {
-                    step.setAlgorithm(JoinInput.Algorithm.UNNEST);
-                    copyStepInputs(join, i);
-                }
-                case ASOF, LT -> {
-                    validateTimeSeriesOrders(join, i, slave, step.getPosition());
-                    final JoinInput.Algorithm algorithm = temporalAlgorithm(join, i, step);
-                    if (algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
-                        validateFullFatTemporalSlave(step);
+            } else {
+                switch (step.getJoinType()) {
+                    case UNNEST -> step.setAlgorithm(JoinInput.Algorithm.UNNEST);
+                    case ASOF, LT -> {
+                        validateTimeSeriesOrders(join, i, slave, step.getPosition());
+                        final JoinInput.Algorithm algorithm = temporalAlgorithm(join, i, step);
+                        if (algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
+                            validateFullFatTemporalSlave(step);
+                        }
+                        step.setAlgorithm(algorithm);
                     }
-                    step.setAlgorithm(algorithm);
-                    copyStepInputs(join, i);
+                    case SPLICE -> {
+                        validateTimeSeriesOrders(join, i, slave, step.getPosition());
+                        step.setAlgorithm(JoinInput.Algorithm.SPLICE);
+                    }
+                }
+            }
+            copyStepInputs(join, i);
+            // The random access SPLICE needs and the tables the time-frame scan maps symbol keys by include the copies.
+            switch (step.getJoinType()) {
+                case ASOF, LT -> {
                     step.setKeyCheck(planKeyLookups(step.getKeys(), ordered.getQuick(i - 1).getOutput()));
-                    step.setTimeFrameScan(algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
+                    step.setTimeFrameScan(step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
                             && isKeyedTemporalStep(join, i, step) ? timeFrameScan(join, i, step) : null);
                 }
-                case SPLICE -> {
-                    validateTimeSeriesOrders(join, i, slave, step.getPosition());
-                    step.setAlgorithm(JoinInput.Algorithm.SPLICE);
-                    copyStepInputs(join, i);
-                    validateSplice(join, i, step);
+                case SPLICE -> validateSplice(join, i, step);
+                default -> {
                 }
             }
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
@@ -1274,7 +1229,8 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides how a LATEST BY that does not scan a table reads its base: by row id when the base offers it, else twice,
      * the latest row of each key and then the rows at their positions, from a copy of rows a stream GROUP BY would
-     * compute again, see {@link #copyInput}.
+     * compute again, see {@link #copyInput}. The light one that takes the last row of a key as its latest pins the steps
+     * the ascending order of its input relies on, see {@link #pinProof}.
      */
     private void planLatestBy(LatestByPlan latest) {
         if (PlanToFactoryRules.latestByScan(latest) != null) {
@@ -1282,13 +1238,14 @@ final class OperatorPlanning implements Mutable {
         }
         final LogicalPlan input = latest.getChild();
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);
+        proofPins.clear();
         final boolean isAscending = latest.isTimestampOrderInherited() && PhysicalProperties.orderOf(input,
-                input.getOutput().getColumnIndexById(latest.getTimestampColumnId())) == PhysicalProperties.ScanDirection.FORWARD;
-        if (isAscending) {
-            readOrder(base, false, true);
-        }
+                input.getOutput().getColumnIndexById(latest.getTimestampColumnId()), proofPins) == PhysicalProperties.ScanDirection.FORWARD;
         latest.setAlgorithm(!isRandomAccess(base) ? LatestByPlan.Algorithm.MATERIALIZED
                 : isAscending ? LatestByPlan.Algorithm.ASCENDING_LIGHT : LatestByPlan.Algorithm.LIGHT);
+        if (latest.getAlgorithm() == LatestByPlan.Algorithm.ASCENDING_LIGHT) {
+            pinProof();
+        }
         copyInput(latest, 0);
     }
 
@@ -1326,6 +1283,11 @@ final class OperatorPlanning implements Mutable {
         copyInput(limit, 0);
     }
 
+    /**
+     * Decides which operator applies the LIMIT and how the sort under it implements it. A sort that keeps the order its
+     * input delivers, or stops early by the proven order of its first key, pins the steps that order relies on, see
+     * {@link #pinProof}; a sort that sorts its input whole pins none.
+     */
     private void planLimitApplication(LimitPlan limit) {
         final LogicalPlan limited = limit.getChild();
         if (!LogicalPlans.hasSortUnderStableProjects(limited)) {
@@ -1342,22 +1304,19 @@ final class OperatorPlanning implements Mutable {
         final SortPlan sort = (SortPlan) LogicalPlans.skipProjects(limited);
         final LogicalPlan input = sort.getChild();
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        final boolean isTimestampOrdered = isTimestampOrdered(sort);
-        final SortPlan.Algorithm keyOrderAlgorithm = isRowIdSortRequired(sort) ? null : deliveredSortAlgorithm(sort);
-        final boolean isOrderDelivered = keyOrderAlgorithm != null
-                || !isRowIdSortRequired(sort) && isAdviceFollowed(input) && PlanToFactoryRules.hasAdvisedInput(input);
-        final SortPlan.Algorithm deliveredAlgorithm = keyOrderAlgorithm != null ? keyOrderAlgorithm : SortPlan.Algorithm.INPUT_ORDER;
-        if (keyOrderAlgorithm != null || isTimestampOrdered) {
-            readOrder(input, false, true);
+        final boolean isRowIdSortRequired = isRowIdSortRequired(sort);
+        proofPins.clear();
+        SortPlan.Algorithm deliveredAlgorithm = isRowIdSortRequired ? null : deliveredSortAlgorithm(sort, proofPins);
+        if (deliveredAlgorithm == null && !isRowIdSortRequired && PhysicalProperties.isOrderAdviceDelivered(input, proofPins)) {
+            deliveredAlgorithm = SortPlan.Algorithm.INPUT_ORDER;
         }
-        if (isInputLimit(input)) {
-            limit.setApplication(LimitPlan.Application.INPUT);
-            sort.setAlgorithm(isOrderDelivered ? deliveredAlgorithm : sortAlgorithm(input));
-            return;
-        }
-        if (isOrderDelivered) {
-            limit.setApplication(LimitPlan.Application.OPERATOR);
-            sort.setAlgorithm(deliveredAlgorithm);
+        final boolean isInputLimit = isInputLimit(input);
+        if (isInputLimit || deliveredAlgorithm != null) {
+            limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT : LimitPlan.Application.OPERATOR);
+            if (deliveredAlgorithm != null) {
+                pinProof();
+            }
+            sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(input));
             return;
         }
         final BoundExpression lo = limit.getLo();
@@ -1371,19 +1330,21 @@ final class OperatorPlanning implements Mutable {
             sort.setAlgorithm(sortAlgorithm(input));
             return;
         }
+        limit.setApplication(LimitPlan.Application.SORT);
         if (!isRandomAccess) {
-            limit.setApplication(LimitPlan.Application.SORT);
-            if (isCopiedPresorted(sort)) {
-                readOrder(input, false, true);
-                sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED);
+            if (PhysicalProperties.isCopiedPresorted(sort, proofPins)) {
+                pinProof();
+                sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED, PhysicalProperties.isScanAgainstOrder(sort));
             } else {
                 sort.setAlgorithm(SortPlan.Algorithm.COPIED_LIMITED);
             }
             return;
         }
-        limit.setApplication(LimitPlan.Application.SORT);
-        if (isTimestampOrdered || !isTopKCount(lo, hi)) {
-            sort.setAlgorithm(isTimestampOrdered ? SortPlan.Algorithm.PRESORTED_LIMITED : SortPlan.Algorithm.LIMITED);
+        if (PhysicalProperties.isTimestampOrdered(sort, proofPins)) {
+            pinProof();
+            sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_LIMITED);
+        } else if (!isTopKCount(lo, hi)) {
+            sort.setAlgorithm(SortPlan.Algorithm.LIMITED);
         } else if (sort.getColumnIds().size() == 1
                 && PhysicalProperties.supportsLongTopK(input, keyIndex) == PhysicalProperties.Capability.YES) {
             sort.setAlgorithm(SortPlan.Algorithm.LONG_TOP_K);
@@ -1397,11 +1358,13 @@ final class OperatorPlanning implements Mutable {
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
         step.setNullKeyCheck(PlanToFactoryRules.isMasterNullKeyChecked(step) ? nullKeyCheck(step, master) : null);
         final int markoutIndex = master.getColumnIndexById(step.getMarkoutTimestampColumnId());
+        proofPins.clear();
         if (markoutIndex >= 0 && markoutIndex == PhysicalProperties.masterTimestampIndex(join, inputIndex)
                 && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
                 || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput()))
                 && PhysicalProperties.isLongSequence(slave) == PhysicalProperties.Capability.YES
-                && isAscendingMasterRead(join, inputIndex)) {
+                && PhysicalProperties.masterScanDirection(join, inputIndex, proofPins) == PhysicalProperties.ScanDirection.FORWARD) {
+            pinProof();
             step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
@@ -1422,26 +1385,32 @@ final class OperatorPlanning implements Mutable {
             validateConsumedTimestamp(sampled);
         }
         final LogicalPlan base = PlanToFactoryRules.sampleByBase(sample);
-        readOrder(base, false, true);
         final int baseTimestampIndex = timestampIndex(base);
         final int timestampIndex = sample.isTimestampRequired() ? baseTimestampIndex : sampled.getOutput().getColumnIndexById(sample.getTimestampColumnId());
         if (timestampIndex < 0) {
             throw SqlException.$(sample.getPosition(), "base query does not provide designated TIMESTAMP column");
         }
-        if (scanDirection(base) != PhysicalProperties.ScanDirection.FORWARD) {
+        proofPins.clear();
+        if (scanDirection(base, proofPins) != PhysicalProperties.ScanDirection.FORWARD) {
             throw SqlException.$(sample.getPosition(), sample.isJoinInput()
                     ? "ASC order over TIMESTAMP column is required but not provided"
                     : "base query does not provide ASC order over designated TIMESTAMP column");
         }
         validateTimestampAggregates(sample.getAggregates(), sampled.getOutput(), timestampIndex, baseTimestampIndex == timestampIndex);
+        pinProof();
         sample.setAlgorithm(sampleByAlgorithm(sample, base));
-        sample.setPreAggregation(sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE ? preAggregation(sample, base) : null);
+        final AggregatePlan.Algorithm preAggregation = sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE ? preAggregation(sample, base) : null;
+        if (preAggregation != null) {
+            pinProof();
+        }
+        sample.setPreAggregation(preAggregation);
     }
 
     /**
      * Decides whether a UNION ALL merges its branches in the requested timestamp order: the left branch must emit
      * that order, and the right branch emits it or is sorted into it. A right branch is sorted only for the merge, as
-     * the consumer of a concatenation sorts all of its rows again.
+     * the consumer of a concatenation sorts all of its rows again. A merge pins the steps the order of each branch it
+     * does not sort relies on, see {@link #pinProof}.
      */
     private void planSetOperation(SetOperationPlan operation) {
         final SortDirection direction = operation.getRequestedOrderDirection();
@@ -1453,19 +1422,21 @@ final class OperatorPlanning implements Mutable {
         final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(direction);
         final LogicalPlan left = operation.getLeft();
         final LogicalPlan right = operation.getRight();
-        final PhysicalProperties.ScanDirection rightDirection = PhysicalProperties.orderOf(right, orderIndex);
         boolean isMerged = false;
         SortPlan.Algorithm rightSort = null;
         if (orderIndex == PhysicalProperties.timestampIndex(left) && orderIndex == PhysicalProperties.timestampIndex(right)
                 && left.getOutput().getColumnType(orderIndex) == right.getOutput().getColumnType(orderIndex)) {
-            readOrder(left, false, true);
-            if (PhysicalProperties.orderOf(left, orderIndex) == requested) {
-                readOrder(right, false, true);
-                if (rightDirection != requested && operation.isTimestampOrderPushable(orderIndex)
-                        && !(LogicalPlans.skipProjects(right) instanceof SortPlan)) {
-                    rightSort = sortAlgorithm(right);
-                }
-                isMerged = rightDirection == requested || rightSort != null;
+            proofPins.clear();
+            final boolean isRightOrdered = PhysicalProperties.orderOf(right, orderIndex, proofPins) == requested;
+            if (!isRightOrdered) {
+                proofPins.clear();
+            }
+            final boolean isRightSorted = !isRightOrdered && operation.isTimestampOrderPushable(orderIndex)
+                    && !(LogicalPlans.skipProjects(right) instanceof SortPlan);
+            if ((isRightOrdered || isRightSorted) && PhysicalProperties.orderOf(left, orderIndex, proofPins) == requested) {
+                isMerged = true;
+                rightSort = isRightSorted ? sortAlgorithm(right) : null;
+                pinProof();
             }
         }
         operation.setMerge(isMerged, rightSort);
@@ -1525,48 +1496,53 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Decides how the generator implements a sort without a LIMIT over it; the LIMIT over a bounded sort decides again.
+     * A sort that keeps the order its input delivers pins the steps that order relies on, see {@link #pinProof}.
      */
     private void planSort(SortPlan sort, boolean isTimestampRequired) {
         final LogicalPlan input = sort.getChild();
-        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        readOrder(input, true, keyIndex == timestampIndex);
-        final boolean isAdviceFollowed = isAdviceFollowed(input);
+        proofPins.clear();
         if (isRowIdSortRequired(sort)) {
             sort.setAlgorithm(sortAlgorithm(input));
-        } else if (isAdviceFollowed && PlanToFactoryRules.hasAdvisedInput(input)) {
+        } else if (PhysicalProperties.isOrderAdviceDelivered(input, proofPins)) {
+            pinProof();
             sort.setAlgorithm(SortPlan.Algorithm.INPUT_ORDER);
-        } else if (isAdviceFollowed && sort.isMarkoutHorizon()) {
+        } else if (sort.isMarkoutHorizon() && PhysicalProperties.followsOrderAdvice(input, proofPins) == PhysicalProperties.Capability.YES) {
+            pinProof();
             final int sortedIndex = sort.getOutput().getTimestampIndex();
-            sort.setAlgorithm(sortedIndex < 0 || sortedIndex == timestampIndex || !isTimestampRequired
+            sort.setAlgorithm(sortedIndex < 0 || sortedIndex == PhysicalProperties.timestampIndex(input) || !isTimestampRequired
                     ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION);
         } else {
-            final SortPlan.Algorithm keyOrderAlgorithm = deliveredSortAlgorithm(sort);
+            final SortPlan.Algorithm keyOrderAlgorithm = deliveredSortAlgorithm(sort, proofPins);
             if (keyOrderAlgorithm != null) {
-                readOrder(input, false, true);
+                pinProof();
             }
             sort.setAlgorithm(keyOrderAlgorithm != null ? keyOrderAlgorithm : sortAlgorithm(input));
         }
     }
 
+    /**
+     * Decides which windows read their order from the input and the window factory: a window whose order the input
+     * delivers by the order advice of its scans, see {@link PhysicalProperties#isOrderAdviceDelivered}, or by its
+     * designated timestamp, see {@link PhysicalProperties#isTimestampKeyOrdered}, as a window that orders by a single
+     * key or reads its input in order does, pins the steps that order relies on, see {@link #pinProof}.
+     */
     private void planWindow(WindowPlan window) {
         final LogicalPlan input = window.getChild();
         final SortKeys queryOrder = window.getQueryOrder();
-        final boolean isAdviceFollowed = isAdviceFollowed(input) && PlanToFactoryRules.hasAdvisedInput(input);
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        boolean isDirectionRead = false;
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, null);
+        boolean isAdviceRead = false;
+        proofPins.clear();
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
-            final IntList order = spec.getOrderByColumnIds();
-            final boolean isTimestampKey = order.size() == 1
-                    && (queryOrder.size() < 2 || (window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.ORDERED_INPUT) != 0)
-                    && input.getOutput().getColumnIndexById(order.getQuick(0)) == timestampIndex;
-            final boolean isOrderDelivered = isAdviceFollowed && spec.isOrderedByQueryOrder(queryOrder)
-                    || isTimestampKey && isTimestampKeyOrdered(input, spec);
-            spec.setOrderDelivered(isOrderDelivered);
-            isDirectionRead |= isTimestampKey || isOrderDelivered;
+            final boolean isAdviceOrder = isAdviceDelivered && spec.isOrderedByQueryOrder(queryOrder);
+            final boolean isTimestampKeyRead = queryOrder.size() < 2 || (window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.ORDERED_INPUT) != 0;
+            spec.setOrderDelivered(isAdviceOrder || isTimestampKeyRead && PhysicalProperties.isTimestampKeyOrdered(input, spec, proofPins));
+            isAdviceRead |= isAdviceOrder;
         }
-        readOrder(input, true, isDirectionRead);
+        if (isAdviceRead) {
+            PhysicalProperties.isOrderAdviceDelivered(input, proofPins);
+        }
+        pinProof();
         window.setAlgorithm(windowAlgorithm(window));
     }
 
@@ -1612,55 +1588,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Reads the order of the factory of the first {@code inputCount} ordered inputs of the join, see
-     * {@link #readOrder}. A master that proves the order of a column, see {@link PhysicalProperties#isMasterOrderProven},
-     * reports a direction, so fixing every step whose master reports one keeps each order
-     * {@link PhysicalProperties#orderOf} proves through the join.
+     * Fixes the master side of every step the order fact a decision acts on relies on, see
+     * {@link PhysicalProperties#orderOf(LogicalPlan, int, ObjList)}, that operator planning has not decided yet: a
+     * light INNER hash join keeps its master's order, designated timestamp and order advice only while the master
+     * drives it, see {@link BuildSide#FIXED_MASTER}. Starts the next fact.
      */
-    private void readJoinOrder(JoinPlan join, int inputCount, boolean isAdviceRead, boolean isDirectionRead) {
-        if (!isAdviceRead && !isDirectionRead) {
-            return;
-        }
-        final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        if (inputCount == 1) {
-            readOrder(ordered.getQuick(0).getInput(), isAdviceRead, isDirectionRead);
-            return;
-        }
-        final JoinInput step = ordered.getQuick(inputCount - 1);
-        final JoinKind joinType = step.getJoinType();
-        final boolean isMasterNullExtended = joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER;
-        final FilterPlan.Algorithm filterAlgorithm = step.getFilterAlgorithm();
-        if (filterAlgorithm != null && !filterAlgorithm.isFolded()) {
-            isAdviceRead = false;
-        }
-        switch (step.getAlgorithm()) {
-            case MARKOUT -> readJoinOrder(join, inputCount - 1, false, isDirectionRead);
-            case NESTED_LOOP -> {
-                if (isMasterNullExtended) {
-                    readOrder(step.getInput(), isAdviceRead, false);
-                    readJoinOrder(join, inputCount - 1, false, isDirectionRead);
-                } else {
-                    readJoinOrder(join, inputCount - 1, isAdviceRead, isDirectionRead);
-                }
+    private void pinProof() {
+        for (int i = 0, n = proofPins.size(); i < n; i++) {
+            final JoinInput step = proofPins.getQuick(i);
+            if (!step.isAlgorithmDecided()) {
+                step.setBuildSide(BuildSide.FIXED_MASTER);
             }
-            case HASH, LIGHT_HASH -> {
-                if (isMasterNullExtended) {
-                    return;
-                }
-                if (!step.isAlgorithmDecided()) {
-                    final boolean isMasterDirected = PhysicalProperties.masterScanDirection(join, inputCount - 1) != PhysicalProperties.ScanDirection.OTHER;
-                    assert isMasterDirected || !PhysicalProperties.isMasterOrderProven(join, inputCount - 1);
-                    if (isAdviceRead && PhysicalProperties.masterFollowsOrderAdvice(join, inputCount - 1) == PhysicalProperties.Capability.YES
-                            || isDirectionRead && isMasterDirected) {
-                        step.setBuildSide(BuildSide.FIXED_MASTER);
-                    }
-                }
-                readJoinOrder(join, inputCount - 1, isAdviceRead, isDirectionRead);
-            }
-            case null -> {
-            }
-            default -> readJoinOrder(join, inputCount - 1, isAdviceRead, isDirectionRead);
         }
+        proofPins.clear();
     }
 
     /**
@@ -1682,25 +1622,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * A consumer reads, from the factory of the plan, whether it follows the order advice of its scans and the
-     * direction it emits rows in. Fixes the master side of every light INNER hash join the factory hands the question
-     * down to whose master's answer depends on the master's order.
-     */
-    private void readOrder(LogicalPlan plan, boolean isAdviceRead, boolean isDirectionRead) {
-        if (!isAdviceRead && !isDirectionRead) {
-            return;
-        }
-        if (plan instanceof JoinPlan join) {
-            readJoinOrder(join, join.getOrderedInputs().size(), isAdviceRead, isDirectionRead);
-            return;
-        }
-        final LogicalPlan input = PhysicalProperties.orderedInput(plan);
-        if (input != null) {
-            readOrder(input, isAdviceRead && isAdvicePassed(plan), isDirectionRead);
-        }
-    }
-
-    /**
      * The SAMPLE BY factory: the interpolating one for FILL(LINEAR), the one that reads first and last values from
      * the index of its base, see {@link #isFirstLastIndexScan}, or the SAMPLE BY cursor, without a fill or filling
      * with constants.
@@ -1717,6 +1638,14 @@ final class OperatorPlanning implements Mutable {
 
     private PhysicalProperties.ScanDirection scanDirection(LogicalPlan plan) {
         return validatedDirection(PhysicalProperties.scanDirection(plan));
+    }
+
+    /**
+     * The direction a validation reads, see {@link #scanDirection(LogicalPlan)}, adding to {@code pins} the steps it
+     * relies on, see {@link PhysicalProperties#scanDirection(LogicalPlan, ObjList)}.
+     */
+    private PhysicalProperties.ScanDirection scanDirection(LogicalPlan plan, ObjList<JoinInput> pins) {
+        return validatedDirection(PhysicalProperties.scanDirection(plan, pins));
     }
 
     /**
@@ -1905,11 +1834,15 @@ final class OperatorPlanning implements Mutable {
         }
     }
 
+    /**
+     * Rejects a time series join slave that does not emit its rows in ascending designated timestamp order, else pins
+     * the steps that order and the master's order the caller read relies on, see {@link #pinProof}.
+     */
     private void validateSlaveOrder(LogicalPlan slave, int position) throws SqlException {
-        readOrder(slave, false, true);
-        if (scanDirection(slave) != PhysicalProperties.ScanDirection.FORWARD) {
+        if (scanDirection(slave, proofPins) != PhysicalProperties.ScanDirection.FORWARD) {
             throw SqlException.$(position, "right side of time series join doesn't have ASC timestamp order");
         }
+        pinProof();
     }
 
     /**
@@ -1937,11 +1870,11 @@ final class OperatorPlanning implements Mutable {
         if (LogicalPlans.joinTimestampColumnId(join, inputCount) < 0) {
             throw SqlException.$(position, "left side of time series join has no timestamp");
         }
-        readJoinOrder(join, inputCount, false, true);
         if (PhysicalProperties.masterTimestampIndex(join, inputCount) == -1) {
             throw SqlException.$(position, "left side of time series join has no timestamp");
         }
-        if (validatedDirection(PhysicalProperties.masterScanDirection(join, inputCount)) != PhysicalProperties.ScanDirection.FORWARD) {
+        proofPins.clear();
+        if (validatedDirection(PhysicalProperties.masterScanDirection(join, inputCount, proofPins)) != PhysicalProperties.ScanDirection.FORWARD) {
             throw SqlException.$(position, "left side of time series join doesn't have ASC timestamp order");
         }
         validateSlaveOrder(slave, position);
@@ -1955,8 +1888,8 @@ final class OperatorPlanning implements Mutable {
         if (timestampIndex(master) < 0) {
             throw SqlException.$(position, "left side of time series join has no timestamp");
         }
-        readOrder(master, false, true);
-        if (scanDirection(master) != PhysicalProperties.ScanDirection.FORWARD) {
+        proofPins.clear();
+        if (scanDirection(master, proofPins) != PhysicalProperties.ScanDirection.FORWARD) {
             throw SqlException.$(position, "left side of time series join doesn't have ASC timestamp order");
         }
         validateSlaveOrder(slave, position);
@@ -2044,20 +1977,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the key never decreases along the input rows of the grouping: a TIMESTAMP, LONG or INT whose order the
-     * input proves, see {@link PhysicalProperties#keyOrder}, forward, or backward under a parallel GROUP BY, which reads
-     * the page frames of its base in the order it picks.
-     */
-    static boolean isAscendingKey(GroupingPlan grouping, BoundExpression key, boolean isParallel) {
-        final int keyType = key.getDataType();
-        if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
-            return false;
-        }
-        final PhysicalProperties.ScanDirection order = PhysicalProperties.keyOrder(grouping.getChild(), key);
-        return order == PhysicalProperties.ScanDirection.FORWARD || isParallel && order == PhysicalProperties.ScanDirection.BACKWARD;
-    }
-
-    /**
      * True when the light cached window reads its input: every window result is fixed-width and every window that
      * orders its own rows sorts by keys that encode.
      */
@@ -2071,28 +1990,6 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return true;
-    }
-
-    /**
-     * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
-     * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
-     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, which is the direction the input reports,
-     * see {@link PhysicalProperties#scanDirection}, as the sort reads that direction to tell whether it scans against its
-     * own order.
-     */
-    static boolean isCopiedPresorted(SortPlan sort) {
-        final PhysicalProperties.ScanDirection keyOrder = timestampKeyOrder(sort);
-        return keyOrder != PhysicalProperties.ScanDirection.OTHER && keyOrder == PhysicalProperties.scanDirection(sort.getChild());
-    }
-
-    /**
-     * True when the input of the fill emits its rows ascending by the bucket, as the plan proves it, see
-     * {@link PhysicalProperties#orderOf}.
-     */
-    static boolean isFillBucketOrdered(FillPlan fill) {
-        final LogicalPlan input = fill.getChild();
-        final int bucketIndex = input.getOutput().getColumnIndexById(fill.getTimestampColumnId());
-        return PhysicalProperties.orderOf(input, bucketIndex) == PhysicalProperties.ScanDirection.FORWARD;
     }
 
     /**
@@ -2204,30 +2101,6 @@ final class OperatorPlanning implements Mutable {
      */
     static boolean isStreamedWindow(WindowSpec spec, FunctionExpression function) {
         return (spec.getOrderByColumnIds().size() == 0 || spec.isOrderDelivered()) && (function.getFunctionFlags() & BoundExpression.MULTI_PASS) == 0;
-    }
-
-    /**
-     * True when the input of the window emits its rows in the order of the spec's only key, the input's designated
-     * timestamp: in the direction the input reports for a RANGE frame, which requires a designated timestamp and trusts
-     * it, else in the order the plan proves, see {@link PhysicalProperties#orderOf}.
-     */
-    static boolean isTimestampKeyOrdered(LogicalPlan input, WindowSpec spec) {
-        final IntList order = spec.getOrderByColumnIds();
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        if (order.size() != 1 || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
-            return false;
-        }
-        final PhysicalProperties.ScanDirection keyOrder = spec.getFramingMode() == WindowExpression.FRAMING_RANGE
-                ? PhysicalProperties.scanDirection(input) : PhysicalProperties.orderOf(input, timestampIndex);
-        return keyOrder == PhysicalProperties.ScanDirection.of(spec.getOrderByDirections().getQuick(0));
-    }
-
-    /**
-     * True when the input of the sort emits its rows in the order of the sort's first key, its designated timestamp,
-     * see {@link #timestampKeyOrder}.
-     */
-    static boolean isTimestampOrdered(SortPlan sort) {
-        return timestampKeyOrder(sort) == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**
@@ -2357,10 +2230,11 @@ final class OperatorPlanning implements Mutable {
      * Decides, once access path planning has planned every input of {@code plan}, how the generator implements the
      * order-sensitive operators of the node: whether a sort runs and how, which operator applies a LIMIT, whether a
      * window orders its rows, whether a UNION ALL merges its branches, how each join step joins and whether a filter
-     * runs in parallel. Fixes the master side of every light INNER hash join whose order a decision reads, or whose
-     * designated timestamp the consumer of the node requires: {@code isTimestampRequired}. Rejects an input the node consumes the designated timestamp of
-     * when the input's factory designates none, see {@link #validateConsumedTimestamp}, and an input that does not
-     * deliver the ascending designated timestamp order the node requires.
+     * runs in parallel. Fixes the master side of every light INNER hash join that an order a decision acts on relies on,
+     * see {@link #pinProof}, or that keeps the designated timestamp the consumer of the node requires:
+     * {@code isTimestampRequired}. Rejects an input the node consumes the designated timestamp of when the input's
+     * factory designates none, see {@link #validateConsumedTimestamp}, and an input that does not deliver the ascending
+     * designated timestamp order the node requires.
      */
     void planOperators(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
         switch (plan) {
@@ -2373,7 +2247,9 @@ final class OperatorPlanning implements Mutable {
             case JoinPlan join -> {
                 planJoin(join);
                 if (isTimestampRequired || join.hasExplicitTimestamp()) {
-                    readJoinOrder(join, join.getOrderedInputs().size(), false, true);
+                    proofPins.clear();
+                    PhysicalProperties.scanDirection(join, proofPins);
+                    pinProof();
                 }
             }
             case WindowJoinPlan windowJoin -> planWindowJoin(windowJoin);
@@ -2392,14 +2268,16 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Reads, for the UPDATE whose target the plan reads, see {@link ScanPlan#isUpdate}, the direction of the plan, see
-     * {@link #readOrder}: the UPDATE writes the target's rows
-     * back by row id in the order the target scan reads them, so every light INNER hash join they pass through keeps
-     * its master side.
+     * Pins, for the UPDATE whose target the plan reads, see {@link ScanPlan#isUpdate}, the steps the direction of the
+     * plan relies on, see {@link PhysicalProperties#scanDirection(LogicalPlan, ObjList)}: the UPDATE writes the target's
+     * rows back by row id in the order the target scan reads them, so every light INNER hash join they pass through
+     * keeps its master side.
      */
     void readUpdateOrder(LogicalPlan root) {
         if (LogicalPlans.hasUpdateScan(root)) {
-            readOrder(root, false, true);
+            proofPins.clear();
+            PhysicalProperties.scanDirection(root, proofPins);
+            pinProof();
         }
     }
 
@@ -2419,9 +2297,9 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Lets the smaller input drive every light INNER hash join whose order no decision read since
-     * {@link #planOperators} planned it, recording the input {@link #planBuildSide} decides it hashes; a decision that
-     * read the order of a step's master recorded {@link BuildSide#FIXED_MASTER} for it.
+     * Lets the smaller input drive every light INNER hash join that no decision pinned since {@link #planOperators}
+     * planned it, recording the input {@link #planBuildSide} decides it hashes; a decision that acted on an order the
+     * step's master gave pinned it to {@link BuildSide#FIXED_MASTER}, see {@link #pinProof}.
      */
     void settleMasterSides() {
         for (int i = 0, n = undecidedSteps.size(); i < n; i++) {

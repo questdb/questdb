@@ -88,8 +88,10 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     }
 
     /**
-     * The designated timestamp of the file, which {@link ReadParquetFunctionFactory} keeps only when every row group
-     * sorts by it and the row groups follow its order.
+     * The designated timestamp of the file. The rows inside each row group follow its order because the file declares
+     * it, by QuestDB's designated-timestamp flag or by the ascending first {@code sorting_columns} entry of every row
+     * group, and nothing reads the rows to check it. Only the order between the row groups is checked, from their
+     * statistics, and {@link ReadParquetFunctionFactory} keeps the timestamp only when it holds.
      */
     @Override
     public int getOrderedColumnIndex() {

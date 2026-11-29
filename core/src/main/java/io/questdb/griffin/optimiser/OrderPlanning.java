@@ -463,8 +463,7 @@ final class OrderPlanning implements OptimiserPass {
 
     /**
      * Records what the consumer of {@code plan} requires, see {@link OrderRequirement}, and pushes it on to the inputs.
-     * A consumer that reads its input by row id - the slave of a join step that reads it so, see
-     * {@link PlanToFactoryRules#inputAccess}, the master of a SPLICE join and the master of a HORIZON JOIN - needs an input
+     * A consumer that may read its input by row id, see {@link PlanToFactoryRules#mayReadByRowId}, needs an input
      * a merged UNION ALL does not provide, so a set operation it reads through projections, filters, limits and sorts
      * gets no order request, and the sort over it sorts. A sort it reads so records it with the nearest plan above that
      * may read the page frames of the rows instead, see {@link SortPlan#isRowIdRead}, and sorts rows that arrive in its
@@ -500,11 +499,8 @@ final class OrderPlanning implements OptimiserPass {
             case SampleByPlan sample -> requireNothing(PlanToFactoryRules.sampleByBase(sample), requirement);
             case FillPlan fill -> {
                 // a fill that reads PREV rows again by row id reads them from a stream GROUP BY's copy, not a sort
-                final OrderRequirement input = requirements.next().inputOf(requirement).orderBy(fill.getTimestampColumnId(), SortDirection.ASCENDING);
-                if (PlanToFactoryRules.isPrevRowRead(fill)) {
-                    input.randomAccessRequired(true, null);
-                }
-                require(fill.getChild(), input);
+                require(fill.getChild(), requirements.next().inputOf(requirement).orderBy(fill.getTimestampColumnId(), SortDirection.ASCENDING)
+                        .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(fill, 0), null));
             }
             case ScanPlan scan -> requireScan(scan, requirement.getOrderColumnId() >= 0
                     ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection()) : SortDirection.ASCENDING, requirements.next().inputOf(requirement));
@@ -520,9 +516,10 @@ final class OrderPlanning implements OptimiserPass {
                 // Expansion counts output rows, not master rows. Neither LIMIT nor a requested
                 // descending output order may cross it; every operand needs temporal row order.
                 require(horizon.getMaster(), requirements.next().inputOf(requirement)
-                        .randomAccessRequired(true, horizon).rowOrderRequired(true));
+                        .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(horizon, 0), horizon).rowOrderRequired(true));
                 for (int i = 1, n = horizon.inputCount(); i < n; i++) {
-                    require(horizon.inputAt(i), requirements.next().inputOf(requirement).rowOrderRequired(true));
+                    require(horizon.inputAt(i), requirements.next().inputOf(requirement)
+                            .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(horizon, i), null).rowOrderRequired(true));
                 }
             }
             case SetOperationPlan operation when isRandomAccessRequired ->
@@ -541,9 +538,10 @@ final class OrderPlanning implements OptimiserPass {
     private void requireAggregate(AggregatePlan aggregate, OrderRequirement requirement) {
         aggregate.setRequestedOrder(requirement.getOrderColumnId(), requirement.getDirection());
         aggregate.setRequestedTopK(requirement.getTopKColumnId(), requirement.getTopK());
-        if (aggregate.getChild() instanceof HorizonJoinPlan horizon) {
+        final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
+        if (horizon != null) {
             require(horizon.getMaster(), requirements.next().inputOf(requirement)
-                    .randomAccessRequired(true, aggregate));
+                    .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(aggregate, 0), aggregate));
             for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
                 requireNothing(horizon.getSlaves().getQuick(i).getInput(), requirement);
             }

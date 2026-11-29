@@ -29,6 +29,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -37,12 +38,15 @@ import io.questdb.std.ObjectPool;
 
 /**
  * Rewrites bound expression trees into new descriptions over already-selected overloads: column remapping and
- * substitution, conjunction surgery and operand reshapes, never parsing SQL or building a function.
+ * substitution, conjunction surgery and operand reshapes, never parsing SQL or building a function other than the
+ * constants a call it describes reads to record its order facts, see
+ * {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
  */
 public final class BoundExpressionRewriter implements Mutable {
     private static final int PROPAGATED_FLAGS = BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
             | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM;
     private final ObjList<BoundExpression> tmpArguments;
+    private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final ObjectPool<ColumnExpression> columns;
     private final ObjectPool<ConstantExpression> constants;
     private final FunctionFactoryCache functionFactoryCache;
@@ -168,7 +172,7 @@ public final class BoundExpressionRewriter implements Mutable {
         return combineConjunction(filter, constantFilter, position);
     }
 
-    public FunctionExpression commuteEquality(FunctionExpression original) {
+    public FunctionExpression commuteEquality(FunctionExpression original) throws SqlException {
         final FunctionFactoryDescriptor overload = original.getOverload().getCommutedEquality();
         if (original.getArgumentCount() != 2 || overload == null) {
             throw new IllegalArgumentException("registered binary equality required");
@@ -180,8 +184,7 @@ public final class BoundExpressionRewriter implements Mutable {
             tmpArguments.add(original.argumentAt(0));
             tmpPositions.add(original.getArgumentPosition(1));
             tmpPositions.add(original.getArgumentPosition(0));
-            return functions.next().of(overload, tmpArguments, tmpPositions,
-                    original.getDataType(), original.getFunctionFlags(), original.getPosition());
+            return describeCall(overload, original.getDataType(), original.getFunctionFlags(), original.getPosition());
         } finally {
             tmpArguments.clear();
             tmpPositions.clear();
@@ -243,14 +246,14 @@ public final class BoundExpressionRewriter implements Mutable {
      * Describes the argument-free window function {@code name}, such as {@code row_number}, with the function flags
      * the function it builds has, without preparing it; the generator builds windows under their final window context.
      */
-    public FunctionExpression describeWindowCall(CharSequence name, int flags, int position) {
+    public FunctionExpression describeWindowCall(CharSequence name, int flags, int position) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList(name);
         for (int i = 0, n = overloads == null ? 0 : overloads.size(); i < n; i++) {
             final FunctionFactoryDescriptor overload = overloads.getQuick(i);
             if (overload.getSigArgCount() == 0 && overload.getFactory().isWindow()) {
                 tmpArguments.clear();
                 tmpPositions.clear();
-                return functions.next().of(overload, tmpArguments, tmpPositions, ColumnType.LONG, flags, position);
+                return describeCall(overload, ColumnType.LONG, flags, position);
             }
         }
         throw new IllegalStateException("window function is not registered");
@@ -260,7 +263,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * Returns an OR of key equalities, see {@link LogicalPlans#isKeyEqualityOr}, as {@code column IN (keys)} bound to
      * the SYMBOL overload, or null when none is registered.
      */
-    public FunctionExpression keyEqualityOrToIn(FunctionExpression or, int columnId) {
+    public FunctionExpression keyEqualityOrToIn(FunctionExpression or, int columnId) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList("in");
         if (overloads == null) {
             return null;
@@ -276,8 +279,7 @@ public final class BoundExpressionRewriter implements Mutable {
                     tmpArguments.add(null);
                     tmpPositions.add(0);
                     collectKeyEqualities(or, columnId);
-                    return functions.next().of(overload, tmpArguments, tmpPositions,
-                            ColumnType.BOOLEAN, or.getFunctionFlags(), or.getPosition());
+                    return describeCall(overload, ColumnType.BOOLEAN, or.getFunctionFlags(), or.getPosition());
                 } finally {
                     tmpArguments.clear();
                     tmpPositions.clear();
@@ -365,7 +367,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * Drops the conjunct with the given identity from the AND tree, or returns null when the
      * predicate is that conjunct.
      */
-    public BoundExpression removeConjunct(BoundExpression predicate, BoundExpression conjunct) {
+    public BoundExpression removeConjunct(BoundExpression predicate, BoundExpression conjunct) throws SqlException {
         if (predicate == conjunct) {
             return null;
         }
@@ -375,7 +377,7 @@ public final class BoundExpressionRewriter implements Mutable {
         return predicate;
     }
 
-    public BoundExpression replaceConjunction(FunctionExpression original, BoundExpression left, BoundExpression right) {
+    public BoundExpression replaceConjunction(FunctionExpression original, BoundExpression left, BoundExpression right) throws SqlException {
         assert original.isAnd()
                 && original.getArgumentCount() == 2;
         if (left == original.argumentAt(0) && right == original.argumentAt(1)) {
@@ -516,7 +518,16 @@ public final class BoundExpressionRewriter implements Mutable {
         tmpPositions.add(call.getArgumentPosition(valueIndex));
     }
 
-    private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) {
+    /**
+     * Describes the call of the overload over the arguments and positions the temporary lists hold, recording the order
+     * facts its factory declares for them, see {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
+     */
+    private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) throws SqlException {
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position),
+                constantArguments);
+    }
+
+    private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) throws SqlException {
         if (left == null) {
             return right;
         }
@@ -543,8 +554,7 @@ public final class BoundExpressionRewriter implements Mutable {
             tmpArguments.add(right);
             tmpPositions.add(left.getPosition());
             tmpPositions.add(right.getPosition());
-            return functions.next().of(overload, tmpArguments, tmpPositions,
-                    ColumnType.BOOLEAN, flags, position);
+            return describeCall(overload, ColumnType.BOOLEAN, flags, position);
         } finally {
             tmpArguments.clear();
             tmpPositions.clear();

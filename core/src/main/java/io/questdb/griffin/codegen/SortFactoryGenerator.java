@@ -178,7 +178,7 @@ final class SortFactoryGenerator {
                     isInputTransferred = true;
                     isLimitTransferred = true;
                     return generateSort(metadata, base, keys, bounds,
-                            algorithm == SortPlan.Algorithm.PRESORTED_LIMITED ? Math.abs(firstKey) - 1 : -1,
+                            algorithm == SortPlan.Algorithm.PRESORTED_LIMITED ? Math.abs(firstKey) - 1 : -1, false,
                             configuration.isSqlOrderBySortEnabled(), false, valueMaxBytes);
                 }
                 case COPIED_LIMITED, PRESORTED_COPIED_LIMITED -> {
@@ -187,11 +187,11 @@ final class SortFactoryGenerator {
                     isLimitTransferred = true;
                     return generateSort(metadata, base, keys, bounds,
                             algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED ? Math.abs(firstKey) - 1 : -1,
-                            true, true, valueMaxBytes);
+                            sort.isScanAgainstOrder(), true, true, valueMaxBytes);
                 }
                 default -> {
                     isInputTransferred = true;
-                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, null, -1, configuration.isSqlOrderBySortEnabled(),
+                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, null, -1, false, configuration.isSqlOrderBySortEnabled(),
                             algorithm == SortPlan.Algorithm.MATERIALIZED, valueMaxBytes);
                     isLimitTransferred = true;
                     return applyLimit(sorted, bounds);
@@ -263,7 +263,9 @@ final class SortFactoryGenerator {
     /**
      * Consumes the input and optional LIMIT bounds. The bounds select the bounded sort of a random-access input;
      * without them, the sort copies the rows of the input when {@code isMaterialized}. The sort compares encoded keys
-     * when {@code isEncodingEnabled} and the encoder supports the keys.
+     * when {@code isEncodingEnabled} and the encoder supports the keys. A bounded sort whose input emits its first key,
+     * at {@code preSortedTimestampIndex}, in order reads it against its own order when {@code isScanAgainstOrder}, as
+     * operator planning records, see {@link SortPlan#isScanAgainstOrder}.
      * The column filter is borrowed; retained factories receive a private copy.
      */
     RecordCursorFactory generateSort(
@@ -272,6 +274,7 @@ final class SortFactoryGenerator {
             ListColumnFilter keys,
             @Nullable LimitBounds bounds,
             int preSortedTimestampIndex,
+            boolean isScanAgainstOrder,
             boolean isEncodingEnabled,
             boolean isMaterialized,
             long valueMaxBytes
@@ -317,10 +320,10 @@ final class SortFactoryGenerator {
             throw th;
         }
         if (bounds != null) {
-            assert isEncoded || sink == null;
+            assert isEncoded || sink == null && !isScanAgainstOrder;
             return isEncoded
                     ? new EncodedSortLimitedLightRecordCursorFactory(configuration, orderedMetadata, base, bounds, retainedKeys, preSortedTimestampIndex,
-                    sink, valueMaxBytes)
+                    isScanAgainstOrder, sink, valueMaxBytes)
                     : new LimitedSizeSortedLightRecordCursorFactory(configuration, orderedMetadata, base, comparator, bounds, retainedKeys, preSortedTimestampIndex);
         }
         if (sink != null) {

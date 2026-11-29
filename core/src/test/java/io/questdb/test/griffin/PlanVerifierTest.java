@@ -220,6 +220,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBoundedSortRecordsScanAgainstOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pc (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertScanAgainstOrderContradicts("SELECT a.ts, a.id FROM pc a ASOF JOIN pc b ORDER BY a.ts DESC LIMIT 3", true);
+            assertScanAgainstOrderContradicts("SELECT a.ts, a.id FROM pc a ASOF JOIN pc b ORDER BY a.ts, a.id LIMIT 3", false);
+        });
+    }
+
+    @Test
     public void testBoundedSortTopKWithLimitHi() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (s STRING, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1422,6 +1431,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
                         Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latest.getAlgorithm());
                         latest.setAlgorithm(LatestByPlan.Algorithm.LIGHT);
                     }, PlanVerifier.INPUT_RANDOM_ACCESS);
+            assertAlgorithmContradicts("SELECT ts, k FROM (SELECT ts, k FROM ra_a UNION ALL SELECT a.ts, a.k FROM ra_a a CROSS JOIN ra_b b) ORDER BY ts",
+                    SetOperationPlan.class, operation -> {
+                        Assert.assertNull(operation.getRightBranchSort());
+                        operation.setMerge(operation.isMerged(), SortPlan.Algorithm.LIGHT);
+                    }, PlanVerifier.INPUT_RANDOM_ACCESS);
+            assertAlgorithmContradicts("SELECT DISTINCT ts, k, row_number() OVER () rn FROM ra_a", DistinctPlan.class, distinct -> {
+                Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm());
+                distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
+            }, PlanVerifier.INPUT_RANDOM_ACCESS);
         });
     }
 
@@ -1964,6 +1982,21 @@ public class PlanVerifierTest extends AbstractCairoTest {
             change.apply(node);
             verifier.verify(plan, PlanStage.REWRITTEN, PASS);
             assertAccessPathsFail(plan, PlanVerifier.CHOICE_UNPLANNED, type.getSimpleName());
+        }
+    }
+
+    private void assertScanAgainstOrderContradicts(String sql, boolean isScanAgainstOrder) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final LogicalPlan plan = compiler.getPlanForTesting();
+            final SortPlan sort = find(plan, SortPlan.class);
+            Assert.assertEquals(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED, sort.getAlgorithm());
+            Assert.assertEquals(isScanAgainstOrder, sort.isScanAgainstOrder());
+            verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_COPIED_LIMITED, !isScanAgainstOrder);
+            assertFails(plan, PlanVerifier.LIMIT_APPLICATION, "LimitPlan");
         }
     }
 

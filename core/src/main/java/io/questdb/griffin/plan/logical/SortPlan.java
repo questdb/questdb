@@ -38,6 +38,7 @@ public final class SortPlan extends ForwardingPlan {
     private boolean isMarkoutHorizon;
     private boolean isReversal;
     private boolean isRowIdRead;
+    private boolean isScanAgainstOrder;
     private LogicalPlan rowIdFrameReader;
 
     @Override
@@ -50,6 +51,7 @@ public final class SortPlan extends ForwardingPlan {
         isMarkoutHorizon = false;
         isReversal = false;
         isRowIdRead = false;
+        isScanAgainstOrder = false;
         rowIdFrameReader = null;
     }
 
@@ -120,6 +122,17 @@ public final class SortPlan extends ForwardingPlan {
         return isRowIdRead;
     }
 
+    /**
+     * True when the input of a sort that stops early by its first key, see {@link Algorithm#PRESORTED_COPIED_LIMITED},
+     * emits that key, its designated timestamp, in the direction opposite to the sort's: operator planning records it
+     * with the algorithm from the order the plan proves, and the generator hands it to the sort, which then keeps the
+     * newest groups of equal key that cover the LIMIT instead of stopping early.
+     */
+    public boolean isScanAgainstOrder() {
+        checkPhysicalRead("SortPlan.isScanAgainstOrder");
+        return isScanAgainstOrder;
+    }
+
     public void markMarkoutHorizon() {
         isMarkoutHorizon = true;
     }
@@ -143,7 +156,17 @@ public final class SortPlan extends ForwardingPlan {
     }
 
     public void setAlgorithm(Algorithm algorithm) {
+        setAlgorithm(algorithm, false);
+    }
+
+    /**
+     * Records the algorithm and, for a sort that stops early by its first key, whether its input emits that key
+     * against the sort's order, see {@link #isScanAgainstOrder}.
+     */
+    public void setAlgorithm(Algorithm algorithm, boolean isScanAgainstOrder) {
+        assert !isScanAgainstOrder || algorithm == Algorithm.PRESORTED_COPIED_LIMITED;
         this.algorithm = algorithm;
+        this.isScanAgainstOrder = isScanAgainstOrder;
     }
 
     @Override
@@ -155,6 +178,7 @@ public final class SortPlan extends ForwardingPlan {
         visitor.fact("isMarkoutHorizon", isMarkoutHorizon);
         visitor.fact("isReversal", isReversal);
         visitor.fact("isRowIdRead", isRowIdRead);
+        visitor.fact("isScanAgainstOrder", isScanAgainstOrder);
         visitor.fact("rowIdFrameReader", rowIdFrameReader);
     }
 
@@ -222,6 +246,14 @@ public final class SortPlan extends ForwardingPlan {
          */
         public boolean isInputOrder() {
             return this == INPUT_ORDER || this == TIMESTAMP_DECLARATION;
+        }
+
+        /**
+         * Whether the algorithm reads the rows of its input back by row id, which requires an input with random
+         * access: the light sort, the limited sorts that keep row ids and the long top-K.
+         */
+        public boolean isRowIdRead() {
+            return this == LIGHT || this == LIMITED || this == PRESORTED_LIMITED || this == LONG_TOP_K;
         }
     }
 }

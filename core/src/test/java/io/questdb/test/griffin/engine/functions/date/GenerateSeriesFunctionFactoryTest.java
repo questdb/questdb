@@ -777,6 +777,14 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     "generate_series('2025-01-01', '2025-02-01', '1d')");
             assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_BACKWARD,
                     "generate_series('2025-02-01', '2025-01-01', '-1d')");
+            assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_BACKWARD,
+                    "generate_series('2025-02-01', '2025-01-01', '-12h')");
+            // The factory reads the stride as the cursor parses the step, so a zero stride, which the cursor
+            // rejects, and a step it cannot parse promise no order.
+            assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_OTHER,
+                    "generate_series('2025-02-01', '2025-01-01', '-0d')");
+            assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_OTHER,
+                    "generate_series('2025-02-01', '2025-01-01', '-d1')");
             // Long (micros) step -> GenerateSeriesTimestampRecordCursorFactory.
             assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_FORWARD,
                     "generate_series('2025-01-01'::timestamp, '2025-02-01'::timestamp, 86_400_000_000)");

@@ -75,20 +75,20 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
             RecordCursorFactory base,
             LimitBounds bounds,
             ListColumnFilter sortColumnFilter,
-            int timestampIndex,
+            int timestampIndex, // the first sort key, which the base emits in order, or -1
+            boolean isScanAgainstOrder, // the base emits the first sort key against the sort's order
             @Nullable RecordSink recordSink, // copies the kept rows of a base without random access
             long valueMaxBytes
     ) {
         super(metadata);
         // The build phase never calls recordAt, but without copies emit re-fetches the kept rows from the base.
         assert recordSink != null || base.recordCursorSupportsRandomAccess();
+        assert timestampIndex != -1 || !isScanAgainstOrder;
         this.base = base;
         this.bounds = bounds;
         this.sortColumnFilter = sortColumnFilter;
         this.timestampIndex = timestampIndex;
         this.isCopying = recordSink != null;
-        final boolean isScanAgainstOrder = timestampIndex != -1
-                && base.getScanDirection() != SortedRecordCursorFactory.getScanDirection(sortColumnFilter);
         try {
             this.cursor = new EncodedSortLimitedLightRecordCursor(
                     configuration,

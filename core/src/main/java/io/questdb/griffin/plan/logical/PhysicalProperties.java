@@ -28,7 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -63,6 +65,23 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the factory follows the order advice of the scans under it, see {@link #followsOrderAdvice}, adding to
+     * {@code pins}, when it does, the steps the answer relies on, see {@link #addPins}: those of each join the advice
+     * passes through, down the ordered inputs, see {@link #orderedInput}, of the plans that follow it.
+     */
+    public static Capability followsOrderAdvice(LogicalPlan plan, @Nullable ObjList<JoinInput> pins) {
+        final Capability isFollowed = followsOrderAdvice(plan);
+        if (pins != null && isFollowed == Capability.YES) {
+            for (LogicalPlan node = plan; node != null && followsOrderAdvice(node) == Capability.YES; node = orderedInput(node)) {
+                if (node instanceof JoinPlan join) {
+                    addPins(join, join.getOrderedInputs().size(), pins);
+                }
+            }
+        }
+        return isFollowed;
+    }
+
+    /**
      * Whether the LIMITs whose count only execution knows along the inputs that bound the rows of {@code other}, see
      * {@link #rowBoundScan}, bound the rows of the plan too, as a LIMIT of the same bind variable along its inputs does;
      * true when no such LIMIT bounds the rows of {@code other}. A row bound of the plan no larger than that of
@@ -85,6 +104,53 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the key never decreases along the input rows of the grouping: a TIMESTAMP, LONG or INT whose order the
+     * input proves, see {@link #keyOrder}, forward, or backward under a parallel GROUP BY, which reads the page frames
+     * of its base in the order it picks. Adds to {@code pins}, when true, the steps the proof relies on.
+     */
+    public static boolean isAscendingKey(GroupingPlan grouping, BoundExpression key, boolean isParallel, @Nullable ObjList<JoinInput> pins) {
+        final int keyType = key.getDataType();
+        if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
+            return false;
+        }
+        final int mark = mark(pins);
+        final ScanDirection order = keyOrder(grouping.getChild(), key, pins);
+        return isHeld(order == ScanDirection.FORWARD || isParallel && order == ScanDirection.BACKWARD, pins, mark);
+    }
+
+    /**
+     * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
+     * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
+     * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, in either direction, see
+     * {@link #isScanAgainstOrder}. Adds to {@code pins}, when true, the steps the proof relies on.
+     */
+    public static boolean isCopiedPresorted(SortPlan sort, @Nullable ObjList<JoinInput> pins) {
+        return timestampKeyOrder(sort, pins) != ScanDirection.OTHER;
+    }
+
+    /**
+     * True when the input of the fill emits its rows ascending by the bucket, as the plan proves it, see
+     * {@link #orderOf}. Adds to {@code pins}, when true, the steps the proof relies on.
+     */
+    public static boolean isFillBucketOrdered(FillPlan fill, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = fill.getChild();
+        final int mark = mark(pins);
+        return isHeld(orderOf(input, input.getOutput().getColumnIndexById(fill.getTimestampColumnId()), pins) == ScanDirection.FORWARD,
+                pins, mark);
+    }
+
+    /**
+     * True when the input of the sort emits its rows in the order of the sort's first key, see {@link #orderOf}. Adds
+     * to {@code pins}, when true, the steps the proof relies on.
+     */
+    public static boolean isKeyOrdered(SortPlan sort, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = sort.getChild();
+        final int mark = mark(pins);
+        return isHeld(orderOf(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)), pins)
+                == ScanDirection.of(sort.getDirections().getQuick(0)), pins, mark);
+    }
+
+    /**
      * Whether the factory, or a factory along its base chain, reads long_sequence().
      */
     public static Capability isLongSequence(LogicalPlan plan) {
@@ -92,21 +158,22 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the plan proves the order of a column of the factory of the first {@code inputCount} ordered inputs of
-     * the join, see {@link #orderOf}: they emit their rows in the order of the join's master, see {@link #masterOrder},
-     * and the master proves the order of one of its columns.
+     * True when the input delivers the order its consumer requested of the scans under it: the advice reaches a
+     * filtered table scan, see {@link PlanToFactoryRules#hasAdvisedInput}, and the input follows it, see
+     * {@link #followsOrderAdvice}. Adds to {@code pins}, when true, the steps the answer relies on.
      */
-    public static boolean isMasterOrderProven(JoinPlan join, int inputCount) {
-        if (masterOrder(join, inputCount) != Capability.YES) {
-            return false;
-        }
-        final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
-        for (int i = 0, n = master.getOutput().getColumnCount(); i < n; i++) {
-            if (orderOf(master, i) != ScanDirection.OTHER) {
-                return true;
-            }
-        }
-        return false;
+    public static boolean isOrderAdviceDelivered(LogicalPlan input, @Nullable ObjList<JoinInput> pins) {
+        return PlanToFactoryRules.hasAdvisedInput(input) && followsOrderAdvice(input, pins) == Capability.YES;
+    }
+
+    /**
+     * True when the input of the sort emits the sort's first key, its designated timestamp, in an order the plan proves,
+     * see {@link #timestampKeyOrder}, opposite to the direction the sort orders that key in, see
+     * {@link SortPlan#isScanAgainstOrder}.
+     */
+    public static boolean isScanAgainstOrder(SortPlan sort) {
+        final ScanDirection keyOrder = timestampKeyOrder(sort, null);
+        return keyOrder != ScanDirection.OTHER && keyOrder != ScanDirection.of(sort.getDirections().getQuick(0));
     }
 
     /**
@@ -127,21 +194,41 @@ public final class PhysicalProperties {
     }
 
     /**
-     * The order the plan emits the values of the expression over its columns in, as it proves it, see {@link #orderOf}:
-     * the order of the column the expression reads, of its own type or through calls that keep its order, see
-     * {@link LogicalPlans#orderSourceIndex}; {@link ScanDirection#OTHER} for any other expression.
+     * True when the input of the window emits its rows in the order of the spec's only key, the input's designated
+     * timestamp: in the direction the input reports for a RANGE frame, which requires a designated timestamp and trusts
+     * it, else in the order the plan proves, see {@link #orderOf}. Adds to {@code pins}, when true, the steps the answer
+     * relies on.
      */
-    public static ScanDirection keyOrder(LogicalPlan plan, BoundExpression key) {
-        final int index = LogicalPlans.orderSourceIndex(plan.getOutput(), key);
-        return index < 0 ? ScanDirection.OTHER : orderOf(plan, index);
+    public static boolean isTimestampKeyOrdered(LogicalPlan input, WindowSpec spec, @Nullable ObjList<JoinInput> pins) {
+        final IntList order = spec.getOrderByColumnIds();
+        final int timestampIndex = timestampIndex(input);
+        if (order.size() != 1 || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
+            return false;
+        }
+        final int mark = mark(pins);
+        final ScanDirection keyOrder = spec.getFramingMode() == WindowExpression.FRAMING_RANGE
+                ? scanDirection(input, pins) : orderOf(input, timestampIndex, pins);
+        return isHeld(keyOrder == ScanDirection.of(spec.getOrderByDirections().getQuick(0)), pins, mark);
     }
 
     /**
-     * Whether the factory of the first {@code inputCount} ordered inputs of the join, the master of its next step,
-     * follows the order advice of the scans under it.
+     * True when the input of the sort emits its rows in the order of the sort's first key, its designated timestamp,
+     * see {@link #timestampKeyOrder}. Adds to {@code pins}, when true, the steps the proof relies on.
      */
-    public static Capability masterFollowsOrderAdvice(JoinPlan join, int inputCount) {
-        return capability(join(join, inputCount), ORDER_ADVICE);
+    public static boolean isTimestampOrdered(SortPlan sort, @Nullable ObjList<JoinInput> pins) {
+        final int mark = mark(pins);
+        return isHeld(timestampKeyOrder(sort, pins) == ScanDirection.of(sort.getDirections().getQuick(0)), pins, mark);
+    }
+
+    /**
+     * The order the plan emits the values of the expression over its columns in, as it proves it, see {@link #orderOf}:
+     * the order of the column the expression reads, of its own type or through calls that keep its order, see
+     * {@link LogicalPlans#orderSourceIndex}; {@link ScanDirection#OTHER} for any other expression. Adds to
+     * {@code pins} the steps a proof relies on.
+     */
+    public static ScanDirection keyOrder(LogicalPlan plan, BoundExpression key, @Nullable ObjList<JoinInput> pins) {
+        final int index = LogicalPlans.orderSourceIndex(plan.getOutput(), key);
+        return index < 0 ? ScanDirection.OTHER : orderOf(plan, index, pins);
     }
 
     /**
@@ -149,6 +236,21 @@ public final class PhysicalProperties {
      */
     public static ScanDirection masterScanDirection(JoinPlan join, int inputCount) {
         return direction(join(join, inputCount));
+    }
+
+    /**
+     * The order the factory of the first {@code inputCount} ordered inputs of the join emits its rows in, see
+     * {@link #masterScanDirection}, adding to {@code pins}, when it reports a direction, the steps the direction relies
+     * on: those of the first {@code inputCount} inputs and those under the master the direction comes from, see
+     * {@link #scanDirection(LogicalPlan, ObjList)}.
+     */
+    public static ScanDirection masterScanDirection(JoinPlan join, int inputCount, @Nullable ObjList<JoinInput> pins) {
+        final ScanDirection direction = masterScanDirection(join, inputCount);
+        if (pins != null && ordered(direction) != ScanDirection.OTHER) {
+            addPins(join, inputCount, pins);
+            addDirectionPins(join.getOrderedInputs().getQuick(0).getInput(), pins);
+        }
+        return direction;
     }
 
     /**
@@ -188,74 +290,20 @@ public final class PhysicalProperties {
      * its ordered input, see {@link #orderedInput}. A TIMESTAMP clause starts none: it only designates the column.
      */
     public static ScanDirection orderOf(LogicalPlan plan, int columnIndex) {
-        while (columnIndex >= 0) {
-            final LogicalPlan input;
-            switch (plan) {
-                case ScanPlan scan -> {
-                    return columnIndex == scanTimestampIndex(scan) && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
-                            ? ordered(scanDirection(scan)) : ScanDirection.OTHER;
-                }
-                case FunctionSourcePlan source -> {
-                    return source.getRecordName() == null && source.getOrderedColumnIndex() >= 0
-                            && source.getSourceColumnIndexes().getQuick(columnIndex) == source.getOrderedColumnIndex()
-                            ? ordered(source.getScanDirection()) : ScanDirection.OTHER;
-                }
-                case AggregatePlan aggregate -> {
-                    if (!isStream(aggregate) || columnIndex != aggregate.getStreamKeyIndex()) {
-                        return ScanDirection.OTHER;
-                    }
-                    assert aggregate.getOutput().getColumnType(columnIndex) == aggregate.getGroupingExpressions().getQuick(columnIndex).getDataType();
-                    return aggregate.isStreamBackward() ? ScanDirection.BACKWARD : ScanDirection.FORWARD;
-                }
-                case SortPlan sort when sort.getAlgorithm() == null || !sort.getAlgorithm().isInputOrder() -> {
-                    return sort.getChild().getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == columnIndex
-                            ? ScanDirection.of(sort.getDirections().getQuick(0)) : ScanDirection.OTHER;
-                }
-                case SetOperationPlan operation when operation.getOperation() == SetOperationKind.UNION_ALL -> {
-                    return operation.isMerged() && columnIndex == operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId())
-                            ? ScanDirection.of(operation.getRequestedOrderDirection()) : ScanDirection.OTHER;
-                }
-                case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) != null -> {
-                    final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
-                    return scan.getOutput().getColumnIndexById(latest.getOutput().getColumnId(columnIndex)) == scanTimestampIndex(scan)
-                            && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
-                            ? ordered(scanDirection(latest)) : ScanDirection.OTHER;
-                }
-                case SampleByPlan sample -> {
-                    if (columnIndex != sample.getOutput().getTimestampIndex()) {
-                        return ScanDirection.OTHER;
-                    }
-                    input = sample.getChild();
-                    columnIndex = sample.isTimestampRequired() ? timestampIndex(input) : input.getOutput().getColumnIndexById(sample.getTimestampColumnId());
-                }
-                case FillPlan fill -> {
-                    input = fill.getChild();
-                    final int bucketIndex = input.getOutput().getColumnIndexById(fill.getTimestampColumnId());
-                    if (columnIndex != fill.getOutput().getColumnIndexById(fill.getTimestampColumnId())) {
-                        return ScanDirection.OTHER;
-                    }
-                    if (fill.getAlgorithm() == FillPlan.Algorithm.SORTED) {
-                        return ScanDirection.FORWARD;
-                    }
-                    columnIndex = bucketIndex;
-                }
-                case ProjectPlan project -> {
-                    input = project.getChild();
-                    columnIndex = input.getOutput().getColumnIndexById(LogicalPlans.orderSourceColumnId(project, project.getOutput().getColumnId(columnIndex)));
-                }
-                default -> {
-                    input = orderedInput(plan);
-                    if (input == null) {
-                        return ScanDirection.OTHER;
-                    }
-                    final OutputSchema output = plan.getOutput();
-                    final int inputIndex = plan instanceof SetOperationPlan ? columnIndex : input.getOutput().getColumnIndexById(output.getColumnId(columnIndex));
-                    columnIndex = inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == output.getColumnType(columnIndex) ? inputIndex : -1;
-                }
-            }
-            plan = input;
-        }
-        return ScanDirection.OTHER;
+        return orderOf(plan, columnIndex, null);
+    }
+
+    /**
+     * The order the factory emits the values of the column at {@code columnIndex} in, as the plan proves it, see
+     * {@link #orderOf(LogicalPlan, int)}, adding to {@code pins}, when it proves one, the steps the proof relies on: those
+     * of each join it passes through, which keeps its master's order only while its master drives it, see
+     * {@link #addPins}. A consumer that acts on the proof fixes their master side.
+     */
+    public static ScanDirection orderOf(LogicalPlan plan, int columnIndex, @Nullable ObjList<JoinInput> pins) {
+        final int mark = mark(pins);
+        final ScanDirection order = provedOrder(plan, columnIndex, pins);
+        isHeld(order != ScanDirection.OTHER, pins, mark);
+        return order;
     }
 
     /**
@@ -367,6 +415,20 @@ public final class PhysicalProperties {
      */
     public static ScanDirection scanDirection(LogicalPlan plan) {
         return direction(derive(plan, null));
+    }
+
+    /**
+     * The order the factory reports it emits its rows in, see {@link #scanDirection(LogicalPlan)}, adding to
+     * {@code pins}, when it reports a direction, the steps the direction relies on: those of each join the direction
+     * comes through, down the ordered inputs, see {@link #orderedInput}, and the master of each join, of the plans
+     * that report one, see {@link #addPins}.
+     */
+    public static ScanDirection scanDirection(LogicalPlan plan, @Nullable ObjList<JoinInput> pins) {
+        final ScanDirection direction = scanDirection(plan);
+        if (pins != null && ordered(direction) != ScanDirection.OTHER) {
+            addDirectionPins(plan, pins);
+        }
+        return direction;
     }
 
     /**
@@ -555,6 +617,17 @@ public final class PhysicalProperties {
     }
 
     /**
+     * The order the input of the sort emits the sort's first key in, as the plan proves it, see {@link #orderOf}, when
+     * that key is the input's designated timestamp; {@link ScanDirection#OTHER} for any other key. Adds to
+     * {@code pins} the steps a proof relies on.
+     */
+    public static ScanDirection timestampKeyOrder(SortPlan sort, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = sort.getChild();
+        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
+        return keyIndex == timestampIndex(input) ? orderOf(input, keyIndex, pins) : ScanDirection.OTHER;
+    }
+
+    /**
      * The input whose designated timestamp the factory designates as its own, when it designates one: input 0 of
      * an operator that keeps its input's, the master of a join or a window join, the left branch of a set operation;
      * -1 when it designates none, or a column of its own, like a sort key, a grouping key or a sampled timestamp.
@@ -564,12 +637,45 @@ public final class PhysicalProperties {
         return timestamp(plan, null, true);
     }
 
+    /**
+     * Adds to {@code pins} the steps of the joins the direction the plan reports comes through, see
+     * {@link #scanDirection(LogicalPlan, ObjList)}: down the ordered inputs, see {@link #orderedInput}, and the master of
+     * each join, while the plan reports a direction.
+     */
+    private static void addDirectionPins(LogicalPlan plan, ObjList<JoinInput> pins) {
+        while (plan != null && ordered(scanDirection(plan)) != ScanDirection.OTHER) {
+            if (plan instanceof JoinPlan join) {
+                addPins(join, join.getOrderedInputs().size(), pins);
+                plan = join.getOrderedInputs().getQuick(0).getInput();
+            } else {
+                plan = orderedInput(plan);
+            }
+        }
+    }
+
+    /**
+     * Adds to {@code pins} the steps among the first {@code inputCount} ordered inputs of the join that operator
+     * planning has not decided yet, see {@link JoinInput#isAlgorithmDecided}: a light INNER hash join, which keeps the
+     * order, the designated timestamp and the order advice of its master while its master drives it, and loses them
+     * once the smaller input does.
+     */
+    private static void addPins(JoinPlan join, int inputCount, ObjList<JoinInput> pins) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1; i < inputCount; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getAlgorithm() != null && !step.isAlgorithmDecided()) {
+                pins.add(step);
+            }
+        }
+    }
+
     private static int aggregate(AggregatePlan aggregate) {
         final Capability isKeyed = Capability.of(aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets());
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
-        if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
-            return computed(isKeyed, ScanDirection.FORWARD, capability(derive(((HorizonJoinPlan) aggregate.getChild()).getMaster(), null), LONG_SEQUENCE));
+        final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
+        if (horizon != null) {
+            return computed(isKeyed, ScanDirection.FORWARD, capability(derive(horizon.getMaster(), null), LONG_SEQUENCE));
         }
+        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
         if (factory == PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT) {
             return computed(Capability.NO, ScanDirection.FORWARD, Capability.NO);
         }
@@ -833,6 +939,17 @@ public final class PhysicalProperties {
         return false;
     }
 
+    /**
+     * Returns {@code isHeld}, dropping from {@code pins} the steps added past {@code mark} when it does not hold, so a
+     * fact adds the steps it relies on only when it holds.
+     */
+    private static boolean isHeld(boolean isHeld, @Nullable ObjList<JoinInput> pins, int mark) {
+        if (!isHeld && pins != null) {
+            pins.setPos(mark);
+        }
+        return isHeld;
+    }
+
     private static Capability isLightLatestBy(LatestByPlan latest) {
         return latest.getAlgorithm() == null ? Capability.UNKNOWN : Capability.of(latest.getAlgorithm() != LatestByPlan.Algorithm.MATERIALIZED);
     }
@@ -991,6 +1108,10 @@ public final class PhysicalProperties {
         return limit.getHi() == null ? lo : LimitBounds.loOf(lo, hi);
     }
 
+    private static int mark(@Nullable ObjList<JoinInput> pins) {
+        return pins == null ? 0 : pins.size();
+    }
+
     /**
      * Whether the join step runs the markout join, UNKNOWN before operator planning records its algorithm.
      */
@@ -1092,6 +1213,80 @@ public final class PhysicalProperties {
         }
         final int inputIndex = timestamp(input, sortedLimit, false);
         return forwarded(inputIndex == UNKNOWN_TIMESTAMP ? UNKNOWN_TIMESTAMP : PlanToFactoryRules.projectedTimestampIndex(project, inputIndex), isSource);
+    }
+
+    private static ScanDirection provedOrder(LogicalPlan plan, int columnIndex, @Nullable ObjList<JoinInput> pins) {
+        while (columnIndex >= 0) {
+            final LogicalPlan input;
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return columnIndex == scanTimestampIndex(scan) && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
+                            ? ordered(scanDirection(scan)) : ScanDirection.OTHER;
+                }
+                case FunctionSourcePlan source -> {
+                    return source.getRecordName() == null && source.getOrderedColumnIndex() >= 0
+                            && source.getSourceColumnIndexes().getQuick(columnIndex) == source.getOrderedColumnIndex()
+                            ? ordered(source.getScanDirection()) : ScanDirection.OTHER;
+                }
+                case AggregatePlan aggregate -> {
+                    if (!isStream(aggregate) || columnIndex != aggregate.getStreamKeyIndex()) {
+                        return ScanDirection.OTHER;
+                    }
+                    assert aggregate.getOutput().getColumnType(columnIndex) == aggregate.getGroupingExpressions().getQuick(columnIndex).getDataType();
+                    return aggregate.isStreamBackward() ? ScanDirection.BACKWARD : ScanDirection.FORWARD;
+                }
+                case SortPlan sort when sort.getAlgorithm() == null || !sort.getAlgorithm().isInputOrder() -> {
+                    return sort.getChild().getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == columnIndex
+                            ? ScanDirection.of(sort.getDirections().getQuick(0)) : ScanDirection.OTHER;
+                }
+                case SetOperationPlan operation when operation.getOperation() == SetOperationKind.UNION_ALL -> {
+                    return operation.isMerged() && columnIndex == operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId())
+                            ? ScanDirection.of(operation.getRequestedOrderDirection()) : ScanDirection.OTHER;
+                }
+                case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) != null -> {
+                    final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+                    return scan.getOutput().getColumnIndexById(latest.getOutput().getColumnId(columnIndex)) == scanTimestampIndex(scan)
+                            && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
+                            ? ordered(scanDirection(latest)) : ScanDirection.OTHER;
+                }
+                case SampleByPlan sample -> {
+                    if (columnIndex != sample.getOutput().getTimestampIndex()) {
+                        return ScanDirection.OTHER;
+                    }
+                    input = sample.getChild();
+                    columnIndex = sample.isTimestampRequired() ? timestampIndex(input) : input.getOutput().getColumnIndexById(sample.getTimestampColumnId());
+                }
+                case FillPlan fill -> {
+                    input = fill.getChild();
+                    final int bucketIndex = input.getOutput().getColumnIndexById(fill.getTimestampColumnId());
+                    if (columnIndex != fill.getOutput().getColumnIndexById(fill.getTimestampColumnId())) {
+                        return ScanDirection.OTHER;
+                    }
+                    if (fill.getAlgorithm() == FillPlan.Algorithm.SORTED) {
+                        return ScanDirection.FORWARD;
+                    }
+                    columnIndex = bucketIndex;
+                }
+                case ProjectPlan project -> {
+                    input = project.getChild();
+                    columnIndex = input.getOutput().getColumnIndexById(LogicalPlans.orderSourceColumnId(project, project.getOutput().getColumnId(columnIndex)));
+                }
+                default -> {
+                    input = orderedInput(plan);
+                    if (input == null) {
+                        return ScanDirection.OTHER;
+                    }
+                    if (pins != null && plan instanceof JoinPlan join) {
+                        addPins(join, join.getOrderedInputs().size(), pins);
+                    }
+                    final OutputSchema output = plan.getOutput();
+                    final int inputIndex = plan instanceof SetOperationPlan ? columnIndex : input.getOutput().getColumnIndexById(output.getColumnId(columnIndex));
+                    columnIndex = inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == output.getColumnType(columnIndex) ? inputIndex : -1;
+                }
+            }
+            plan = input;
+        }
+        return ScanDirection.OTHER;
     }
 
     private static int properties(

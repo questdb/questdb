@@ -43,7 +43,6 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
@@ -292,7 +291,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (!isAgreed(PhysicalProperties.implementsLimit(plan), factory.implementsLimit())) {
             return "derived LIMIT implementation differs from the factory's";
         }
-        if (!isAgreed(PhysicalProperties.isLongSequence(plan), SqlUtil.isLongSequence(factory))) {
+        if (!isAgreed(PhysicalProperties.isLongSequence(plan), factory.isLongSequence())) {
             return "derived long_sequence() source differs from the factory's";
         }
         if (!isAgreed(PhysicalProperties.followsOrderAdvice(plan), factory.followedOrderByAdvice())) {
