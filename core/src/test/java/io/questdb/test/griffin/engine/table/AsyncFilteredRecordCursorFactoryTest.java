@@ -79,6 +79,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -568,6 +569,59 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         a\tb\tk
                         37.62501709498378\tBB\t1970-01-22T23:46:40.000000Z
                         """);
+    }
+
+    @Test
+    public void testJitLeanFilterWithWorkers() throws Exception {
+        // The cursor fills the last bind variable slot before it publishes the frames, and the
+        // workers run the lean filter, with one range check, or the full one, with three, by it.
+        // London repeats 01:00 to 02:00 on 2024-10-27, which splits the slot at 01:30 in two, so the
+        // full filter runs on that day, and the lean one on the days around it. One row a second from
+        // 2024-10-26, with k = 1 at midnight, makes 60 rows of each occurrence of the slot.
+        withPool(
+                (_, compiler, sqlExecutionContext) -> {
+                    execute(
+                            compiler,
+                            "CREATE TABLE x AS (SELECT x k, timestamp_sequence('2024-10-26'::TIMESTAMP, 1_000_000) tm, " +
+                                    "timestamp_sequence('2024-10-26'::TIMESTAMP, 1_000_000) ts FROM long_sequence(259_200)) " +
+                                    "TIMESTAMP(ts) PARTITION BY HOUR",
+                            sqlExecutionContext
+                    );
+                    final String filter = " FROM x WHERE tm IN '$todayT01:30@Europe/London'";
+                    // 00:30Z on 2024-10-26, 00:30Z and 01:30Z on 2024-10-27, and 01:30Z on 2024-10-28
+                    final long[] nows = {
+                            Micros.toMicros(2024, 10, 26, 12, 0),
+                            Micros.toMicros(2024, 10, 27, 12, 0),
+                            Micros.toMicros(2024, 10, 28, 12, 0)
+                    };
+                    final long[] counts = {60, 120, 60};
+                    final long[] sums = {109_830, 10_803_660, 10_693_830};
+                    final String[] firstRows = {
+                            "k\n1801\n1802\n",
+                            "k\n88201\n88202\n",
+                            "k\n178201\n178202\n"
+                    };
+                    for (int i = 0; i < nows.length; i++) {
+                        setCurrentMicros(nows[i]);
+                        assertQuery("SELECT count(), sum(k)" + filter)
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\tsum\n" + counts[i] + "\t" + sums[i] + "\n");
+                        assertQuery("SELECT count()" + filter)
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + counts[i] + "\n");
+                        assertQuery("SELECT k" + filter + " LIMIT 2")
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .returns(firstRows[i]);
+                    }
+                }
+        );
     }
 
     @Test

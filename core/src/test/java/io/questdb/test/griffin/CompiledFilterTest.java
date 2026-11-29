@@ -72,6 +72,18 @@ public class CompiledFilterTest extends AbstractCairoTest {
             a\t1\t7
             b\t2\t18
             """;
+    // two days that touch, which merge into one interval, so the JIT runs its lean filter
+    private static final String TWO_DAYS = "'[$yesterday, $today]'";
+    private static final String TWO_DAYS_GROUPS_5 = """
+            s\tc\tsk
+            a\t1\t5
+            b\t1\t4
+            """;
+    private static final String TWO_DAYS_GROUPS_8 = """
+            s\tc\tsk
+            a\t1\t7
+            b\t1\t8
+            """;
 
     @Before
     public void setUp() {
@@ -426,6 +438,9 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertFollowsClock(topK + constant + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(10, 9), jan2024(5), keys(10, 9));
             assertFollowsClock(topK + "'$today..$today+3bd' ORDER BY k DESC LIMIT 2", false, QueryAssertion::expectSize, jan2024(8), keys(11, 10), jan2024(5), keys(10, 9));
             assertFollowsClock(topK + DAYS_AROUND_TODAY + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(10, 8), jan2024(5), keys(7, 5));
+            // Two days that touch merge into one interval, so the lean filter runs.
+            assertFollowsClock(groupBy + TWO_DAYS + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), TWO_DAYS_GROUPS_8, jan2024(5), TWO_DAYS_GROUPS_5);
+            assertFollowsClock(topK + TWO_DAYS + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(8, 7), jan2024(5), keys(5, 4));
         });
     }
 
@@ -450,6 +465,8 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertFollowsClock(query + constant + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), expected5, jan2024(5), expected5);
             assertFollowsClock(query + "'$today..$today+3bd' ORDER BY s", false, QueryAssertion::expectSize, jan2024(8), expected8, jan2024(5), expected5);
             assertFollowsClock(query + DAYS_AROUND_TODAY + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), DAYS_AROUND_TODAY_GROUPS_8, jan2024(5), DAYS_AROUND_TODAY_GROUPS_5);
+            // the lean filter
+            assertFollowsClock(query + TWO_DAYS + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), TWO_DAYS_GROUPS_8, jan2024(5), TWO_DAYS_GROUPS_5);
         });
     }
 
@@ -490,6 +507,24 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             a\t7
                             """
             );
+            // the lean filter
+            assertFollowsClock(
+                    query + TWO_DAYS + " LATEST ON ts PARTITION BY s",
+                    true,
+                    QueryAssertion::expectSize,
+                    jan2024(8),
+                    """
+                            s\tk
+                            a\t7
+                            b\t8
+                            """,
+                    jan2024(5),
+                    """
+                            s\tk
+                            b\t4
+                            a\t5
+                            """
+            );
         });
     }
 
@@ -527,6 +562,25 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             """
             );
             assertWindowJoinUsesCompiledFilter(query + DAYS_AROUND_TODAY, true);
+            // the lean filter
+            assertFollowsClock(
+                    query + TWO_DAYS,
+                    false,
+                    QueryAssertion::noRandomAccess,
+                    jan2024(8),
+                    """
+                            k\tsv
+                            7\t1.0
+                            8\t2.0
+                            """,
+                    jan2024(5),
+                    """
+                            k\tsv
+                            4\t2.0
+                            5\t1.0
+                            """
+            );
+            assertWindowJoinUsesCompiledFilter(query + TWO_DAYS, true);
             assertFollowsClock(
                     query + "'$today..$today+3bd'",
                     false,
@@ -549,6 +603,46 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             """
             );
             assertWindowJoinUsesCompiledFilter(query + "'$today..$today+3bd'", false);
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalLeanFilterFollowsClock() throws Exception {
+        // The JIT compiles a lean filter, with one range check for each IN that it checks with more,
+        // and runs it where each such IN yields one interval at most, as the padding fills the other
+        // checks. London repeats 01:00 to 02:00 BST on 2024-10-27, which splits the slot at 01:30,
+        // and the hour before 02:30Z on that day, in two, and the full filter runs there. Two days
+        // that touch merge into one interval on any day.
+        assertMemoryLeak(() -> {
+            createFallBackTable();
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 30);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 30);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                final String slot = c + " IN '$todayT01:30@Europe/London'";
+                assertFilterFollowsClock(slot, true, oct26, keys(1), oct27, keys(4, 6));
+                assertLeanSelectionFollowsClock(slot, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + slot, true, oct26, 1, oct27, 2);
+
+                final String notSlot = c + " NOT IN '$todayT01:30@Europe/London'";
+                assertFilterFollowsClock(notSlot, true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(notSlot, oct27, false, oct26, true);
+
+                final String now = c + " IN '$now - 1h@Europe/London;1h'";
+                assertFilterFollowsClock(now, true, oct26Now, keys(1), oct27Now, keys(4, 6));
+                assertLeanSelectionFollowsClock(now, oct26Now, true, oct27Now, false);
+
+                final String days = c + " IN '[$yesterday, $today]'";
+                assertFilterFollowsClock(days, true, oct26, keys(1, 2), oct27, keys(1, 2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(days, oct26, true, oct27, true);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + days, true, oct26, 2, oct27, 8);
+
+                // Two such INs: the lean filter runs only where each of them yields one interval.
+                final String both = slot + " OR " + days;
+                assertFilterFollowsClock(both, true, oct26, keys(1, 2), oct27, keys(1, 2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(both, oct26, true, oct27, false);
+            }
         });
     }
 
@@ -642,23 +736,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
         // takes one check, so four such slots fit the IN list threshold (10 by default), and a slot
         // that ends right where they end turns into one interval.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO x
-                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
-                    FROM (
-                        SELECT 1 k, '2024-10-26T00:30:00.000000Z'::TIMESTAMP t UNION ALL
-                        SELECT 2, '2024-10-26T08:00:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 3, '2024-10-27T00:15:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 4, '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 5, '2024-10-27T01:00:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 6, '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 7, '2024-10-27T09:00:00.000000Z'::TIMESTAMP UNION ALL
-                        SELECT 8, '2024-10-27T11:00:00.000000Z'::TIMESTAMP
-                    )
-                    """);
-            // Rows 1 and 2 are 01:30 and 09:00 BST on 2024-10-26, 3 and 4 are 01:15 and 01:30 BST on
-            // 2024-10-27, 5 and 6 are 01:00 and 01:30 GMT, and 7 and 8 are 09:00 and 11:00 GMT.
+            createFallBackTable();
             final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
             final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
             final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 30);
@@ -2868,6 +2946,34 @@ public class CompiledFilterTest extends AbstractCairoTest {
         assertFollowsClock(query, isJitExpected, q -> q.expectSize().noRandomAccess(), micros1, "count\n" + count1 + "\n", micros2, "count\n" + count2 + "\n");
     }
 
+    // Compiles the filter once at micros1 and opens it at micros1 and at micros2, as a plan from the
+    // query cache runs, and checks whether its JIT filter runs the lean function at each.
+    private void assertLeanSelectionFollowsClock(String filter, long micros1, boolean isLean1, long micros2, boolean isLean2) throws Exception {
+        setCurrentMicros(micros1);
+        try (RecordCursorFactory factory = select("SELECT k FROM x WHERE " + filter)) {
+            RecordCursorFactory jitFactory = factory;
+            while (jitFactory.getCompiledFilter() == null) {
+                jitFactory = jitFactory.getBaseFactory();
+                Assert.assertNotNull(filter, jitFactory);
+            }
+            assertLeanSelected(jitFactory, micros1, isLean1);
+            assertLeanSelected(jitFactory, micros2, isLean2);
+        }
+    }
+
+    private void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) throws Exception {
+        setCurrentMicros(micros);
+        try (RecordCursor cursor = jitFactory.getCursor(sqlExecutionContext)) {
+            // the cursor fills the bind variable slots when it opens, and the rows show that it ran
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(
+                    "lean at " + Micros.toString(micros),
+                    isLeanExpected,
+                    jitFactory.getCompiledFilter().isLeanSelected(jitFactory.getBindVarMemory().getAddress(), jitFactory.getBindVarFunctions().size())
+            );
+        }
+    }
+
     private void assertFilterFollowsClock(String filter, boolean isJitExpected, long micros1, String expected1, long micros2, String expected2) throws Exception {
         assertFollowsClock("SELECT k FROM x WHERE " + filter, isJitExpected, micros1, expected1, micros2, expected2);
     }
@@ -2961,6 +3067,27 @@ public class CompiledFilterTest extends AbstractCairoTest {
             }
             Assert.assertEquals(query, isJitExpected, windowJoin.getAtom().getCompiledMasterFilter() != null);
         }
+    }
+
+    // Rows 1 and 2 are 01:30 and 09:00 BST on 2024-10-26, 3 and 4 are 01:15 and 01:30 BST on 2024-10-27,
+    // when London goes back from 02:00 BST to 01:00 GMT at 01:00Z, 5 and 6 are 01:00 and 01:30 GMT, and
+    // 7 and 8 are 09:00 and 11:00 GMT. dt, tm and tn hold the same instants as ts.
+    private void createFallBackTable() throws SqlException {
+        execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO x
+                SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
+                FROM (
+                    SELECT 1 k, '2024-10-26T00:30:00.000000Z'::TIMESTAMP t UNION ALL
+                    SELECT 2, '2024-10-26T08:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 3, '2024-10-27T00:15:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 4, '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 5, '2024-10-27T01:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 6, '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 7, '2024-10-27T09:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 8, '2024-10-27T11:00:00.000000Z'::TIMESTAMP
+                )
+                """);
     }
 
     // A timestamp that is not designated, so the row filter runs every IN on it. Row 1 is a Friday,

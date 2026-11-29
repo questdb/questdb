@@ -525,6 +525,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ObjectPool<IntList> intListPool = new ObjectPool<>(IntList::new, 4);
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer = new CompiledFilterIRSerializer();
+    // the IR of the lean filter, see CompiledFilterIRSerializer.writeLeanFilter()
+    private final MemoryCARW jitLeanIRMem;
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
@@ -626,9 +628,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     configuration.getSqlJitIRMemoryMaxPages(),
                     MemoryTag.NATIVE_SQL_COMPILER
             );
+            this.jitLeanIRMem = Vm.getCARWInstance(
+                    configuration.getSqlJitIRMemoryPageSize(),
+                    configuration.getSqlJitIRMemoryMaxPages(),
+                    MemoryTag.NATIVE_SQL_COMPILER
+            );
             // Pre-touch JIT IR memory to avoid false positive memory leak detections.
             jitIRMem.putByte((byte) 0);
             jitIRMem.truncate();
+            jitLeanIRMem.putByte((byte) 0);
+            jitLeanIRMem.truncate();
             this.expressionNodePool = expressionNodePool;
             this.reduceTaskFactory = () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
             this.validateSampleByFillType = configuration.isValidateSampleByFillType();
@@ -810,6 +819,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // cannot own the reset, but a hook must never outlive the compiler that installed it.
         unionSymbolProjectionTestHook = null;
         Misc.free(jitIRMem);
+        Misc.free(jitLeanIRMem);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -2815,6 +2825,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         failure = Misc.clearBestEffort(failure, jitIRSerializer);
         try {
             jitIRMem.truncate();
+            jitLeanIRMem.truncate();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
@@ -2880,6 +2891,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
                 compiled = new CompiledFilter();
                 compiled.compile(jitIRMem, options);
+                if (jitIRSerializer.hasLeanFilter()) {
+                    jitIRSerializer.writeLeanFilter(jitLeanIRMem);
+                    compiled.compileLean(jitLeanIRMem, options);
+                }
             } catch (Throwable th) {
                 failure = th;
                 throw th;
@@ -5879,6 +5894,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                             compiledCountOnlyFilter = new CompiledCountOnlyFilter();
                             compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
+
+                            if (jitIRSerializer.hasLeanFilter()) {
+                                // an IN over a date variable expression checks ranges that most
+                                // executions pad, see CompiledFilterIRSerializer.writeLeanFilter()
+                                jitIRSerializer.writeLeanFilter(jitLeanIRMem);
+                                compiledFilter.compileLean(jitLeanIRMem, jitOptions);
+                                compiledCountOnlyFilter.compileLean(jitLeanIRMem, jitOptions);
+                            }
                         } catch (Throwable th) {
                             jitScratchFailure = th;
                             throw th;

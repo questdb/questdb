@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.jit.CompiledFilterIRSerializer;
@@ -81,6 +82,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     private static ObjList<Function> bindVarFunctions;
     private static MemoryCARW irMemory;
+    private static MemoryCARW leanIrMemory;
     private static CompiledFilterIRSerializer serializer;
 
     private RecordCursorFactory factory;
@@ -93,12 +95,15 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // Materialise the single page maxPages=1 allows: MemoryCARWImpl allocates lazily and only
         // @AfterClass frees, so a first page taken inside a method reads as a NATIVE_JIT leak.
         irMemory.extend(1);
+        leanIrMemory = Vm.getCARWInstance(2048, 1, MemoryTag.NATIVE_JIT);
+        leanIrMemory.extend(1);
         serializer = new CompiledFilterIRSerializer();
     }
 
     @AfterClass
     public static void tearDownStatic2() {
         irMemory.close();
+        leanIrMemory.close();
     }
 
     @Before
@@ -1642,6 +1647,81 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testInTimestampDateVariableLeanFilter() throws Exception {
+        // The lean filter keeps the first range check of each IN over a date variable expression that
+        // takes more than one, and leaves out the others and the ORs that join them, where the rest
+        // of the filter stays as it is. The last bind variable slot, which the IR does not read,
+        // selects it. London repeats 01:00 to 02:00 every autumn, so a slot at 01:30 takes three
+        // checks.
+        final String check = "(i64 :%2$d)(i64 %1$s)(>=)(i64 :%3$d)(i64 %1$s)(<=)(&&)";
+        final String london = "'$todayT01:30@Europe/London'";
+        for (String c : new String[]{"adate", "atimestamp", "atimestampns"}) {
+            final String c0 = String.format(check, c, 0, 1);
+            final String c1 = String.format(check, c, 2, 3);
+            final String c2 = String.format(check, c, 4, 5);
+
+            serialize(c + " IN " + london);
+            assertIR(c0 + c1 + c2 + "(||)(||)(ret)");
+            assertTickBoundBindVariables(6);
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+            assertIRStackBalanced(leanIrMemory);
+            // the lean filter takes the memory as it finds it
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+
+            serialize(c + " NOT IN " + london);
+            assertIR(c0 + c1 + c2 + "(||)(||)(!)(ret)");
+            Assert.assertEquals(c0 + "(!)(ret)", leanIR());
+
+            serialize(c + " IN " + london + " OR along = 1");
+            assertIR("(i64 1L)(i64 along)(=)" + c0 + c1 + c2 + "(||)(||)(||)(ret)");
+            Assert.assertEquals("(i64 1L)(i64 along)(=)" + c0 + "(||)(ret)", leanIR());
+
+            // Two of them, and one that takes a single check, which the lean filter keeps whole.
+            serialize(c + " IN '[$yesterday, $today]' AND along IN (1, 2) AND " + c + " IN " + london + " AND " + c + " IN '$today'");
+            final String ir = new TestIRSerializer(irMemory, metadata).serialize();
+            Assert.assertEquals(ir, 6, ir.split("\\(>=\\)", -1).length - 1);
+            assertTickBoundBindVariables(12);
+            final String leanIr = leanIR();
+            Assert.assertEquals(leanIr, 3, leanIr.split("\\(>=\\)", -1).length - 1);
+            Assert.assertFalse(leanIr, leanIr.contains("(||)(||)"));
+            assertIRStackBalanced(leanIrMemory);
+        }
+
+        // In a short-circuit AND chain, the chain emits the exit of the IN after its checks.
+        serialize("anint = 1 and atimestamp IN " + london, true, false, true);
+        final String a0 = String.format(check, "atimestamp", 0, 1);
+        final String a1 = String.format(check, "atimestamp", 2, 3);
+        final String a2 = String.format(check, "atimestamp", 4, 5);
+        assertIR("(i32 1L)(i32 anint)(=)(&&_sc)" + a0 + a1 + a2 + "(||)(||)(ret)");
+        Assert.assertEquals("(i32 1L)(i32 anint)(=)(&&_sc)" + a0 + "(ret)", leanIR());
+
+        // A CHAR ordering comparison rewinds the IR to its operands to expand itself, on either
+        // side of the IN, and the lean filter leaves out the same checks.
+        for (String filter : new String[]{
+                "achar >= 'a' and atimestamp IN " + london,
+                "atimestamp IN " + london + " and achar >= 'a'",
+                "atimestamp IN " + london + " or achar >= 'a'"
+        }) {
+            for (boolean isScalar : new boolean[]{false, true}) {
+                serialize(filter, isScalar, false, true);
+                final String fullIr = new TestIRSerializer(irMemory, metadata).serialize();
+                Assert.assertTrue(fullIr, fullIr.contains("(i16 97L)(i16 achar)(>=)"));
+                final String checks = a0 + a1 + a2 + "(||)(||)";
+                Assert.assertTrue(fullIr, fullIr.contains(checks));
+                Assert.assertEquals(filter, fullIr.replace(checks, a0), leanIR());
+            }
+        }
+
+        // An IN that takes one check has no lean filter, nor does a filter without such an IN.
+        serialize("atimestamp IN '$todayT09:00@Europe/London'");
+        Assert.assertFalse(serializer.hasLeanFilter());
+        assertTickBoundBindVariables(2);
+        serialize("along = 1");
+        Assert.assertFalse(serializer.hasLeanFilter());
+        Assert.assertEquals(0, bindVarFunctions.size());
+    }
+
+    @Test
     public void testInTimestampDateVariableReadsBoundsFromBindVariables() throws Exception {
         // Immediates would freeze the bounds a date variable has when the filter compiles, so a
         // cached plan would go stale. The range checks read their bounds from bind variable slots,
@@ -1745,9 +1825,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertTickBounds(sat, empty, emptyHi);
         assertTickBounds(fri, friStart, friEnd);
 
-        // DATE compares in milliseconds, and the padding stays as is.
+        // DATE compares in milliseconds, and the padding stays as is. The last slot selects the lean
+        // filter, as the expression yields one interval.
         serialize("adate IN '[$today, $yesterday]#workday'");
-        assertTickBounds(sat, friStart / 1000, friEnd / 1000, empty, emptyHi);
+        assertTickBounds(sat, friStart / 1000, friEnd / 1000, empty, emptyHi, 1);
 
         // TIMESTAMP_NS compares in nanoseconds, against the nanosecond "now".
         serialize("atimestampns IN '$now - 2h'");
@@ -1755,7 +1836,15 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
         // The two days merge into one interval.
         serialize("atimestamp IN '[$yesterday, $today]'");
-        assertTickBounds(sat, friStart, friEnd + Micros.DAY_MICROS, empty, emptyHi);
+        assertTickBounds(sat, friStart, friEnd + Micros.DAY_MICROS, empty, emptyHi, 1);
+
+        // Two days apart take both checks, so the last slot selects the full filter, and the days
+        // that touch merge again.
+        final long jan1Start = Micros.toMicros(2020, 1, 1, 0, 0);
+        final long jan1End = Micros.toMicros(2020, 1, 2, 0, 0) - 1;
+        serialize("atimestamp IN '[$today, 2020-01-01]'");
+        assertTickBounds(fri, jan1Start, jan1End, friStart, friEnd, 0);
+        assertTickBounds(Micros.toMicros(2020, 1, 2, 10, 0), jan1Start, jan1End + Micros.DAY_MICROS, empty, emptyHi, 1);
     }
 
     @Test
@@ -4726,6 +4815,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         Assert.assertEquals(filter, expectedCheckCount, ir.split("\\(>=\\)", -1).length - 1);
         Assert.assertEquals(filter, expectedCheckCount - 1, ir.split("\\(\\|\\|\\)", -1).length - 1);
         Assert.assertFalse(filter, ir.contains("L)"));
+        // The lean filter keeps the first check.
+        Assert.assertEquals(filter, expectedCheckCount > 1, serializer.hasLeanFilter());
+        if (expectedCheckCount > 1) {
+            final String leanIr = leanIR();
+            assertIRStackBalanced(leanIrMemory);
+            Assert.assertEquals(filter, ir.substring(0, ir.indexOf("(&&)") + "(&&)".length()) + "(ret)", leanIr);
+        }
     }
 
     private void assertIR(String message, String expectedIR) {
@@ -4802,6 +4898,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
      * {@link #assertIR}.
      */
     private void assertIRStackBalanced() {
+        assertIRStackBalanced(irMemory);
+    }
+
+    private void assertIRStackBalanced(MemoryCARW irMemory) {
         long offset = 0;
         int depth = 0;
         boolean hasReturn = false;
@@ -4862,12 +4962,20 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         }
     }
 
+    // Checks that the bind variables of the last serialized filter are expectedCount tick bounds,
+    // followed by the lean filter selector where the filter has a lean filter.
     private void assertTickBoundBindVariables(int expectedCount) {
-        Assert.assertEquals(expectedCount, bindVarFunctions.size());
+        final boolean hasLeanFilter = serializer.hasLeanFilter();
+        Assert.assertEquals(expectedCount + (hasLeanFilter ? 1 : 0), bindVarFunctions.size());
         for (int i = 0; i < expectedCount; i++) {
             final Function function = bindVarFunctions.getQuick(i);
             Assert.assertTrue(function instanceof CompiledFilterTickBoundBindVariable);
             Assert.assertEquals(ColumnType.LONG, function.getType());
+        }
+        if (hasLeanFilter) {
+            final Function selector = bindVarFunctions.getLast();
+            Assert.assertTrue(selector instanceof CompiledFilterLeanSelector);
+            Assert.assertEquals(ColumnType.LONG, selector.getType());
         }
     }
 
@@ -4895,6 +5003,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         final String ir = new TestIRSerializer(irMemory, metadata).serialize();
         Assert.assertTrue("IR does not end with (ret): " + ir, ir.endsWith("(ret)"));
         return ir.substring(0, ir.length() - "(ret)".length());
+    }
+
+    // Writes the lean filter of the last serialized filter and returns its IR
+    private String leanIR() {
+        Assert.assertTrue(serializer.hasLeanFilter());
+        serializer.writeLeanFilter(leanIrMemory);
+        return new TestIRSerializer(leanIrMemory, metadata).serialize();
     }
 
     private int serialize(CharSequence seq, boolean isScalar, boolean isDebug, boolean hasNullChecks) throws SqlException {

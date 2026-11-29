@@ -95,7 +95,13 @@ import java.util.stream.Stream;
  *   checks, as London repeats 01:30 when its clocks go back</li>
  *   <li>{@code ZONE_NOW}: {@code tm IN '$now - 1h@Europe/London;1h'}, two range checks, as the
  *   hour can fall where London repeats its local times</li>
+ *   <li>{@code TWO_DAYS}: {@code tm IN '[$yesterday, $today]'}, two range checks, of which the days
+ *   that touch fill one</li>
  * </ul>
+ * The JIT runs a lean filter with one range check per IN where each of them yields one interval
+ * at most, see {@code CompiledFilterIRSerializer.writeLeanFilter()}, which serves
+ * {@code ZONE_REPEATED_HOUR_SLOT}, {@code ZONE_NOW} and {@code TWO_DAYS}, as "now" falls on no clock
+ * change.
  * The setup prints whether each factory compiled its filter with the JIT.
  */
 @State(Scope.Benchmark)
@@ -113,7 +119,7 @@ public class SqlJitDateVariableInBenchmark {
     @Param({
             "DAYS_20", "DAYS_5", "WORKDAYS_20", "OR_REFERENCE", "DAY_IN_PARENTHESES", "DATE_DAY", "TODAY",
             "TEN_VARIABLES", "ELEVEN_VARIABLES", "UNBOUNDED_RANGE", "SLOT", "ZONE_SLOT", "ZONE_TWO_SLOTS",
-            "ZONE_FOUR_SLOTS", "ZONE_REPEATED_HOUR_SLOT", "ZONE_NOW"
+            "ZONE_FOUR_SLOTS", "ZONE_REPEATED_HOUR_SLOT", "ZONE_NOW", "TWO_DAYS"
     })
     public Filter filter;
     @Param({"ENABLED", "DISABLED"})
@@ -217,7 +223,8 @@ public class SqlJitDateVariableInBenchmark {
         ZONE_TWO_SLOTS("tm IN '[$today]T[09:00,14:30]@Europe/London'"),
         ZONE_FOUR_SLOTS("tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'"),
         ZONE_REPEATED_HOUR_SLOT("tm IN '$todayT01:30@Europe/London'"),
-        ZONE_NOW("tm IN '$now - 1h@Europe/London;1h'");
+        ZONE_NOW("tm IN '$now - 1h@Europe/London;1h'"),
+        TWO_DAYS("tm IN '[$yesterday, $today]'");
 
         private final String sql;
 

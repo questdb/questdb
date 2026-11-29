@@ -53,6 +53,8 @@ public class CompiledFilterTickBounds {
     private final int maxIntervalCount;
     private final int timestampType;
     private long evaluatedNow;
+    // the intervals that the expression yielded at the last evaluation, without the padding
+    private int intervalCount;
     private boolean isEvaluated;
 
     /**
@@ -80,6 +82,14 @@ public class CompiledFilterTickBounds {
      */
     public long getBound(int index) {
         return bounds.getQuick(index);
+    }
+
+    /**
+     * Returns the number of intervals that the expression yielded at the last {@link #init}, before
+     * the padding.
+     */
+    public int getIntervalCount() {
+        return intervalCount;
     }
 
     public int getMaxIntervalCount() {
@@ -125,6 +135,7 @@ public class CompiledFilterTickBounds {
         for (int i = intervalCount; i < maxIntervalCount; i++) {
             bounds.add(EMPTY_INTERVAL_LO, EMPTY_INTERVAL_HI);
         }
+        this.intervalCount = intervalCount;
         evaluatedNow = now;
         isEvaluated = true;
     }
