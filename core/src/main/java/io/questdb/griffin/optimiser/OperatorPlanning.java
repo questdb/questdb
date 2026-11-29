@@ -67,7 +67,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
@@ -1243,11 +1242,9 @@ final class OperatorPlanning implements Mutable {
         if (PlanToFactoryRules.latestByScan(latest) != null) {
             return;
         }
-        final LogicalPlan input = latest.getChild();
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);
         proofPins.clear();
-        final boolean isAscending = latest.isTimestampOrderInherited() && PhysicalProperties.orderOf(input,
-                input.getOutput().getColumnIndexById(latest.getTimestampColumnId()), proofPins) == PhysicalProperties.ScanDirection.FORWARD;
+        final boolean isAscending = PhysicalProperties.isAscendingLatestBy(latest, proofPins);
         latest.setAlgorithm(!isRandomAccess(base) ? LatestByPlan.Algorithm.MATERIALIZED
                 : isAscending ? LatestByPlan.Algorithm.ASCENDING_LIGHT : LatestByPlan.Algorithm.LIGHT);
         if (latest.getAlgorithm() == LatestByPlan.Algorithm.ASCENDING_LIGHT) {
@@ -1420,33 +1417,24 @@ final class OperatorPlanning implements Mutable {
      * does not sort relies on, see {@link #pinProof}.
      */
     private void planSetOperation(SetOperationPlan operation) {
-        final SortDirection direction = operation.getRequestedOrderDirection();
-        final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
-        if (operation.getOperation() != SetOperationKind.UNION_ALL || direction == null || orderIndex < 0) {
+        final int orderIndex = PhysicalProperties.mergeColumnIndex(operation);
+        if (orderIndex < 0) {
             operation.setMerge(false, null);
             return;
         }
-        final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(direction);
-        final LogicalPlan left = operation.getLeft();
+        final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(operation.getRequestedOrderDirection());
         final LogicalPlan right = operation.getRight();
-        boolean isMerged = false;
-        SortPlan.Algorithm rightSort = null;
-        if (orderIndex == PhysicalProperties.timestampIndex(left) && orderIndex == PhysicalProperties.timestampIndex(right)
-                && left.getOutput().getColumnType(orderIndex) == right.getOutput().getColumnType(orderIndex)) {
+        proofPins.clear();
+        final boolean isRightOrdered = PhysicalProperties.orderOf(right, orderIndex, proofPins) == requested;
+        if (!isRightOrdered) {
             proofPins.clear();
-            final boolean isRightOrdered = PhysicalProperties.orderOf(right, orderIndex, proofPins) == requested;
-            if (!isRightOrdered) {
-                proofPins.clear();
-            }
-            final boolean isRightSorted = !isRightOrdered && operation.isTimestampOrderPushable(orderIndex)
-                    && !(LogicalPlans.skipProjects(right) instanceof SortPlan);
-            if ((isRightOrdered || isRightSorted) && PhysicalProperties.orderOf(left, orderIndex, proofPins) == requested) {
-                isMerged = true;
-                rightSort = isRightSorted ? sortAlgorithm(right) : null;
-                pinProof();
-            }
         }
-        operation.setMerge(isMerged, rightSort);
+        final boolean isRightSorted = !isRightOrdered && isRightBranchSortable(operation, orderIndex);
+        final boolean isMerged = (isRightOrdered || isRightSorted) && PhysicalProperties.orderOf(operation.getLeft(), orderIndex, proofPins) == requested;
+        if (isMerged) {
+            pinProof();
+        }
+        operation.setMerge(isMerged, isMerged && isRightSorted ? sortAlgorithm(right) : null);
     }
 
     /**
@@ -2057,6 +2045,16 @@ final class OperatorPlanning implements Mutable {
      */
     static boolean isParallelWindowJoinStep(WindowJoinStep step) {
         return !hasNoParallelism(step.getAggregates()) && isKnownYes(PhysicalProperties.supportsConcurrentTimeFrameCursor(step.getSlave()));
+    }
+
+    /**
+     * True when a UNION ALL that merges its branches by the output column at {@code orderIndex} may sort its right
+     * branch into that order: every branch designates a timestamp and the leftmost one that column, see
+     * {@link SetOperationPlan#isTimestampOrderPushable}, and the right branch is no sort, whose order the merge would
+     * replace.
+     */
+    static boolean isRightBranchSortable(SetOperationPlan operation, int orderIndex) {
+        return operation.isTimestampOrderPushable(orderIndex) && !(LogicalPlans.skipProjects(operation.getRight()) instanceof SortPlan);
     }
 
     /**

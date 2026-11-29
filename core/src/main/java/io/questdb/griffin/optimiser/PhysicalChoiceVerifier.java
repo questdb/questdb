@@ -794,13 +794,22 @@ final class PhysicalChoiceVerifier {
                 ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a LATEST BY that does not scan a table: the ascending one,
+     * which takes the last row of each key as its latest, over an input whose ascending timestamp order the plan
+     * proves, see {@link PhysicalProperties#isAscendingLatestBy}.
+     */
     static String latestBy(LatestByPlan latest, boolean isPlanned) {
         final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
         final boolean isScanned = PlanToFactoryRules.latestByScan(latest) != null;
         if (algorithm != null && isScanned) {
             return PlanVerifier.LATEST_BY_ALGORITHM;
         }
-        return algorithm == null && isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        if (algorithm == null) {
+            return isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, null)
+                ? PlanVerifier.LATEST_BY_ORDER : null;
     }
 
     static String limit(LimitPlan limit, boolean isPlanned) {
@@ -900,11 +909,30 @@ final class PhysicalChoiceVerifier {
                 ? PlanVerifier.FILTER_ALGORITHM : null;
     }
 
+    /**
+     * Checks the merge operator planning records for a set operation: only a UNION ALL merges its branches, by the
+     * column {@link PhysicalProperties#mergeColumnIndex} names, in the order the plan proves its left branch emits, see
+     * {@link PhysicalProperties#orderOf}, and its right branch too, unless the merge sorts that branch, which only a merge
+     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows.
+     */
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
-        return (operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
-                ? PlanVerifier.SET_OPERATION_MERGE : null;
+        if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
+            return PlanVerifier.SET_OPERATION_MERGE;
+        }
+        if (!operation.isMerged()) {
+            return rightSort != null ? PlanVerifier.SET_OPERATION_MERGE_ORDER : null;
+        }
+        final int orderIndex = PhysicalProperties.mergeColumnIndex(operation);
+        if (orderIndex < 0) {
+            return PlanVerifier.SET_OPERATION_MERGE_ORDER;
+        }
+        final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(operation.getRequestedOrderDirection());
+        final boolean isRightRead = rightSort != null ? OperatorPlanning.isRightBranchSortable(operation, orderIndex)
+                : PhysicalProperties.orderOf(operation.getRight(), orderIndex) == requested;
+        return isRightRead && PhysicalProperties.orderOf(operation.getLeft(), orderIndex) == requested
+                ? null : PlanVerifier.SET_OPERATION_MERGE_ORDER;
     }
 
     static String sort(SortPlan sort, boolean isPlanned) {

@@ -119,6 +119,18 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the input of the LATEST BY, which inherits the designated timestamp order of its base, see
+     * {@link LatestByPlan#isTimestampOrderInherited}, emits that timestamp ascending, as the plan proves it, see
+     * {@link #orderOf}: the latest row of each key is then its last, as {@link LatestByPlan.Algorithm#ASCENDING_LIGHT}
+     * takes it. Adds to {@code pins}, when true, the steps the proof relies on.
+     */
+    public static boolean isAscendingLatestBy(LatestByPlan latest, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = latest.getChild();
+        return latest.isTimestampOrderInherited()
+                && orderOf(input, input.getOutput().getColumnIndexById(latest.getTimestampColumnId()), pins) == ScanDirection.FORWARD;
+    }
+
+    /**
      * True when a sort that keeps copies of the rows its LIMIT selects stops early, see
      * {@link SortPlan.Algorithm#PRESORTED_COPIED_LIMITED}: its input emits the sort's first key, its designated
      * timestamp, in an order the plan proves, see {@link #timestampKeyOrder}, in either direction, see
@@ -151,15 +163,10 @@ public final class PhysicalProperties {
     }
 
     /**
-     * True when the input of the DISTINCT keeps the rows of each designated timestamp together, as the time-series
-     * DISTINCT, see {@link DistinctPlan.Algorithm#TIME_SERIES}, requires: it designates a timestamp and emits it in an
-     * order the plan proves, see {@link #orderOf}, in either direction. Adds to {@code pins}, when true, the steps the
-     * proof relies on.
+     * Whether the factory, or a factory along its base chain, reads long_sequence().
      */
-    public static boolean isTimeSeriesInput(DistinctPlan distinct, @Nullable ObjList<JoinInput> pins) {
-        final LogicalPlan input = distinct.getChild();
-        final int timestampIndex = timestampIndex(input);
-        return timestampIndex >= 0 && orderOf(input, timestampIndex, pins) != ScanDirection.OTHER;
+    public static Capability isLongSequence(LogicalPlan plan) {
+        return capability(derive(plan, null), LONG_SEQUENCE);
     }
 
     /**
@@ -170,13 +177,6 @@ public final class PhysicalProperties {
     public static boolean isMarkoutOffsetOrdered(JoinInput step, @Nullable ObjList<JoinInput> pins) {
         final LogicalPlan slave = step.getInput();
         return orderOf(slave, slave.getOutput().getColumnIndexById(step.getMarkoutSequenceColumnId()), pins) == ScanDirection.FORWARD;
-    }
-
-    /**
-     * Whether the factory, or a factory along its base chain, reads long_sequence().
-     */
-    public static Capability isLongSequence(LogicalPlan plan) {
-        return capability(derive(plan, null), LONG_SEQUENCE);
     }
 
     /**
@@ -213,6 +213,18 @@ public final class PhysicalProperties {
                             || PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.SELECTION;
             default -> false;
         };
+    }
+
+    /**
+     * True when the input of the DISTINCT keeps the rows of each designated timestamp together, as the time-series
+     * DISTINCT, see {@link DistinctPlan.Algorithm#TIME_SERIES}, requires: it designates a timestamp and emits it in an
+     * order the plan proves, see {@link #orderOf}, in either direction. Adds to {@code pins}, when true, the steps the
+     * proof relies on.
+     */
+    public static boolean isTimeSeriesInput(DistinctPlan distinct, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = distinct.getChild();
+        final int timestampIndex = timestampIndex(input);
+        return timestampIndex >= 0 && orderOf(input, timestampIndex, pins) != ScanDirection.OTHER;
     }
 
     /**
@@ -296,6 +308,22 @@ public final class PhysicalProperties {
      */
     public static int masterTimestampIndex(JoinPlan join, int inputCount) {
         return joinTimestamp(join, inputCount);
+    }
+
+    /**
+     * The index of the output column the UNION ALL may merge its branches by, -1 for none: the column its consumer
+     * requests the rows ordered by, which both branches designate as their timestamp, in one type. A merge also needs
+     * the order of each branch, see {@link #orderOf}, unless it sorts the right one.
+     */
+    public static int mergeColumnIndex(SetOperationPlan operation) {
+        if (operation.getOperation() != SetOperationKind.UNION_ALL || operation.getRequestedOrderDirection() == null) {
+            return -1;
+        }
+        final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
+        final LogicalPlan left = operation.getLeft();
+        final LogicalPlan right = operation.getRight();
+        return orderIndex >= 0 && orderIndex == timestampIndex(left) && orderIndex == timestampIndex(right)
+                && left.getOutput().getColumnType(orderIndex) == right.getOutput().getColumnType(orderIndex) ? orderIndex : -1;
     }
 
     /**
