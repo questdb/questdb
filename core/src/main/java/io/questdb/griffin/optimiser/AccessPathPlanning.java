@@ -629,6 +629,8 @@ final class AccessPathPlanning {
             }
             final CursorExpression keySubquery = keys.getSubquery();
             if (keySubquery != null) {
+                // The heap merges the rows of the keys, which each walk forward, in row order over forward frames.
+                scan.setScanDirection(SortDirection.ASCENDING);
                 scan.setKeySubquery(keySubquery);
                 scan.setIndex(keys.getColumnId(), ScanPlan.IndexRead.INDEX);
                 scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_SUBQUERY, residual);

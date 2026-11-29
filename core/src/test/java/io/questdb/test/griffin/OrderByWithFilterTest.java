@@ -217,6 +217,51 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByDescWithFilterOnSubQueryAcrossPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trips (l LONG, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trips SELECT x, CASE x % 3 WHEN 0 THEN 'A' WHEN 1 THEN 'B' ELSE 'C' END,
+                        timestamp_sequence('2022-01-01', 43_200_000_000)
+                    FROM long_sequence(10)
+                    """);
+            execute("CREATE TABLE u (s SYMBOL)");
+            execute("INSERT INTO u VALUES ('A'), ('C')");
+            final String lastRows = """
+                    l\ts\tts
+                    9\tA\t2022-01-05T00:00:00.000000Z
+                    8\tC\t2022-01-04T12:00:00.000000Z
+                    6\tA\t2022-01-03T12:00:00.000000Z
+                    """;
+            assertQuery("SELECT l, s, ts FROM trips WHERE s IN (SELECT s FROM u) ORDER BY ts DESC LIMIT 3")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns(lastRows);
+            assertQuery("SELECT t.l, t.s, t.ts FROM (trips WHERE s IN (SELECT s FROM u)) t CROSS JOIN long_sequence(1) ORDER BY t.ts DESC LIMIT 3")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns(lastRows);
+            assertQuery("SELECT l, s, ts FROM trips WHERE s IN (SELECT s FROM u) ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns("""
+                            l\ts\tts
+                            9\tA\t2022-01-05T00:00:00.000000Z
+                            8\tC\t2022-01-04T12:00:00.000000Z
+                            6\tA\t2022-01-03T12:00:00.000000Z
+                            5\tC\t2022-01-03T00:00:00.000000Z
+                            3\tA\t2022-01-02T00:00:00.000000Z
+                            2\tC\t2022-01-01T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByDescWithFilterOnValuesRecordCursorFactory() throws Exception {
         runQueries(
                 "CREATE TABLE trips(l long,s symbol index capacity 5, ts TIMESTAMP) timestamp(ts) partition by month;",
