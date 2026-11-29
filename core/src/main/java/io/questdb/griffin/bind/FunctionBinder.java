@@ -148,7 +148,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     };
     private final ObjList<Function> functionStack = new ObjList<>();
     private final StringSink intervalSink = new StringSink();
-    private final StringSink intervalText;
     private final LongList parsedIntervals;
     private final IntList positionStack = new IntList();
     private final FunctionResolver resolver;
@@ -175,7 +174,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         this.callFunctions = temporaries.functions;
         this.callPositions = temporaries.functionPositions;
         this.callArguments = temporaries.expressions;
-        this.intervalText = temporaries.sink;
         this.parsedIntervals = temporaries.longs;
     }
 
@@ -1347,11 +1345,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (folded == null && isIntervalSearch(overload, args)) {
                 assert arguments.getQuick(1) instanceof ConstantExpression : "constant text bound to a non-constant";
                 final int keyType = args.getQuick(0).getType();
-                // A string literal over a TIMESTAMP key reads a bare number as an invalid interval, as interval extraction reads it.
-                final boolean isEpochAllowed = ColumnType.tagOf(keyType) != ColumnType.TIMESTAMP
-                        || !IntervalExtractor.isStringLiteral((ConstantExpression) arguments.getQuick(1));
                 intervalSearch = IntervalSearch.parse(ColumnType.getTimestampType(keyType), sqlExecutionContext.getCairoEngine().getConfiguration(),
-                        args.getQuick(1).getStrA(null), isEpochAllowed, positions.getQuick(1));
+                        args.getQuick(1).getStrA(null), IntervalExtractor.isEpochAllowed(keyType, arguments.getQuick(1)), positions.getQuick(1));
                 if (intervalSearch == null) {
                     folded = BooleanConstant.FALSE;
                 }
@@ -1605,19 +1600,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             Misc.free(root, th);
             throw th;
         }
-    }
-
-    /**
-     * The spelling interval extraction parses text in: a string literal quoted as in SQL, which keeps a bare
-     * number from reading as an epoch, other text as it is.
-     */
-    private CharSequence intervalSpelling(BoundExpression argument, CharSequence text) {
-        if (argument instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant)) {
-            intervalText.clear();
-            intervalText.put('\'').put(text).put('\'');
-            return intervalText;
-        }
-        return text;
     }
 
     private boolean isAstRewritable() {
@@ -2320,13 +2302,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;
-            if (text != null && !IntervalUtils.isTimestampText(driver, text)) {
-                final CharSequence seq = intervalSpelling(argument, text);
-                final int lo = seq == text ? 0 : 1;
-                if (!InTimestampTimestampFunctionFactory.parseIntervalElement(driver, executionContext.getCairoEngine().getConfiguration(),
-                        seq, lo, seq.length() - lo, parsedIntervals, intervalSink)) {
-                    throw seq != text ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
-                }
+            if (text != null && !IntervalUtils.isTimestampText(driver, text)
+                    && !InTimestampTimestampFunctionFactory.parseIntervalElement(driver, executionContext.getCairoEngine().getConfiguration(),
+                    text, parsedIntervals, intervalSink, IntervalExtractor.isEpochAllowed(args.getQuick(0).getType(), argument))) {
+                throw argument instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant)
+                        ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
             }
         }
     }

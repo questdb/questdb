@@ -272,10 +272,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     }
                 }
                 case CompiledTickExpression compiled -> {
-                    // Compiled tick expression with date variables ($now, $today, etc.)
-                    // Re-evaluates the expression with the current "now" timestamp
-                    compiled.init(null, sqlExecutionContext);
-                    compiled.evaluate(outIntervals);
+                    // Compiled tick expression with date variables ($now, $today, etc.), which an interval search may
+                    // share: re-evaluates it with the current "now" without changing it
+                    compiled.evaluate(outIntervals, sqlExecutionContext.getNow(timestampDriver.getTimestampType()));
                     if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                         if (outIntervals.size() == divider) {
                             // Subtracting an empty range preserves the accumulated set.

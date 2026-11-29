@@ -1141,6 +1141,68 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParsedIntervalsMatchTickString() throws Exception {
+        // Intervals a parse produced, as an interval search holds them, combine with the preceding expression as the
+        // tick string they came from does, and the builder copies them.
+        final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP);
+        final StringSink sink = new StringSink();
+        final LongList parsed = new LongList();
+        final LongList parsedCopy = new LongList();
+        for (String tick : new String[]{"2018-01-[10,11]", "2018-01", "2018-01-10T10:00;1h", "[2018-01-01,2018-03-01]", "2018-01-10T10:00;1h;1d;3"}) {
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, tick, 0, tick.length(), 0, parsed, sink);
+            for (short operation : new short[]{IntervalOperation.INTERSECT, IntervalOperation.SUBTRACT, IntervalOperation.UNION}) {
+                for (int prior = 0; prior < 5; prior++) {
+                    final String label = tick + ", operation " + operation + ", prior " + prior;
+                    final RuntimeIntervalModelBuilder text = new RuntimeIntervalModelBuilder();
+                    final RuntimeIntervalModelBuilder list = new RuntimeIntervalModelBuilder();
+                    final CloseCountingFunction textFunction = new CloseCountingFunction();
+                    final CloseCountingFunction listFunction = new CloseCountingFunction();
+                    for (RuntimeIntervalModelBuilder builder : new RuntimeIntervalModelBuilder[]{text, list}) {
+                        builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                        switch (prior) {
+                            case 1 -> builder.intersectEmpty();
+                            case 2 ->
+                                    builder.union(Micros.toMicros(2018, 1, 10, 0, 30), Micros.toMicros(2018, 1, 20, 0, 0));
+                            case 3 -> builder.intersect(Micros.toMicros(2018, 1, 11, 0, 0), Long.MAX_VALUE);
+                            case 4 ->
+                                    builder.intersectRuntimeTimestamp(builder == text ? textFunction : listFunction, 0);
+                            default -> {
+                            }
+                        }
+                    }
+                    parsedCopy.clear();
+                    parsedCopy.add(parsed);
+                    switch (operation) {
+                        case IntervalOperation.INTERSECT -> {
+                            text.intersectIntervals(tick, 0, tick.length(), 0);
+                            list.intersectIntervals(parsedCopy);
+                        }
+                        case IntervalOperation.SUBTRACT -> {
+                            text.subtractIntervals(tick, 0, tick.length(), 0);
+                            list.subtractIntervals(parsedCopy);
+                        }
+                        default -> {
+                            text.unionIntervals(tick, 0, tick.length(), 0);
+                            list.unionIntervals(parsedCopy);
+                        }
+                    }
+                    Assert.assertEquals(label, parsed, parsedCopy);
+                    Assert.assertEquals(label, text.getStaticIntervals(), list.getStaticIntervals());
+                    Assert.assertEquals(label, text.hasIntervalFilters(), list.hasIntervalFilters());
+                    Assert.assertEquals(label, text.isStatic(), list.isStatic());
+                    Assert.assertEquals(label, text.isEmptySet(), list.isEmptySet());
+                    text.clear();
+                    list.clear();
+                    Assert.assertEquals(label, prior == 4 ? 1 : 0, textFunction.closeCount);
+                    Assert.assertEquals(label, prior == 4 ? 1 : 0, listFunction.closeCount);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testUnionPointsMatchesUnionOfEachPoint() {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final long[] specials = {Numbers.LONG_NULL, Numbers.LONG_NULL + 1, -1, 0, 1, Long.MAX_VALUE - 1, Long.MAX_VALUE};
@@ -1438,11 +1500,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         private FunctionsBoundSource(Function[] functions) {
             this.functions = functions;
-        }
-
-        @Override
-        public Function compileTickExpr(TimestampDriver timestampDriver, CairoConfiguration configuration, CharSequence seq, int lo, int lim, int position) {
-            throw new UnsupportedOperationException();
         }
 
         @Override

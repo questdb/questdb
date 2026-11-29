@@ -73,22 +73,24 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     /**
      * Parses into {@code out}, which it clears first, the intervals a constant text element of a TIMESTAMP IN list
      * spells when it is not a timestamp; false when the text spells no interval free of date variables.
+     *
+     * @param isEpochAllowed whether a bare number reads as an epoch, see
+     *                       {@link io.questdb.griffin.IntervalExtractor#isEpochAllowed}
      */
     public static boolean parseIntervalElement(
             TimestampDriver driver,
             CairoConfiguration configuration,
-            CharSequence seq,
-            int lo,
-            int lim,
+            CharSequence text,
             LongList out,
-            StringSink sink
+            StringSink sink,
+            boolean isEpochAllowed
     ) {
         out.clear();
-        if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
+        if (DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
             return false;
         }
         try {
-            IntervalUtils.parseTickExpr(driver, configuration, seq, lo, lim, 0, out, sink);
+            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), 0, out, sink, isEpochAllowed);
             return true;
         } catch (SqlException e) {
             out.clear();
@@ -371,7 +373,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     parsed = new LongList();
                     sink = new StringSink();
                 }
-                if (text == null || !parseIntervalElement(driver, configuration, text, 0, text.length(), parsed, sink)) {
+                if (text == null || !parseIntervalElement(driver, configuration, text, parsed, sink, true)) {
                     throw SqlException.invalidDate(text, argPositions.getQuick(i));
                 }
                 intervals.add(parsed);

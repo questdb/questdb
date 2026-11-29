@@ -169,11 +169,6 @@ public final class IntervalAnalysis {
         private int placeholderCount;
 
         @Override
-        public Function compileTickExpr(TimestampDriver timestampDriver, CairoConfiguration configuration, CharSequence seq, int lo, int lim, int position) {
-            return placeholder();
-        }
-
-        @Override
         public Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) {
             return placeholder();
         }

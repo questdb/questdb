@@ -194,6 +194,26 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
+    /**
+     * Intersects the intervals a tick expression with date variables yields for each execution's "now": a
+     * {@link CompiledTickExpression}, which the model evaluates without changing it, so an {@link IntervalSearch} can
+     * share it, or a stand-in for one. The builder owns the function as it owns any other.
+     */
+    public void intersectCompiledTickExpr(Function expr) {
+        if (isEmptySet()) {
+            Misc.free(expr);
+            return;
+        }
+        try {
+            reserveEncodedIntervals(1, 0);
+            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
+            addDynamicFunction(expr, 0, false);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
+        }
+    }
+
     public void intersectEmpty() {
         // Finish the empty-state transition even when an adopted function throws during cleanup.
         final Throwable failure = freeAndClearBestEffort();
@@ -216,19 +236,27 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
 
-        final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
             parseStaticTickExpr(seq, lo, lim, position);
-            if (dynamicRangeList.size() == 0) {
-                staticIntervals.add(parsedIntervals);
-                if (intervalApplied) {
-                    IntervalUtils.intersectInPlace(staticIntervals, size);
-                }
-            } else {
-                appendStaticIntervals();
-            }
-            intervalApplied = true;
+            intersectParsedIntervals();
+        } finally {
+            parsedIntervals.clear();
+        }
+    }
+
+    /**
+     * Intersects the intervals a parse produced, sorted [lo, hi] pairs such as {@link IntervalSearch#getIntervals()}
+     * holds; the builder copies them and leaves the list as it is.
+     */
+    public void intersectIntervals(LongList intervals) {
+        if (isEmptySet()) {
+            return;
+        }
+        try {
+            parsedIntervals.clear();
+            parsedIntervals.add(intervals);
+            intersectParsedIntervals();
         } finally {
             parsedIntervals.clear();
         }
@@ -735,6 +763,24 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         addDynamicInterval(0, hi, adjustment, IntervalDynamicIndicator.IS_LO_DYNAMIC, IntervalOperation.SUBTRACT, lo, functionPosition);
     }
 
+    /**
+     * Subtracts the intervals of a tick expression with date variables, see {@link #intersectCompiledTickExpr}.
+     */
+    public void subtractCompiledTickExpr(Function expr) {
+        if (isEmptySet()) {
+            Misc.free(expr);
+            return;
+        }
+        try {
+            reserveEncodedIntervals(1, 0);
+            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
+            addDynamicFunction(expr, 0, false);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
+        }
+    }
+
     public void subtractEquals(Function function, int functionPosition) {
         addDynamicInterval(0, 0, (short) 0, IntervalDynamicIndicator.IS_LO_HI_DYNAMIC, IntervalOperation.SUBTRACT, function, functionPosition);
     }
@@ -772,21 +818,26 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
 
-        final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
             parseStaticTickExpr(seq, lo, lim, position);
-            if (dynamicRangeList.size() == 0) {
-                staticIntervals.add(parsedIntervals);
-                IntervalUtils.invert(staticIntervals, size);
-                if (intervalApplied) {
-                    IntervalUtils.intersectInPlace(staticIntervals, size);
-                }
-            } else {
-                IntervalUtils.invert(parsedIntervals, 0);
-                appendStaticIntervals();
-            }
-            intervalApplied = true;
+            subtractParsedIntervals();
+        } finally {
+            parsedIntervals.clear();
+        }
+    }
+
+    /**
+     * Subtracts the intervals a parse produced, see {@link #intersectIntervals(LongList)}.
+     */
+    public void subtractIntervals(LongList intervals) {
+        if (isEmptySet()) {
+            return;
+        }
+        try {
+            parsedIntervals.clear();
+            parsedIntervals.add(intervals);
+            subtractParsedIntervals();
         } finally {
             parsedIntervals.clear();
         }
@@ -822,6 +873,20 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             addDynamicFunction(null, 0, false);
         }
         intervalApplied = true;
+    }
+
+    /**
+     * Unions the intervals of a tick expression with date variables, see {@link #intersectCompiledTickExpr}.
+     */
+    public void unionCompiledTickExpr(Function expr) {
+        try {
+            reserveEncodedIntervals(1, 0);
+            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.UNION, staticIntervals);
+            addDynamicFunction(expr, 0, false);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
+        }
     }
 
     /**
@@ -861,19 +926,23 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         // Parse and expand the interval string (may produce multiple pairs for periodic intervals).
-        final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
             parseStaticTickExpr(seq, lo, lim, position);
-            if (dynamicRangeList.size() == 0) {
-                staticIntervals.add(parsedIntervals);
-                if (intervalApplied) {
-                    IntervalUtils.unionInPlace(staticIntervals, size);
-                }
-            } else {
-                appendStaticIntervalsUnion();
-            }
-            intervalApplied = true;
+            unionParsedIntervals();
+        } finally {
+            parsedIntervals.clear();
+        }
+    }
+
+    /**
+     * Unions the intervals a parse produced, see {@link #intersectIntervals(LongList)}.
+     */
+    public void unionIntervals(LongList intervals) {
+        try {
+            parsedIntervals.clear();
+            parsedIntervals.add(intervals);
+            unionParsedIntervals();
         } finally {
             parsedIntervals.clear();
         }
@@ -1004,9 +1073,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    /**
-     * Intersects the statically parsed intervals with the dynamic model; no intervals leave nothing.
-     */
     private void appendStaticIntervals() {
         if (parsedIntervals.size() == 0) {
             intersectEmpty();
@@ -1151,19 +1217,20 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
-    private void intersectCompiledTickExpr(Function expr) {
-        if (isEmptySet()) {
-            Misc.free(expr);
-            return;
+    /**
+     * Intersects the statically parsed intervals with the dynamic model; no intervals leave nothing.
+     */
+    private void intersectParsedIntervals() {
+        if (dynamicRangeList.size() == 0) {
+            final int size = staticIntervals.size();
+            staticIntervals.add(parsedIntervals);
+            if (intervalApplied) {
+                IntervalUtils.intersectInPlace(staticIntervals, size);
+            }
+        } else {
+            appendStaticIntervals();
         }
-        try {
-            reserveEncodedIntervals(1, 0);
-            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
-            addDynamicFunction(expr, 0, false);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
-        }
+        intervalApplied = true;
     }
 
     private long offsetIntervalHi(long hi, long hiOffset, TimestampDriver modelTimestampDriver) {
@@ -1214,30 +1281,32 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         betweenBoundaryFloor = Numbers.LONG_NULL;
     }
 
-    private void subtractCompiledTickExpr(Function expr) {
-        if (isEmptySet()) {
-            Misc.free(expr);
-            return;
+    private void subtractParsedIntervals() {
+        if (dynamicRangeList.size() == 0) {
+            final int size = staticIntervals.size();
+            staticIntervals.add(parsedIntervals);
+            IntervalUtils.invert(staticIntervals, size);
+            if (intervalApplied) {
+                IntervalUtils.intersectInPlace(staticIntervals, size);
+            }
+        } else {
+            IntervalUtils.invert(parsedIntervals, 0);
+            appendStaticIntervals();
         }
-        try {
-            reserveEncodedIntervals(1, 0);
-            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
-            addDynamicFunction(expr, 0, false);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
-        }
+        intervalApplied = true;
     }
 
-    private void unionCompiledTickExpr(Function expr) {
-        try {
-            reserveEncodedIntervals(1, 0);
-            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.UNION, staticIntervals);
-            addDynamicFunction(expr, 0, false);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
+    private void unionParsedIntervals() {
+        if (dynamicRangeList.size() == 0) {
+            final int size = staticIntervals.size();
+            staticIntervals.add(parsedIntervals);
+            if (intervalApplied) {
+                IntervalUtils.unionInPlace(staticIntervals, size);
+            }
+        } else {
+            appendStaticIntervalsUnion();
         }
+        intervalApplied = true;
     }
 
 }

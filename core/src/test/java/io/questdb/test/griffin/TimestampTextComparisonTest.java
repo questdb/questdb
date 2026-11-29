@@ -146,6 +146,9 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                     .noLeakCheck()
                                     .returns("v\n1\n");
                             assertQuery("SELECT v FROM " + table + " WHERE " + key + " NOT IN '" + epoch + "'::VARCHAR").noLeakCheck().returns("v\n2\n3\n4\n5\n");
+                            final String foldedList = "('2024-03-01', concat('" + epoch.substring(0, 10) + "', '" + epoch.substring(10) + "'))";
+                            assertQuery("SELECT v FROM " + table + " WHERE " + key + " IN " + foldedList).noLeakCheck().returns("v\n1\n4\n");
+                            assertQuery("SELECT v FROM " + table + " WHERE " + key + " NOT IN " + foldedList).noLeakCheck().returns("v\n2\n3\n5\n");
                         }
                         assertQuery("SELECT v FROM " + table + " WHERE t2 IN '" + epoch + "#Wed'").noLeakCheck().returns("v\n1\n");
                         assertQuery("SELECT v FROM " + table + " WHERE t2 IN ('2024-01-10', '2024-02-09')").noLeakCheck().returns("v\n1\n3\n");

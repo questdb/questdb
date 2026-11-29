@@ -25,14 +25,12 @@
 
 package io.questdb.griffin;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
-import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -50,12 +48,6 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
 
     public InstantiatedIntervalBounds(FunctionInstantiator instantiator) {
         this.instantiator = instantiator;
-    }
-
-    @Override
-    public Function compileTickExpr(TimestampDriver timestampDriver, CairoConfiguration configuration, CharSequence seq, int lo, int lim, int position)
-            throws SqlException {
-        return IntervalUtils.compileTickExpr(timestampDriver, configuration, seq, lo, lim, position);
     }
 
     @Override
