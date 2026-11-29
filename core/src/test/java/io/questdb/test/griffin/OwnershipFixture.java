@@ -446,6 +446,7 @@ final class OwnershipFixture implements AutoCloseable {
         private final GenericRecordMetadata metadata = new GenericRecordMetadata();
         RuntimeException closeFailure;
         boolean isRandomAccess;
+        boolean isTimestampOrdered;
         int scanDirection = RecordCursorFactory.SCAN_DIRECTION_FORWARD;
 
         TableSpec timestamp(int index) {
@@ -458,6 +459,7 @@ final class OwnershipFixture implements AutoCloseable {
         private final RuntimeException closeFailure;
         private final EmptyTableRecordCursorFactory delegate;
         private final boolean isRandomAccess;
+        private final boolean isTimestampOrdered;
         private final int scanDirection;
         private int closeCount;
 
@@ -476,6 +478,7 @@ final class OwnershipFixture implements AutoCloseable {
             this.delegate = new EmptyTableRecordCursorFactory(metadata);
             this.closeFailure = spec.closeFailure;
             this.isRandomAccess = spec.isRandomAccess;
+            this.isTimestampOrdered = spec.isTimestampOrdered;
             this.scanDirection = spec.scanDirection;
         }
 
@@ -496,6 +499,11 @@ final class OwnershipFixture implements AutoCloseable {
         @Override
         public RecordMetadata getMetadata() {
             return delegate.getMetadata();
+        }
+
+        @Override
+        public int getOrderedColumnIndex() {
+            return isTimestampOrdered ? delegate.getMetadata().getTimestampIndex() : -1;
         }
 
         @Override

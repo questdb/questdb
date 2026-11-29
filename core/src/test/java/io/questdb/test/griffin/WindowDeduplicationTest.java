@@ -62,14 +62,15 @@ public class WindowDeduplicationTest extends AbstractCairoTest {
         assertQuery("SELECT ts, first_value(ts) OVER (ORDER BY ts) a, first_value(ts) OVER (ORDER BY ts) b FROM lp_window_ts ORDER BY b")
                 .ddl("CREATE TABLE lp_window_ts AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY")
                 .timestamp("b")
-                .noRandomAccess()
                 .expectSize()
                 .withPlan("""
-                        Window
-                          functions: [first_value(ts) over (),first_value(ts) over ()]
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_window_ts
+                        Encode sort
+                          keys: [b]
+                            Window
+                              functions: [first_value(ts) over (),first_value(ts) over ()]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: lp_window_ts
                         """)
                 .returns("""
                         ts\ta\tb

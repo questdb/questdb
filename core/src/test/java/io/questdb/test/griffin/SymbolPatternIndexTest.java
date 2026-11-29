@@ -3944,17 +3944,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSelfFilteringPatternFixture();
 
-            assertQuery("SELECT /*+ no_symbol_pattern_index(t) */ ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d")
+            final String hinted = "SELECT /*+ no_symbol_pattern_index(t) */ ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d";
+            final String query = "SELECT ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d";
+            assertQuery(hinted)
                     .noLeakCheck()
                     .assertsPlanContaining("Async Stream Group By");
-            assertQuery("SELECT ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d")
+            assertQuery(query)
                     .noLeakCheck()
-                    .assertsPlanContaining("Async Group By");
+                    .assertsPlanContaining("Async Stream Group By");
+            try (RecordCursorFactory factory = engine.select(hinted, sqlExecutionContext)) {
+                Assert.assertFalse(stolenFilters(factory, hinted).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+            }
+            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                Assert.assertTrue(stolenFilters(factory, query).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+            }
 
-            TestUtils.assertEquals(
-                    select("SELECT /*+ no_symbol_pattern_index(t) */ ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d"),
-                    select("SELECT ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d")
-            );
+            TestUtils.assertEquals(select(hinted), select(query));
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ ts, count() FROM t WHERE sym LIKE 'c%' SAMPLE BY 1d"),
                     select("SELECT ts, count() FROM t WHERE sym LIKE 'c%' SAMPLE BY 1d")
@@ -4086,7 +4091,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                         "Async Group By workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT ts, count(), sum(v) FROM m WHERE " + filter + " SAMPLE BY 1d",
-                                        "Async Group By workers: 4", "long_sequence count: 1");
+                                        "Async Stream Group By workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT ts, v FROM m WHERE " + filter + " ORDER BY v DESC LIMIT 5",
                                         "Async Top K lo: 5 workers: 4", "long_sequence count: 1");

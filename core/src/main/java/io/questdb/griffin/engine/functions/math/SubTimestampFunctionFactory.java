@@ -59,7 +59,7 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
 
     @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
-        return call.argumentAt(1) instanceof ConstantExpression ? invert(io, arguments.constant(call.argumentAt(1)).getLong(null),
+        return call.argumentAt(1) instanceof ConstantExpression ? invert(io, MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))),
                 MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, call.getDataType())) : MonotonicTimestampFunction.NONE;
     }
 
@@ -76,7 +76,8 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
     @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return call.argumentAt(1) instanceof ConstantExpression
-                && preservesOrder(MonotonicTimestampFunctionFactory.timestampArgumentType(call, 0), call.getDataType(), arguments.constant(call.argumentAt(1)).getLong(null));
+                && preservesOrder(MonotonicTimestampFunctionFactory.timestampArgumentType(call, 0), call.getDataType(),
+                MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))));
     }
 
 
@@ -145,12 +146,12 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
 
         @Override
         public boolean preservesTimestampOrder() {
-            return right.isConstant() && preservesOrder(left.getType(), getType(), right.getLong(null));
+            return right.isConstant() && preservesOrder(left.getType(), getType(), MonotonicTimestampFunction.constantShift(right));
         }
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return right.isConstant() ? invert(io, right.getLong(null), shiftInputCeiling(getType())) : NONE;
+            return right.isConstant() ? invert(io, MonotonicTimestampFunction.constantShift(right), shiftInputCeiling(getType())) : NONE;
         }
 
         @Override
