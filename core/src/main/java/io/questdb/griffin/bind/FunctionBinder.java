@@ -949,7 +949,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             for (int i = functionStack.size() - 1; i >= functionMark; i--) {
                 Misc.free(functionStack.getQuick(i), th);
             }
-            ctx.preparedFunctions.closeOnFailure(preparationMark, th);
+            ctx.preparedFunctions.closeSince(preparationMark, th);
             throw th;
         } finally {
             sqlExecutionContext = previousContext;

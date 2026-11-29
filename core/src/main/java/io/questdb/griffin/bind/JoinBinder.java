@@ -70,6 +70,9 @@ final class JoinBinder implements Mutable {
     private final IntList inputModels = new IntList();
     private final JoinGraphBuilder joinGraphBuilder;
     private final LateralBinder lateralBinder;
+    // the conjuncts the caller adds to the WHERE of each join being bound that run before the LATEST ON of its first
+    // input, by index, stacked, see bindLatestInput()
+    private final IntList latestConjuncts = new IntList();
     private final IntList lateralDependencyInputs = new IntList();
     private final IntList lateralDependencyParents = new IntList();
     private final IntList nonEquiNullingJoinInputs;
@@ -113,6 +116,7 @@ final class JoinBinder implements Mutable {
     public void clear() {
         inputModels.clear();
         joinGraphBuilder.clear();
+        latestConjuncts.clear();
         lateralDependencyInputs.clear();
         lateralDependencyParents.clear();
         firstForwardJoinReference = null;
@@ -521,7 +525,7 @@ final class JoinBinder implements Mutable {
             }
             return;
         }
-        bindJoinConditions(group, source, null, null, dependencyBase, modelBase, executionContext);
+        bindJoinConditions(group, source, null, null, latestConjuncts.size(), dependencyBase, modelBase, executionContext);
         inputModels.setPos(modelBase);
         lateralDependencyInputs.setPos(dependencyBase);
         lateralDependencyParents.setPos(dependencyBase);
@@ -538,10 +542,11 @@ final class JoinBinder implements Mutable {
      * Binds the join's conditions in source order and leaves its order to the optimiser:
      * collects the keys and constraints into the join's graph, checks that the join semantics admit an order, the
      * key types, the time series inputs and TOLERANCE, binds the outer ON residuals, and binds every other conjunct
-     * into the graph for the optimiser to place.
+     * into the graph for the optimiser to place. The conjuncts the caller adds to WHERE that {@link #latestConjuncts}
+     * holds from {@code latestConjunctBase} on already run before LATEST ON.
      */
     private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
-                                    int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
+                                    int latestConjunctBase, int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final ObjList<JoinInput> inputs = join.getInputs();
         boolean hasBarriers = false;
@@ -585,7 +590,7 @@ final class JoinBinder implements Mutable {
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, inputs.size()));
 
             final int lastInput = inputs.size() - 1;
-            bindWhereConjuncts(join, graph, source, conjuncts, executionContext);
+            bindWhereConjuncts(join, graph, source, conjuncts, latestConjunctBase, executionContext);
             bindJoinResiduals(join, graph, source, -1, executionContext);
             final ObjList<JoinEquality> derivedEqualities = scope.joinDerivedEqualities;
             for (int i = 0, n = derivedEqualities.size(); i < n; i++) {
@@ -832,14 +837,16 @@ final class JoinBinder implements Mutable {
         final int modelBase = inputModels.size();
         final JoinPlan join = ctx.planNodes.joins.next().of(sources.getQuick(0).getModelPosition());
         join.setExplicitTimestamp(source.hasExplicitTimestamp());
+        final int latestConjunctBase = latestConjuncts.size();
         try {
             bindJoinInputs(join, source, 0, hi, hasTemporalJoin(sources, 0, hi), null, executionContext);
             if (binder.isLatestOverLeadingInput(source)) {
                 where = bindLatestInput(join, source, where, conjuncts, modelBase, executionContext);
             }
-            bindJoinConditions(join, source, where, conjuncts, dependencyBase, modelBase, executionContext);
+            bindJoinConditions(join, source, where, conjuncts, latestConjunctBase, dependencyBase, modelBase, executionContext);
             return join;
         } finally {
+            latestConjuncts.setPos(latestConjunctBase);
             inputModels.setPos(modelBase);
             lateralDependencyInputs.setPos(dependencyBase);
             lateralDependencyParents.setPos(dependencyBase);
@@ -850,7 +857,7 @@ final class JoinBinder implements Mutable {
      * Binds LATEST ON over the first input, which owns its timestamp, before the join: the conjuncts of WHERE, the
      * conjuncts the caller adds to it, and those of the INNER ON clauses that read only the first input and can filter
      * it before the join run before LATEST ON, see {@link #isLatestFilteredWhere} and {@link #isLatestFilteredOn}.
-     * Returns the rest of WHERE.
+     * Records the conjuncts the caller adds that it binds in {@link #latestConjuncts}. Returns the rest of WHERE.
      */
     private ExpressionNode bindLatestInput(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                            int modelBase, SqlExecutionContext executionContext) throws SqlException {
@@ -869,15 +876,16 @@ final class JoinBinder implements Mutable {
                 latestFilter = ctx.combinePredicates(latestFilter, selectedTerms);
             }
         }
-        BoundExpression latestConjuncts = null;
+        BoundExpression latestPredicate = null;
         for (int i = 0, n = isWhereFiltered && conjuncts != null ? conjuncts.getConjunctCount() : 0; i < n; i++) {
             if (isLatestFilterTerm(conjuncts.getConjunctColumns(i), join)) {
                 final BoundExpression conjunct = conjuncts.bindConjunct(i, join.getOutput(), sourceAlias(source), executionContext);
-                latestConjuncts = ctx.expressionRewriter.combineConjunction(latestConjuncts, conjunct, conjunct.getPosition());
+                latestPredicate = ctx.expressionRewriter.combineConjunction(latestPredicate, conjunct, conjunct.getPosition());
+                latestConjuncts.add(i);
             }
         }
         final JoinInput first = inputs.getQuick(0);
-        first.setInput(binder.bindLatestBy(first.getInput(), latestFilter, latestConjuncts, source, executionContext));
+        first.setInput(binder.bindLatestBy(first.getInput(), latestFilter, latestPredicate, source, executionContext));
         return where;
     }
 
@@ -963,13 +971,13 @@ final class JoinBinder implements Mutable {
 
     /**
      * Binds into the graph, as conjuncts of WHERE, the conjuncts the caller adds to WHERE that do not run before the
-     * LATEST ON of the first input, see {@link #bindLatestInput}.
+     * LATEST ON of the first input, which {@link #latestConjuncts} holds from {@code latestConjunctBase} on, see
+     * {@link #bindLatestInput}.
      */
     private void bindWhereConjuncts(JoinPlan join, JoinGraph graph, QueryModel source, @Nullable WhereConjuncts conjuncts,
-                                    SqlExecutionContext executionContext) throws SqlException {
-        final boolean isWhereFiltered = isLatestFilteredWhere(join, source);
+                                    int latestConjunctBase, SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
-            if (isWhereFiltered && isLatestFilterTerm(conjuncts.getConjunctColumns(i), join)) {
+            if (latestConjuncts.indexOf(i, latestConjunctBase, latestConjuncts.size()) >= 0) {
                 continue;
             }
             final BoundExpression conjunct = conjuncts.bindConjunct(i, join.getOutput(), sourceAlias(source), executionContext);
