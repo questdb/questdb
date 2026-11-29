@@ -27,12 +27,15 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.O3PartitionJob;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRW;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -213,6 +216,58 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("tableName\nx\n");
+        });
+    }
+
+    @Test
+    public void testDiskSizeOfTableWithDeltaDataOpensNoReader() throws Exception {
+        // The row and partition counts of a table that holds Delta data come from a table reader,
+        // which a query that reads neither must not open.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x FROM long_sequence(50)");
+            engine.releaseAllWriters();
+            // marks 2024-01-02 as holding Delta data, the way the Enterprise Delta store does
+            try (
+                    Path path = new Path();
+                    TxWriter writer = new TxWriter(configuration.getFilesFacade(), configuration)
+            ) {
+                path.of(configuration.getDbRoot()).concat(engine.verifyTableName("x")).concat(TableUtils.TXN_FILE_NAME);
+                writer.ofRW(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
+                writer.setPartitionHasDelta(1, true);
+                writer.finishPartitionSizeUpdate();
+                writer.commit(new ObjList<>());
+            }
+            engine.releaseAllReaders();
+
+            assertQuery("SELECT tableName, rowCount, partitionCount FROM table_storage()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("tableName\trowCount\tpartitionCount\nx\t50\t5\n");
+            Assert.assertEquals(1, countPooledReaders("x"));
+            engine.releaseAllReaders();
+            Assert.assertEquals(0, countPooledReaders("x"));
+
+            final long expectedDiskSize;
+            try (Path path = new Path()) {
+                expectedDiskSize = Files.getDirSize(path.of(configuration.getDbRoot()).concat(engine.verifyTableName("x")));
+            }
+            assertQuery("SELECT tableName, walEnabled, partitionBy, diskSize FROM table_storage()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("tableName\twalEnabled\tpartitionBy\tdiskSize\nx\tfalse\tDAY\t" + expectedDiskSize + "\n");
+            Assert.assertEquals(0, countPooledReaders("x"));
+
+            // the counts load after the disk size within one row
+            assertQuery("SELECT diskSize, rowCount, partitionCount FROM table_storage()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("diskSize\trowCount\tpartitionCount\n" + expectedDiskSize + "\t50\t5\n");
+            Assert.assertEquals(1, countPooledReaders("x"));
         });
     }
 
@@ -635,6 +690,22 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             }
             Assert.assertNotNull(engine.getTableTokenIfExists("x"));
         });
+    }
+
+    // Counts the readers of a table that the reader pool holds, busy or idle.
+    private static int countPooledReaders(String tableName) throws SqlException {
+        int count = 0;
+        try (
+                RecordCursorFactory factory = engine.select("SELECT table_name FROM reader_pool()", sqlExecutionContext);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            while (cursor.hasNext()) {
+                if (Chars.equals(tableName, cursor.getRecord().getStrA(0))) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     private static void createTable(String tableName, boolean isWal) throws SqlException {

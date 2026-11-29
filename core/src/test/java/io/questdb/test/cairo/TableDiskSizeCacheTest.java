@@ -28,12 +28,16 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableDiskSizeCache;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -43,6 +47,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -56,11 +61,13 @@ import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
+import java.io.File;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 public class TableDiskSizeCacheTest extends AbstractCairoTest {
     // partitions of the tables createDailyTable() creates
@@ -255,6 +262,80 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDetectsCompositeFlagOverSameVersionValue() throws Exception {
+        // The fourth word of a partition's _txn entry holds a seqTxn for a plain partition and a
+        // geometry pointer for a composite one: the same number, only the flag bits tell them apart.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createPlainDailyTable("x");
+            updateTxn("x", writer -> Assert.assertTrue(writer.setPartitionSeqTxn(1, 13)));
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
+
+            updateTxn("x", writer -> {
+                Assert.assertFalse(writer.isPartitionComposite(1));
+                Assert.assertEquals(13, writer.getPartitionVersion(1));
+                writer.setPartitionGeometryRef(writer.getPartitionTimestampByIndex(1), TxReader.packGeometryRef(0, 13 * Long.BYTES));
+                Assert.assertTrue(writer.isPartitionComposite(1));
+                Assert.assertEquals(13, writer.getPartitionVersion(1));
+            });
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+        });
+    }
+
+    @Test
+    public void testDetectsDeltaStoreChangeSign() throws Exception {
+        // The Enterprise Delta store appends late rows to files below <partition>/_delta in place:
+        // the _txn entry and the modification time of the partition directory stay the same. The
+        // store then sets the modification time of _delta, the only sign of the change.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createPlainDailyTable("x");
+            // 2024-01-02 holds Delta data, 2024-01-03 has the directory without the _txn flag
+            updateTxn("x", writer -> {
+                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
+                writer.setPartitionHasDelta(1, true);
+            });
+            try (Path path = new Path()) {
+                growFile(deltaDir(path, "x", "2024-01-02").concat("0").concat("0"), 8192);
+                growFile(deltaDir(path, "x", "2024-01-03").concat("0").concat("0"), 8192);
+            }
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
+
+            try (Path path = new Path()) {
+                growFile(deltaDir(path, "x", "2024-01-02").concat("0").concat("0"), 4096);
+                final long partitionMtime = Files.getLastModified(tableDir(path, "x").concat("2024-01-02").$());
+                final long deltaMtime = Files.getLastModified(deltaDir(path, "x", "2024-01-02").$());
+                Assert.assertTrue(new File(path.toString()).setLastModified(Math.max(partitionMtime, deltaMtime) + 1_000));
+            }
+            setClockPastRacyWindow();
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+
+            ff.walkedDirs.clear();
+            ff.deltaStatCount = 0;
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
+            // one more stat for the partition that holds Delta data, none for any other
+            Assert.assertEquals(1, ff.deltaStatCount);
+        });
+    }
+
+    @Test
     public void testDetectsDetachedPartition() throws Exception {
         assertMemoryLeak(() -> {
             createDailyTable("x", false);
@@ -328,7 +409,8 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     public void testDetectsInPlaceParquetUpdate() throws Exception {
         // O3PartitionJob updates a Parquet file with more than one row group in place
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
-        assertMemoryLeak(() -> {
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
             execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_000_000L), 'a', x FROM long_sequence(10_000)");
             // the cache measures the last partition on every call, keep 2024-01-01 sealed
@@ -359,7 +441,18 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 Assert.assertEquals(10_000, reader.getTxFile().getPartitionSize(0));
                 Assert.assertTrue(reader.getTxFile().getPartitionParquetFileSize(0) > parquetFileSize);
             }
+            // the native version of the partition awaits its purge under the bare partition name
+            final String parquetDir = "2024-01-01." + nameTxn;
+            ff.walkedDirs.clear();
             assertDiskSize("x");
+            Assert.assertEquals(1, ff.countWalks(parquetDir));
+
+            // the cache keeps the size again once the partition has settled
+            setCurrentMicros(currentMicros + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS * 1000L);
+            assertDiskSize("x");
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks(parquetDir));
         });
     }
 
@@ -442,6 +535,44 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDetectsLateWritesIntoCompositePartition() throws Exception {
+        // A late write into a composite partition appends to its column files in place: the directory
+        // name, the row count and the directory modification time stay the same.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(50)");
+            drainWalQueue();
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            for (int round = 1; round <= 3; round++) {
+                // replaces the 10 rows of 2024-01-02 with longer values
+                execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 8_640_000_000L), x, rpad('a', " + 2_000 * round + ", 'b') FROM long_sequence(10)");
+                drainWalQueue();
+                try (TableReader reader = engine.getReader("x")) {
+                    Assert.assertEquals(10, reader.getTxFile().getPartitionSize(1));
+                    Assert.assertEquals(-1, reader.getTxFile().getPartitionNameTxn(1));
+                    Assert.assertTrue(reader.getTxFile().isPartitionComposite(1));
+                }
+                ff.walkedDirs.clear();
+                assertDiskSize("x");
+                Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-04"));
+            }
+
+            // the cache keeps the size again once the partition has settled
+            setCurrentMicros(currentMicros + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS * 1000L);
+            assertDiskSize("x");
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
+        });
+    }
+
+    @Test
     public void testDetectsReplaceCommitRemovingLastPartitionMeasuredMidway() throws Exception {
         // a replace commit that leaves the last partition empty removes it like a drop, but
         // without bumping the truncate version
@@ -462,6 +593,46 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDetectsUpdateOfSealedWalPartitionMeasuredMidway() throws Exception {
+        // UPDATE creates a new version of the column file and then fills it in place, so from then on
+        // the directory keeps its name, row count and modification time. A call that measures the
+        // partition in between caches a partial size.
+        final InterleavingFilesFacade ff = new InterleavingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", true);
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            execute("UPDATE x SET v = v + 1 WHERE ts IN '2024-01-02'");
+            // modification time and size of the partition directory at every truncate of the UPDATE
+            final LongList partitionStates = new LongList();
+            ff.onTruncate(() -> {
+                try (Path path = new Path()) {
+                    tableDir(path, "x").concat("2024-01-02");
+                    partitionStates.add(Files.getLastModified(path.$()), Files.getDirSize(path));
+                }
+                measureDiskSizeOnThisThread("x");
+            });
+            drainWalQueue();
+            ff.assertFired();
+            ff.onTruncate(null);
+            engine.releaseAllWriters();
+
+            boolean hasMeasuredMidway = false;
+            try (Path path = new Path()) {
+                tableDir(path, "x").concat("2024-01-02");
+                final long mtime = Files.getLastModified(path.$());
+                final long size = Files.getDirSize(path);
+                for (int i = 0, n = partitionStates.size(); i < n; i += 2) {
+                    hasMeasuredMidway |= partitionStates.getQuick(i) == mtime && partitionStates.getQuick(i + 1) != size;
+                }
+            }
+            Assert.assertTrue("no call measured the partition between the creation of the column file and the commit", hasMeasuredMidway);
+            assertDiskSize("x");
+        });
+    }
+
+    @Test
     public void testDetectsTruncate() throws Exception {
         assertMemoryLeak(() -> {
             createDailyTable("x", false);
@@ -471,6 +642,52 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("TRUNCATE TABLE x");
             assertDiskSize("x");
             Assert.assertEquals(0, engine.getTableDiskSizeCache().getPartitionCount(token("x")));
+        });
+    }
+
+    @Test
+    public void testDoesNotCachePartitionMeasuredBeforeWriterTrimsIt() throws Exception {
+        // A merge-append commit reserves file space for every row it may write, commits _txn and only
+        // then gives back what it did not write: a call in between measures files about to shrink.
+        final InterleavingFilesFacade ff = new InterleavingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, rpad('a', 4_000, 'b') FROM long_sequence(50)");
+            drainWalQueue();
+            // the first late write makes 2024-01-02 composite and leaves its files open in the writer
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 8_640_000_000L), x, rpad('c', 4_000, 'd') FROM long_sequence(10)");
+            drainWalQueue();
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            // replaces the 10 rows of 2024-01-02 and adds 10: the commit reserves room for 30 rows and writes 20
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 4_320_000_000L), x, rpad('e', 4_000, 'f') FROM long_sequence(20)");
+            final AtomicLong sizeBeforeTrim = new AtomicLong(-1);
+            ff.onTruncate(() -> {
+                try (TableReader reader = engine.getReader("x")) {
+                    if (reader.getTxFile().getPartitionSize(1) != 20) {
+                        // the commit has not landed in _txn yet
+                        return;
+                    }
+                }
+                try (Path path = new Path()) {
+                    sizeBeforeTrim.accumulateAndGet(Files.getDirSize(tableDir(path, "x")), Math::max);
+                }
+                measureDiskSizeOnThisThread("x");
+            });
+            drainWalQueue();
+            ff.assertFired();
+            ff.onTruncate(null);
+
+            final long size;
+            try (Path path = new Path()) {
+                size = Files.getDirSize(tableDir(path, "x"));
+            }
+            Assert.assertTrue(
+                    "the writer trimmed nothing after the commit [before=" + sizeBeforeTrim.get() + ", after=" + size + ']',
+                    sizeBeforeTrim.get() > size
+            );
+            assertDiskSize("x");
         });
     }
 
@@ -912,6 +1129,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         engine.releaseAllWriters();
     }
 
+    // Creates a non-WAL table without symbol columns that holds the partitions in PARTITIONS, so
+    // that updateTxn() can rewrite its _txn file.
+    private static void createPlainDailyTable(String tableName) throws SqlException {
+        execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(50)");
+        engine.releaseAllWriters();
+    }
+
     // Creates two system tables: the engine counts them as tables, but table_storage() never lists
     // them, so the cache never holds them.
     private static void createSystemTables() throws SqlException {
@@ -920,6 +1145,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("CREATE TABLE '" + tableName + "' (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             Assert.assertTrue(token(tableName).isSystem());
         }
+    }
+
+    private static Path deltaDir(Path path, String tableName, String partition) {
+        return tableDir(path, tableName).concat(partition).concat(TableUtils.DELTA_DIR_NAME);
     }
 
     // Executes a statement with an execution context of the calling thread.
@@ -943,6 +1172,18 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 }
                 Os.pause();
             }
+        }
+    }
+
+    // Grows a file in place, creating it and its directory first when they do not exist.
+    private static void growFile(Path path, long bytes) {
+        Assert.assertEquals(0, Files.mkdirs(path, configuration.getMkDirMode()));
+        final long fd = Files.openRW(path.$());
+        Assert.assertTrue(fd > -1);
+        try {
+            Assert.assertTrue(Files.truncate(fd, Files.length(fd) + bytes));
+        } finally {
+            Files.close(fd);
         }
     }
 
@@ -980,6 +1221,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
     private static TableToken token(String tableName) {
         return engine.verifyTableName(tableName);
+    }
+
+    // Commits a change to the _txn file of a table that no writer holds open.
+    private static void updateTxn(String tableName, Consumer<TxWriter> update) {
+        try (
+                Path path = new Path();
+                TxWriter writer = new TxWriter(configuration.getFilesFacade(), configuration)
+        ) {
+            writer.ofRW(tableDir(path, tableName).concat(TableUtils.TXN_FILE_NAME).$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+            update.accept(writer);
+            writer.finishPartitionSizeUpdate();
+            writer.commit(new ObjList<>());
+        }
     }
 
     // Drops a table from another thread the first time a query opens the table's _txn file.
@@ -1034,6 +1288,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private volatile boolean hasFired;
         private volatile long readFd = -1;
         private volatile String readSuffix;
+        private volatile TestUtils.LeakProneCode truncateAction;
 
         @Override
         public long getDirSize(Path path) {
@@ -1063,6 +1318,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 fire();
             }
             return super.read(fd, buf, len, offset);
+        }
+
+        @Override
+        public boolean truncate(long fd, long size) {
+            final TestUtils.LeakProneCode truncateAction = this.truncateAction;
+            if (truncateAction != null) {
+                // not while the action runs: it may truncate files itself
+                this.truncateAction = null;
+                action = truncateAction;
+                fire();
+                this.truncateAction = truncateAction;
+            }
+            return super.truncate(fd, size);
         }
 
         private void assertFired() {
@@ -1104,15 +1372,30 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             this.action = action;
             this.readSuffix = fileSuffix;
         }
+
+        // runs the action before every truncate, until a call with null
+        private void onTruncate(TestUtils.LeakProneCode action) {
+            this.truncateAction = action;
+        }
     }
 
     private static class WalkRecordingFilesFacade extends TestFilesFacadeImpl {
         private final ObjList<String> walkedDirs = new ObjList<>();
+        // counts the reads of the modification time of _delta directories
+        private int deltaStatCount;
 
         @Override
         public long getDirSize(Path path) {
             walkedDirs.add(path.toString());
             return super.getDirSize(path);
+        }
+
+        @Override
+        public long getLastModified(LPSZ path) {
+            if (Utf8s.endsWithAscii(path, Files.SEPARATOR + TableUtils.DELTA_DIR_NAME)) {
+                deltaStatCount++;
+            }
+            return super.getLastModified(path);
         }
 
         // counts the walks of directories whose name starts with the given prefix
