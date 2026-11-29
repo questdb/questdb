@@ -3077,6 +3077,117 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprMaxIntervalCountOfPointsInTime() throws SqlException {
+        // $now and an offset below a day yield one interval, whatever the time overrides, which can
+        // start and end at any time of day. A named zone splits it in two where one of its ends, or
+        // both, fall inside the local times that a clock change repeats, and in three only where its
+        // ends fall inside those of two clock changes, which an interval no longer than the gap
+        // between them cannot reach. The shortest gap of London was 2015 hours, from the end of its
+        // repeat of 1945-07-15 to the start of that of 1945-10-07, and the bound keeps two weeks of
+        // slack for the week days of its rules.
+        assertMaxIntervalCount("$now", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$now]T[09:00,14:30]", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$now]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now - 1h@Europe/London;1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;-1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;0h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;60d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;-70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;84d", Integer.MAX_VALUE, 3);
+        // Months and years vary in length, and a duration of more than a year can overflow.
+        assertMaxIntervalCount("$now@Europe/London;1M", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;1y", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;-367d", Integer.MAX_VALUE, 3);
+        // Addis Ababa set its clocks back once, and Dubai never did.
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Asia/Dubai", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now - 1h@Asia/Dubai;30m", Integer.MAX_VALUE, 1);
+
+        // The bound is reached: London repeats 01:00 to 02:00 on 2024-10-27 and 2025-10-26, which
+        // holds $now one unit after 01:00Z on those days, and the end of the hour before $now half
+        // an hour later.
+        assertMaxIntervalCountReached("$now@Europe/London", 2);
+        assertMaxIntervalCountReached("$now - 1h@Europe/London;1h", 2);
+        // The 84 days from 02:30 on 1945-07-15 start inside the repeat of that day and end inside
+        // the one of 1945-10-07, so the interval leaves out the instants between the occurrences of
+        // its start and those between the occurrences of its end.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String expression = "$now@Europe/London;84d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, timestampDriver.parseFloorLiteral("1945-07-15T02:30:00.000000Z"));
+            final LongList expected = new LongList();
+            expected.add(timestampDriver.parseFloorLiteral("1945-07-15T00:30:00.000000Z"), timestampDriver.parseFloorLiteral("1945-07-15T01:00:00.000000Z") - 1);
+            expected.add(timestampDriver.parseFloorLiteral("1945-07-15T01:30:00.000000Z"), timestampDriver.parseFloorLiteral("1945-10-07T01:30:00.000000Z") - 1);
+            expected.add(timestampDriver.parseFloorLiteral("1945-10-07T02:00:00.000000Z"), timestampDriver.parseFloorLiteral("1945-10-07T02:30:00.000000Z") - 1);
+            Assert.assertEquals(intervalToString(timestampDriver, expected).toString(), intervalToString(timestampDriver, out).toString());
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfPointsInTimeAtClockChanges() throws SqlException {
+        // $now can land anywhere in the day, so the bound has to hold wherever its interval starts
+        // and ends. For every zone whose clocks ever went back, evaluates $now alone, with an hour
+        // before or after it and with a day after it, with the start, and then the end, of its
+        // interval at the edges and the middle of the local times that each clock change repeats and
+        // one unit either side, and fails on a count above the bound.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long hour = timestampDriver.fromHours(1);
+        final long day = timestampDriver.fromDays(1);
+        final String[] durations = {"", ";1h", ";-1h", ";1d"};
+        final long[] durationLengths = {0, hour, -hour, day};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            for (int d = 0; d < durations.length; d++) {
+                expression.clear();
+                expression.put("$now@").put(zone).put(durations[d]);
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                    final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                    Assert.assertTrue(expression.toString(), bound > 0);
+                    for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                        final long repeatLo = repeats.getQuick(i);
+                        final long repeatHi = repeats.getQuick(i + 1);
+                        final long[] edges = {repeatLo, (repeatLo + repeatHi) / 2, repeatHi};
+                        for (long edge : edges) {
+                            for (long delta = -1; delta <= 1; delta++) {
+                                // $now evaluates to a local time, and the interval starts there, or ends there
+                                for (long now : new long[]{edge + delta, edge + delta - durationLengths[d]}) {
+                                    intervals.clear();
+                                    compiled.evaluate(intervals, now);
+                                    evaluationCount++;
+                                    final int count = intervals.size() / 2;
+                                    if (count > bound) {
+                                        Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                                + ", at " + timestampDriver.toMSecString(now));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 1_000_000);
+    }
+
+    @Test
     public void testCompiledTickExprMaxIntervalCountOfTimeSlotsAtClockChanges() throws SqlException {
         // A named zone splits a time slot only on a day when its clocks go back, so the bound has to
         // hold on those days. For every zone whose clocks ever went back, evaluates one-second slots
@@ -3200,13 +3311,9 @@ public class TickExprTest {
         // Kolkata went back only around midnight, and Dubai never went back.
         assertMaxIntervalCount("$todayT14:30@Asia/Kolkata", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT01:30@Asia/Dubai", Integer.MAX_VALUE, 1);
-        assertMaxIntervalCount("$now@Asia/Dubai", Integer.MAX_VALUE, 1);
-        assertMaxIntervalCount("$now - 1h@Asia/Dubai;30m", Integer.MAX_VALUE, 1);
-        // $now and offsets below a day land at any time of day, and a whole day counts one.
-        assertMaxIntervalCount("$now@Europe/London", Integer.MAX_VALUE, 3);
-        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 3);
+        // A whole day counts one, and $now two, see testCompiledTickExprMaxIntervalCountOfPointsInTime().
         assertMaxIntervalCount("$today@Europe/London", Integer.MAX_VALUE, 1);
-        assertMaxIntervalCount("[$today, $now]T09:00@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$today, $now]T09:00@Europe/London", Integer.MAX_VALUE, 3);
         // A zone without clock changes, and a fixed offset.
         assertMaxIntervalCount("$todayT01:30@UTC", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT01:30@+01:00", Integer.MAX_VALUE, 1);

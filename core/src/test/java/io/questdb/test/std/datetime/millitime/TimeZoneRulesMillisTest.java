@@ -125,6 +125,13 @@ public class TimeZoneRulesMillisTest {
     }
 
     @Test
+    public void testMinRepeatGapMatchesJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMinRepeatGapMatchesJavaTime(TimeZoneRulesMillis::new, Dates.SECOND_MILLIS);
+        // most zones set their clocks back more than once, if only for summer time in the wars
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 300);
+    }
+
+    @Test
     public void testPerformance() {
         Set<String> allZones = ZoneId.getAvailableZoneIds();
         List<String> zoneList = new ArrayList<>(allZones);

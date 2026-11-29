@@ -1701,14 +1701,17 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // A time slot in a named zone takes one check, and one more for each of its ends, its start
         // or the instant after it, whose time of day lies strictly inside the local times that a
         // clock change of the zone repeats. London repeats 01:00 to 02:00 every autumn, and New York
-        // repeated 12:00 to 12:03:58 in 1883. $now can land at any time of day.
+        // repeated 12:00 to 12:03:58 in 1883. $now can land at any time of day, but an interval
+        // shorter than the gap between two clock changes of the zone holds at most one of them.
         assertDateVariableCheckCount("atimestamp IN '$todayT09:00@Europe/London'", 1);
         assertDateVariableCheckCount("atimestampns IN '[$today]T[09:00,14:30]@Europe/London'", 2);
         assertDateVariableCheckCount("adate IN ('$todayT09:30@America/New_York;6h30m')", 1);
         assertDateVariableCheckCount("atimestamp IN '$todayT01:00@Europe/London'", 2);
         assertDateVariableCheckCount("atimestamp IN '$todayT01:30@Europe/London'", 3);
         assertDateVariableCheckCount("atimestamp IN '$todayT12:01@America/New_York'", 3);
-        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London'", 3);
+        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London'", 2);
+        assertDateVariableCheckCount("atimestampns IN '$now - 1h@Europe/London;1h'", 2);
+        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London;100d'", 3);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", 4);
 
         bindVariableService.clear();

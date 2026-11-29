@@ -661,6 +661,8 @@ public class CompiledFilterTest extends AbstractCairoTest {
             // 2024-10-27, 5 and 6 are 01:00 and 01:30 GMT, and 7 and 8 are 09:00 and 11:00 GMT.
             final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
             final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 30);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 30);
             for (String c : new String[]{"dt", "tm", "tn"}) {
                 assertFilterFollowsClock(c + " IN '$todayT01:30@Europe/London'", true, oct27, keys(4, 6), oct26, keys(1));
                 assertFilterFollowsClock(c + " IN '$todayT09:00@Europe/London'", true, oct27, keys(7), oct26, keys(2));
@@ -668,6 +670,9 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 assertFilterFollowsClock(c + " IN '$today@Europe/London;90m'", true, oct27, keys(3, 5), oct26, keys());
                 assertFilterFollowsClock(c + " IN '$today@Europe/London;2h'", true, oct27, keys(3, 4, 5, 6), oct26, keys(1));
                 assertFilterFollowsClock(c + " IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", true, oct27, keys(7, 8), oct26, keys(2));
+                // $now evaluates to the local time 01:30 at 02:30Z, and the hour from then covers
+                // both occurrences of 01:30 to 02:00 BST on 2024-10-27, and 01:30 to 02:30 GMT.
+                assertFilterFollowsClock(c + " IN '$now - 1h@Europe/London;1h'", true, oct27Now, keys(4, 6), oct26Now, keys(1));
             }
         });
     }

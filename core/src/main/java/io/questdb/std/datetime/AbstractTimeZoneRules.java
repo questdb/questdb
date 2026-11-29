@@ -40,6 +40,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private static final int L1_CACHE_YEAR_HI = 2051; // exclusive
     private static final int L1_CACHE_YEAR_LO = 2000; // inclusive
     private static final long LAST_RULES_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "lastRules");
+    // A week-day rule moves a clock change by up to six days from one year to the next, so the gaps
+    // between the repeats of its years differ by up to two weeks from one pair of years to another.
+    private static final int RULE_GAP_SLACK_DAYS = 14;
     private static final long SAVING_INSTANT_TRANSITIONS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "savingsInstantTransitions");
     private static final long SAVING_LOCAL_TRANSITIONS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "savingsLocalTransitions");
     private static final long STANDARD_OFFSETS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "standardOffsets");
@@ -61,9 +64,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     // year to array of transitions level 2 cache (all other years)
     private final ConcurrentIntHashMap<Transition[]> transitionsL2Cache;
     private final int[] wallOffsets;
-    // the times of day that lie strictly inside the local times that a clock change of the zone
-    // repeats, as closed ranges [lo, hi], see isRepeatedTimeOfDay(); null until first asked for
-    private volatile long[] repeatedTimesOfDay;
+    // the local times that the clock changes of the zone repeat, see computeRepeats(); null until
+    // first asked for
+    private volatile Repeats repeats;
 
     public AbstractTimeZoneRules(ZoneRules rules, long multiplier) {
         this.multiplier = multiplier;
@@ -147,9 +150,11 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         ranges.add(lo, hi);
     }
 
-    // Adds the times of day that lie strictly inside the local times [repeatLo, repeatHi) that the
-    // clocks repeat when they go back from repeatHi to repeatLo.
-    private static void addRepeatedTimesOfDay(LongList ranges, long repeatLo, long repeatHi, long day) {
+    // Adds the clock change at the given transition, which repeats the local times [repeatLo,
+    // repeatHi) when the clocks go back from repeatHi to repeatLo, to the repeats, as a triple of the
+    // transition, repeatLo and repeatHi, and the times of day that lie strictly inside them to the
+    // ranges.
+    private static void addRepeat(LongList ranges, LongList repeats, long transition, long repeatLo, long repeatHi, long day) {
         final long first = repeatLo + 1;
         final long last = repeatHi - 1;
         if (first > last) {
@@ -157,6 +162,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             // nothing strictly inside
             return;
         }
+        repeats.add(transition);
+        repeats.add(repeatLo);
+        repeats.add(repeatHi);
         final long lo = Math.floorMod(first, day);
         final long hi = lo + (last - first);
         if (hi < day) {
@@ -204,6 +212,11 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     public long getLocalOffset(long localEpoch) {
         final int y = getYear(localEpoch);
         return getLocalOffset(localEpoch, y);
+    }
+
+    @Override
+    public long getMinRepeatGap() {
+        return getRepeats().minGap;
     }
 
     @Override
@@ -266,13 +279,13 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     @Override
     public boolean hasRepeatedTimesOfDay() {
-        return getRepeatedTimesOfDay().length > 0;
+        return getRepeats().timesOfDay.length > 0;
     }
 
     @Override
     public boolean isRepeatedTimeOfDay(long timeOfDay) {
         assert timeOfDay >= 0 && timeOfDay < DAY_SECONDS * multiplier : "time of day out of range: " + timeOfDay;
-        final long[] ranges = getRepeatedTimesOfDay();
+        final long[] ranges = getRepeats().timesOfDay;
         for (int i = 0, n = ranges.length; i < n; i += 2) {
             if (timeOfDay >= ranges[i] && timeOfDay <= ranges[i + 1]) {
                 return true;
@@ -283,34 +296,58 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     // Walks every clock change of the zone: the historic ones, which the wall offsets either side
     // of each historic transition describe, as offsetFromHistory() reads them, and those of the
-    // rules, which change the clocks at the same local times every year, so one year of them
-    // stands for all.
-    private long[] computeRepeatedTimesOfDay() {
+    // rules, which change the clocks at the same local times every year. The rules of three years
+    // give the gaps: those after the last historic transition in its year follow the last historic
+    // repeat, and two more years show the gaps from one year to the next.
+    private Repeats computeRepeats() {
         final LongList ranges = new LongList();
+        // triples of the transition, repeatLo and repeatHi, see addRepeat()
+        final LongList repeats = new LongList();
+        long minGap = Long.MAX_VALUE;
         if (standardOffset == Long.MIN_VALUE) {
             final long day = DAY_SECONDS * multiplier;
             for (int i = 0, n = historicTransitions.size(); i < n; i++) {
                 final long transition = historicTransitions.getQuick(i);
-                addRepeatedTimesOfDay(
+                addRepeat(
                         ranges,
+                        repeats,
+                        transition,
                         transition + wallOffsets[i + 1] * multiplier,
                         transition + wallOffsets[i] * multiplier,
                         day
                 );
             }
             if (ruleCount > 0) {
-                final Transition[] transitions = getTransitions(getYear(cutoffTransition) + 1);
-                for (int i = 0; i < ruleCount; i++) {
-                    final Transition tr = transitions[i];
-                    addRepeatedTimesOfDay(ranges, tr.transition + tr.offsetAfter, tr.transition + tr.offsetBefore, day);
+                final int cutoffYear = getYear(cutoffTransition);
+                for (int year = cutoffYear; year <= cutoffYear + 2; year++) {
+                    final Transition[] transitions = getTransitions(year);
+                    for (int i = 0; i < ruleCount; i++) {
+                        final Transition tr = transitions[i];
+                        if (tr.transition > cutoffTransition) {
+                            addRepeat(ranges, repeats, tr.transition, tr.transition + tr.offsetAfter, tr.transition + tr.offsetBefore, day);
+                        }
+                    }
                 }
             }
+            // from the end of each repeat to the start of every later one
+            for (int i = 0, n = repeats.size(); i < n; i += 3) {
+                for (int j = 0; j < n; j += 3) {
+                    if (repeats.getQuick(j) > repeats.getQuick(i)) {
+                        minGap = Math.min(minGap, repeats.getQuick(j + 1) - repeats.getQuick(i + 2));
+                    }
+                }
+            }
+            if (ruleCount > 0) {
+                // the rules set the clocks back every year, so the three years above hold two repeats
+                assert minGap != Long.MAX_VALUE : "rules that never set the clocks back";
+                minGap -= RULE_GAP_SLACK_DAYS * day;
+            }
         }
-        final long[] result = new long[ranges.size()];
-        for (int i = 0, n = result.length; i < n; i++) {
-            result[i] = ranges.getQuick(i);
+        final long[] timesOfDay = new long[ranges.size()];
+        for (int i = 0, n = timesOfDay.length; i < n; i++) {
+            timesOfDay[i] = ranges.getQuick(i);
         }
-        return result;
+        return new Repeats(minGap, timesOfDay);
     }
 
     private Transition[] computeTransitions(int year) {
@@ -441,13 +478,13 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         return transitions[i].transition;
     }
 
-    private long[] getRepeatedTimesOfDay() {
-        long[] ranges = repeatedTimesOfDay;
-        if (ranges == null) {
-            // threads that race here compute the same ranges, and the volatile write publishes them whole
-            repeatedTimesOfDay = ranges = computeRepeatedTimesOfDay();
+    private Repeats getRepeats() {
+        Repeats repeats = this.repeats;
+        if (repeats == null) {
+            // threads that race here compute the same repeats, and the volatile write publishes them whole
+            this.repeats = repeats = computeRepeats();
         }
-        return ranges;
+        return repeats;
     }
 
     private Transition[] getTransitions(int year) {
@@ -532,4 +569,17 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     protected abstract long previousOrSameDayOfWeek(long epoch, int dow);
 
     protected abstract long toEpoch(int year, boolean leapYear, int month, int day, int hour, int min);
+
+    private static final class Repeats {
+        // see getMinRepeatGap()
+        private final long minGap;
+        // the times of day that lie strictly inside the local times that a clock change repeats, as
+        // closed ranges [lo, hi], see isRepeatedTimeOfDay()
+        private final long[] timesOfDay;
+
+        private Repeats(long minGap, long[] timesOfDay) {
+            this.minGap = minGap;
+            this.timesOfDay = timesOfDay;
+        }
+    }
 }

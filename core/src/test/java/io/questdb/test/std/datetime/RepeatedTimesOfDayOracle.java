@@ -28,6 +28,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.datetime.TimeZoneRules;
 import org.junit.Assert;
 
+import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
@@ -45,10 +46,55 @@ import java.util.function.Function;
  * which repeats the same local times every year.
  */
 public final class RepeatedTimesOfDayOracle {
+    // a week-day rule moves a clock change by up to six days from one year to the next, so the gaps
+    // between the repeats of the rules differ by up to two weeks from one pair of years to another
+    private static final long RULE_GAP_SLACK_SECONDS = 15 * 86_400L;
     // any year makes a rule repeat the same local times
     private static final int RULE_YEAR = 2100;
 
     private RepeatedTimesOfDayOracle() {
+    }
+
+    /**
+     * Checks {@link TimeZoneRules#getMinRepeatGap()} of every zone against the shortest gap between
+     * the local times that two of its clock changes repeat from 1700 to 2300, measured from the end of
+     * the earlier repeat to the start of the later one: no longer than that, and within the slack of
+     * the rules below it.
+     *
+     * @param newRules       creates the rules under test from those of java.time
+     * @param unitsPerSecond the resolution of the rules
+     * @return the number of zones that repeat local times at two clock changes or more
+     */
+    public static int assertMinRepeatGapMatchesJavaTime(Function<ZoneRules, TimeZoneRules> newRules, long unitsPerSecond) {
+        final Instant from = Instant.parse("1700-01-01T00:00:00Z");
+        final Instant to = Instant.parse("2301-01-01T00:00:00Z");
+        int zonesWithGaps = 0;
+        for (String id : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final ZoneRules zoneRules = ZoneId.of(id).getRules();
+            // in seconds, which the local times of 2300 do not overflow in any resolution
+            final LongList repeats = new LongList();
+            for (ZoneOffsetTransition t = zoneRules.nextTransition(from); t != null && t.getInstant().isBefore(to); t = zoneRules.nextTransition(t.getInstant())) {
+                if (t.isOverlap()) {
+                    repeats.add(t.getDateTimeAfter().toEpochSecond(ZoneOffset.UTC), t.getDateTimeBefore().toEpochSecond(ZoneOffset.UTC));
+                }
+            }
+            long minGapSeconds = Long.MAX_VALUE;
+            for (int j = 2, n = repeats.size(); j < n; j += 2) {
+                for (int i = 0; i < j; i += 2) {
+                    minGapSeconds = Math.min(minGapSeconds, repeats.getQuick(j) - repeats.getQuick(i + 1));
+                }
+            }
+            final long gap = newRules.apply(zoneRules).getMinRepeatGap();
+            if (minGapSeconds == Long.MAX_VALUE) {
+                Assert.assertEquals(id, Long.MAX_VALUE, gap);
+            } else {
+                zonesWithGaps++;
+                final long minGap = minGapSeconds * unitsPerSecond;
+                Assert.assertTrue(id + ": " + gap + " above " + minGap, gap <= minGap);
+                Assert.assertTrue(id + ": " + gap + " far below " + minGap, gap >= minGap - RULE_GAP_SLACK_SECONDS * unitsPerSecond);
+            }
+        }
+        return zonesWithGaps;
     }
 
     /**

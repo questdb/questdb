@@ -47,6 +47,11 @@ public class FixedTimeZoneRule implements TimeZoneRules {
     }
 
     @Override
+    public long getMinRepeatGap() {
+        return Long.MAX_VALUE;
+    }
+
+    @Override
     public long getNextDST(long utcEpoch, int year) {
         return Long.MAX_VALUE;
     }

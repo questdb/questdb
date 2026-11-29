@@ -93,7 +93,7 @@ import java.util.stream.Stream;
  *   four range checks</li>
  *   <li>{@code ZONE_REPEATED_HOUR_SLOT}: {@code tm IN '$todayT01:30@Europe/London'}, three range
  *   checks, as London repeats 01:30 when its clocks go back</li>
- *   <li>{@code ZONE_NOW}: {@code tm IN '$now - 1h@Europe/London;1h'}, three range checks, as the
+ *   <li>{@code ZONE_NOW}: {@code tm IN '$now - 1h@Europe/London;1h'}, two range checks, as the
  *   hour can fall where London repeats its local times</li>
  * </ul>
  * The setup prints whether each factory compiled its filter with the JIT.

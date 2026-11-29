@@ -391,8 +391,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     midnight, leaves the days whole. A zone whose clocks fall back across midnight would split
      *     a day, and
      *     {@link io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds} fails the query
-     *     rather than lose rows when the bound falls short. $now and an offset below a day can
-     *     start or end at any time of day, so each of their intervals counts three.</li>
+     *     rather than lose rows when the bound falls short. $now and an offset below a day yield one
+     *     interval, whatever the time overrides, which can start and end at any time of day, so it
+     *     counts two, one more for its ends inside the local times that one clock change repeats, or
+     *     three where it can reach those that two clock changes repeat, see
+     *     {@link TimeZoneRules#getMinRepeatGap}, or where its duration holds months or years, which
+     *     vary in length.</li>
      *     <li>RANGE: 1 when the range is contiguous, that is, it has no business-day walk, and the
      *     expression has no time override, duration, day filter or named timezone (a numeric offset
      *     is fine). {@link #emitRange} then emits no interval (bounds reversed by an offset), one
@@ -424,6 +428,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long count = 0;
         // the count of a day-aligned element other than a whole day, the same for every such element
         long dayElementCount = -1;
+        // the count of an element that is not day-aligned, the same for every such element
+        long pointElementCount = -1;
         LongList staticIntervals = null;
         int pos = elemOff;
         for (int i = 0; i < elemCount; i++) {
@@ -433,13 +439,19 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (!hasKnownOffsetUnit(word)) {
                     return -1;
                 }
-                if (!hasRepeatedTimes) {
-                    count += perDayCount;
-                } else if (!DateVariableExpr.isDayLevel(word)) {
-                    // $now and an offset below a day can start or end at any time of day
-                    count += 3L * perDayCount;
-                } else if (timeOverrideCount == 0 && durationPartCount == 0) {
-                    // a whole day
+                if (!DateVariableExpr.isDayLevel(word)) {
+                    // emitSingleVar() emits one interval for $now and an offset below a day, whatever
+                    // the time overrides
+                    if (!hasRepeatedTimes) {
+                        count++;
+                    } else {
+                        if (pointElementCount < 0) {
+                            pointElementCount = countPointElementIntervals();
+                        }
+                        count += pointElementCount;
+                    }
+                } else if (!hasRepeatedTimes || (timeOverrideCount == 0 && durationPartCount == 0)) {
+                    // a zone whose clocks never went back, or a whole day
                     count += perDayCount;
                 } else {
                     if (dayElementCount < 0) {
@@ -698,6 +710,32 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final long day = timestampDriver.fromDays(1);
         return 1 + (tzRules.isRepeatedTimeOfDay(Math.floorMod(start, day)) ? 1 : 0)
                 + (tzRules.isRepeatedTimeOfDay(Math.floorMod(end, day)) ? 1 : 0);
+    }
+
+    // The intervals that the timezone step makes at most of the interval of $now or of an offset
+    // below a day, which can start and end at any time of day, see getMaxIntervalCount(): two, as one
+    // clock change splits it once at most, or three where its ends can fall inside the local times
+    // that two clock changes repeat.
+    private long countPointElementIntervals() {
+        // a point in time ends right before the next unit
+        long length = 1;
+        if (durationPartCount > 0) {
+            for (int i = 0; i < durationPartCount; i++) {
+                final char unit = (char) ((ir.getQuick(durationOff + i) >>> 32) & 0xFFFF);
+                if (unit == 'M' || unit == 'y') {
+                    // the length of months and years depends on the date
+                    return 3;
+                }
+            }
+            final long end = applyDuration(0);
+            final long year = timestampDriver.fromDays(366);
+            if (end > year || end < -year) {
+                // the end of a longer duration can overflow on some date
+                return 3;
+            }
+            length = Math.max(length, Math.abs(end));
+        }
+        return length <= tzRules.getMinRepeatGap() ? 2 : 3;
     }
 
     private void emitDayInterval(long dayStart, LongList out) {

@@ -143,6 +143,27 @@ public class TimeZoneRulesMicrosTest {
     }
 
     @Test
+    public void testMinRepeatGap() {
+        // London repeated 02:00 to 03:00 on 1945-07-15, when it left double summer time, and again on
+        // 1945-10-07, 2015 hours after the first repeat ended, when it left summer time. Its rules
+        // set the clocks back once a year, so the gap keeps two weeks of slack for their week days.
+        final TimeZoneRulesMicros london = new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules());
+        Assert.assertEquals((2015 - 14 * 24) * Micros.HOUR_MICROS, london.getMinRepeatGap());
+        // Addis Ababa set its clocks back once, from local mean time, and Dubai never did.
+        Assert.assertEquals(Long.MAX_VALUE, new TimeZoneRulesMicros(ZoneId.of("Africa/Addis_Ababa").getRules()).getMinRepeatGap());
+        Assert.assertEquals(Long.MAX_VALUE, new TimeZoneRulesMicros(ZoneId.of("Asia/Dubai").getRules()).getMinRepeatGap());
+        Assert.assertEquals(Long.MAX_VALUE, new TimeZoneRulesMicros(ZoneId.of("UTC").getRules()).getMinRepeatGap());
+        Assert.assertEquals(Long.MAX_VALUE, new FixedTimeZoneRule(Micros.HOUR_MICROS).getMinRepeatGap());
+    }
+
+    @Test
+    public void testMinRepeatGapMatchesJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMinRepeatGapMatchesJavaTime(TimeZoneRulesMicros::new, Micros.SECOND_MICROS);
+        // most zones set their clocks back more than once, if only for summer time in the wars
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 300);
+    }
+
+    @Test
     public void testPerformance() {
         Set<String> allZones = ZoneId.getAvailableZoneIds();
         List<String> zoneList = new ArrayList<>(allZones);
@@ -244,6 +265,7 @@ public class TimeZoneRulesMicrosTest {
         final int threadCount = 4;
         final long repeated = Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS;
         final long notRepeated = 9 * Micros.HOUR_MICROS;
+        final long minRepeatGap = (2015 - 14 * 24) * Micros.HOUR_MICROS;
         for (int round = 0; round < 20; round++) {
             final TimeZoneRulesMicros rules = new TimeZoneRulesMicros(zone.getRules());
             final CyclicBarrier barrier = new CyclicBarrier(threadCount);
@@ -251,17 +273,20 @@ public class TimeZoneRulesMicrosTest {
             final AtomicInteger failures = new AtomicInteger();
             final Thread[] threads = new Thread[threadCount];
             for (int i = 0; i < threadCount; i++) {
-                final boolean asksHasFirst = (i & 1) == 0;
+                final int firstAsk = i % 3;
                 threads[i] = new Thread(() -> {
                     try {
                         barrier.await();
                         final boolean hasRepeatedTimes;
-                        if (asksHasFirst) {
-                            hasRepeatedTimes = rules.hasRepeatedTimesOfDay();
-                        } else {
-                            hasRepeatedTimes = rules.isRepeatedTimeOfDay(repeated);
+                        switch (firstAsk) {
+                            case 0 -> hasRepeatedTimes = rules.hasRepeatedTimesOfDay();
+                            case 1 -> hasRepeatedTimes = rules.isRepeatedTimeOfDay(repeated);
+                            default -> hasRepeatedTimes = rules.getMinRepeatGap() == minRepeatGap && rules.hasRepeatedTimesOfDay();
                         }
-                        if (!hasRepeatedTimes || !rules.isRepeatedTimeOfDay(repeated) || rules.isRepeatedTimeOfDay(notRepeated)) {
+                        if (!hasRepeatedTimes
+                                || !rules.isRepeatedTimeOfDay(repeated)
+                                || rules.isRepeatedTimeOfDay(notRepeated)
+                                || rules.getMinRepeatGap() != minRepeatGap) {
                             mismatches.incrementAndGet();
                         }
                     } catch (Throwable e) {

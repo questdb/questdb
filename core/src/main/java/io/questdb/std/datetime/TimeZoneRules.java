@@ -37,6 +37,16 @@ public interface TimeZoneRules {
     long getLocalOffset(long localEpoch, int year);
 
     /**
+     * Returns a span of local time no longer than the shortest one from the end of the local times
+     * that a clock change of the zone repeats to the start of those that a later one repeats, or
+     * {@code Long.MAX_VALUE} when the zone repeats local times at one clock change at most. A local
+     * interval no longer than that cannot start strictly inside the local times that one clock change
+     * repeats and end right before a local time strictly inside those of another, see
+     * {@link #isRepeatedTimeOfDay(long)}.
+     */
+    long getMinRepeatGap();
+
+    /**
      * Computes UTC epoch time for the next Daylight Saving Transition.
      *
      * @param utcEpoch arbitrary point in time, UTC epoch time
