@@ -29,14 +29,17 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DebugUtils;
+import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
-import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.vm.api.MemoryCR;
+import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Hash;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -1753,17 +1756,295 @@ public class AppendPageFailureTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSymbolMapFileFailedPage() throws Exception {
-        // New symbols land until a file of the symbol map of s cannot grow: the char file, the value file of its
-        // index, or the offset file, which the put writes in that order. The put of that symbol fails part way, and
-        // the map takes back what it wrote: the next rows get keys of their own, the failed symbol among them, and
-        // read back as they were written, as in ref, which never had the failed row.
-        // the value file of the index grows a page at a time
+    public void testSymbolMapFailedMremapDistressesWriter() throws Exception {
+        // A failed mremap closes the memory it tried to grow (MemoryCMARWImpl.extend0). Whether that happens on the
+        // first symbol of an empty map (charMem at symbolCount == 0) or when growing s.c, s.v, s.k or s.o later, the
+        // take-back refuses the closed memory, closes the rest of the map without truncating and throws CairoError so
+        // the writer is distressed rather than left with an unmapped file.
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
         setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
-        for (String file : new String[]{"s.c", "s.v", "s.o"}) {
+        final String bigSymbol = "x".repeat((int) Files.PAGE_SIZE);
+        for (String file : new String[]{"s.c@empty", "s.c", "s.v", "s.k", "s.o"}) {
+            final boolean emptyMap = file.endsWith("@empty");
+            final String fileName = emptyMap ? "s.c" : file;
+            final TableFile target = new TableFile("t", fileName);
+            final AtomicBoolean isArmed = new AtomicBoolean();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                    if (newSize > previousSize && target.is(fd) && isArmed.compareAndSet(true, false)) {
+                        return FilesFacade.MAP_FAILED;
+                    }
+                    return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    final long fd = super.openRW(name, opts);
+                    target.onOpen(name, fd);
+                    return fd;
+                }
+            };
+            assertMemoryLeak(ff, () -> assertCase(file, () -> {
+                executeOnBoth("CREATE TABLE %t (s SYMBOL CAPACITY 4096, x LONG)");
+                long failed = -1;
+                try (
+                        TableWriter writer = getWriter("t");
+                        TableWriter refWriter = getWriter("ref")
+                ) {
+                    isArmed.set(true);
+                    if (emptyMap) {
+                        final TableWriter.Row row = writer.newRow();
+                        try {
+                            row.putSym(0, bigSymbol);
+                            Assert.fail("expected CairoError");
+                        } catch (CairoError expected) {
+                            failed = 0;
+                        }
+                    } else {
+                        for (long x = 0; x < 20_000 && failed < 0; x++) {
+                            final TableWriter.Row row = writer.newRow();
+                            try {
+                                row.putSym(0, "sym" + x);
+                            } catch (CairoError expected) {
+                                failed = x;
+                                continue;
+                            }
+                            row.putLong(1, x);
+                            row.append();
+                            final TableWriter.Row refRow = refWriter.newRow();
+                            refRow.putSym(0, "sym" + x);
+                            refRow.putLong(1, x);
+                            refRow.append();
+                        }
+                        if (failed > 0) {
+                            // uncommitted rows in t are discarded when the distressed writer closes; reset ref to match
+                            refWriter.rollback();
+                        }
+                    }
+                    Assert.assertFalse(isArmed.get());
+                    Assert.assertTrue(failed >= 0);
+                    Assert.assertTrue(writer.isDistressed());
+                }
+                for (String table : new String[]{"t", "ref"}) {
+                    execute("INSERT INTO " + table + " VALUES ('after_" + failed + "', 1), ('next', 2)");
+                }
+                assertSqlCursors("ref", "t");
+                execute("DROP TABLE t");
+                execute("DROP TABLE ref");
+            }));
+        }
+    }
+
+    @Test
+    public void testSymbolMapFailedPutTouchesOnlyFailedKey() throws Exception {
+        // At high symbol capacity, a failed put skips the index rollback altogether when s.c could not grow, rolls back
+        // only the failed symbol's hash bucket when s.v, s.k or s.o could not grow, and keeps the index's published
+        // value-memory size unchanged across repeated failures (after TRUNCATE included). Poisoning another key's
+        // last-value-block offset in s.k (and the failed key's own offset when s.c fails) proves no other key is
+        // visited during take-back.
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final int capacity = 1_048_576;
+        final int maxHash = capacity / 2 - 1;
+        for (String file : new String[]{"s.c", "s.v", "s.k", "s.o", "s.k@truncated"}) {
+            final boolean afterTruncate = file.endsWith("@truncated");
+            final String fileName = afterTruncate ? "s.k" : file;
+            final TableFile target = new TableFile("t", fileName);
+            final TableFile keyFile = new TableFile("t", "s.k");
+            final AtomicBoolean failAlloc = new AtomicBoolean();
+            final AtomicLong trackedKeyFd = new AtomicLong(-1);
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean allocate(long fd, long size) {
+                    if (failAlloc.get() && target.is(fd)) {
+                        return false;
+                    }
+                    return super.allocate(fd, size);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    final long fd = super.openRW(name, opts);
+                    target.onOpen(name, fd);
+                    keyFile.onOpen(name, fd);
+                    if (keyFile.is(fd)) {
+                        trackedKeyFd.set(fd);
+                    }
+                    return fd;
+                }
+            };
+            assertMemoryLeak(ff, () -> assertCase(file, () -> {
+                executeOnBoth("CREATE TABLE %t (s SYMBOL CAPACITY " + capacity + ", x LONG)");
+                if (afterTruncate) {
+                    executeOnBoth("INSERT INTO %t VALUES ('seed', 0)");
+                    executeOnBoth("TRUNCATE TABLE %t");
+                }
+                try (
+                        TableWriter writer = getWriter("t");
+                        TableWriter refWriter = getWriter("ref")
+                ) {
+                    final ObjList<String> insertedSymbols = new ObjList<>();
+                    if (!afterTruncate) {
+                        // Seed symbols whose hashes stay inside the first 4 KiB page of s.k (< 126) so s.k has not
+                        // grown past its initial page yet while still giving us populated buckets to poison.
+                        for (int probe = 0; insertedSymbols.size() < 4; probe++) {
+                            final String sym = "seed_" + probe;
+                            if (Hash.boundedHash(Chars.hashCode(sym), maxHash) < 100) {
+                                for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                                    final TableWriter.Row r = w.newRow();
+                                    r.putSym(0, sym);
+                                    r.putLong(1, insertedSymbols.size());
+                                    r.append();
+                                }
+                                insertedSymbols.add(sym);
+                            }
+                        }
+                    }
+
+                    failAlloc.set(true);
+                    String firstFailedSym = null;
+                    for (int i = 0; i < 20_000; i++) {
+                        final String sym = "sym_" + i;
+                        final TableWriter.Row row = writer.newRow();
+                        try {
+                            row.putSym(0, sym);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                            row.cancel();
+                            firstFailedSym = sym;
+                            break;
+                        }
+                        row.putLong(1, 1_000 + i);
+                        row.append();
+                        final TableWriter.Row refRow = refWriter.newRow();
+                        refRow.putSym(0, sym);
+                        refRow.putLong(1, 1_000 + i);
+                        refRow.append();
+                        insertedSymbols.add(sym);
+                    }
+                    Assert.assertNotNull(firstFailedSym);
+
+                    final long kFd = trackedKeyFd.get();
+                    Assert.assertTrue(kFd > -1);
+                    final long buf = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_VALUE_MEM_SIZE));
+                        final long steadyValueMemSize = Unsafe.getLong(buf);
+                        if (afterTruncate && insertedSymbols.size() == 0) {
+                            Assert.assertEquals(0L, steadyValueMemSize);
+                        }
+
+                        // Write a sentinel into MAX_VALUE_OFFSET: failing s.c must leave it untouched (indexWriter.add
+                        // never ran), whereas failing s.v, s.k or s.o must reset it to keyToOffset(symbolCount - 1).
+                        final long maxValueSentinel = 999_999_999L;
+                        Unsafe.putLong(buf, maxValueSentinel);
+                        Assert.assertEquals(Long.BYTES, ff.write(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
+
+                        // Poison an unrelated populated key's last-value-block offset so any full-index scan throws.
+                        int poisonedKey = -1;
+                        long savedBlockOffset = 0;
+                        if (insertedSymbols.size() > 0) {
+                            final int failedHash = Hash.boundedHash(Chars.hashCode(firstFailedSym), maxHash);
+                            for (int i = 0, n = insertedSymbols.size(); i < n; i++) {
+                                final int h = Hash.boundedHash(Chars.hashCode(insertedSymbols.getQuick(i)), maxHash);
+                                if (h != failedHash) {
+                                    poisonedKey = h;
+                                    break;
+                                }
+                            }
+                            Assert.assertTrue(poisonedKey >= 0);
+                            final long entryOffset = BitmapIndexUtils.getKeyEntryOffset(poisonedKey)
+                                    + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET;
+                            Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, entryOffset));
+                            savedBlockOffset = Unsafe.getLong(buf);
+                            Unsafe.putLong(buf, steadyValueMemSize + 1024 * 1024L);
+                            Assert.assertEquals(Long.BYTES, ff.write(kFd, buf, Long.BYTES, entryOffset));
+                        }
+
+                        try {
+                            int repeatedFailures = 0;
+                            for (int attempt = 0; attempt < 500 && repeatedFailures < 20; attempt++) {
+                                final String candidate = attempt == 0 ? firstFailedSym : "retry_fail_" + attempt + "_xxxxxxxxxxxx";
+                                final int candidateHash = Hash.boundedHash(Chars.hashCode(candidate), maxHash);
+                                if (candidateHash == poisonedKey) {
+                                    continue;
+                                }
+                                final TableWriter.Row row = writer.newRow();
+                                try {
+                                    row.putSym(0, candidate);
+                                    // For s.k or s.v, a candidate whose hash lands in an already-mapped page and
+                                    // non-full block can succeed; mirror it to ref and keep probing failing hashes.
+                                    row.putLong(1, 100_000 + attempt);
+                                    row.append();
+                                    final TableWriter.Row refRow = refWriter.newRow();
+                                    refRow.putSym(0, candidate);
+                                    refRow.putLong(1, 100_000 + attempt);
+                                    refRow.append();
+                                    insertedSymbols.add(candidate);
+                                    // Reset sentinel if a non-failing put updated MAX_VALUE_OFFSET.
+                                    Unsafe.putLong(buf, maxValueSentinel);
+                                    Assert.assertEquals(Long.BYTES, ff.write(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                                    row.cancel();
+                                    repeatedFailures++;
+                                    Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_VALUE_MEM_SIZE));
+                                    Assert.assertEquals(steadyValueMemSize, Unsafe.getLong(buf));
+                                    Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
+                                    final long expectedMaxValue = "s.c".equals(fileName)
+                                            ? maxValueSentinel
+                                            : SymbolMapWriter.keyToOffset(insertedSymbols.size() - 1);
+                                    Assert.assertEquals(expectedMaxValue, Unsafe.getLong(buf));
+                                }
+                            }
+                            Assert.assertEquals(20, repeatedFailures);
+                            Assert.assertFalse(writer.isDistressed());
+                        } finally {
+                            if (poisonedKey >= 0) {
+                                final long entryOffset = BitmapIndexUtils.getKeyEntryOffset(poisonedKey)
+                                        + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET;
+                                Unsafe.putLong(buf, savedBlockOffset);
+                                Assert.assertEquals(Long.BYTES, ff.write(kFd, buf, Long.BYTES, entryOffset));
+                            }
+                        }
+                    } finally {
+                        Unsafe.free(buf, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    }
+
+                    failAlloc.set(false);
+                    for (int extra = 0; extra < 5; extra++) {
+                        final String sym = extra == 0 ? firstFailedSym : "after_" + extra;
+                        for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                            final TableWriter.Row r = w.newRow();
+                            r.putSym(0, sym);
+                            r.putLong(1, 200_000 + extra);
+                            r.append();
+                        }
+                    }
+                    writer.commit();
+                    refWriter.commit();
+                }
+                assertSqlCursors("ref", "t");
+                execute("DROP TABLE t");
+                execute("DROP TABLE ref");
+            }));
+        }
+    }
+
+    @Test
+    public void testSymbolMapFileFailedPage() throws Exception {
+        // New symbols land until a file of the symbol map of s cannot grow: the char file, the value or key file of
+        // its index, or the offset file. The put of that symbol fails part way, and the map takes back what it wrote:
+        // the next rows get keys of their own, the failed symbol among them, and read back as they were written, as in
+        // ref, which never had the failed row.
+        // the key and value files of the index grow a page at a time
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        for (String file : new String[]{"s.c", "s.v", "s.k", "s.o"}) {
             final AllocateFailingFacade ff = new AllocateFailingFacade("t", file);
             assertMemoryLeak(ff, () -> assertCase(file, () -> {
-                executeOnBoth("CREATE TABLE %t (s SYMBOL, x LONG)");
+                executeOnBoth("CREATE TABLE %t (s SYMBOL CAPACITY 4096, x LONG)");
                 try (
                         TableWriter writer = getWriter("t");
                         TableWriter refWriter = getWriter("ref")
