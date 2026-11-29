@@ -310,6 +310,31 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLiteralWithUnknownOffsetUnitFailsCreateAndActsAsNullInRefresh() throws Exception {
+        // SQL rejects a view, a materialized view, and a row-expiry policy with a literal that has a
+        // date variable offset unit that the timestamp drivers do not add as it creates them. An older
+        // build created them, so a stored definition can hold such a literal: the database starts with
+        // it, a refresh runs it as a null value and keeps the materialized view valid, and a query of
+        // the view fails on it, the same as with [$tomorrow + 1x@+00:00], a literal without IR that
+        // does not parse. With the known unit D, $today + 1D selects the row on 2024-01-03, and a
+        // refresh at epoch resolves $today + 1D to 1970-01-02.
+        assertLiteralFailsCreateAndActsAsNullInRefresh(
+                """
+                        ('1970-01-01T09:00:00.000000Z', 1),
+                        ('1970-01-02T00:30:00.000000Z', 1),
+                        ('2024-01-02T09:00:00.000000Z', 1),
+                        ('2024-01-03T00:30:00.000000Z', 1)
+                        """,
+                new String[]{"$tomorrow + 1x", "$now - 1x"},
+                new int[]{13, 8},
+                "$today + 1D",
+                "2024-01-03T00:30:00.000000Z\t1",
+                new String[]{"$tomorrow + 1x", "[$tomorrow + 1x@+00:00]"},
+                "Invalid time unit: x"
+        );
+    }
+
+    @Test
     public void testMatViewFailingCheckBeforeRangeStart() throws Exception {
         // CREATE MATERIALIZED VIEW opens the query of the view to check it. At 03:00, when the range
         // from 09:30 to "now" starts after it ends, a query whose scalar sub-query returns both rows
@@ -1230,6 +1255,26 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             String[] storedLiterals,
             String error
     ) throws Exception {
+        assertLiteralFailsCreateAndActsAsNullInRefresh(
+                rows,
+                rejectedLiterals,
+                new int[rejectedLiterals.length],
+                wellFormedLiteral,
+                expectedViewRow,
+                storedLiterals,
+                error
+        );
+    }
+
+    private void assertLiteralFailsCreateAndActsAsNullInRefresh(
+            String rows,
+            String[] rejectedLiterals,
+            int[] rejectedOffsets,
+            String wellFormedLiteral,
+            String expectedViewRow,
+            String[] storedLiterals,
+            String error
+    ) throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
             execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1238,11 +1283,19 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             // ? stands for the literal
             final String viewSql = "SELECT ts, v FROM base WHERE ts IN '?'";
             final String matViewSql = "SELECT ts, count() c FROM base WHERE ts IN '?' SAMPLE BY 1h";
-            for (String literal : rejectedLiterals) {
-                for (String sql : new String[]{"CREATE VIEW v AS (" + viewSql + ")", "CREATE MATERIALIZED VIEW mv AS (" + matViewSql + ")"}) {
+            for (int i = 0; i < rejectedLiterals.length; i++) {
+                final String literal = rejectedLiterals[i];
+                final int offset = rejectedOffsets[i];
+                for (String sql : new String[]{
+                        "CREATE VIEW v AS (" + viewSql + ")",
+                        "CREATE MATERIALIZED VIEW mv AS (" + matViewSql + ")"
+                }) {
                     final String create = sql.replace("?", literal);
-                    assertExceptionNoLeakCheck(create, create.indexOf('\''), error);
+                    assertExceptionNoLeakCheck(create, create.indexOf('\'') + offset, error);
                 }
+                final String createWithExpiry =
+                        "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN '" + literal + "'";
+                assertExceptionNoLeakCheck(createWithExpiry, createWithExpiry.indexOf("mv"), error);
             }
 
             // with the well-formed literal, each view holds the row

@@ -363,9 +363,9 @@ public final class IntervalUtils {
                 position, irList, parseSink, tmp, !isOwnExtentCalendarList
         );
 
-        if (durationPartCount < 0) {
-            // The parser rejects a unit that the timestamp driver does not add only where it applies
-            // the duration, see addDuration(), which the IR cannot tell in advance. Such an
+        if (durationPartCount < 0 || elemCount < 0) {
+            // The parser rejects a unit that the timestamp driver does not add: where it resolves a
+            // date variable offset, and where it applies a duration, see addDuration(). Such an
             // expression parses when it evaluates instead, the same way as a bind variable, once
             // building the IR checked the rest of it.
             return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
@@ -404,6 +404,7 @@ public final class IntervalUtils {
                         position, ownExtentIr, parseSink, tmp, true, true
                 );
                 // the header and the counts other than the element count stay those of the IR above
+                assert ownExtentElemCount >= 0;
                 ownExtentIr.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, ownExtentElemCount);
                 irList = ownExtentIr;
             } catch (SqlException e) {
@@ -2394,9 +2395,11 @@ public final class IntervalUtils {
     }
 
     /**
-     * Compiles a bare variable (possibly a range like "$today..$today+5bd") into irList.
+     * Compiles a bare variable (possibly a range like "$today..$today+5bd") into irList, and
+     * returns whether {@code timestampDriver} adds every offset unit in it.
      */
-    private static void compileBareVarElement(
+    private static boolean compileBareVarElement(
+            TimestampDriver timestampDriver,
             CharSequence effectiveSeq,
             int elemListLo,
             int elemListHi,
@@ -2418,14 +2421,19 @@ public final class IntervalUtils {
                 endExprHi--;
             }
             boolean isBusinessDay = isBusinessDayExpression(effectiveSeq, endExprHi);
-            irList.add(CompiledTickExpression.TAG_RANGE
+            final long startWord = CompiledTickExpression.TAG_RANGE
                     | (isBusinessDay ? CompiledTickExpression.RANGE_BD_BIT : 0L)
-                    | DateVariableExpr.parseEncoded(effectiveSeq, elemListLo, startExprHi, position));
-            irList.add(DateVariableExpr.parseEncoded(effectiveSeq, endExprLo, endExprHi, position));
-        } else {
-            irList.add(CompiledTickExpression.TAG_SINGLE_VAR
-                    | DateVariableExpr.parseEncoded(effectiveSeq, elemListLo, elemListHi, position));
+                    | DateVariableExpr.parseEncoded(effectiveSeq, elemListLo, startExprHi, position);
+            final long endWord = DateVariableExpr.parseEncoded(effectiveSeq, endExprLo, endExprHi, position);
+            irList.add(startWord);
+            irList.add(endWord);
+            return DateVariableExpr.hasKnownOffsetUnit(timestampDriver, startWord)
+                    && DateVariableExpr.hasKnownOffsetUnit(timestampDriver, endWord);
         }
+        final long word = CompiledTickExpression.TAG_SINGLE_VAR
+                | DateVariableExpr.parseEncoded(effectiveSeq, elemListLo, elemListHi, position);
+        irList.add(word);
+        return DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
     }
 
     /**
@@ -2441,7 +2449,8 @@ public final class IntervalUtils {
      * @param isStaticCapChecked whether the static intervals of the list fail on more intervals than
      *                           the cap, rather than only union to bound the memory, see
      *                           {@link #compileTickExpr}
-     * @return number of elements appended
+     * @return number of elements appended, or -1 when a date variable element has an offset unit
+     * that {@code timestampDriver} does not add
      */
     private static int compileBracketListElements(
             TimestampDriver timestampDriver,
@@ -2484,6 +2493,7 @@ public final class IntervalUtils {
         // where the first static element of the list stands among the date variable elements, or -1
         int staticIrIndex = -1;
         int elemCount = 0;
+        boolean hasUnknownUnit = false;
         int depth = 0;
         int elementStart = elemListLo;
         while (elementStart < elemListHi && Chars.isAsciiWhitespace(effectiveSeq.charAt(elementStart))) {
@@ -2512,7 +2522,7 @@ public final class IntervalUtils {
 
                 if (effectiveSeq.charAt(es) == '$') {
                     final int elementLo = irList.size();
-                    compileVarElement(effectiveSeq, es, ee, position, irList);
+                    hasUnknownUnit |= !compileVarElement(timestampDriver, effectiveSeq, es, ee, position, irList);
                     // a RANGE takes two words, a SINGLE_VAR one
                     final long secondWord = irList.size() - elementLo > 1 ? irList.getQuick(elementLo + 1) : 0;
                     if (dateVarElements.add(irList.getQuick(elementLo), secondWord)) {
@@ -2555,7 +2565,7 @@ public final class IntervalUtils {
                 irList.setQuick(w + 2, staticIntervals.getQuick(k + 1));
             }
         }
-        return elemCount + staticIntervals.size() / 2;
+        return hasUnknownUnit ? -1 : elemCount + staticIntervals.size() / 2;
     }
 
     /**
@@ -2608,7 +2618,8 @@ public final class IntervalUtils {
     /**
      * Appends element entries (SINGLE_VAR, STATIC, RANGE) to irList.
      *
-     * @return number of elements appended
+     * @return number of elements appended, or -1 when a date variable element has an offset unit
+     * that {@code timestampDriver} does not add
      */
     private static int compileElements(
             TimestampDriver timestampDriver,
@@ -2635,8 +2646,9 @@ public final class IntervalUtils {
             boolean isStaticCapChecked
     ) throws SqlException {
         if (isBareVar) {
-            compileBareVarElement(effectiveSeq, elemListLo, elemListHi, position, irList);
-            return 1;
+            return compileBareVarElement(
+                    timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList
+            ) ? 1 : -1;
         }
         return compileBracketListElements(
                 timestampDriver, configuration, effectiveSeq,
@@ -3227,9 +3239,11 @@ public final class IntervalUtils {
     }
 
     /**
-     * Compiles a single variable element (possibly a range) and appends to irList.
+     * Compiles a single variable element (possibly a range), appends it to irList, and returns
+     * whether {@code timestampDriver} adds every offset unit in it.
      */
-    private static void compileVarElement(
+    private static boolean compileVarElement(
+            TimestampDriver timestampDriver,
             CharSequence effectiveSeq,
             int es,
             int ee,
@@ -3247,14 +3261,19 @@ public final class IntervalUtils {
                 endLo++;
             }
             boolean isBd = isBusinessDayExpression(effectiveSeq, ee);
-            irList.add(CompiledTickExpression.TAG_RANGE
+            final long startWord = CompiledTickExpression.TAG_RANGE
                     | (isBd ? CompiledTickExpression.RANGE_BD_BIT : 0L)
-                    | DateVariableExpr.parseEncoded(effectiveSeq, es, startHi, position));
-            irList.add(DateVariableExpr.parseEncoded(effectiveSeq, endLo, ee, position));
-        } else {
-            irList.add(CompiledTickExpression.TAG_SINGLE_VAR
-                    | DateVariableExpr.parseEncoded(effectiveSeq, es, ee, position));
+                    | DateVariableExpr.parseEncoded(effectiveSeq, es, startHi, position);
+            final long endWord = DateVariableExpr.parseEncoded(effectiveSeq, endLo, ee, position);
+            irList.add(startWord);
+            irList.add(endWord);
+            return DateVariableExpr.hasKnownOffsetUnit(timestampDriver, startWord)
+                    && DateVariableExpr.hasKnownOffsetUnit(timestampDriver, endWord);
         }
+        final long word = CompiledTickExpression.TAG_SINGLE_VAR
+                | DateVariableExpr.parseEncoded(effectiveSeq, es, ee, position);
+        irList.add(word);
+        return DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
     }
 
     /**

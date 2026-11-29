@@ -512,7 +512,8 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                     // 1,025 intervals at 09:00 from 1,024 days ago to today, one more than the limit
                     valueRow("2024-01-02T09:00:00.000000Z", 8, "'[$today - 1024d..$today]T09:00'"),
                     valueRow("2024-01-02T10:00:00.000000Z", 9, "'$today + 570m..$now'"),
-                    valueRow("2024-01-02T11:00:00.000000Z", 10, "'$today\uD83D\uDE00'")
+                    valueRow("2024-01-02T11:00:00.000000Z", 10, "'$today\uD83D\uDE00'"),
+                    valueRow("2024-01-02T11:30:00.000000Z", 11, "'$now - 1H'")
             };
             final StringSink insert = new StringSink();
             insert.put("INSERT INTO vbase VALUES ");
@@ -585,7 +586,7 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .inferTimestamp()
                     .sizeMayVary()
-                    .returns("v\n2\n3\n4\n5\n6\n7\n8\n10\n");
+                    .returns("v\n2\n3\n4\n5\n6\n7\n8\n10\n11\n");
         });
     }
 

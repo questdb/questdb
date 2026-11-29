@@ -274,24 +274,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return (hasDurationWithExchange ? HDR_DWE_BIT : 0L) | (dayFilterMask & HDR_DAY_MASK);
     }
 
-    // Micros.addPeriod() and Nanos.addPeriod() return NULL for a unit they do not know, and
-    // DateVariableExpr.parseEncoded() accepts any single character as the unit. evaluateExpr()
-    // maps 'D' to 'd', and a zero unit means no offset.
-    private static boolean hasKnownOffsetUnit(long encoded) {
-        final char unit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
-        return unit == 0 || unit == 'D' || isKnownDurationUnit(unit);
-    }
-
-    // The units Micros.addPeriod() and Nanos.addPeriod() know. IntervalUtils.compileTickExpr()
-    // compiles an expression whose duration has another unit into one that parses on every
-    // evaluation, see isParsedOnEvaluation().
-    private static boolean isKnownDurationUnit(char unit) {
-        return switch (unit) {
-            case 'n', 'u', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y' -> true;
-            default -> false;
-        };
-    }
-
     // The size of the list at which a date range merges the intervals after mergedEnd into the merged
     // ones before it, see emitRange(): once the new intervals are as many as the merged ones, and at
     // least the merge threshold, or, where the interval limit applies, once both together exceed it.
@@ -445,18 +427,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     the length of the range, the weekends in it or the clock changes of the zone, and gets no
      *     bound.</li>
      * </ul>
-     * An exchange calendar splits intervals into sessions, so it gets no bound. Nor does an offset or
-     * duration unit the timestamp driver does not know: the driver adds it as NULL, and the JIT
-     * filter compares a NULL bound unlike the Java filter.
+     * An exchange calendar splits intervals into sessions, so it gets no bound.
      */
     public int getMaxIntervalCount(int cap) {
         if (ir == null || isParseFirst || exchangeSchedule != null) {
             return -1;
-        }
-        for (int i = 0; i < durationPartCount; i++) {
-            if (!isKnownDurationUnit((char) ((ir.getQuick(durationOff + i) >>> 32) & 0xFFFF))) {
-                return -1;
-            }
         }
         final int perDayCount = Math.max(1, timeOverrideCount);
         // a named timezone whose clocks went back turns a local interval into up to three where an
@@ -477,9 +452,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             final long word = ir.getQuick(pos);
             final long tag = word & TAG_MASK;
             if (tag == TAG_SINGLE_VAR) {
-                if (!hasKnownOffsetUnit(word)) {
-                    return -1;
-                }
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
                 if (!DateVariableExpr.isDayLevel(word)) {
                     // emitSingleVar() emits one interval for $now and an offset below a day, whatever
                     // the time overrides
@@ -508,10 +481,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
                 pos += 3;
             } else {
-                if (!isContiguousRange
-                        || (word & RANGE_BD_BIT) != 0
-                        || !hasKnownOffsetUnit(word)
-                        || !hasKnownOffsetUnit(ir.getQuick(pos + 1))) {
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, ir.getQuick(pos + 1));
+                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
                     return -1;
                 }
                 count++;

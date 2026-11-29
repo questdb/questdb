@@ -3953,6 +3953,76 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testUnknownOffsetUnitWithTickCalendarAgreesWithBindVariable() throws SqlException {
+        // A literal with a date variable offset unit that the timestamp drivers do not add evaluates to
+        // what a bind variable with the same expression parses to: both fail with the error of the unit
+        // on every day of the week, including holidays, weekends and own-extent calendar lists with a
+        // fixed date.
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            for (String[] expression : new String[][]{
+                    {"[$today + 1x]#XNYS;1h", "x"},
+                    {"$now - 1H#XNYS;1h", "H"},
+                    {"[$today..$today + 1x]T15:00#XNYS;1h", "x"},
+                    {"[2025-01-24, $today + 1H]#XNYS;1h", "H"}
+            }) {
+                final String expr = expression[0];
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        driver, configuration, expr, 0, expr.length(), 0
+                )) {
+                    Assert.assertTrue(expr, compiled.isParsedOnEvaluation());
+                    for (int day = 20; day <= 26; day++) {
+                        final String context = expr + " at 2025-01-" + day + "T12:00Z";
+                        final long now = driver.parseFloorLiteral("2025-01-" + day + "T12:00:00.000000Z");
+                        final LongList out = new LongList();
+                        String parsed;
+                        try {
+                            IntervalUtils.parseTickExpr(
+                                    driver, configuration, expr, 0, expr.length(), 0, out, sink, now
+                            );
+                            parsed = intervalToString(driver, out);
+                        } catch (SqlException e) {
+                            parsed = "error: " + e.getFlyweightMessage();
+                        }
+                        out.clear();
+                        String evaluated;
+                        try {
+                            compiled.evaluate(out, now);
+                            evaluated = intervalToString(driver, out);
+                        } catch (CairoException e) {
+                            evaluated = "error: " + e.getFlyweightMessage();
+                        }
+                        Assert.assertEquals(context, parsed, evaluated);
+                        Assert.assertEquals(context, "error: Invalid time unit: " + expression[1], evaluated);
+                    }
+                }
+            }
+        }
+        // D is a known day offset unit, so both bare and own-extent calendar list forms keep their IR:
+        // on Thursday 2025-01-23, $today + 1D is Friday 2025-01-24, whose session extends by 1h
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
+        final long now = driver.parseFloorLiteral("2025-01-23T12:00:00.000000Z");
+        for (String[] known : new String[][]{
+                {"$today + 1D#XNYS;1h", "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"},
+                {
+                        "[2025-01-23, $today + 1D]#XNYS;1h",
+                        "[{lo=2025-01-23T14:30:00.000000Z, hi=2025-01-23T21:59:59.999999Z},"
+                                + "{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"
+                }
+        }) {
+            assertTickIntervalWithNow(known[1], known[0], now);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, configuration, known[0], 0, known[0].length(), 0
+            )) {
+                final LongList out = new LongList();
+                compiled.evaluate(out, now);
+                Assert.assertEquals(known[1], intervalToString(driver, out));
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+            }
+        }
+    }
+
+    @Test
     public void testWorkdayExpressionMatchesXnys() throws SqlException {
         // 09:30 America/New_York in January (EST, UTC-5) = 14:30 UTC
         // 6h30m duration from 09:30 = 16:00 ET = 21:00 UTC

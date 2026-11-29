@@ -46,9 +46,9 @@ timezone, an element with its own timezone or day filter (`[$today#Mon]`), a
 static element under a time list or with a time of its own under a time
 override, or a month or year element with a duration outside the forms the IR
 expands. It does the
-same for a duration unit that the timestamp driver does not add. `evaluate()`
-parses such an expression against the "now" of the query, as it parses a bind
-variable.
+same for an offset or duration unit that the timestamp driver does not add.
+`evaluate()` parses such an expression against the "now" of the query, as it
+parses a bind variable.
 
 A list with a tick calendar whose only `;` starts its duration keeps the own
 extent of each fixed date in its STATIC entries: the tick calendar cuts the
@@ -284,10 +284,9 @@ converts an interval that starts or ends inside a repeated hour to up to three;
 a whole day stays whole unless the clocks fall back across midnight, where
 `CompiledFilterTickBounds` fails the query rather than lose rows. Phase 5 only
 joins intervals. The method returns -1 (no bound) for an expression without
-IR or with `parseFirst`, for an exchange calendar, for an offset or duration
-unit the timestamp driver does not know, for any other range, and when the sum
-exceeds `cap`. A list with `boundOnly` gets the bound of its IR: the parse
-yields the intervals that the IR yields without the interval limit.
+IR or with `parseFirst`, for an exchange calendar, for any other range, and
+when the sum exceeds `cap`. A list with `boundOnly` gets the bound of its IR:
+the parse yields the intervals that the IR yields without the interval limit.
 
 ## Compile-Time Construction
 

@@ -91,6 +91,17 @@ public class DateVariableExpr {
     }
 
     /**
+     * Returns whether {@code driver} adds the offset unit encoded in {@code encoded} by
+     * {@link #parseEncoded}, or {@code encoded} has no offset or a business-day offset.
+     * <p>
+     * Bits outside the expression encoding, such as the tag of a compiled IR element, are ignored.
+     */
+    public static boolean hasKnownOffsetUnit(TimestampDriver driver, long encoded) {
+        final char unit = (char) ((encoded >>> 40) & 0xFFFF);
+        return unit == 0 || driver.add(0, unit == 'D' ? 'd' : unit, 1) != Numbers.LONG_NULL;
+    }
+
+    /**
      * Returns whether an expression encoded by {@link #parseEncoded} denotes a whole day rather
      * than a point in time. {@code $today}, {@code $yesterday} and {@code $tomorrow}, alone or
      * shifted by whole days ({@code d}, {@code bd}, {@code w}, {@code M}, {@code y}), denote a

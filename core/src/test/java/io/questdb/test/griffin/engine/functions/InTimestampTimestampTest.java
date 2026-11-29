@@ -3736,6 +3736,251 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnknownOffsetUnitFailsInEveryContext() throws Exception {
+        // A literal with a date variable offset unit that the timestamp drivers do not add fails the
+        // query as it compiles, wherever the query holds it, at the position of the unit, and EXPLAIN
+        // fails the same way without running the query. A bind variable with the expression fails the
+        // query when it runs.
+        assertMemoryLeak(() -> {
+            createContextTables();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            try {
+                assertTickExprFailsInEveryContext(
+                        "$now - 1H", 8, "Invalid time unit: H", "$now - 1H", "Invalid time unit: H"
+                );
+                assertTickExprFailsInEveryContext(
+                        "[$today, $tomorrow + 1x]", 13, "Invalid time unit: x",
+                        "[$today, $tomorrow + 1x]", "Invalid time unit: x"
+                );
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testUnknownOffsetUnitFailsOnEveryTimestampType() throws Exception {
+        // A literal with a date variable offset unit that the timestamp drivers do not add fails the
+        // query on a designated nanosecond timestamp, a nullable microsecond or nanosecond timestamp,
+        // and a nullable DATE, with parallel filtering on and off. The literal previously evaluated to
+        // [LONG_NULL, LONG_NULL], so IN matched NULL rows and NOT IN dropped them. A bind variable, and
+        // a STRING or VARCHAR column value, fail the query when it runs.
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE tn (ts TIMESTAMP_NS, ts2 TIMESTAMP, ts2_ns TIMESTAMP_NS,"
+                            + " d DATE, s STRING, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY"
+            );
+            execute(
+                    "INSERT INTO tn VALUES"
+                            + " ('2024-01-01T09:00:00.000000000Z', '2024-01-01T09:00:00.000000Z',"
+                            + " '2024-01-01T09:00:00.000000000Z', '2024-01-01T09:00:00.000Z',"
+                            + " '$now - 1H', '$now - 1H'),"
+                            + " ('2024-01-02T09:00:00.000000000Z', '2024-01-02T09:00:00.000000Z',"
+                            + " '2024-01-02T09:00:00.000000000Z', '2024-01-02T09:00:00.000Z',"
+                            + " '$now - 1H', '$now - 1H'),"
+                            + " ('2024-01-02T10:00:00.000000000Z', NULL, NULL, NULL, '$now - 1H', '$now - 1H')"
+            );
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            try {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                    for (String[] column : new String[][]{
+                            {"ts", "1\t2024-01-02T09:00:00.000000000Z\t2024-01-02T09:00:00.000000000Z"},
+                            {"ts2", "1\t2024-01-02T09:00:00.000000Z\t2024-01-02T09:00:00.000000Z"},
+                            {"ts2_ns", "1\t2024-01-02T09:00:00.000000000Z\t2024-01-02T09:00:00.000000000Z"},
+                            {"d", "1\t2024-01-02T09:00:00.000Z\t2024-01-02T09:00:00.000Z"}
+                    }) {
+                        final String col = column[0];
+                        final String query = "SELECT count(), min(" + col + "), max(" + col + ") FROM tn WHERE " + col;
+                        final String inLiteral = query + " IN '$now - 1H'";
+                        assertExceptionNoLeakCheck(inLiteral, inLiteral.indexOf('\'') + 8, "Invalid time unit: H");
+                        final String notIn = query + " NOT IN '$now - 1H'";
+                        assertExceptionNoLeakCheck(notIn, notIn.indexOf('\'') + 8, "Invalid time unit: H");
+                        assertQuery(query + " IN '$now - 1h'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\tmin\tmax\n" + column[1] + "\n");
+                        for (boolean isVarchar : new boolean[]{false, true}) {
+                            setTickExprBindVariable("$now - 1H", isVarchar);
+                            assertExceptionNoLeakCheck(query + " IN $1", query.length() + 4, "Invalid time unit: H");
+                            setTickExprBindVariable("$now - 1h", isVarchar);
+                            assertQuery(query + " IN $1")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\tmin\tmax\n" + column[1] + "\n");
+                        }
+                        bindVariableService.clear();
+                    }
+                    for (String column : new String[]{"s", "vc"}) {
+                        final String sql = "SELECT count() FROM tn WHERE ts IN " + column;
+                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf(' ') + 1, "Invalid time unit: H");
+                        final String sqlTs2 = "SELECT count() FROM tn WHERE ts2 IN " + column;
+                        assertExceptionNoLeakCheck(sqlTs2, sqlTs2.lastIndexOf(' ') + 1, "Invalid time unit: H");
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testUnknownOffsetUnitFailsWhateverTheData() throws Exception {
+        // A literal with a date variable offset unit that the timestamp drivers do not add fails the
+        // query as it compiles, without reading data, on an empty table and on one of a single row, and
+        // before a runtime range expansion limit. A prepared query fails on the run that binds such an
+        // expression, and keeps working on the runs before and after it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_table (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE single_row (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO single_row VALUES ('2024-01-01T09:00:00.000000Z', NULL)");
+            createHourlyTable();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            try {
+                for (String table : new String[]{"empty_table", "single_row"}) {
+                    for (String column : new String[]{"ts", "ts2"}) {
+                        final String sql = "SELECT count() FROM " + table + " WHERE " + column + " IN '$now - 1H'";
+                        assertExceptionNoLeakCheck(sql, sql.indexOf('\'') + 8, "Invalid time unit: H");
+                    }
+                }
+                final String overLimit = "[$now - 1H, $today..$today + 2000d]T09:00";
+                final String overLimitSql = "SELECT count() FROM t WHERE ts IN '" + overLimit + "'";
+                assertExceptionNoLeakCheck(overLimitSql, overLimitSql.indexOf('\'') + 8, "Invalid time unit: H");
+                bindVariableService.clear();
+                bindVariableService.setStr(0, overLimit);
+                assertQueryFails("SELECT count() FROM t WHERE ts IN $1", overLimit, "Invalid time unit: H");
+
+                final String nineAm = "count\tmin\tmax\n1\t2024-01-02T09:00:00.000000Z\t2024-01-02T09:00:00.000000Z\n";
+                final String prepared = "SELECT count(), min(ts), max(ts) FROM t WHERE ts IN $1";
+                bindVariableService.setStr(0, "$now - 1h");
+                try (RecordCursorFactory factory = select(prepared)) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(nineAm);
+                    bindVariableService.setStr(0, "$now - 1H");
+                    try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("the run with $now - 1H should fail");
+                    } catch (SqlException | CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid time unit: H");
+                        Assert.assertEquals(prepared.indexOf("$1"), e.getPosition());
+                    }
+                    bindVariableService.setStr(0, "$now - 1h");
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(nineAm);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testUnknownOffsetUnitLiteralFailsWhenQueryCompiles() throws Exception {
+        // A date variable offset unit that the timestamp drivers do not add, such as an uppercase or
+        // typo'd unit (H, Y, S, W, x), fails a literal as the query compiles, with the error that a bind
+        // variable with the same expression fails the query with when it runs. Previously, the literal
+        // evaluated to [LONG_NULL, LONG_NULL], so IN matched NULL rows on nullable timestamp columns and
+        // NOT IN dropped them, while a range like $now - 1H..$now matched every row up to now. Known
+        // uppercase units (D, BD, M, T) keep their meaning, and the table keeps answering after failure.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
+                               CASE WHEN x <= 2 THEN NULL::TIMESTAMP
+                                    ELSE timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L)
+                               END ts2
+                        FROM long_sequence(96)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                // D is days, BD business days, M months, T milliseconds, h hours
+                final String nineAm = "1\t2024-01-02T09:00:00.000000Z\t2024-01-02T09:00:00.000000Z";
+                for (String[] known : new String[][]{
+                        {"$now - 1h", nineAm},
+                        {"$today + 1D", "24\t2024-01-03T00:00:00.000000Z\t2024-01-03T23:00:00.000000Z"},
+                        {"$today + 1BD", "24\t2024-01-03T00:00:00.000000Z\t2024-01-03T23:00:00.000000Z"},
+                        {"$today..$today + 1M", "72\t2024-01-02T00:00:00.000000Z\t2024-01-04T23:00:00.000000Z"},
+                        {"$NOW - 0T", "1\t2024-01-02T10:00:00.000000Z\t2024-01-02T10:00:00.000000Z"}
+                }) {
+                    assertTickExprMatches(known[0], known[1]);
+                    assertTickExprBindVariableMatches(known[0], known[1]);
+                }
+                // On ts2 (which has 2 NULL rows), known '$now - 1h' matches 1 row under IN and 95 under NOT IN
+                assertQuery("SELECT count() FROM t WHERE ts2 IN '$now - 1h'")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+                assertQuery("SELECT count() FROM t WHERE ts2 NOT IN '$now - 1h'")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n95\n");
+
+                for (String[] tickExpr : new String[][]{
+                        {"$now - 1H", "H", "8"},
+                        {"$today + 1Y", "Y", "10"},
+                        {"$NOW - 1S", "S", "8"},
+                        {"$today - 1W", "W", "10"},
+                        {"$today + 1x", "x", "10"},
+                        {"$now - 0H", "H", "8"},
+                        {"[$now - 1H]T09:00", "H", "8"},
+                        {"$today + 1x@Europe/London", "x", "10"},
+                        {"$today + 1x#Tue", "x", "10"},
+                        {"$now - 1H..$now", "H", "8"},
+                        {"[$yesterday..$today + 1x]", "x", "10"},
+                        {"[$today, $now - 1H]", "H", "8"}
+                }) {
+                    final String expectedError = "Invalid time unit: " + tickExpr[1];
+                    final int offset = Integer.parseInt(tickExpr[2]);
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        assertLiteralFailsWhenQueryCompiles(tickExpr[0], offset, expectedError);
+                        for (String sql : new String[]{
+                                "SELECT count() FROM t WHERE ts2 NOT IN '" + tickExpr[0] + "'",
+                                "SELECT count() FROM t WHERE ts2 IN '" + tickExpr[0] + "' OR ts > '2030-01-01'",
+                                "SELECT count() FROM t WHERE ts IN '" + tickExpr[0] + "' OR ts > '2030-01-01'"
+                        }) {
+                            try (RecordCursorFactory ignore = select(sql)) {
+                                Assert.fail("compiled: " + sql);
+                            } catch (SqlException e) {
+                                TestUtils.assertEquals(sql, expectedError, e.getFlyweightMessage());
+                                Assert.assertEquals(sql, sql.indexOf('\'') + offset, e.getPosition());
+                            }
+                        }
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        setTickExprBindVariable(tickExpr[0], isVarchar);
+                        for (String sql : new String[]{
+                                "SELECT count() FROM t WHERE ts IN $1",
+                                "SELECT count() FROM t WHERE ts IN $1 OR ts > '2030-01-01'",
+                                "SELECT count() FROM t WHERE ts2 IN $1",
+                                "SELECT count() FROM t WHERE ts2 NOT IN $1"
+                        }) {
+                            assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), expectedError);
+                        }
+                    }
+                    bindVariableService.clear();
+                    assertIntrinsicRows("ts IN '$now - 1h'", nineAm);
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,
@@ -4010,6 +4255,10 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
      * timestamp column, through a function of the designated timestamp, and below a dateadd() of it.
      */
     private void assertLiteralFailsWhenQueryCompiles(String tickExpr, String expectedError) {
+        assertLiteralFailsWhenQueryCompiles(tickExpr, 0, expectedError);
+    }
+
+    private void assertLiteralFailsWhenQueryCompiles(String tickExpr, int literalErrorOffset, String expectedError) {
         for (String sql : new String[]{
                 "SELECT count() FROM t WHERE ts IN '" + tickExpr + "'",
                 "SELECT count() FROM t WHERE ts NOT IN '" + tickExpr + "'",
@@ -4023,7 +4272,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 Assert.fail("compiled: " + sql);
             } catch (SqlException e) {
                 TestUtils.assertContains(sql, e.getFlyweightMessage(), expectedError);
-                Assert.assertEquals(sql, sql.indexOf("'" + tickExpr), e.getPosition());
+                Assert.assertEquals(sql, sql.indexOf("'" + tickExpr) + literalErrorOffset, e.getPosition());
             }
         }
     }
@@ -4206,6 +4455,16 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
      * the tables of {@link #createContextTables}.
      */
     private void assertTickExprFailsInEveryContext(String literal, String literalError, String bindValue, String bindError) throws Exception {
+        assertTickExprFailsInEveryContext(literal, 0, literalError, bindValue, bindError);
+    }
+
+    private void assertTickExprFailsInEveryContext(
+            String literal,
+            int literalErrorOffset,
+            String literalError,
+            String bindValue,
+            String bindError
+    ) throws Exception {
         // ? stands for the tick expression
         for (String query : new String[]{
                 "WITH c AS (SELECT * FROM t WHERE ts IN ?) SELECT count() FROM c",
@@ -4234,7 +4493,8 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 "SELECT count() FROM ti WHERE s = 'a' AND ts IN ?"
         }) {
             final String literalSql = query.replace("?", "'" + literal + "'");
-            assertExceptionNoLeakCheck(literalSql, literalSql.indexOf("'" + literal), literalError);
+            final int literalPos = literalSql.indexOf("'" + literal) + literalErrorOffset;
+            assertExceptionNoLeakCheck(literalSql, literalPos, literalError);
             final String bindSql = query.replace("?", "$1");
             bindVariableService.clear();
             bindVariableService.setStr(0, bindValue);
@@ -4243,7 +4503,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         }
         // EXPLAIN compiles the query without running it
         final String explain = "EXPLAIN SELECT * FROM t WHERE ts IN '" + literal + "'";
-        assertExceptionNoLeakCheck(explain, explain.indexOf('\''), literalError);
+        assertExceptionNoLeakCheck(explain, explain.indexOf('\'') + literalErrorOffset, literalError);
     }
 
     /**

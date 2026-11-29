@@ -103,6 +103,12 @@ public class TickExprTest {
     // durations with a unit that the timestamp drivers do not add, which the parser and the compiled
     // form reject where the parser applies the duration
     static final String[] FUZZ_UNKNOWN_UNIT_DURATIONS = {";1x", ";1H", ";2D", ";1h1x", ";1-"};
+    // date variable shifts and range ends with a unit that the timestamp drivers do not add, which
+    // the parser and the compiled form reject alike
+    static final String[] FUZZ_UNKNOWN_UNIT_RANGE_ENDS = {
+            "$today + 1x", "$now - 1H", "$tomorrow + 2Y", "$yesterday - 0S"
+    };
+    static final String[] FUZZ_UNKNOWN_UNIT_SHIFTS = {" + 1H", "-1x", " + 2Y", "-0S", "+1W"};
     // day filters in every form, with the days that each holds
     private static final DayFilter[] DAY_FILTERS = {
             new DayFilter("Mon", EnumSet.of(DayOfWeek.MONDAY)),
@@ -2810,6 +2816,20 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprInvalidOffsetUnit() {
+        // The parser rejects a date variable offset with an unknown unit. The compiled form, which SQL
+        // uses for a literal with a date variable, must reject it too, rather than evaluate it to
+        // [LONG_NULL, LONG_NULL] and match NULL rows.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("$now - 1H", now, "Invalid time unit: H");
+        assertParsedAndCompiledRejectedWithNow("$today + 1Y", now, "Invalid time unit: Y");
+        assertParsedAndCompiledRejectedWithNow("[$now - 1S]", now, "Invalid time unit: S");
+        assertParsedAndCompiledRejectedWithNow("$today - 1W..$tomorrow", now, "Invalid time unit: W");
+        assertParsedAndCompiledRejectedWithNow("$today..$tomorrow + 1x", now, "Invalid time unit: x");
+        assertParsedAndCompiledRejectedWithNow("[$today, $now - 1H]T09:00;1h", now, "Invalid time unit: H");
+    }
+
+    @Test
     public void testCompiledTickExprInvalidSingleTimeOverride() {
         assertCompileTickExprError("[$today]Tabc", "Invalid time override");
     }
@@ -2934,6 +2954,91 @@ public class TickExprTest {
             assertCompiledIrWithNow("$today;-1000n", "2024-01-02T10:00:00.000000Z", "2024-01-01T23:59:59.999999Z", "2024-01-01T23:59:59.999999Z");
             assertCompiledIrWithNow("$now;1000n", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z");
             assertCompiledIrWithNow("$now;-1000n", "2024-01-02T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z", "2024-01-02T09:59:59.999999Z");
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprKnownOffsetUnitsMatchBindVariable() throws SqlException {
+        // Date variable offsets accept the units u T s m h d D bd w M y n (with bd case-insensitive)
+        // and bare variables without an offset. The compiled form keeps its IR for all of them and
+        // evaluates each to the interval of the parser, which SQL uses for a bind variable. $today is
+        // Tuesday 2024-01-02, and $now is 10:00 on that day.
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String[][] cases = {
+                {"$now", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z"},
+                {"$today", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$yesterday", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$tomorrow", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$now + 1u", "2024-01-02T10:00:00.000001Z", "2024-01-02T10:00:00.000001Z"},
+                {"$now - 1u", "2024-01-02T09:59:59.999999Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now + 1T", "2024-01-02T10:00:00.001000Z", "2024-01-02T10:00:00.001000Z"},
+                {"$now - 1T", "2024-01-02T09:59:59.999000Z", "2024-01-02T09:59:59.999000Z"},
+                {"$now + 1s", "2024-01-02T10:00:01.000000Z", "2024-01-02T10:00:01.000000Z"},
+                {"$now - 1s", "2024-01-02T09:59:59.000000Z", "2024-01-02T09:59:59.000000Z"},
+                {"$now + 1m", "2024-01-02T10:01:00.000000Z", "2024-01-02T10:01:00.000000Z"},
+                {"$now - 1m", "2024-01-02T09:59:00.000000Z", "2024-01-02T09:59:00.000000Z"},
+                {"$now + 1h", "2024-01-02T11:00:00.000000Z", "2024-01-02T11:00:00.000000Z"},
+                {"$now - 1h", "2024-01-02T09:00:00.000000Z", "2024-01-02T09:00:00.000000Z"},
+                {"$now + 1_000h", "2024-02-13T02:00:00.000000Z", "2024-02-13T02:00:00.000000Z"},
+                {"$today + 0d", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$today + 1d", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today - 1d", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                // D is days, as d is
+                {"$today + 1D", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today - 1D", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                // bd is case-insensitive: Tuesday - 2bd skips the weekend to Friday 2023-12-29
+                {"$today - 2bd", "2023-12-29T00:00:00.000000Z", "2023-12-29T23:59:59.999999Z"},
+                {"$today - 2BD", "2023-12-29T00:00:00.000000Z", "2023-12-29T23:59:59.999999Z"},
+                {"$today + 4Bd", "2024-01-08T00:00:00.000000Z", "2024-01-08T23:59:59.999999Z"},
+                {"$today + 0bD", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$today + 1w", "2024-01-09T00:00:00.000000Z", "2024-01-09T23:59:59.999999Z"},
+                {"$today - 1w", "2023-12-26T00:00:00.000000Z", "2023-12-26T23:59:59.999999Z"},
+                // M is months, and m minutes
+                {"$today + 1M", "2024-02-02T00:00:00.000000Z", "2024-02-02T23:59:59.999999Z"},
+                {"$today - 1M", "2023-12-02T00:00:00.000000Z", "2023-12-02T23:59:59.999999Z"},
+                {"$today + 1y", "2025-01-02T00:00:00.000000Z", "2025-01-02T23:59:59.999999Z"},
+                {"$today - 300y", "1724-01-02T00:00:00.000000Z", "1724-01-02T23:59:59.999999Z"},
+                {"$today..$today + 1D", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today..$today + 1D]", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today..$today + 1bd", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today..$today + 1bd]", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today - 1D, $today]", "2024-01-01T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"}
+        };
+        for (String[] c : cases) {
+            final boolean isPoint = c[1].equals(c[2]);
+            assertCompiledIrWithNow(
+                    c[0],
+                    "2024-01-02T10:00:00.000000Z",
+                    isNano ? c[1].replace("Z", "000Z") : c[1],
+                    isNano ? c[2].replace("Z", isPoint ? "000Z" : "999Z") : c[2]
+            );
+        }
+        if (isNano) {
+            assertCompiledIrWithNow(
+                    "$now + 1n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T10:00:00.000000001Z",
+                    "2024-01-02T10:00:00.000000001Z"
+            );
+            assertCompiledIrWithNow(
+                    "$now - 1n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T09:59:59.999999999Z",
+                    "2024-01-02T09:59:59.999999999Z"
+            );
+        } else {
+            assertCompiledIrWithNow(
+                    "$now + 1000n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T10:00:00.000001Z",
+                    "2024-01-02T10:00:00.000001Z"
+            );
+            assertCompiledIrWithNow(
+                    "$now - 1000n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T09:59:59.999999Z",
+                    "2024-01-02T09:59:59.999999Z"
+            );
         }
     }
 
@@ -4179,6 +4284,155 @@ public class TickExprTest {
         // the IR parses a static element with the duration as it compiles
         assertCompileError("[$today, 2024-01-05];1x", "Invalid duration unit: x");
         assertParseError("[$today, 2024-01-05];1x", "Invalid duration unit: x");
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitAfterManyElements() throws SqlException {
+        // the element with a unit that the timestamp drivers do not add follows 1,000 elements that do
+        final String expression = '[' + todayMinusDays(1_000, 1) + ", $now - 1H]";
+        assertFailsLikeBindVariable(
+                expression,
+                timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z"),
+                8,
+                "Invalid time unit: H"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitAgreesWithBindVariableEveryHour() throws SqlException {
+        // A literal with a date variable offset unit that the timestamp drivers do not add evaluates
+        // to what a bind variable with the same expression parses to, at every hour of a week with a
+        // weekend: the same error, or an earlier range order error when an element before it starts
+        // after it ends.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long monday = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        for (String expression : new String[]{
+                "$now - 1H",
+                "$today + 1Y",
+                "[$today..$today + 1x]",
+                "[$now - 1H..$now]",
+                "[$today + 570m..$now - 1H]",
+                "[$today + 570m..$now, $now - 1H]",
+                "[$tomorrow..$today, $now - 1H]",
+                "[$today + 1x]T[09:00,10:00]@Europe/London;1h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                for (int hour = 0; hour < 8 * 24; hour++) {
+                    final long now = monday + timestampDriver.fromHours(hour);
+                    final String parsed = parseWithChecks(
+                            timestampDriver, expression, now, IntervalUtils.TICK_CHECK_ALL
+                    );
+                    out.clear();
+                    String evaluated;
+                    try {
+                        compiled.evaluate(out, now);
+                        evaluated = intervalToString(timestampDriver, out).toString();
+                    } catch (CairoException e) {
+                        evaluated = "error: " + e.getFlyweightMessage();
+                    }
+                    sink.clear();
+                    sink.put(expression).put(" at ");
+                    timestampDriver.append(sink, now);
+                    TestUtils.assertEquals(sink.toString(), parsed, evaluated);
+                    if ("$now - 1H".equals(expression) || "[$today + 570m..$now - 1H]".equals(expression)) {
+                        TestUtils.assertEquals(sink.toString(), "error: Invalid time unit: H", evaluated);
+                    } else if ("[$today + 570m..$now, $now - 1H]".equals(expression)) {
+                        TestUtils.assertEquals(
+                                sink.toString(),
+                                hour % 24 < 10
+                                        ? "error: Invalid date range: start is after end"
+                                        : "error: Invalid time unit: H",
+                                evaluated
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitFailsLikeBindVariable() throws SqlException {
+        // Date variable offsets accept the units y M w d D bd h m s T u n, and the parser, which SQL
+        // uses for a bind variable, fails on any other unit with "Invalid time unit: <unit>". The
+        // compiled form, which SQL uses for a literal with a date variable, encoded any character as
+        // the unit and evaluated it to LONG_NULL, emitting [LONG_NULL, LONG_NULL]. It fails with the
+        // error and position of the parser instead, as the SQL compiles and when the query runs.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String[] units = {
+                "x", "q", "b", "H", "S", "Y", "W", "U", "N", "t", "-", "+", "!", "%", "\u00b5", "\u00e9"
+        };
+        // ? stands for the unit
+        final String[] expressions = {
+                "$now - 1?", "$NOW + 1?", "$today + 1?", "$yesterday - 2?", "$tomorrow + 3?",
+                "$now - 0?", "$today + 0?", "$now - 1_000?", "$today + 2_147_483_647?", "$now - 1 ?",
+                "[$now - 1?]", "[$today, $now - 1?]", "[2024-01-05, $now - 1?]", "[$now - 1?, $now - 1?]",
+                "$today - 1?..$tomorrow", "$today..$tomorrow + 1?", "$now - 1?..$now + 1?",
+                "[$today - 1?..$tomorrow]", "[$today..$tomorrow + 1?]",
+                "[2024-01-01, $today..$tomorrow + 1?, 2024-01-10]",
+                "$today + 1?T09:00", "[$today + 1?]T[09:00,10:00]", "$today + 1?@Europe/London",
+                "[$now - 1?]@+02:00", "$today + 1?#Tue", "$today + 1?;1h",
+                "[$now - 1?, $tomorrow]T09:00@+02:00#workday;30m"
+        };
+        final String[] nows = {
+                "2024-01-02T10:00:00.000000Z",
+                "1969-12-31T23:30:00.000000Z",
+                "2024-02-29T23:59:00.000000Z",
+                "2024-03-31T00:30:00.000000Z",
+                ColumnType.isTimestampNano(timestampType.getTimestampType())
+                        ? "2261-12-27T10:00:00.000000Z"
+                        : "9999-12-30T10:00:00.000000Z"
+        };
+        for (String now : nows) {
+            final long nowTs = timestampDriver.parseFloorLiteral(now);
+            for (String unit : units) {
+                for (String expression : expressions) {
+                    final int firstPlaceholder = expression.indexOf('?');
+                    final int positionOffset = firstPlaceholder - expression.lastIndexOf('$', firstPlaceholder);
+                    assertFailsLikeBindVariable(
+                            expression.replace("?", unit),
+                            nowTs,
+                            positionOffset,
+                            "Invalid time unit: " + unit
+                    );
+                }
+            }
+        }
+        // '.' is a unit outside a '..' range
+        final long nowTs = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        assertFailsLikeBindVariable("$now - 1.", nowTs, 8, "Invalid time unit: .");
+        assertFailsLikeBindVariable("[$today + 1.]", nowTs, 10, "Invalid time unit: .");
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitKeepsCompileErrors() {
+        // An element with an offset unit that the timestamp drivers do not add makes the compiled form
+        // parse the expression when it evaluates, once it built the IR in full: SQL compiling a literal
+        // keeps rejecting what the IR rejects, as it does with the unit h, including later elements,
+        // suffixes and the interval cap.
+        final String[][] cases = {
+                {"[$now - 1H]T25:00", "Invalid time override: 25:00"},
+                {"[$today + 1H]T[25:00]", "Invalid time in time list: 25:00"},
+                {"$today + 1H@Bogus/Zone", "invalid timezone: Bogus/Zone"},
+                {"$today + 1H#Xyz", "Invalid day name: Xyz"},
+                {"$today + 1H;h1x", "Expected number before unit 'h'"},
+                {"$today + 1H;1x-", "Missing unit at end of duration"},
+                {"$today + 1H..$bogus", "Unknown date variable: $bogus"},
+                {"[$today + 1H..$bogus]", "Unknown date variable: $bogus"},
+                {"[$now - 1H, $bogus]", "Unknown date variable: $bogus"},
+                {"[$now - 1H, ]", "Empty element in date list"},
+                {"[$now - 1H, 2024-13-01]", "Invalid date: 2024-13-01"}
+        };
+        for (String[] c : cases) {
+            assertCompileError(c[0], c[1]);
+            assertCompileError(c[0].replace('H', 'h'), c[1]);
+        }
+        // a 4-byte UTF-8 character is two Java chars: the second char fails as trailing text after the unit
+        assertCompileError("$now - 1\uD83D\uDE00", 9, "Unexpected characters after unit");
+        assertParseError("$now - 1\uD83D\uDE00", 9, "Unexpected characters after unit");
+        // distinct date variable elements over the interval cap still fail at compile time
+        assertCompiledOverMaxIntervals(configuration, '[' + todayMinusDays(1_024, 1) + ", $now - 1H]");
+        assertCompiledOverMaxIntervals(configuration, "[$now - 1H, " + todayMinusDays(1_024, 1) + ']');
     }
 
     @Test
@@ -10384,7 +10638,8 @@ public class TickExprTest {
                 "$now - 2h..$now;1h",
                 "[$today..$tomorrow]T09:00#Tue",
                 "[2024-01-05, $today]T09:30",
-                "$today;1x"
+                "$today;1x",
+                "$now - 1H"
         }) {
             final String withAllChecks = parseWithChecks(timestampDriver, expression, now, IntervalUtils.TICK_CHECK_ALL);
             for (int checks : new int[]{0, IntervalUtils.TICK_CHECK_RANGE_ORDER, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT}) {
@@ -11775,11 +12030,15 @@ public class TickExprTest {
 
     private static void appendRandomDateVariableExpr(Rnd rnd, StringSink sink) {
         sink.put(pick(rnd, FUZZ_VARIABLES));
-        if (rnd.nextBoolean()) {
+        if (rnd.nextInt(10) == 0) {
+            sink.put(pick(rnd, FUZZ_UNKNOWN_UNIT_SHIFTS));
+        } else if (rnd.nextBoolean()) {
             sink.put(pick(rnd, FUZZ_SHIFTS));
         }
         if (rnd.nextInt(3) == 0) {
-            sink.put("..").put(pick(rnd, FUZZ_RANGE_ENDS));
+            sink.put("..").put(
+                    rnd.nextInt(8) == 0 ? pick(rnd, FUZZ_UNKNOWN_UNIT_RANGE_ENDS) : pick(rnd, FUZZ_RANGE_ENDS)
+            );
         }
     }
 
@@ -12269,6 +12528,25 @@ public class TickExprTest {
     }
 
     /**
+     * Returns whether a generated expression holds a shift of {@link #FUZZ_UNKNOWN_UNIT_SHIFTS} or a
+     * range end of {@link #FUZZ_UNKNOWN_UNIT_RANGE_ENDS}, which no other part of a generated
+     * expression holds.
+     */
+    static boolean hasUnknownOffsetUnit(String expression) {
+        for (String shift : FUZZ_UNKNOWN_UNIT_SHIFTS) {
+            if (expression.contains(shift)) {
+                return true;
+            }
+        }
+        for (String rangeEnd : FUZZ_UNKNOWN_UNIT_RANGE_ENDS) {
+            if (expression.contains(rangeEnd)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns the minute at the time of the day, an interval at microsecond precision, after a
      * comma.
      */
@@ -12526,12 +12804,16 @@ public class TickExprTest {
      * at the position of the expression.
      */
     private void assertCompileError(String expression, String expectedError) {
+        assertCompileError(expression, 0, expectedError);
+    }
+
+    private void assertCompileError(String expression, int positionOffset, String expectedError) {
         try {
             IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, expression, 0, expression.length(), 7).close();
             Assert.fail("Should throw SqlException for: " + expression);
         } catch (SqlException e) {
             TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
-            Assert.assertEquals(expression, 7, e.getPosition());
+            Assert.assertEquals(expression, 7 + positionOffset, e.getPosition());
         }
     }
 
@@ -12979,18 +13261,28 @@ public class TickExprTest {
      * parses the expression when it evaluates.
      */
     private void assertFailsLikeBindVariable(String expression, long now, String expectedError) throws SqlException {
+        assertFailsLikeBindVariable(expression, now, 0, expectedError);
+    }
+
+    private void assertFailsLikeBindVariable(
+            String expression,
+            long now,
+            int positionOffset,
+            String expectedError
+    ) throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         sink.clear();
         sink.put(expression).put(" at ");
         timestampDriver.append(sink, now);
         final String context = sink.toString();
+        final int expectedPosition = 7 + positionOffset;
         out.clear();
         try {
             parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 7, out, now);
             Assert.fail("parse should fail: " + context);
         } catch (SqlException e) {
             TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
-            Assert.assertEquals(context, 7, e.getPosition());
+            Assert.assertEquals(context, expectedPosition, e.getPosition());
         }
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                 timestampDriver, configuration, expression, 0, expression.length(), 7)) {
@@ -12999,7 +13291,7 @@ public class TickExprTest {
                 Assert.fail("validate should fail: " + context);
             } catch (SqlException e) {
                 TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
-                Assert.assertEquals(context, 7, e.getPosition());
+                Assert.assertEquals(context, expectedPosition, e.getPosition());
             }
             out.clear();
             out.add(1L, 2L);
@@ -13008,7 +13300,7 @@ public class TickExprTest {
                 Assert.fail("evaluation should fail: " + context);
             } catch (CairoException e) {
                 TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
-                Assert.assertEquals(context, 7, e.getPosition());
+                Assert.assertEquals(context, expectedPosition, e.getPosition());
             }
             Assert.assertEquals(context, 2, out.size());
             Assert.assertEquals(context, 1, out.getQuick(0));
@@ -13156,6 +13448,10 @@ public class TickExprTest {
      * the position of the expression.
      */
     private void assertParseError(String expression, String expectedError) {
+        assertParseError(expression, 0, expectedError);
+    }
+
+    private void assertParseError(String expression, int positionOffset, String expectedError) {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         out.clear();
         try {
@@ -13171,7 +13467,7 @@ public class TickExprTest {
             Assert.fail("parse should fail: " + expression);
         } catch (SqlException e) {
             TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
-            Assert.assertEquals(expression, 7, e.getPosition());
+            Assert.assertEquals(expression, 7 + positionOffset, e.getPosition());
         }
     }
 
@@ -13685,6 +13981,8 @@ public class TickExprTest {
         // compiled expressions with a static element whose time part starts with a bracket, under a
         // single time of the list, which parse on every evaluation
         private int staticElementBracketedTimeParsedCount;
+        // compiled expressions with an offset unit that the drivers do not add, which failed at some "now"
+        private int unknownOffsetUnitErrorCount;
         // compiled expressions with a duration unit that the drivers do not add, which failed at some "now"
         private int unknownUnitErrorCount;
 
@@ -13701,6 +13999,7 @@ public class TickExprTest {
                     .$(", nowDependent=").$(nowDependentCount)
                     .$(", compiled=").$(compiledCount)
                     .$(", unknownUnitErrors=").$(unknownUnitErrorCount)
+                    .$(", unknownOffsetUnitErrors=").$(unknownOffsetUnitErrorCount)
                     .$(", misplacedDayFilterErrors=").$(misplacedDayFilterErrorCount)
                     .$(", staticElementBracketedTimeParsed=").$(staticElementBracketedTimeParsedCount)
                     .$(", failures=").$(failureCount)
@@ -13712,6 +14011,7 @@ public class TickExprTest {
             Assert.assertTrue("no expression depended on now", nowDependentCount > 0);
             Assert.assertTrue("no expression compiled", compiledCount > 0);
             Assert.assertTrue("no expression with an unknown duration unit failed", unknownUnitErrorCount > 0);
+            Assert.assertTrue("no expression with an unknown offset unit failed", unknownOffsetUnitErrorCount > 0);
             Assert.assertTrue("no expression with a day filter after the duration failed", misplacedDayFilterErrorCount > 0);
             Assert.assertTrue(
                     "no expression with a static element with a bracketed time part under a time of the list parsed on evaluation",
@@ -13803,6 +14103,9 @@ public class TickExprTest {
                 }
                 if (hasError && hasUnknownDurationUnit(expression)) {
                     unknownUnitErrorCount++;
+                }
+                if (hasError && hasUnknownOffsetUnit(expression)) {
+                    unknownOffsetUnitErrorCount++;
                 }
                 if (isAlwaysError && hasMisplacedDayFilter(expression)) {
                     misplacedDayFilterErrorCount++;

@@ -87,6 +87,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
     private int fuzzRangeOrderCount;
     private int fuzzRejectedSuffixCount;
     private int fuzzUnknownDayFilterOnReversedRangeCount;
+    private int fuzzUnknownOffsetUnitNotParsedCount;
     private int fuzzUnknownUnitNotParsedCount;
     // the pooled objects that the tick expressions of this thread held when the test started
     private int pooledObjectsInUse;
@@ -212,8 +213,9 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                 engineJob.setNowAndFixClock(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"), ColumnType.TIMESTAMP_MICRO);
                 final String malformed = "'[$today,garbage]T[09:00,10:00]'";
                 final String overLimit = "'[$today..$today + 2000d]T09:00'";
-                // a duration unit that the timestamp drivers do not add
+                // a duration unit and an offset unit that the timestamp drivers do not add
                 final String unknownUnit = "'$today;1x'";
+                final String unknownOffsetUnit = "'$now - 1H'";
                 final String[][] queries = {
                         // a null value: IN matches nothing, NOT IN everything
                         {"SELECT count() FROM t WHERE ts IN " + malformed, "0"},
@@ -229,7 +231,18 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         // a null value, the same as the malformed expression
                         {"SELECT count() FROM t WHERE ts IN " + unknownUnit, "0"},
                         {"SELECT count() FROM t WHERE ts NOT IN " + unknownUnit, "96"},
-                        {"SELECT count() FROM t WHERE ts IN " + unknownUnit + " OR ts = '2024-01-03T09:00:00.000000Z'", "1"}
+                        {
+                                "SELECT count() FROM t WHERE ts IN " + unknownUnit
+                                        + " OR ts = '2024-01-03T09:00:00.000000Z'",
+                                "1"
+                        },
+                        {"SELECT count() FROM t WHERE ts IN " + unknownOffsetUnit, "0"},
+                        {"SELECT count() FROM t WHERE ts NOT IN " + unknownOffsetUnit, "96"},
+                        {
+                                "SELECT count() FROM t WHERE ts IN " + unknownOffsetUnit
+                                        + " OR ts = '2024-01-03T09:00:00.000000Z'",
+                                "1"
+                        }
                 };
                 for (String[] query : queries) {
                     try (RecordCursorFactory factory = select(query[0], engineJob)) {
@@ -254,6 +267,14 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                     } catch (SqlException e) {
                         TestUtils.assertEquals(query, "Invalid duration unit: x", e.getFlyweightMessage());
                         Assert.assertEquals(query, query.indexOf(unknownUnit), e.getPosition());
+                    }
+                }
+                for (String query : new String[]{queries[9][0], queries[10][0], queries[11][0]}) {
+                    try (RecordCursorFactory ignore = select(query)) {
+                        Assert.fail(query);
+                    } catch (SqlException e) {
+                        TestUtils.assertEquals(query, "Invalid time unit: H", e.getFlyweightMessage());
+                        Assert.assertEquals(query, query.indexOf(unknownOffsetUnit) + 8, e.getPosition());
                     }
                 }
             } finally {
@@ -298,6 +319,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
             LOG.info().$("engine job fuzz done [rangeOrder=").$(fuzzRangeOrderCount)
                     .$(", notParsed=").$(fuzzNotParsedCount)
                     .$(", unknownUnitNotParsed=").$(fuzzUnknownUnitNotParsedCount)
+                    .$(", unknownOffsetUnitNotParsed=").$(fuzzUnknownOffsetUnitNotParsedCount)
                     .$(", rejectedSuffix=").$(fuzzRejectedSuffixCount)
                     .$(", malformedElementZoneRangeOrder=").$(fuzzMalformedElementZoneRangeOrderCount)
                     .$(", malformedElementZoneWithoutDay=").$(fuzzMalformedElementZoneWithoutDayCount)
@@ -306,6 +328,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
             Assert.assertTrue(fuzzRangeOrderCount > 0);
             Assert.assertTrue(fuzzNotParsedCount > 0);
             Assert.assertTrue(fuzzUnknownUnitNotParsedCount > 0);
+            Assert.assertTrue(fuzzUnknownOffsetUnitNotParsedCount > 0);
             Assert.assertTrue(fuzzRejectedSuffixCount > 0);
             Assert.assertTrue(fuzzMalformedElementZoneRangeOrderCount > 0);
             Assert.assertTrue(fuzzMalformedElementZoneWithoutDayCount > 0);
@@ -857,6 +880,57 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnknownOffsetUnitActsAsNull() throws Exception {
+        // A WAL may hold a literal with a date variable offset unit that the timestamp drivers do not
+        // add from before SQL rejected it as it compiled. An engine job evaluates it as a null value,
+        // and a user's query fails on it.
+        assertMemoryLeak(() -> {
+            try (
+                    SqlExecutionContextImpl engineJob = newEngineJobContext();
+                    SqlExecutionContextImpl user = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+                    final long now = driver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+                    engineJob.setNowAndFixClock(now, driver.getTimestampType());
+                    user.setNowAndFixClock(now, driver.getTimestampType());
+                    for (String[] expression : new String[][]{
+                            {"$now - 1H", "H"},
+                            {"$today + 1x", "x"},
+                            {"[$today + 2Y]T09:00", "Y"},
+                            {"[$today, $tomorrow - 1S]T[09:00,10:00]@Europe/London;1h", "S"},
+                            {"$now - 1W..$now", "W"},
+                            {"[$today..$today + 1x]@Europe/London;1h", "x"},
+                            {"[2024-01-01, $now - 1H]", "H"}
+                    }) {
+                        try (CompiledTickExpression compiled = compile(driver, expression[0])) {
+                            compiled.init(null, engineJob);
+                            intervals.clear();
+                            intervals.add(1L, 2L);
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(expression[0], 2, intervals.size());
+                            Assert.assertEquals(1, intervals.getQuick(0));
+                            Assert.assertEquals(2, intervals.getQuick(1));
+                            compiled.init(null, user);
+                            intervals.clear();
+                            try {
+                                compiled.evaluate(intervals);
+                                Assert.fail(expression[0]);
+                            } catch (CairoException e) {
+                                TestUtils.assertEquals(
+                                        expression[0],
+                                        "Invalid time unit: " + expression[1],
+                                        e.getFlyweightMessage()
+                                );
+                            }
+                            Assert.assertEquals(expression[0], 0, intervals.size());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUserQueryChecksAfterEngineJob() throws Exception {
         // a compiled expression that an engine job evaluated fails again when a user's query
         // evaluates it, as the context of each evaluation decides the checks
@@ -1083,6 +1157,9 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                     Assert.assertEquals(context, 0, intervals.size());
                     if (TickExprTest.hasUnknownDurationUnit(expression)) {
                         fuzzUnknownUnitNotParsedCount++;
+                    }
+                    if (TickExprTest.hasUnknownOffsetUnit(expression)) {
+                        fuzzUnknownOffsetUnitNotParsedCount++;
                     }
                 }
             } else if (!isMalformed) {

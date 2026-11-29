@@ -344,6 +344,21 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLegacyLiteralWithUnknownOffsetUnitAppliesAsNull() throws Exception {
+        // A WAL that an older build wrote can hold an UPDATE with a literal that SQL now rejects as
+        // it compiles, such as one with a date variable offset unit that the timestamp drivers do not
+        // add. The apply keeps the table applying, and runs it as a null value, as it runs
+        // [$now - 1H@+00:00], a literal without IR that does not parse. Previously, the literal
+        // evaluated to [LONG_NULL, LONG_NULL] and matched the row with a NULL ts2.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T03:00:00.000000Z"));
+            for (String tickExpr : new String[]{"$now - 1H", "[$now - 1H@+00:00]", "$today..$today + 1x"}) {
+                assertLegacyLiteralAppliesAsNull(tickExpr);
+            }
+        });
+    }
+
+    @Test
     public void testLiteralOverIntervalLimitFailsBeforeUpdateIsAcknowledged() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
@@ -380,6 +395,23 @@ public class WalTickExprTest extends AbstractCairoTest {
                     {"ALTER TABLE " + token.getTableName() + " DROP PARTITION WHERE ts IN '$today;1D'", "D"}
             }) {
                 assertExceptionNoLeakCheck(sql[0], sql[0].indexOf("'$today"), "Invalid duration unit: " + sql[1]);
+            }
+            Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(token));
+            // an offset unit that the timestamp drivers do not add
+            assertUpdateRejected(token, "ts IN '$now - 1H'", 8, "Invalid time unit: H");
+            assertUpdateRejected(token, "ts NOT IN '$today + 1Y'", 10, "Invalid time unit: Y");
+            assertUpdateRejected(token, "ts2 IN '$now - 1H'", 8, "Invalid time unit: H");
+            assertUpdateRejected(token, "ts2 NOT IN '$now - 1H'", 8, "Invalid time unit: H");
+            for (String[] sql : new String[][]{
+                    {
+                            "UPDATE " + token.getTableName() + " SET v = 2 WHERE dateadd('h', 1, ts) IN '$now - 1H'",
+                            "H",
+                            "8"
+                    },
+                    {"ALTER TABLE " + token.getTableName() + " DROP PARTITION WHERE ts IN '$today + 1x'", "x", "10"}
+            }) {
+                final int pos = sql[0].lastIndexOf("'$") + Integer.parseInt(sql[2]);
+                assertExceptionNoLeakCheck(sql[0], pos, "Invalid time unit: " + sql[1]);
             }
             Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(token));
             // a range between two points in time ignores its duration, which still has to parse
@@ -533,6 +565,13 @@ public class WalTickExprTest extends AbstractCairoTest {
             assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts2 IN '" + INVERTED_AT_0300 + "'", "'", "Invalid date range: start is after end");
             assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts IN '$today;1x'", "'", "Invalid duration unit: x");
             assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts IN '$now - 1h..$now;1x'", "'", "Invalid duration unit: x");
+            assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts IN '$now - 1H'", "1H'", "Invalid time unit: H");
+            assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts2 IN '$now - 1H'", "1H'", "Invalid time unit: H");
+            assertUpdateFails(
+                    "UPDATE " + name + " SET v = 2 WHERE ts2 NOT IN '$now - 1H'",
+                    "1H'",
+                    "Invalid time unit: H"
+            );
             // a timezone of the element of a range that starts after it ends fails the statement
             // as it compiles, before the order of the range when it runs
             assertUpdateFails("UPDATE " + name + " SET v = 2 WHERE ts IN '[$tomorrow..$today@Bogus/Zone]'", "'", "invalid timezone: Bogus/Zone");
@@ -1028,9 +1067,18 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     private void assertUpdateRejected(TableToken token, String predicate, String error) throws Exception {
+        assertUpdateRejected(token, predicate, 0, error);
+    }
+
+    private void assertUpdateRejected(
+            TableToken token,
+            String predicate,
+            int literalErrorOffset,
+            String error
+    ) throws Exception {
         final String sql = "UPDATE " + token.getTableName() + " SET v = 2 WHERE " + predicate;
         final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
-        assertExceptionNoLeakCheck(sql, sql.indexOf('\''), error);
+        assertExceptionNoLeakCheck(sql, sql.indexOf('\'') + literalErrorOffset, error);
         // the client saw the error, and the WAL has nothing to apply
         Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(token));
     }

@@ -736,14 +736,16 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
             setCurrentMicros(parseMicros("2024-01-02T10:00:00.000000Z"));
             try {
                 final String[][] cases = {
-                        {"$today;1x", "Invalid duration unit"},
-                        {"[$today..$today + 2000d]T09:00", "produces too many intervals (max 1024)"},
-                        {"$now - 1h..$now;1h#Tue", "Expected number before unit '#'"}
+                        {"$today;1x", "Invalid duration unit", "0"},
+                        {"$now - 1H", "Invalid time unit: H", "8"},
+                        {"[$today..$today + 2000d]T09:00", "produces too many intervals (max 1024)", "0"},
+                        {"$now - 1h..$now;1h#Tue", "Expected number before unit '#'", "0"}
                 };
                 for (String[] c : cases) {
+                    final int offset = Integer.parseInt(c[2]);
                     for (String chain : new String[]{"timestamp_floor('h', ts)", "to_timezone(ts, 'Europe/London')", "ts::timestamp_ns"}) {
                         final String sql = "SELECT * FROM t WHERE " + chain + " IN '" + c[0] + "'";
-                        assertExceptionNoLeakCheck(sql, sql.indexOf("'" + c[0]), c[1]);
+                        assertExceptionNoLeakCheck(sql, sql.indexOf("'" + c[0]) + offset, c[1]);
                     }
                 }
                 // the table keeps answering
