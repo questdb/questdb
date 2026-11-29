@@ -49,7 +49,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             createTables();
             assertQuery("SELECT a.k, l.c, l.o FROM a, LATERAL (SELECT count() c, isOrdered(v) o FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
-                    .withPlanContaining("functions: [a.k,coalesce(l.c,0),case([l.__qdb_row_marker__0,l.o,true])]")
+                    .withPlanContaining("functions: [a.k,coalesce(l.c,0L),case([l.__qdb_row_marker__0,l.o,true])]")
                     .returns("""
                             k\tc\to
                             1\t2\tfalse
@@ -65,7 +65,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             createTables();
             assertQuery("SELECT a.k, l.c, l.s FROM a, LATERAL (SELECT count() c, sum(v) s FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
-                    .withPlanContaining("functions: [a.k,coalesce(l.c,0),l.s]")
+                    .withPlanContaining("functions: [a.k,coalesce(l.c,0L),l.s]")
                     .returns("""
                             k\tc\ts
                             1\t2\t8
