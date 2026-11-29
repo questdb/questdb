@@ -6181,6 +6181,9 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     @Test
     public void testLeftLateralCountArithmeticNestedBodyDoesNotExplode() throws Exception {
+        // Each level reads the level below twice; without the memoization the server runs with, a row would evaluate
+        // the count 2^24 times.
+        allowFunctionMemoization();
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (order_id INT, venue SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             createOrders("""

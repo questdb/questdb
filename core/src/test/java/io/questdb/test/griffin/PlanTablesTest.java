@@ -750,10 +750,10 @@ public class PlanTablesTest extends AbstractCairoTest {
     }
 
     private static long compileAllocatedBytes(com.sun.management.ThreadMXBean threadMXBean, SqlCompiler compiler, String sql) throws Exception {
-        for (int i = 0; i < 2_000; i++) {
+        for (int i = 0; i < 200; i++) {
             Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
         }
-        final int compileCount = 200;
+        final int compileCount = 20;
         long minBytes = Long.MAX_VALUE;
         for (int round = 0; round < 5; round++) {
             final long allocatedBefore = threadMXBean.getCurrentThreadAllocatedBytes();

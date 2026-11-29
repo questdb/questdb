@@ -60,10 +60,10 @@ import org.junit.Test;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
-    // the memory a sort of the 8_000 rows of the table w takes: an entry of 16 bytes for each, and the 256 KiB decode
-    // cache that it reads their payloads back through
     private static final String PROBE_INTERVALS = "(ts IN '2024-01-01T00' OR ts IN '2024-01-01T05' OR ts IN '2024-01-01T10' OR ts IN '2024-01-01T15' OR ts IN '2024-01-01T20')";
-    private static final long SORT_BYTES = 8_000 * 16 + 256 * 1024;
+    // the memory a sort of the 2_000 rows of the table w takes: an entry of 16 bytes for each, and the 64 KiB decode
+    // cache that it reads their payloads back through
+    private static final long SORT_BYTES = 2_000 * 16 + 64 * 1024;
     // one-byte payloads, then wider ones in steps, the last far wider than the windows of the steps before it expect
     private static final String STAIRCASE_PAYLOAD = """
             CASE WHEN x <= 200 THEN 'a' WHEN x <= 4_700 THEN rpad('w', 46, 'w') WHEN x <= 7_400 THEN rpad('w', 88, 'w') ELSE rpad('w', 1_024, 'w') END""";
@@ -553,23 +553,23 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testExactWindowOfWideKeysHandsReadToKeyPasses() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // no filter, so the index orders the read and counts its rows; the widths are those of the filtered reads of
             // testGatherOfRowsWiderThanTheirSampleReadsKeysWithinBudget and testWindowOfWideKeysHandsReadToKeyPasses
             final String[] keys = {"x % 4", "x % 8"};
-            final String[] areNarrow = {"x <= 100", "x % 8 < 6"};
+            final String[] areNarrow = {"x <= 25", "x % 8 < 6"};
             final int[] widths = {256, 512};
             final String[] filters = {" AND s IN ('k0', 'k1', 'k2', 'k3')", " AND s IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7')"};
-            final long[] heldRowCounts = {-1, 100};
+            final long[] heldRowCounts = {-1, 25};
             final long[] maxDecodes = {5 * 80, 9 * 80};
             for (int i = 0; i < keys.length; i++) {
-                createWidePayloadTable(keys[i], areNarrow[i], widths[i]);
+                createWidePayloadTable(keys[i], areNarrow[i], widths[i], 2_000);
                 final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01'" + filters[i] + " ORDER BY s, ts";
                 final StringSink expected = new StringSink();
-                for (String limit : new String[]{"", " LIMIT 6_395, 6_405", " LIMIT -7"}) {
+                for (String limit : new String[]{"", " LIMIT 1_595, 1_605", " LIMIT -7"}) {
                     printSql("SELECT /*+ no_index(w) */ " + tail + limit, expected);
                     assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
                 }
@@ -578,7 +578,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 final String expectedRows = expected.toString();
-                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 6_000, 8_000", expected);
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
                 final String expectedSkippedRows = expected.toString();
                 final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
                 try (RecordCursorFactory factory = select("SELECT " + tail)) {
@@ -589,9 +589,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                         final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
                         Assert.assertTrue("decodes: " + decodeCount, decodeCount <= maxDecodes[i]);
                         assertRecordAt(expectedRows, factory, cursor, rowIds);
-                        assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 6_000, 8_000);
+                        assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
                     }
-                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 6_000, 8_000);
+                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
                 }
                 execute("DROP TABLE w");
             }
@@ -748,13 +748,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testFilteredGatherOfClusteredKeysPassesOnlyTheirRowGroups() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // each key holds 20 of the 80 row groups in turn; the first row group holds one-byte payloads, which the
             // gather samples, and the 79 after it 256-byte ones
-            createWidePayloadTable("(x - 1) / 2_000", "x <= 100");
+            createWidePayloadTable("(x - 1) / 500", "x <= 25", 256, 2_000);
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN ('k0', 'k1', 'k2', 'k3') AND id > 0"
                     + " AND test_latched_counter() ORDER BY s, ts";
             final StringSink expected = new StringSink();
@@ -1070,24 +1070,24 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testFilteredPassesOfClusteredKeysDecodeTheRowGroupsTheyShareOnce() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
-            // 50 keys of 160 rows each over the 80 row groups, so that 40 of them share a row group with the key before it. A
+            // 50 keys of 40 rows each over the 80 row groups, so that 40 of them share a row group with the key before it. A
             // pass of each key counted alone takes 120 row groups, more than the windows take, and shared once it takes 80.
-            // Payloads of 256 bytes from the first row plan those windows; one byte up to the 1_000th row plans one window, which
-            // outgrows the budget of about 390 KB by the 23rd row group, and the passes then read all row groups
-            final String[] areNarrow = {"false", "x <= 1_000"};
+            // Payloads of 256 bytes from the first row plan those windows; one byte up to the 250th row plans one window, which
+            // outgrows the budget of about 93 KB by the 23rd row group, and the passes then read all row groups
+            final String[] areNarrow = {"false", "x <= 250"};
             final int[] maxDecodes = {80, 30 + 80};
             for (int i = 0; i < areNarrow.length; i++) {
-                createWidePayloadTable("lpad(((x - 1) / 160)::STRING, 2, '0')", areNarrow[i]);
+                createWidePayloadTable("lpad(((x - 1) / 40)::STRING, 2, '0')", areNarrow[i], 256, 2_000);
                 final String keyFilter = "ts IN '1970-01-01' AND s IN (" + paddedKeys(50) + ")";
                 final String tail = "id, s, payload, ts FROM w WHERE " + keyFilter + " AND id > 0 ORDER BY s, ts";
                 final StringSink expected = new StringSink();
                 printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT -7", expected);
                 assertQuery("SELECT " + tail + " LIMIT -7").noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 4_000, 8_000", expected);
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_000, 2_000", expected);
                 final String expectedSkipped = expected.toString();
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 final String expectedRows = expected.toString();
@@ -1099,10 +1099,10 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
                     Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
                     Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= maxDecodes[i]);
-                    assertRereads(expectedRows, expectedSkipped, factory, cursor, 4_000, 8_000);
+                    assertRereads(expectedRows, expectedSkipped, factory, cursor, 1_000, 2_000);
                 }
                 try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                    assertFreshCursors(expectedRows, expectedSkipped, factory, 4_000, 8_000);
+                    assertFreshCursors(expectedRows, expectedSkipped, factory, 1_000, 2_000);
                 }
                 final String overWindow = "SELECT *, row_number() OVER (PARTITION BY s ORDER BY ts) rn FROM (SELECT %s " + tail + ")";
                 printSql(overWindow.formatted("/*+ no_index(w) */"), expected);
@@ -1341,22 +1341,20 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testFilteredWindowsOfLateWideRowHandReadToKeyPasses() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         assertMemoryLeak(() -> {
-            // the 320 row groups of 80 interleaved keys pass the 256 row groups the decode cache keeps, and the 8 MiB row
+            // the 320 row groups of 20 interleaved keys pass the 256 row groups the decode cache keeps, and the 2 MiB row
             // leaves windows of one row, far more windows than keys, each of which decodes the row groups of its key
             execute("""
                     CREATE TABLE w AS (
-                        SELECT x id, ('k' || (x % 80))::SYMBOL s,
-                            (CASE WHEN x = 32_000 THEN concat(
-                                rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'),
-                                rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w')
-                            ) ELSE rpad('w', 16, 'w') END)::VARCHAR payload,
+                        SELECT x id, ('k' || (x % 20))::SYMBOL s,
+                            (CASE WHEN x = 8_000 THEN concat(rpad('w', 1_048_576, 'w'), rpad('w', 1_048_576, 'w'))
+                                ELSE rpad('w', 16, 'w') END)::VARCHAR payload,
                             timestamp_sequence(0, 1_000) ts
-                        FROM long_sequence(32_000)
+                        FROM long_sequence(8_000)
                     ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
                     """);
-            execute("INSERT INTO w VALUES (32_001, 'k1', 'x', '1970-01-03')");
+            execute("INSERT INTO w VALUES (8_001, 'k1', 'x', '1970-01-03')");
             execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-03'");
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s != 'UNKNOWN' AND id > 0 ORDER BY s, ts";
             final StringSink expected = new StringSink();
@@ -1366,19 +1364,19 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                 final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
                 // the passes of the two windows that the wide row ends, and a pass of each key over the row groups
-                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 320 + 80 * 320);
+                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 320 + 20 * 320);
             }
         });
     }
 
     @Test
     public void testFilteredWindowsOfLateWideRowOverSmallCacheHandReadToKeyPasses() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 32 * 1024L);
         assertMemoryLeak(() -> {
-            createPayloadTable("s SYMBOL INDEX", "lpad((x % 500)::STRING, 3, '0')", "CASE WHEN x = 8_000 THEN rpad('w', 1_048_576, 'w') ELSE rpad('w', 16, 'w') END");
+            createPayloadTable("s SYMBOL INDEX", "lpad((x % 125)::STRING, 3, '0')", "CASE WHEN x = 2_000 THEN rpad('w', 1_048_576, 'w') ELSE rpad('w', 16, 'w') END", 2_000);
             final StringSink keys = new StringSink();
-            for (int i = 0; i < 500; i++) {
+            for (int i = 0; i < 125; i++) {
                 keys.put(i > 0 ? ", 'k" : "'k").put(i / 100).put(i / 10 % 10).put(i % 10).put('\'');
             }
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN (" + keys + ") AND id > 0 ORDER BY s, ts";
@@ -1388,21 +1386,21 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                 final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                // the passes of the two windows that the wide row ends, and a decode for each of the 8_000 rows in the passes
-                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 80 + 8_000);
+                // the passes of the two windows that the wide row ends, and a decode for each of the 2_000 rows in the passes
+                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 80 + 2_000);
             }
         });
     }
 
     @Test
     public void testFilteredWindowsWithoutCountsOfIndexHandReadToKeyPasses() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // the wide row comes half way through the 80 row groups, so that its window discards fewer of them than a scan
-            createPayloadTable("s SYMBOL INDEX TYPE POSTING", "x % 80", "CASE WHEN x = 4_000 THEN rpad('w', 1_048_576, 'w') ELSE rpad('w', 16, 'w') END");
+            createPayloadTable("s SYMBOL INDEX TYPE POSTING", "x % 20", "CASE WHEN x = 1_000 THEN rpad('w', 262_144, 'w') ELSE rpad('w', 16, 'w') END", 2_000);
             final StringSink keys = new StringSink();
-            for (int i = 0; i < 80; i++) {
+            for (int i = 0; i < 20; i++) {
                 keys.put(i > 0 ? ", 'k" : "'k").put(i).put('\'');
             }
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN (" + keys + ") AND id > 0 ORDER BY s, ts";
@@ -1413,32 +1411,32 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                 final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
                 // the pass of the window that the wide row ends, and a pass of each key over the row groups
-                Assert.assertTrue("decodes: " + decodes, decodes <= 40 + 80 * 80);
+                Assert.assertTrue("decodes: " + decodes, decodes <= 40 + 20 * 80);
             }
         });
     }
 
     @Test
     public void testFilteredWindowsOfManyKeysSurviveRowsWiderThanTheirSample() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // payloads of one byte, then 64, then 256, so that the rows outgrow the window their sample plans, and then the
-            // windows that the first rows to outgrow it plan; 100 of the 256 keys hold rows in each of the 80 row groups
+            // windows that the first rows to outgrow it plan; 25 of the 64 keys hold rows in each of the 80 row groups
             execute("CREATE TABLE w (id LONG, s SYMBOL INDEX, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO w
-                    SELECT x, ('k' || lpad((x % 256)::STRING, 3, '0'))::SYMBOL,
-                        (CASE WHEN x <= 1_000 THEN 'a' WHEN x <= 4_000 THEN rpad('m', 64, 'm') ELSE rpad('w', 256, 'w') END)::VARCHAR,
+                    SELECT x, ('k' || lpad((x % 64)::STRING, 3, '0'))::SYMBOL,
+                        (CASE WHEN x <= 250 THEN 'a' WHEN x <= 1_000 THEN rpad('m', 64, 'm') ELSE rpad('w', 256, 'w') END)::VARCHAR,
                         timestamp_sequence(0, 1_000)
-                    FROM long_sequence(8_000)
+                    FROM long_sequence(2_000)
                     """);
-            execute("INSERT INTO w VALUES (8_001, 'k000', 'x', '1970-01-02')");
+            execute("INSERT INTO w VALUES (2_001, 'k000', 'x', '1970-01-02')");
             execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
             final StringSink keys = new StringSink();
             keys.put("'k000'");
-            for (int i = 1; i < 256; i++) {
+            for (int i = 1; i < 64; i++) {
                 keys.put(", 'k").put(i / 100).put(i / 10 % 10).put(i % 10).put('\'');
             }
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN (" + keys + ") AND id > 0 ORDER BY s, ts";
@@ -1449,8 +1447,8 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                 final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
                 Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                // a pass of each key would decode each row group once for each of the 100 keys that hold rows in it
-                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 100 * 80);
+                // a pass of each key would decode each row group once for each of the 25 keys that hold rows in it
+                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 25 * 80);
             }
         });
     }
@@ -1615,8 +1613,8 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             execute("CREATE TABLE x (i INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
                     INSERT INTO x
-                    SELECT x::INT, 'b', timestamp_sequence('2024-01-01', 1_000_000L)
-                    FROM long_sequence(20_000)
+                    SELECT x::INT, 'b', timestamp_sequence('2024-01-01', 10_000_000L)
+                    FROM long_sequence(2_000)
                     """);
             drainWalQueue();
             splitDayAt("T05:00:00.500000Z");
@@ -1625,9 +1623,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             execute("""
                     INSERT INTO x
                     SELECT x::INT + 20_000,
-                        (CASE WHEN x <= 15_000 AND x % 1_000 = 0 THEN 'a' WHEN x > 19_000 AND x % 100 = 0 THEN 'c' ELSE 'b' END)::SYMBOL,
-                        timestamp_sequence('2024-01-01T05:33:21', 1_000_000L)
-                    FROM long_sequence(20_000)
+                        (CASE WHEN x <= 1_500 AND x % 100 = 0 THEN 'a' WHEN x > 1_900 AND x % 10 = 0 THEN 'c' ELSE 'b' END)::SYMBOL,
+                        timestamp_sequence('2024-01-01T05:33:21', 10_000_000L)
+                    FROM long_sequence(2_000)
                     """);
             drainWalQueue();
             splitDayAt("T10:30:00.500000Z");
@@ -1807,18 +1805,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testGatherOfRowsThatOutgrowDecodeCacheKeepsItsWindows() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128 * 1024L);
         assertMemoryLeak(() -> {
             // by the sizes of the column types the 25 row groups stay decoded, and by their 1 KiB payloads they do not: the
-            // 2_500 rows take about 2.7 MB in the record chain, 20 windows of its 136 KB, where a pass of each of the 40 keys
+            // 1_250 rows take about 1.4 MB in the record chain, 20 windows of its 68 KB, where a pass of each of the 40 keys
             // would decode each row group once per key; a filtered read learns it when its first window outgrows its record
             // chain, and any read from a sample of those payloads
-            final String[] areNarrow = {"x <= 100", "false", "false"};
+            final String[] areNarrow = {"x <= 50", "false", "false"};
             final String[] filters = {" AND id > 0", " AND id > 0", ""};
             for (int i = 0; i < areNarrow.length; i++) {
-                createCachedRowGroupsTable(2_500, areNarrow[i], 1_024);
+                createCachedRowGroupsTable(1_250, areNarrow[i], 1_024);
                 final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN (" + cachedRowGroupKeys() + ")" + filters[i] + " ORDER BY s, ts";
                 final StringSink expected = new StringSink();
                 for (String limit : new String[]{" LIMIT 100, 110", " LIMIT -7"}) {
@@ -2052,17 +2050,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testGatherOfRowsWiderThanTheirSampleReadsKeysWithinBudget() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // the first of the 80 row groups holds one-byte payloads, which the gather samples, and the 79 after it hold
             // 256-byte ones, so that the rows take seven windows of the budget the sample plans one for
-            createWidePayloadTable("x % 4", "x <= 100");
+            createWidePayloadTable("x % 4", "x <= 25", 256, 2_000);
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN ('k0', 'k1', 'k2', 'k3') AND id > 0"
                     + " AND test_latched_counter() ORDER BY s, ts";
             final StringSink expected = new StringSink();
-            for (String limit : new String[]{"", " LIMIT 3_000, 3_005", " LIMIT -7"}) {
+            for (String limit : new String[]{"", " LIMIT 750, 755", " LIMIT -7"}) {
                 printSql("SELECT /*+ no_index(w) */ " + tail + limit, expected);
                 assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
             }
@@ -2071,7 +2069,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             final String expectedRows = expected.toString();
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 5_000, 8_000", expected);
+            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_250, 2_000", expected);
             final String expectedSkippedRows = expected.toString();
             final ChainPeak chainPeak = new ChainPeak();
             TestLatchedCounterFunctionFactory.reset(chainPeak);
@@ -2084,12 +2082,12 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
                 Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 5 * 80);
                 assertRecordAt(expectedRows, factory, cursor, rowIds);
-                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 5_000, 8_000);
+                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_250, 2_000);
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
             try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 5_000, 8_000);
+                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_250, 2_000);
             }
         });
     }
@@ -2705,7 +2703,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     public void testWindowFunctionStreamsOverKeyOrderedRead() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         assertMemoryLeak(() -> {
-            createSeriesTable();
+            createSeriesTable(500);
             // the read delivers the rows of each series in time order, so the window function streams over them
             final String query = "SELECT %s id, s, payload, ts, row_number() OVER (PARTITION BY s ORDER BY ts) rn FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts";
             final StringSink expected = new StringSink();
@@ -2716,8 +2714,14 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     .withPlanContaining("Window\n  functions: [row_number() over (partition by [s])]\n    SortedSymbolIndex")
                     .returns(expected);
             // a sort of the rows fails at this limit
-            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6 * 1024 * 1024L);
+            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_536 * 1024L);
             try {
+                try {
+                    printSql(query.formatted("/*+ no_index(t) */"), new StringSink());
+                    Assert.fail("a sort of the rows fits the limit");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
                 assertQuery(query.formatted("")).noLeakCheck().noRandomAccess().returns(expected);
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
@@ -2727,18 +2731,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     @Test
     public void testWindowOfWideKeysHandsReadToKeyPasses() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // the last two of the 8 keys hold 512-byte payloads and the others one-byte ones, so the sample of the first
             // row group plans five windows: the first four hold the narrow rows, and the fifth, which starts at the row
-            // 400 of the key k6, outgrows its budget
-            createWidePayloadTable("x % 8", "x % 8 < 6", 512);
+            // 100 of the key k6, outgrows its budget
+            createWidePayloadTable("x % 8", "x % 8 < 6", 512, 2_000);
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01'"
                     + " AND s IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7') AND id > 0 AND test_latched_counter() ORDER BY s, ts";
             final StringSink expected = new StringSink();
-            for (String limit : new String[]{"", " LIMIT 6_395, 6_405", " LIMIT -7"}) {
+            for (String limit : new String[]{"", " LIMIT 1_595, 1_605", " LIMIT -7"}) {
                 printSql("SELECT /*+ no_index(w) */ " + tail + limit, expected);
                 assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
             }
@@ -2747,48 +2751,49 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             final String expectedRows = expected.toString();
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 6_000, 8_000", expected);
+            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
             final String expectedSkippedRows = expected.toString();
             final ChainPeak chainPeak = new ChainPeak();
             TestLatchedCounterFunctionFactory.reset(chainPeak);
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
                 // the rows of the first four windows carry their row ids, and those of the passes their own
                 final LongList rowIds = new LongList();
-                assertRowIds(expectedRows, factory, cursor, rowIds, 100, chainPeak.chainBytesLo);
+                assertRowIds(expectedRows, factory, cursor, rowIds, 25, chainPeak.chainBytesLo);
                 Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
                 Assert.assertEquals("the passes of the keys hold no record chain", chainPeak.chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
                 // a sort filters each of the 80 row groups once and reads the rows of each of the 8 keys back from them
                 final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
                 Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 9 * 80);
                 assertRecordAt(expectedRows, factory, cursor, rowIds);
-                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 6_000, 8_000);
+                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
             try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 6_000, 8_000);
+                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
             }
         });
     }
 
     @Test
     public void testWindowedGatherDecodesEachRowGroupOncePerWindow() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
-        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 16 * 1024L);
         assertMemoryLeak(() -> {
-            createWindowTable();
+            createWindowTable(500, 10_000);
             final StringSink keys = new StringSink();
             keys.put(" AND s IN ('k0'");
-            for (int i = 1; i < 500; i++) {
+            for (int i = 1; i < 125; i++) {
                 keys.put(", 'k").put(i * 4).put('\'');
             }
             keys.put(')');
             final StringSink expected = new StringSink();
             final StringSink actual = new StringSink();
-            // every key, or a quarter of them, over the 400 row groups of the day
+            // every key, or a quarter of them, over the 400 row groups of the day: the three windows of every key in text
+            // order end in the row groups 399, 395 and 399, and the two windows of the quarter hold rows in 260 and 240
             final String[] predicates = {"", keys.toString()};
-            final long[] rowCounts = {40_000, 10_000};
-            final long[] decodes = {1_190, 500};
+            final long[] rowCounts = {10_000, 2_500};
+            final long[] decodes = {400 + 396 + 400, 260 + 240};
             for (int i = 0; i < predicates.length; i++) {
                 final String tail = "id, s, ts FROM t WHERE ts IN '1970-01-01'" + predicates[i] + " ORDER BY s, ts";
                 printSql("SELECT /*+ no_index(t) */ " + tail, expected);
@@ -2965,14 +2970,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     private static void createSeriesTable() throws Exception {
         // 2_000 series sampled in turn, whose keys order as their ids, over 400 row groups of a hundred rows
-        execute("""
-                CREATE TABLE t AS (
-                    SELECT x id, ('k' || lpad(((x - 1) % 2_000)::STRING, 4, '0'))::SYMBOL s, rpad('p', 100, 'p')::VARCHAR payload,
-                        timestamp_sequence(0, 1_000_000) ts
-                    FROM long_sequence(40_000)
-                ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
-                """);
-        execute("INSERT INTO t VALUES (40_001, 'k0001', 'p', '1970-01-02')");
+        createSeriesTable(2_000);
+    }
+
+    /**
+     * Creates the table t of {@code seriesCount} series of 20 rows sampled in turn, whose keys order as their ids.
+     */
+    private static void createSeriesTable(int seriesCount) throws Exception {
+        execute("CREATE TABLE t AS (SELECT x id, ('k' || lpad(((x - 1) % " + seriesCount + ")::STRING, 4, '0'))::SYMBOL s, "
+                + "rpad('p', 100, 'p')::VARCHAR payload, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + 20 * seriesCount
+                + ")), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO t VALUES (" + (20 * seriesCount + 1) + ", 'k0001', 'p', '1970-01-02')");
         execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
     }
 
@@ -3020,9 +3028,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
      * followed by {@code key}, and its payload {@code payload}.
      */
     private static void createPayloadTable(String symbolColumn, String key, String payload) throws Exception {
+        createPayloadTable(symbolColumn, key, payload, 8_000);
+    }
+
+    /**
+     * Creates the table w of {@code rowCount} rows in a Parquet partition, the key of each row the symbol 'k' followed by
+     * {@code key}, and its payload {@code payload}.
+     */
+    private static void createPayloadTable(String symbolColumn, String key, String payload, int rowCount) throws Exception {
         execute("CREATE TABLE w (id LONG, " + symbolColumn + ", payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-        execute("INSERT INTO w SELECT x, ('k' || (" + key + "))::SYMBOL, (" + payload + ")::VARCHAR, timestamp_sequence(0, 1_000) FROM long_sequence(8_000)");
-        execute("INSERT INTO w VALUES (8_001, 'k0', 'x', '1970-01-02')");
+        execute("INSERT INTO w SELECT x, ('k' || (" + key + "))::SYMBOL, (" + payload + ")::VARCHAR, timestamp_sequence(0, 1_000) FROM long_sequence(" + rowCount + ")");
+        execute("INSERT INTO w VALUES (" + (rowCount + 1) + ", 'k0', 'x', '1970-01-02')");
         execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
     }
 
@@ -3036,17 +3052,24 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
      * elsewhere.
      */
     private static void createWidePayloadTable(String key, String isNarrow, int width) throws Exception {
-        createPayloadTable("s SYMBOL INDEX", key, "CASE WHEN " + isNarrow + " THEN 'a' ELSE rpad('w', " + width + ", 'w') END");
+        createWidePayloadTable(key, isNarrow, width, 8_000);
+    }
+
+    private static void createWidePayloadTable(String key, String isNarrow, int width, int rowCount) throws Exception {
+        createPayloadTable("s SYMBOL INDEX", key, "CASE WHEN " + isNarrow + " THEN 'a' ELSE rpad('w', " + width + ", 'w') END", rowCount);
     }
 
     private static void createWindowTable() throws Exception {
-        execute("""
-                CREATE TABLE t AS (
-                    SELECT x id, ('k' || (x % 2_000))::SYMBOL s, timestamp_sequence(0, 1_000_000) ts
-                    FROM long_sequence(40_000)
-                ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
-                """);
-        execute("INSERT INTO t VALUES (40_001, 'k1', '1970-01-02')");
+        createWindowTable(2_000, 40_000);
+    }
+
+    /**
+     * Creates the table t of {@code rowCount} rows of {@code keyCount} keys in turn in a Parquet partition.
+     */
+    private static void createWindowTable(int keyCount, int rowCount) throws Exception {
+        execute("CREATE TABLE t AS (SELECT x id, ('k' || (x % " + keyCount + "))::SYMBOL s, timestamp_sequence(0, 1_000_000) ts FROM long_sequence("
+                + rowCount + ")), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO t VALUES (" + (rowCount + 1) + ", 'k1', '1970-01-02')");
         execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
     }
 
