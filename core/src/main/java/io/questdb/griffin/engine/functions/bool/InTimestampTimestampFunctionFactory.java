@@ -647,10 +647,13 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             this.driver = ColumnType.getTimestampDriver(timestampType);
         }
 
+        /**
+         * NULL text searches NULL, as {@link IntervalSearch} reads constant text: its intervals hold the NULL point
+         * alone, and the intervals of any other text never hold it.
+         */
         @Override
         public boolean getBool(Record rec) {
-            final long ts = left.getTimestamp(rec);
-            return ts == Numbers.LONG_NULL ? negated : negated != isInIntervals(intervals, ts);
+            return negated != isInIntervals(intervals, left.getTimestamp(rec));
         }
 
         @Override
@@ -676,7 +679,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             switch (intervalFunc.getType()) {
                 case ColumnType.STRING:
                 case ColumnType.VARCHAR:
-                    IntervalUtils.parseTickExprAndIntersect(driver, executionContext.getCairoEngine().getConfiguration(), intervalFunc.getStrA(null), intervals, 0, sink);
+                    IntervalUtils.parseTickExprAndIntersect(driver, executionContext.getCairoEngine().getConfiguration(), intervalFunc.getStrA(null), intervals, intervalFuncPos, sink);
                     break;
                 default:
                     throw SqlException

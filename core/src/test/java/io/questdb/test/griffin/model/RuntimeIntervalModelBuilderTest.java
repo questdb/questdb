@@ -43,6 +43,8 @@ import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.engine.functions.bool.BetweenTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.IntervalConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -570,14 +572,32 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     @Test
     public void testCursorFunctionsProducePositionsList() {
         // The non-empty path stays intact: each cursor function records its parse position.
-        CursorPositionsExposingBuilder builder = newCursorPositionsExposingBuilder();
+        PositionsExposingBuilder builder = newPositionsExposingBuilder();
         builder.intersectRuntimeTimestamp(new CloseCountingFunction(), 11);
         builder.intersectRuntimeTimestamp(new CloseCountingCursorFunction(), 22);
 
-        IntList positions = builder.cursorFunctionPositionsCopy();
+        IntList positions = builder.functionPositionsCopy();
         Assert.assertNotNull(positions);
         Assert.assertEquals(1, positions.size());
         Assert.assertEquals(22, positions.getQuick(0));
+        builder.freeAndClear();
+    }
+
+    @Test
+    public void testIntervalTextFunctionsProducePositions() {
+        // Text the model parses reports an invalid interval at its position; an INTERVAL value has none to report.
+        PositionsExposingBuilder builder = newPositionsExposingBuilder();
+        builder.intersectRuntimeIntervals(new StrConstant("2024"), 11);
+        builder.intersectRuntimeIntervals(new IntervalConstant(0, 1, ColumnType.INTERVAL_TIMESTAMP_MICRO), 22);
+        builder.intersectRuntimeTimestamp(new CloseCountingCursorFunction(), 33);
+        builder.subtractRuntimeIntervals(new StrConstant("2024-01-01"), 44);
+
+        IntList positions = builder.functionPositionsCopy();
+        Assert.assertNotNull(positions);
+        Assert.assertEquals(3, positions.size());
+        Assert.assertEquals(11, positions.getQuick(0));
+        Assert.assertEquals(33, positions.getQuick(1));
+        Assert.assertEquals(44, positions.getQuick(2));
         builder.freeAndClear();
     }
 
@@ -662,14 +682,14 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     @Test
     public void testDynamicIntervalsDoNotAllocateErrorPositions() {
         // With no cursor functions the copy must be null, not an empty IntList: null is the
-        // "no cursor bounds" sentinel RuntimeIntervalModel.getCursorFunctionPosition() handles,
+        // "no cursor bounds" sentinel RuntimeIntervalModel.getFunctionPosition() handles,
         // and returning it avoids one dead object per interval-model compilation.
-        CursorPositionsExposingBuilder builder = newCursorPositionsExposingBuilder();
+        PositionsExposingBuilder builder = newPositionsExposingBuilder();
         for (int i = 0; i < 32; i++) {
             builder.intersectRuntimeTimestamp(new CloseCountingFunction(), i);
         }
 
-        Assert.assertNull(builder.cursorFunctionPositionsCopy());
+        Assert.assertNull(builder.functionPositionsCopy());
         builder.freeAndClear();
     }
 
@@ -1282,8 +1302,8 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         return builder;
     }
 
-    private static CursorPositionsExposingBuilder newCursorPositionsExposingBuilder() {
-        CursorPositionsExposingBuilder builder = new CursorPositionsExposingBuilder();
+    private static PositionsExposingBuilder newPositionsExposingBuilder() {
+        PositionsExposingBuilder builder = new PositionsExposingBuilder();
         builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, null);
         return builder;
     }
@@ -1319,9 +1339,9 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         BuildFailureStage failAt;
 
         @Override
-        protected IntList copyCursorFunctionPositions() {
-            fail(BuildFailureStage.CURSOR_POSITIONS_COPY);
-            return super.copyCursorFunctionPositions();
+        protected IntList copyFunctionPositions() {
+            fail(BuildFailureStage.POSITIONS_COPY);
+            return super.copyFunctionPositions();
         }
 
         @Override
@@ -1340,10 +1360,10 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         protected RuntimeIntrinsicIntervalModel createModel(
                 LongList staticIntervals,
                 ObjList<Function> dynamicRangeList,
-                IntList cursorFunctionPositions
+                IntList functionPositions
         ) {
             fail(BuildFailureStage.MODEL_CREATION);
-            return super.createModel(staticIntervals, dynamicRangeList, cursorFunctionPositions);
+            return super.createModel(staticIntervals, dynamicRangeList, functionPositions);
         }
 
         private void fail(BuildFailureStage stage) {
@@ -1357,7 +1377,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private enum BuildFailureStage {
         STATIC_INTERVALS_COPY,
         DYNAMIC_RANGE_COPY,
-        CURSOR_POSITIONS_COPY,
+        POSITIONS_COPY,
         MODEL_CREATION
     }
 
@@ -1399,12 +1419,12 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     /**
-     * Exposes the protected {@link RuntimeIntervalModelBuilder#copyCursorFunctionPositions()}
+     * Exposes the protected {@link RuntimeIntervalModelBuilder#copyFunctionPositions()}
      * accessor so the test can assert on the sparse positions list without reflection.
      */
-    private static class CursorPositionsExposingBuilder extends RuntimeIntervalModelBuilder {
-        IntList cursorFunctionPositionsCopy() {
-            return copyCursorFunctionPositions();
+    private static class PositionsExposingBuilder extends RuntimeIntervalModelBuilder {
+        IntList functionPositionsCopy() {
+            return copyFunctionPositions();
         }
     }
 

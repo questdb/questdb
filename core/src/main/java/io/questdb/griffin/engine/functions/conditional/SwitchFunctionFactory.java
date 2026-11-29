@@ -366,10 +366,14 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 return getIntegralKey(keyType, constantType, ColumnType.isNull(constantType) ? Numbers.LONG_NULL : constant.getLong(null));
             }
             if (isTemporal(keyType) && ColumnType.isVarcharOrString(constantType)) {
-                try (Function timestamp = parseTimestamp(constant.getStrA(null))) {
+                final CharSequence text = constant.getStrA(null);
+                try (Function timestamp = parseTimestamp(text)) {
                     if (timestamp != null) {
                         return getIntegralKey(keyType, timestamp.getType(), timestamp.getTimestamp(null));
                     }
+                }
+                if (text != null) {
+                    throw ImplicitCastException.inconvertibleValue(text, constantType, keyType).position(position);
                 }
             } else if ((keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT) && isText(constantType) && constant.getStrA(null) == null) {
                 return null;

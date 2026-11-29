@@ -59,18 +59,18 @@ import java.time.temporal.ChronoUnit;
  * <p>
  * Each encoded entry has a parallel slot in dynamicRangeList (the dynamic Function, or null
  * for an encoded static interval), so the encoded suffix of staticIntervals always spans
- * dynamicRangeList.size() * 4 longs and needs no separate boundary index. Cursor function parse
- * positions use a separate sparse list, in cursor encounter order, because only cursor scalar
- * functions need a position for error reporting.
+ * dynamicRangeList.size() * 4 longs and needs no separate boundary index. The parse positions
+ * of the functions whose evaluation reports an error at their position, cursor functions and
+ * interval text, use a separate sparse list in encounter order.
  */
 public class RuntimeIntervalModelBuilder implements Mutable {
     // The widest day-of-month clamp: Jan 31, 30 and 29 all fold onto Feb 28, so a shifted upper
     // bound can hide at most three days of timestamps that still satisfy the predicate. 'y' clamps
     // only Feb 29 onto Feb 28 and needs a single day, so this covers both non-injective units.
     private static final int MAX_DAY_CLAMP_STALL_DAYS = 3;
-    // Parse positions of cursor functions, in cursor encounter order. Other dynamic intervals do
-    // not need an error position, so keeping this list sparse avoids O(D) storage when C is zero.
-    private final IntList cursorFunctionPositions = new IntList();
+    // Parse positions of cursor functions and interval text, in encounter order. Other dynamic
+    // intervals do not need an error position, so keeping this list sparse avoids O(D) storage.
+    private final IntList functionPositions = new IntList();
     private final ObjList<Function> dynamicRangeList = new ObjList<>();
     private final LongList parsedIntervals = new LongList();
     // Scratch for the and_offset shift inversion, reused across source intervals and calls.
@@ -115,7 +115,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             isOwnershipTransferred = false;
             final Throwable failure = clearBetweenParsing(null);
             staticIntervals.clear();
-            cursorFunctionPositions.clear();
+            functionPositions.clear();
             dynamicRangeList.clear();
             intervalApplied = false;
             CairoException.rethrowCleanupFailure(failure);
@@ -258,10 +258,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
+            final boolean isPositioned = isPositionedInterval(intervalFunction);
+            reserveEncodedIntervals(1, isPositioned ? 1 : 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
+            addDynamicFunction(intervalFunction, functionPosition, isPositioned);
             intervalApplied = true;
         } catch (Throwable th) {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
@@ -800,10 +800,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
+            final boolean isPositioned = isPositionedInterval(intervalFunction);
+            reserveEncodedIntervals(1, isPositioned ? 1 : 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
+            addDynamicFunction(intervalFunction, functionPosition, isPositioned);
             intervalApplied = true;
         } catch (Throwable th) {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
@@ -896,12 +896,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
-     * Returns null when no cursor function recorded a position: null is the "no cursor bounds"
-     * sentinel {@code RuntimeIntervalModel.getCursorFunctionPosition()} already handles, so the
-     * common no-cursor case skips allocating a dead empty IntList per built model.
+     * Returns null when no function recorded a position: null is the "no positions"
+     * sentinel {@code RuntimeIntervalModel.getFunctionPosition()} already handles, so the
+     * common case without positions skips allocating a dead empty IntList per built model.
      */
-    protected IntList copyCursorFunctionPositions() {
-        return cursorFunctionPositions.size() > 0 ? new IntList(cursorFunctionPositions) : null;
+    protected IntList copyFunctionPositions() {
+        return functionPositions.size() > 0 ? new IntList(functionPositions) : null;
     }
 
     protected ObjList<Function> copyDynamicRangeList() {
@@ -915,14 +915,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     protected RuntimeIntrinsicIntervalModel createModel(
             LongList staticIntervals,
             ObjList<Function> dynamicRangeList,
-            IntList cursorFunctionPositions
+            IntList functionPositions
     ) {
         return new RuntimeIntervalModel(
                 timestampDriver,
                 partitionBy,
                 staticIntervals,
                 dynamicRangeList,
-                cursorFunctionPositions
+                functionPositions
         );
     }
 
@@ -935,22 +935,22 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     protected RuntimeIntrinsicIntervalModel newModel() {
         final LongList staticIntervals = copyStaticIntervals();
         final ObjList<Function> dynamicRangeList = copyDynamicRangeList();
-        final IntList cursorFunctionPositions = copyCursorFunctionPositions();
-        return createModel(staticIntervals, dynamicRangeList, cursorFunctionPositions);
+        final IntList functionPositions = copyFunctionPositions();
+        return createModel(staticIntervals, dynamicRangeList, functionPositions);
     }
 
     /**
      * Reserves capacity for {@code intervalCount} encoded intervals and their functions, plus
-     * {@code cursorFunctionCount} sparse error positions, before any list is mutated. Growth is
+     * {@code positionCount} sparse error positions, before any list is mutated. Growth is
      * the only failure mode of the appends that follow, so reserving up front makes a multi-entry
      * append effectively atomic: a failure leaves the lists untouched and every involved Function
      * with its previous owner. Overridable so tests can inject an allocation failure at the single
      * fallible point of the append.
      */
-    protected void reserveEncodedIntervals(int intervalCount, int cursorFunctionCount) {
+    protected void reserveEncodedIntervals(int intervalCount, int positionCount) {
         staticIntervals.checkCapacity(staticIntervals.size() + intervalCount * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL);
         dynamicRangeList.checkCapacity(dynamicRangeList.size() + intervalCount);
-        cursorFunctionPositions.checkCapacity(cursorFunctionPositions.size() + cursorFunctionCount);
+        functionPositions.checkCapacity(functionPositions.size() + positionCount);
     }
 
     private static long addSaturating(long value, long offset) {
@@ -969,12 +969,20 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return result;
     }
 
-    private void addDynamicFunction(Function function, int functionPosition, boolean isCursor) {
-        // Callers reserve all applicable lists and snapshot cursor classification before model
-        // mutation, so commit performs no user callbacks or capacity growth.
+    /**
+     * Whether the runtime intervals of the function report their errors at its position: text, which the model
+     * parses, and a cursor; an INTERVAL value has no error to report.
+     */
+    private static boolean isPositionedInterval(Function intervalFunction) {
+        return !ColumnType.isInterval(intervalFunction.getType());
+    }
+
+    private void addDynamicFunction(Function function, int functionPosition, boolean isPositioned) {
+        // Callers reserve all applicable lists and snapshot the position classification before
+        // model mutation, so commit performs no user callbacks or capacity growth.
         dynamicRangeList.add(function);
-        if (isCursor) {
-            cursorFunctionPositions.add(functionPosition);
+        if (isPositioned) {
+            functionPositions.add(functionPosition);
         }
     }
 
@@ -1092,7 +1100,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         Throwable failure = clearBetweenParsing(null);
         failure = Misc.freeObjListBestEffort(failure, dynamicRangeList);
         dynamicRangeList.clear();
-        cursorFunctionPositions.clear();
+        functionPositions.clear();
         staticIntervals.clear();
         intervalApplied = false;
         return failure;

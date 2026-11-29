@@ -2802,7 +2802,10 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT CASE dt WHEN 'abc' THEN 1 END FROM t")
                     .noLeakCheck()
-                    .fails(0, "inconvertible value: `abc` [STRING -> DATE]");
+                    .fails(20, "inconvertible value: `abc` [STRING -> DATE]");
+            assertQuery("SELECT CASE dt WHEN '2020' THEN 1 WHEN 'abc'::varchar THEN 2 END FROM t")
+                    .noLeakCheck()
+                    .fails(44, "inconvertible value: `abc` [VARCHAR -> DATE]");
         });
     }
 
@@ -2912,7 +2915,25 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT CASE ts WHEN 'abc' THEN 1 END k FROM tanc")
                     .noLeakCheck()
-                    .fails(0, "inconvertible value: `abc` [STRING -> TIMESTAMP_NS]");
+                    .fails(20, "inconvertible value: `abc` [STRING -> TIMESTAMP]");
+            assertQuery("SELECT CASE ts WHEN 'abc' THEN 1 ELSE 0 END k FROM tanc")
+                    .noLeakCheck()
+                    .fails(20, "inconvertible value: `abc` [STRING -> TIMESTAMP]");
+            assertQuery("SELECT CASE ts WHEN NULL::string THEN 1 ELSE 0 END k FROM tanc")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            0
+                            0
+                            0
+                            """);
+            assertQuery("SELECT CASE ts::timestamp_ns WHEN '2020-01-01' THEN 1 WHEN 'abc' THEN 2 END k FROM tanc")
+                    .noLeakCheck()
+                    .fails(59, "inconvertible value: `abc` [STRING -> TIMESTAMP_NS]");
+            assertQuery("SELECT CASE ts WHEN 'abc'::varchar THEN 1 END k FROM tanc")
+                    .noLeakCheck()
+                    .fails(25, "inconvertible value: `abc` [VARCHAR -> TIMESTAMP]");
         });
     }
 
