@@ -2402,7 +2402,9 @@ public class AppendPageFailureTest extends AbstractCairoTest {
 
                     failAlloc.set(false);
                     for (int extra = 0; extra < 5; extra++) {
-                        final String sym = extra == 0 ? firstFailedSym : "after_" + extra;
+                        // put a different new symbol before firstFailedSym so a stale char-file cursor cannot hide
+                        // behind firstFailedSym's old chars at .o[N]
+                        final String sym = extra == 1 ? firstFailedSym : "after_" + extra;
                         for (TableWriter w : new TableWriter[]{writer, refWriter}) {
                             final TableWriter.Row r = w.newRow();
                             r.putSym(0, sym);
@@ -2433,12 +2435,12 @@ public class AppendPageFailureTest extends AbstractCairoTest {
             final AllocateFailingFacade ff = new AllocateFailingFacade("t", file);
             assertMemoryLeak(ff, () -> assertCase(file, () -> {
                 executeOnBoth("CREATE TABLE %t (s SYMBOL CAPACITY 4096, x LONG)");
+                long failed = -1;
                 try (
                         TableWriter writer = getWriter("t");
                         TableWriter refWriter = getWriter("ref")
                 ) {
                     ff.isArmed.set(true);
-                    long failed = -1;
                     for (long x = 0; x < 20_000 && failed < 0; x++) {
                         final TableWriter.Row row = writer.newRow();
                         try {
@@ -2458,7 +2460,28 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                     }
                     Assert.assertFalse(ff.isArmed.get());
                     Assert.assertFalse(writer.isDistressed());
-                    // the failed symbol, then new ones, the last of a single char
+                    // retrying the failed symbol while the file still cannot grow must fail again: if take-back left
+                    // it in the index or cache, this would match its old chars and silently succeed
+                    ff.isArmed.set(true);
+                    final TableWriter.Row retry = writer.newRow();
+                    try {
+                        retry.putSym(0, "sym" + failed);
+                        retry.cancel();
+                        Assert.fail("expected No space left");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                        retry.cancel();
+                    }
+                    Assert.assertFalse(ff.isArmed.get());
+                    Assert.assertFalse(writer.isDistressed());
+                    // a different new symbol of a single char first (so a stale char-file cursor reads back the failed
+                    // symbol's old chars instead of 'z'), then the failed symbol and further new ones
+                    for (TableWriter w : new TableWriter[]{writer, refWriter}) {
+                        final TableWriter.Row row = w.newRow();
+                        row.putSym(0, 'z');
+                        row.putLong(1, -1);
+                        row.append();
+                    }
                     for (long x = failed; x < failed + 3; x++) {
                         for (TableWriter w : new TableWriter[]{writer, refWriter}) {
                             final TableWriter.Row row = w.newRow();
@@ -2467,18 +2490,18 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                             row.append();
                         }
                     }
-                    for (TableWriter w : new TableWriter[]{writer, refWriter}) {
-                        final TableWriter.Row row = w.newRow();
-                        row.putSym(0, 'z');
-                        row.putLong(1, -1);
-                        row.append();
-                    }
                     writer.commit();
                     refWriter.commit();
                 }
                 assertQuery("SELECT s FROM t WHERE x = -1")
                         .noLeakCheck()
                         .returns("s\nz\n");
+                assertQuery("SELECT x FROM t WHERE s = 'z'")
+                        .noLeakCheck()
+                        .returns("x\n-1\n");
+                assertQuery("SELECT x FROM t WHERE s = 'sym" + failed + "'")
+                        .noLeakCheck()
+                        .returns("x\n" + failed + "\n");
                 assertQuery("SELECT count() FROM t WHERE x >= 0 AND s::STRING != 'sym' || x")
                         .noLeakCheck()
                         .expectSize()
