@@ -76,6 +76,16 @@ public class DeltaTableSequencerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReloadAndReopenKeepCallerCursorV1() throws Exception {
+        assertReloadAndReopenKeepCallerCursor(0);
+    }
+
+    @Test
+    public void testReloadAndReopenKeepCallerCursorV2() throws Exception {
+        assertReloadAndReopenKeepCallerCursor(16);
+    }
+
+    @Test
     public void testUnknownJournalFormatRejected() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
@@ -88,6 +98,30 @@ public class DeltaTableSequencerTest extends AbstractCairoTest {
                 path.trimTo(seqPathLen);
                 Assert.assertThrows(UnsupportedOperationException.class, () -> TableTransactionLog.readMaxStructureVersion(configuration.getFilesFacade(), path));
                 Assert.assertThrows(UnsupportedOperationException.class, () -> engine.getTableSequencerAPI().lastTxn(token));
+            }
+        });
+    }
+
+    private void assertReloadAndReopenKeepCallerCursor(int partTransactionCount) throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, partTransactionCount);
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 0; i < 3; i++) {
+                execute("INSERT INTO t VALUES (" + i + ", " + i + ")");
+            }
+            TableToken token = engine.verifyTableName("t");
+            // The apply job reloads the sequencer while it iterates the carrier's shared cursor.
+            try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, 0)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(1, cursor.getTxn());
+                engine.getTableSequencerAPI().reload(token);
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(2, cursor.getTxn());
+                Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
+                Assert.assertEquals(3, engine.getTableSequencerAPI().lastTxn(token));
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(3, cursor.getTxn());
+                Assert.assertFalse(cursor.hasNext());
             }
         });
     }

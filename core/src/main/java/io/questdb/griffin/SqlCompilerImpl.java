@@ -5925,7 +5925,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
-        writer.commitWithRoleFence(context.getCairoEngine(), false);
+        if (writer.supportsMultipleWriters()) {
+            writer.commitWithRoleFence(context.getCairoEngine(), false);
+        } else {
+            // As in commitCopyBatch(): a non-WAL table is local to the node and commits unfenced.
+            writer.commit();
+        }
         return rowCount;
     }
 
@@ -6338,10 +6343,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
                             // todo: test create table if exists with select
+                            // Only a sequenced table replicates. A non-WAL one, such as a parquet export's
+                            // temporary table, is local to the node and is created on a read-only replica too.
+                            final boolean fenced = createTableOp.isWalEnabled();
                             final Lock creationLock = engine.getRoleSwitchReadLock();
-                            creationLock.lock();
+                            if (fenced) {
+                                creationLock.lock();
+                            }
                             try {
-                                if (engine.isReadOnlyMode()) {
+                                if (fenced && engine.isReadOnlyMode()) {
                                     throw CairoException.readOnlyAccess();
                                 }
                                 tableToken = engine.createTable(
@@ -6355,7 +6365,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         createTableOp.getTableKind()
                                 );
                             } finally {
-                                creationLock.unlock();
+                                if (fenced) {
+                                    creationLock.unlock();
+                                }
                             }
 
                             try {

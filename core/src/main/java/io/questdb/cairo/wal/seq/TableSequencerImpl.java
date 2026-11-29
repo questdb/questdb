@@ -889,7 +889,12 @@ public class TableSequencerImpl implements TableSequencer {
         isDeltaTableSwitchPending = false;
         long txn = tableTransactionLog.lastTxn();
         if (txn > 0 && !tableTransactionLog.isDropped()) {
-            try (TransactionLogCursor cursor = getTransactionLogCursor(txn - 1)) {
+            // A cursor of its own: the carrier's shared one may be open in the caller, as the
+            // apply job reloads this sequencer between two of its transactions.
+            try (
+                    TableSequencerCursorHolder holder = new TableSequencerCursorHolder();
+                    TransactionLogCursor cursor = getTransactionLogCursor(txn - 1, holder)
+            ) {
                 if (!cursor.hasNext()) {
                     throw CairoException.critical(0).put("missing committed sequencer tail");
                 }
