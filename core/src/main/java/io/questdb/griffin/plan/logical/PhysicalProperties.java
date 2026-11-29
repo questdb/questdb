@@ -199,6 +199,17 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the factory of the plan, which passes on the rows of its ordered input, see {@link #isRowPassedThrough},
+     * has random access wherever that input has: any such plan but a computed projection with a function without
+     * random access, see {@link #projectionRandomAccess}.
+     */
+    public static boolean isRandomAccessPassedThrough(LogicalPlan plan) {
+        return isRowPassedThrough(plan) && !(plan instanceof ProjectPlan project
+                && PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
+                && projectionRandomAccess(project) != Capability.YES);
+    }
+
+    /**
      * Whether the plan passes on the rows of its ordered input themselves, see {@link #orderedInput}, which a copy of
      * either holds alike: a filter, a LIMIT the sort under it does not apply, a sort that keeps its input's order and a
      * projection the window factories do not build.

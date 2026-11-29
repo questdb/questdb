@@ -2096,6 +2096,26 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRecordValuesOverStreamGroupByReadByRowId() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("INSERT INTO t VALUES ('2024-01-01T00:10', 1), ('2024-01-01T01:10', 2), ('2024-01-01T01:20', 3)", context);
+            // A copy under the join that adds the RECORD would give the join no random access, so no copy serves the
+            // ASOF join that reads its slave by row id, and the full-fat join cannot hold the RECORD.
+            final String sql = "SELECT a.ts, b.c, (b.r).oid o FROM t a ASOF JOIN ((SELECT ts, c, pg_catalog.pg_database() r FROM (SELECT ts, count() c FROM t SAMPLE BY 1h)) TIMESTAMP(ts)) b";
+            for (boolean isStream : new boolean[]{true, false}) {
+                context.setStreamGroupByEnabled(isStream);
+                try (RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    Assert.fail();
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "right side column 'r' is of unsupported type");
+                }
+            }
+            context.setStreamGroupByEnabled(true);
+        });
+    }
+
+    @Test
     public void testRecordValuesOverStreamGroupBy() throws Exception {
         run((engine, compiler, context) -> {
             engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY", context);

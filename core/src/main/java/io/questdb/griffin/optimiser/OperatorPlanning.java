@@ -201,14 +201,20 @@ final class OperatorPlanning implements Mutable {
      * plan, as its consumer reads them, above filters and projections, so the copy holds the fewest and narrowest rows;
      * unless the plan has a value no copy holds, such as a RECORD, see {@link PlanToFactoryRules#copyRejectedColumn}:
      * then the input under a filter, a LIMIT, a sort that keeps the input order or a projection, and the master of a
-     * join, that still needs the copy. A node whose rows have a copy already holds no other.
+     * join, that still needs the copy. A copy for a read by row id goes only under the operators whose random access
+     * is their input's, see {@link PhysicalProperties#isRandomAccessPassedThrough}, as under any other it gives the plan
+     * none. A node whose rows have a copy already holds no other.
      */
     private static LogicalPlan copyTarget(LogicalPlan plan, boolean isRandomAccessRead) {
         if (!isCopyNeeded(plan, isRandomAccessRead)) {
             return null;
         }
         while (PlanToFactoryRules.copyRejectedColumn(plan.getOutput()) >= 0) {
-            plan = PhysicalProperties.isRowPassedThrough(plan) ? plan.inputAt(0) : plan instanceof JoinPlan join ? join.getOrderedInputs().getQuick(0).getInput() : null;
+            if (isRandomAccessRead) {
+                plan = PhysicalProperties.isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
+            } else {
+                plan = PhysicalProperties.isRowPassedThrough(plan) ? plan.inputAt(0) : plan instanceof JoinPlan join ? join.getOrderedInputs().getQuick(0).getInput() : null;
+            }
             if (plan == null || !isCopyNeeded(plan, isRandomAccessRead)) {
                 return null;
             }
