@@ -123,8 +123,9 @@ public class ArgMinVarcharLongGroupByFunctionFactoryTest extends AbstractCairoTe
 
     @Test
     public void testArgMinParallelChunky() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, rnd_long() key FROM long_sequence(2_000_000))");
+            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, rnd_long() key FROM long_sequence(20_000))");
             try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
                 TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                     String sql = "SELECT sym, arg_min(value, key) FROM tab GROUP BY sym ORDER BY sym";
@@ -182,8 +183,9 @@ public class ArgMinVarcharLongGroupByFunctionFactoryTest extends AbstractCairoTe
 
     @Test
     public void testArgMinParallelMergeNullDestValidSrc() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, CASE WHEN x <= 1_000_000 THEN null::LONG ELSE rnd_long() END key FROM long_sequence(2_000_000))");
+            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, CASE WHEN x <= 10_000 THEN null::LONG ELSE rnd_long() END key FROM long_sequence(20_000))");
             try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
                 TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                     String sql = "SELECT sym, arg_min(value, key) FROM tab GROUP BY sym ORDER BY sym";
@@ -195,8 +197,9 @@ public class ArgMinVarcharLongGroupByFunctionFactoryTest extends AbstractCairoTe
 
     @Test
     public void testArgMinParallelWithNullKeys() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, CASE WHEN x % 2 = 0 THEN null::LONG ELSE rnd_long() END key FROM long_sequence(2_000_000))");
+            execute("CREATE TABLE tab AS (SELECT rnd_symbol('A','B','C','D','E') sym, rnd_varchar('foo','bar','baz','qux') value, CASE WHEN x % 2 = 0 THEN null::LONG ELSE rnd_long() END key FROM long_sequence(20_000))");
             try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
                 TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                     String sql = "SELECT sym, arg_min(value, key) FROM tab GROUP BY sym ORDER BY sym";

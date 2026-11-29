@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -48,7 +49,7 @@ import org.junit.Test;
  * <ul>
  *   <li>{@link #testArgMaxParallel()} - verifies parallel execution plan with 4 workers</li>
  *   <li>{@link #testArgMaxParallelWithVerification()} - parallel execution with result verification</li>
- *   <li>{@link #testArgMaxParallelChunky()} - large dataset (2M rows) parallel execution</li>
+ *   <li>{@link #testArgMaxParallelChunky()} - parallel execution over 20 page frames</li>
  * </ul>
  * <p>
  * 3. Parallel execution with null key handling (tests merge null branches):
@@ -161,13 +162,14 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
 
     @Test
     public void testArgMaxParallelChunky() throws Exception {
-        // Create large dataset with 2 million rows
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        // 20 page frames of 1_000 rows
         execute("create table tab as (" +
                 "select " +
                 "  rnd_symbol('A','B','C','D','E') sym, " +
                 "  rnd_double() value, " +
                 "  rnd_double() key " +
-                "from long_sequence(2000000))");
+                "from long_sequence(20_000))");
 
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(
@@ -211,14 +213,15 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
 
     @Test
     public void testArgMaxParallelMergeNullDestValidSrc() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         // Create dataset where first half has null keys and second half has valid keys
         // This tests merge when destMaxKey is null but srcMaxKey is valid
         execute("create table tab as (" +
                 "select " +
                 "  rnd_symbol('A','B','C','D','E') sym, " +
                 "  rnd_double() value, " +
-                "  case when x <= 1000000 then null else rnd_double() end key " +
-                "from long_sequence(2000000))");
+                "  case when x <= 10_000 then null else rnd_double() end key " +
+                "from long_sequence(20_000))");
 
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(
@@ -243,6 +246,7 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
 
     @Test
     public void testArgMaxParallelWithNullKeys() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         // Create dataset where many rows have null keys to test merge with null srcMaxKey
         // Use case() to make ~50% of keys null
         execute("create table tab as (" +
@@ -250,7 +254,7 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                 "  rnd_symbol('A','B','C','D','E') sym, " +
                 "  rnd_double() value, " +
                 "  case when x % 2 = 0 then null else rnd_double() end key " +
-                "from long_sequence(2000000))");
+                "from long_sequence(20_000))");
 
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(

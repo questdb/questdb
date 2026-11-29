@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -88,7 +89,8 @@ public class ArgMaxCharTimestampGroupByFunctionFactoryTest extends AbstractCairo
 
     @Test
     public void testArgMaxParallelChunky() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, timestamp_sequence(0, 1000) key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, timestamp_sequence(0, 1000) key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";
@@ -99,7 +101,8 @@ public class ArgMaxCharTimestampGroupByFunctionFactoryTest extends AbstractCairo
 
     @Test
     public void testArgMaxParallelMergeNullDestValidSrc() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, case when x <= 1000000 then cast(null as timestamp) else timestamp_sequence(0, 1000) end key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, case when x <= 10_000 then cast(null as timestamp) else timestamp_sequence(0, 1000) end key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";
@@ -110,7 +113,8 @@ public class ArgMaxCharTimestampGroupByFunctionFactoryTest extends AbstractCairo
 
     @Test
     public void testArgMaxParallelWithNullKeys() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, case when x % 2 = 0 then cast(null as timestamp) else timestamp_sequence(0, 1000) end key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_char() value, case when x % 2 = 0 then cast(null as timestamp) else timestamp_sequence(0, 1000) end key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";

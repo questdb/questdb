@@ -719,6 +719,9 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                 }
                 for (int i = 0, n = names.size(); i < n; i++) {
                     final String name = names.get(i);
+                    if (!source.contains(name)) {
+                        continue;
+                    }
                     if (isTypeChecked(source, name) && !TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS.contains(path + '#' + name)) {
                         violations.put(path).put(" checks ").put(name).put('\n');
                     }
