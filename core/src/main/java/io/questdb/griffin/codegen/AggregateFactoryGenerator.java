@@ -905,13 +905,17 @@ public final class AggregateFactoryGenerator {
 
     /**
      * Builds the DISTINCT as operator planning records it, see {@link DistinctPlan#getAlgorithm}; the hash one stops at
-     * the LIMIT over it, {@code limitAdvice}, when one is given.
+     * the LIMIT over it, {@code limitAdvice}, when one is given. Frees the input when the time-series one, which reads
+     * earlier rows of the current timestamp back by row id, gets an input without random access or a designated
+     * timestamp.
      */
     RecordCursorFactory generateDistinct(GenerationFrame frame, DistinctPlan distinct, LimitPlan limitAdvice, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory base = codeGenerator.generate(frame, distinct.getChild(), executionContext);
         final boolean isTimeSeries = distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
-        assert isTimeSeries == (base.recordCursorSupportsRandomAccess() && base.getMetadata().getTimestampIndex() >= 0)
-                : "DISTINCT algorithm differs from its input";
+        if (isTimeSeries && (!base.recordCursorSupportsRandomAccess() || base.getMetadata().getTimestampIndex() < 0)) {
+            Misc.free(base);
+            throw new AssertionError("time-series DISTINCT input lacks random access or a designated timestamp");
+        }
         if (limitAdvice == null || isTimeSeries) {
             return generateDistinct(base, null, isTimeSeries);
         }

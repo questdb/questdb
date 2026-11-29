@@ -614,8 +614,9 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks the algorithm operator planning records for the DISTINCT, see {@link DistinctPlan.Algorithm}: the
-     * time-series one over an input with a designated timestamp, whose random access {@link #inputReads} checks, and
-     * the hash one where the input lacks either.
+     * time-series one over an input that keeps the rows of each designated timestamp together, see
+     * {@link PhysicalProperties#isTimeSeriesInput}, whose random access {@link #inputReads} checks, and the hash one
+     * where the input lacks either.
      */
     static String distinct(DistinctPlan distinct, boolean isPlanned) {
         final DistinctPlan.Algorithm algorithm = distinct.getAlgorithm();
@@ -623,14 +624,14 @@ final class PhysicalChoiceVerifier {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final LogicalPlan input = distinct.getChild();
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        if (timestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {
+        if (PhysicalProperties.timestampIndex(input) == PhysicalProperties.UNKNOWN_TIMESTAMP) {
             return null;
         }
+        final boolean isTimeSeriesInput = PhysicalProperties.isTimeSeriesInput(distinct, null);
         final boolean isValid = switch (algorithm) {
-            case TIME_SERIES -> timestampIndex >= 0;
+            case TIME_SERIES -> isTimeSeriesInput;
             case HASH ->
-                    timestampIndex < 0 || PhysicalProperties.supportsRandomAccess(input) != PhysicalProperties.Capability.YES;
+                    !isTimeSeriesInput || PhysicalProperties.supportsRandomAccess(input) != PhysicalProperties.Capability.YES;
         };
         return isValid ? null : PlanVerifier.DISTINCT_ALGORITHM;
     }

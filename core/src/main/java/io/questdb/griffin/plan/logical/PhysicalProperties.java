@@ -151,6 +151,18 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the input of the DISTINCT keeps the rows of each designated timestamp together, as the time-series
+     * DISTINCT, see {@link DistinctPlan.Algorithm#TIME_SERIES}, requires: it designates a timestamp and emits it in an
+     * order the plan proves, see {@link #orderOf}, in either direction. Adds to {@code pins}, when true, the steps the
+     * proof relies on.
+     */
+    public static boolean isTimeSeriesInput(DistinctPlan distinct, @Nullable ObjList<JoinInput> pins) {
+        final LogicalPlan input = distinct.getChild();
+        final int timestampIndex = timestampIndex(input);
+        return timestampIndex >= 0 && orderOf(input, timestampIndex, pins) != ScanDirection.OTHER;
+    }
+
+    /**
      * Whether the factory, or a factory along its base chain, reads long_sequence().
      */
     public static Capability isLongSequence(LogicalPlan plan) {

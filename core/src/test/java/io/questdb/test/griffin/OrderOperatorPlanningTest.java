@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -293,6 +294,47 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\t1
                             2024-01-03T00:00:00.000000Z\t1
                             2024-01-04T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testDistinctTimeSeriesRequiresProvenOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dt (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO dt VALUES ('1970-01-01T00:00:01.000000Z', 1), ('1970-01-01T00:00:02.000000Z', 2), ('1970-01-01T00:00:03.000000Z', 3)");
+            final String declared = "SELECT DISTINCT ts, v, max(v) OVER () m FROM ((SELECT ts, v FROM dt UNION ALL SELECT ts, v FROM dt) TIMESTAMP(ts))";
+            assertPlanned(engine, sqlExecutionContext, declared, DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm()));
+            assertQuery(declared)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv\tm
+                            1970-01-01T00:00:01.000000Z\t1\t3
+                            1970-01-01T00:00:02.000000Z\t2\t3
+                            1970-01-01T00:00:03.000000Z\t3\t3
+                            """);
+            assertPlanned(engine, sqlExecutionContext, "SELECT DISTINCT ts, v, max(v) OVER () m FROM dt", DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.TIME_SERIES, distinct.getAlgorithm()));
+
+            createSwappableJoinTables();
+            final String join = "SELECT DISTINCT a.ts, a.k, sum(b.v) OVER (PARTITION BY a.k) s FROM a JOIN b ON a.k = b.k";
+            assertPlanned(engine, sqlExecutionContext, join, DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.TIME_SERIES, distinct.getAlgorithm()));
+            assertPlanned(engine, sqlExecutionContext, join, JoinPlan.class,
+                    plan -> Assert.assertEquals(BuildSide.FIXED_MASTER, plan.getOrderedInputs().getQuick(1).getBuildSide()));
+            assertQuery(join)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\ts
+                            1970-01-01T00:00:01.000000Z\t2\t30.0
+                            1970-01-01T00:00:02.000000Z\t1\t80.0
+                            1970-01-01T00:00:03.000000Z\t2\t30.0
+                            1970-01-01T00:00:04.000000Z\t1\t80.0
                             """);
         });
     }

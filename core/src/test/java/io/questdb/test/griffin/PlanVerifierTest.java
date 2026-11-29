@@ -471,6 +471,11 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
             }, PlanVerifier.DISTINCT_ALGORITHM);
             assertAlgorithmUnplanned("SELECT DISTINCT v, max(v) OVER () m FROM dt", DistinctPlan.class, distinct -> distinct.setAlgorithm(null));
+            assertAlgorithmContradicts("SELECT DISTINCT ts, v, max(v) OVER () m FROM ((SELECT ts, v FROM dt UNION ALL SELECT ts, v FROM dt) TIMESTAMP(ts))",
+                    DistinctPlan.class, distinct -> {
+                        Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm());
+                        distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
+                    }, PlanVerifier.DISTINCT_ALGORITHM);
         });
     }
 

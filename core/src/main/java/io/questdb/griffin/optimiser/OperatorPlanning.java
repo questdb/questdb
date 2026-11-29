@@ -1086,12 +1086,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Decides how the generator removes the duplicates of the DISTINCT, see {@link DistinctPlan.Algorithm}.
+     * Decides how the generator removes the duplicates of the DISTINCT, see {@link DistinctPlan.Algorithm}: by time
+     * series over an input with random access that keeps the rows of each designated timestamp together, see
+     * {@link PhysicalProperties#isTimeSeriesInput}, pinning the steps that order relies on, see {@link #pinProof}; by
+     * hash otherwise.
      */
     private void planDistinct(DistinctPlan distinct) {
-        final LogicalPlan input = distinct.getChild();
-        distinct.setAlgorithm(isKnownYes(PhysicalProperties.supportsRandomAccess(input)) && timestampIndex(input) >= 0
-                ? DistinctPlan.Algorithm.TIME_SERIES : DistinctPlan.Algorithm.HASH);
+        proofPins.clear();
+        final boolean isTimeSeries = isKnownYes(PhysicalProperties.supportsRandomAccess(distinct.getChild()))
+                && PhysicalProperties.isTimeSeriesInput(distinct, proofPins);
+        if (isTimeSeries) {
+            pinProof();
+        }
+        distinct.setAlgorithm(isTimeSeries ? DistinctPlan.Algorithm.TIME_SERIES : DistinctPlan.Algorithm.HASH);
     }
 
     /**
