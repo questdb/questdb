@@ -1046,6 +1046,64 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledDateRangeFixedZoneDstReuseAndDayFilterCompaction() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final StringSink sink = new StringSink();
+        final LongList compiledOut = new LongList();
+        final LongList parsedOut = new LongList();
+
+        // Re-evaluate the same compiled DST expression across forward and backward "now" jumps
+        // so the per-instance DST transition cache hits, misses, and crosses spring/autumn shifts.
+        final String dstExpr = "[$today-200d..$today]T01:30@Europe/London;1h";
+        final long[] nowValues = {
+                driver.parseFloorLiteral("2024-12-01T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2024-05-01T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2025-04-15T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2024-01-15T12:00:00.000000Z")
+        };
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dstExpr, 0, dstExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            for (long now : nowValues) {
+                compiledOut.clear();
+                parsedOut.clear();
+                compiled.evaluate(compiledOut, now);
+                IntervalUtils.parseTickExpr(driver, configuration, dstExpr, 0, dstExpr.length(), 0, parsedOut, sink, now);
+                Assert.assertEquals(parsedOut, compiledOut);
+            }
+        }
+
+        // Fixed-offset named zones take the fixed-offset fast path and agree with the parser.
+        final long friday = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        for (String fixedExpr : new String[]{
+                "[$today-300d..$today]T09:00@UTC;1h",
+                "[$today-300d..$today]T09:00@Etc/GMT+5;1h"
+        }) {
+            compiledOut.clear();
+            parsedOut.clear();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, fixedExpr, 0, fixedExpr.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                compiled.evaluate(compiledOut, friday);
+            }
+            IntervalUtils.parseTickExpr(driver, configuration, fixedExpr, 0, fixedExpr.length(), 0, parsedOut, sink, friday);
+            Assert.assertEquals(parsedOut, compiledOut);
+        }
+
+        // Day filter in-place compaction: on each Friday slot 1 (00:30;-2h -> Thursday 22:30) drops
+        // and slot 2 (12:00;-2h -> Friday 10:00) shifts down in place; on each Saturday slot 1
+        // (Friday 22:30) stays at writeIdx == readIdx and slot 2 drops.
+        final String compactExpr = "[$today-14d..$today]T[00:30,12:00]#Fri;-2h";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, compactExpr, 0, compactExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, friday);
+        }
+        IntervalUtils.parseTickExpr(driver, configuration, compactExpr, 0, compactExpr.length(), 0, parsedOut, sink, friday);
+        Assert.assertEquals(parsedOut, compiledOut);
+        Assert.assertEquals(10, compiledOut.size()); // 3 Friday 10:00 slots + 2 Saturday->Friday 22:30 slots
+    }
+
+    @Test
     public void testCompiledDateRangeMergeCountExactlyWhereLimitCanBeExceeded() throws SqlException {
         // A range merges on each day where the merged and the new intervals together exceed the
         // limit, as only there can their union exceed it. It fails on the first day whose union

@@ -805,131 +805,7 @@ public final class IntervalUtils {
      * intervals from {@code startIndex} on are sorted and merged.
      */
     public static void localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex) {
-        final int size = intervals.size();
-        if (size <= startIndex) {
-            return;
-        }
-        // getNextDST() gives the same transition for every instant from nextTransitionFrom up to the
-        // transition, so the ends that fall there reuse it
-        long nextTransitionFrom = Long.MAX_VALUE;
-        long nextTransition = Long.MIN_VALUE;
-        long offsetAfterNextTransition = 0;
-        // the converted intervals go to writeIndex, and their extra pieces after the others
-        int writeIndex = startIndex;
-        for (int i = startIndex; i < size; i += 2) {
-            final long lo = intervals.getQuick(i);
-            final long hi = intervals.getQuick(i + 1);
-
-            // the first instant whose local time is lo or later
-            long start = Long.MIN_VALUE;
-            // When lo repeats, the instants from the transition to the second occurrence of lo
-            // fall outside the interval
-            long loTransition = Long.MIN_VALUE;
-            long loRepeat = Long.MIN_VALUE;
-            if (lo != Long.MIN_VALUE) {
-                // getLocalOffset() resolves a repeated local time to its first occurrence, and a
-                // skipped one to the offset from before the transition, which no instant has there
-                final long offset = tzRules.getLocalOffset(lo);
-                start = lo - offset;
-                if (tzRules.getOffset(start) != offset) {
-                    // getDstGapOffset() is the distance into the gap, so this is the transition
-                    start -= tzRules.getDstGapOffset(lo);
-                } else {
-                    if (start < nextTransitionFrom || start >= nextTransition) {
-                        nextTransitionFrom = start;
-                        nextTransition = tzRules.getNextDST(start);
-                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
-                    }
-                    if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
-                        loTransition = nextTransition;
-                        loRepeat = lo - offsetAfterNextTransition;
-                    }
-                }
-            }
-
-            // the last instant whose local time is hi or earlier
-            long end = Long.MAX_VALUE;
-            // When hi repeats, the instants from the first occurrence of hi to the transition fall
-            // outside the interval
-            long hiFirst = Long.MIN_VALUE;
-            long hiTransition = Long.MIN_VALUE;
-            if (hi != Long.MAX_VALUE) {
-                final long offset = tzRules.getLocalOffset(hi);
-                end = hi - offset;
-                if (tzRules.getOffset(end) != offset) {
-                    // right before the transition
-                    end -= tzRules.getDstGapOffset(hi) + 1;
-                } else {
-                    if (end < nextTransitionFrom || end >= nextTransition) {
-                        nextTransitionFrom = end;
-                        nextTransition = tzRules.getNextDST(end);
-                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
-                    }
-                    if (offsetAfterNextTransition < offset && hi - offsetAfterNextTransition >= nextTransition) {
-                        hiFirst = end;
-                        hiTransition = nextTransition;
-                        end = hi - offsetAfterNextTransition;
-                    }
-                }
-            }
-
-            if (start > end) {
-                // no instant has a local time in the interval, which falls entirely in a gap
-                continue;
-            }
-
-            // The instants between start and end that fall outside the interval: up to two holes,
-            // in order. When both ends repeat at the same transition, their holes are adjacent.
-            final boolean hasLoHole = loRepeat > loTransition;
-            final boolean hasHiHole = hiTransition > hiFirst + 1;
-            long hole1Lo = Long.MAX_VALUE;
-            long hole1Hi = Long.MAX_VALUE;
-            long hole2Lo = Long.MAX_VALUE;
-            long hole2Hi = Long.MAX_VALUE;
-            if (hasLoHole && hasHiHole) {
-                if (loTransition == hiTransition) {
-                    hole1Lo = hiFirst + 1;
-                    hole1Hi = loRepeat - 1;
-                } else {
-                    hole1Lo = loTransition;
-                    hole1Hi = loRepeat - 1;
-                    hole2Lo = hiFirst + 1;
-                    hole2Hi = hiTransition - 1;
-                }
-            } else if (hasLoHole) {
-                hole1Lo = loTransition;
-                hole1Hi = loRepeat - 1;
-            } else if (hasHiHole) {
-                hole1Lo = hiFirst + 1;
-                hole1Hi = hiTransition - 1;
-            }
-
-            intervals.setQuick(writeIndex, start);
-            if (hole1Lo == Long.MAX_VALUE) {
-                intervals.setQuick(writeIndex + 1, end);
-            } else {
-                intervals.setQuick(writeIndex + 1, hole1Lo - 1);
-                if (hole2Lo == Long.MAX_VALUE) {
-                    intervals.add(hole1Hi + 1, end);
-                } else {
-                    intervals.add(hole1Hi + 1, hole2Lo - 1);
-                    intervals.add(hole2Hi + 1, end);
-                }
-            }
-            writeIndex += 2;
-        }
-
-        // move the extra pieces down to the converted intervals
-        final int pieceSize = intervals.size() - size;
-        if (writeIndex < size) {
-            for (int k = 0; k < pieceSize; k++) {
-                intervals.setQuick(writeIndex + k, intervals.getQuick(size + k));
-            }
-            intervals.setPos(writeIndex + pieceSize);
-        }
-        if (pieceSize > 0) {
-            unionBracketExpandedIntervals(intervals, startIndex);
-        }
+        localIntervalsToUtc(tzRules, intervals, startIndex, null);
     }
 
     /**
@@ -2392,6 +2268,10 @@ public final class IntervalUtils {
             out.setQuick(startIndex + k, out.getQuick(size + k));
         }
         out.setPos(startIndex + clippedSize);
+    }
+
+    private static boolean canSubtractOffset(long value, long offset) {
+        return offset >= 0 ? value >= Long.MIN_VALUE + offset : value <= Long.MAX_VALUE + offset;
     }
 
     /**
@@ -5420,6 +5300,36 @@ public final class IntervalUtils {
         }
     }
 
+    private static void mergeSortedIntervalsInPlace(LongList out, int readStart) {
+        final int size = out.size();
+        if (readStart >= size) {
+            return;
+        }
+        int writeIdx = readStart;
+        long prevHi = out.getQuick(writeIdx - 1);
+        for (int readIdx = readStart; readIdx < size; readIdx += 2) {
+            final long lo = out.getQuick(readIdx);
+            final long hi = out.getQuick(readIdx + 1);
+            if (lo <= prevHi || lo == prevHi + 1) {
+                // Overlapping or adjacent to previous interval - extend it. The two-clause check
+                // avoids prevHi + 1 wrapping around when prevHi == Long.MAX_VALUE: the adjacency
+                // clause is only evaluated when lo > prevHi, which is unreachable at that maximum.
+                if (hi > prevHi) {
+                    prevHi = hi;
+                    out.setQuick(writeIdx - 1, prevHi);
+                }
+            } else {
+                if (writeIdx != readIdx) {
+                    out.setQuick(writeIdx, lo);
+                    out.setQuick(writeIdx + 1, hi);
+                }
+                writeIdx += 2;
+                prevHi = hi;
+            }
+        }
+        out.setPos(writeIdx);
+    }
+
     /**
      * Computes the stride (days) from currentDow to the next matching day in the mask.
      * Uses bit manipulation with a doubled mask to handle week wrap-around.
@@ -6210,6 +6120,178 @@ public final class IntervalUtils {
         return lo1 < lo2 || (lo1 == lo2 && hi1 < hi2);
     }
 
+    static void localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex, @Nullable long[] nextDstCache) {
+        final int size = intervals.size();
+        if (size <= startIndex) {
+            return;
+        }
+        if (tzRules.hasFixedOffset()) {
+            final long offset = tzRules.getOffset(0);
+            int writeIndex = startIndex;
+            for (int i = startIndex; i < size; i += 2) {
+                final long lo = intervals.getQuick(i);
+                final long hi = intervals.getQuick(i + 1);
+                final long start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
+                final long end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
+                if (start <= end) {
+                    intervals.setQuick(writeIndex++, start);
+                    intervals.setQuick(writeIndex++, end);
+                }
+            }
+            intervals.setPos(writeIndex);
+            return;
+        }
+        // Every instant in [nextTransitionFrom, nextTransition) has offset cachedOffset and the
+        // same next DST transition. Because nextTransitionFrom is the first occurrence of its local
+        // time, any local time x whose x - cachedOffset falls in [nextTransitionFrom, nextTransition)
+        // resolves to that instant with cachedOffset and cannot fall in a gap.
+        long nextTransitionFrom = nextDstCache != null ? nextDstCache[0] : Long.MAX_VALUE;
+        long nextTransition = nextDstCache != null ? nextDstCache[1] : Long.MIN_VALUE;
+        long cachedOffset = nextDstCache != null ? nextDstCache[2] : 0;
+        long offsetAfterNextTransition = nextDstCache != null ? nextDstCache[3] : 0;
+        // the converted intervals go to writeIndex, and their extra pieces after the others
+        int writeIndex = startIndex;
+        for (int i = startIndex; i < size; i += 2) {
+            final long lo = intervals.getQuick(i);
+            final long hi = intervals.getQuick(i + 1);
+
+            // the first instant whose local time is lo or later
+            long start = Long.MIN_VALUE;
+            // When lo repeats, the instants from the transition to the second occurrence of lo
+            // fall outside the interval
+            long loTransition = Long.MIN_VALUE;
+            long loRepeat = Long.MIN_VALUE;
+            if (lo != Long.MIN_VALUE) {
+                if (nextTransitionFrom < nextTransition
+                        && canSubtractOffset(lo, cachedOffset)
+                        && (start = lo - cachedOffset) >= nextTransitionFrom
+                        && start < nextTransition) {
+                    if (offsetAfterNextTransition < cachedOffset && lo - offsetAfterNextTransition >= nextTransition) {
+                        loTransition = nextTransition;
+                        loRepeat = lo - offsetAfterNextTransition;
+                    }
+                } else {
+                    // getLocalOffset() resolves a repeated local time to its first occurrence, and a
+                    // skipped one to the offset from before the transition, which no instant has there
+                    final long offset = tzRules.getLocalOffset(lo);
+                    start = lo - offset;
+                    if (tzRules.getOffset(start) != offset) {
+                        // getDstGapOffset() is the distance into the gap, so this is the transition
+                        start -= tzRules.getDstGapOffset(lo);
+                    } else {
+                        nextTransitionFrom = start;
+                        nextTransition = tzRules.getNextDST(start);
+                        cachedOffset = offset;
+                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
+                        if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
+                            loTransition = nextTransition;
+                            loRepeat = lo - offsetAfterNextTransition;
+                        }
+                    }
+                }
+            }
+
+            // the last instant whose local time is hi or earlier
+            long end = Long.MAX_VALUE;
+            // When hi repeats, the instants from the first occurrence of hi to the transition fall
+            // outside the interval
+            long hiFirst = Long.MIN_VALUE;
+            long hiTransition = Long.MIN_VALUE;
+            if (hi != Long.MAX_VALUE) {
+                if (nextTransitionFrom < nextTransition
+                        && canSubtractOffset(hi, cachedOffset)
+                        && (end = hi - cachedOffset) >= nextTransitionFrom
+                        && end < nextTransition) {
+                    if (offsetAfterNextTransition < cachedOffset && hi - offsetAfterNextTransition >= nextTransition) {
+                        hiFirst = end;
+                        hiTransition = nextTransition;
+                        end = hi - offsetAfterNextTransition;
+                    }
+                } else {
+                    final long offset = tzRules.getLocalOffset(hi);
+                    end = hi - offset;
+                    if (tzRules.getOffset(end) != offset) {
+                        // right before the transition
+                        end -= tzRules.getDstGapOffset(hi) + 1;
+                    } else {
+                        nextTransitionFrom = end;
+                        nextTransition = tzRules.getNextDST(end);
+                        cachedOffset = offset;
+                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
+                        if (offsetAfterNextTransition < offset && hi - offsetAfterNextTransition >= nextTransition) {
+                            hiFirst = end;
+                            hiTransition = nextTransition;
+                            end = hi - offsetAfterNextTransition;
+                        }
+                    }
+                }
+            }
+
+            if (start > end) {
+                // no instant has a local time in the interval, which falls entirely in a gap
+                continue;
+            }
+
+            // The instants between start and end that fall outside the interval: up to two holes,
+            // in order. When both ends repeat at the same transition, their holes are adjacent.
+            final boolean hasLoHole = loRepeat > loTransition;
+            final boolean hasHiHole = hiTransition > hiFirst + 1;
+            long hole1Lo = Long.MAX_VALUE;
+            long hole1Hi = Long.MAX_VALUE;
+            long hole2Lo = Long.MAX_VALUE;
+            long hole2Hi = Long.MAX_VALUE;
+            if (hasLoHole && hasHiHole) {
+                if (loTransition == hiTransition) {
+                    hole1Lo = hiFirst + 1;
+                    hole1Hi = loRepeat - 1;
+                } else {
+                    hole1Lo = loTransition;
+                    hole1Hi = loRepeat - 1;
+                    hole2Lo = hiFirst + 1;
+                    hole2Hi = hiTransition - 1;
+                }
+            } else if (hasLoHole) {
+                hole1Lo = loTransition;
+                hole1Hi = loRepeat - 1;
+            } else if (hasHiHole) {
+                hole1Lo = hiFirst + 1;
+                hole1Hi = hiTransition - 1;
+            }
+
+            intervals.setQuick(writeIndex, start);
+            if (hole1Lo == Long.MAX_VALUE) {
+                intervals.setQuick(writeIndex + 1, end);
+            } else {
+                intervals.setQuick(writeIndex + 1, hole1Lo - 1);
+                if (hole2Lo == Long.MAX_VALUE) {
+                    intervals.add(hole1Hi + 1, end);
+                } else {
+                    intervals.add(hole1Hi + 1, hole2Lo - 1);
+                    intervals.add(hole2Hi + 1, end);
+                }
+            }
+            writeIndex += 2;
+        }
+
+        // move the extra pieces down to the converted intervals
+        final int pieceSize = intervals.size() - size;
+        if (writeIndex < size) {
+            for (int k = 0; k < pieceSize; k++) {
+                intervals.setQuick(writeIndex + k, intervals.getQuick(size + k));
+            }
+            intervals.setPos(writeIndex + pieceSize);
+        }
+        if (nextDstCache != null) {
+            nextDstCache[0] = nextTransitionFrom;
+            nextDstCache[1] = nextTransition;
+            nextDstCache[2] = cachedOffset;
+            nextDstCache[3] = offsetAfterNextTransition;
+        }
+        if (pieceSize > 0) {
+            unionBracketExpandedIntervals(intervals, startIndex);
+        }
+    }
+
     static void replaceHiLoInterval(long lo, long hi, short operation, LongList out) {
         replaceHiLoInterval(lo, hi, 0, (char) 0, 1, operation, out);
     }
@@ -6254,28 +6336,27 @@ public final class IntervalUtils {
         LongGroupSort.quickSort(2, out, mergedEnd / 2, size / 2);
         final long firstLo = out.getQuick(mergedEnd);
         final long firstHi = out.getQuick(mergedEnd + 1);
+        int comparedCount = 1;
+        if (isGroupBefore(out.getQuick(mergedEnd - 2), out.getQuick(mergedEnd - 1), firstLo, firstHi)) {
+            mergeSortedIntervalsInPlace(out, mergedEnd);
+            return (size - mergedEnd) / 2 + 1 + comparedCount;
+        }
         // the number of merged groups that sort before the first new one, as the union sorts: by lo,
         // then by hi
         final int mergedCount = (mergedEnd - startIndex) / 2;
-        int comparedCount = 1;
-        int landing;
-        if (isGroupBefore(out.getQuick(mergedEnd - 2), out.getQuick(mergedEnd - 1), firstLo, firstHi)) {
-            landing = mergedCount;
-        } else {
-            int lo = 0;
-            int hi = mergedCount - 1;
-            while (lo < hi) {
-                final int mid = (lo + hi) >>> 1;
-                final int index = startIndex + 2 * mid;
-                comparedCount++;
-                if (isGroupBefore(out.getQuick(index), out.getQuick(index + 1), firstLo, firstHi)) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
+        int low = 0;
+        int high = mergedCount - 1;
+        while (low < high) {
+            final int mid = (low + high) >>> 1;
+            final int index = startIndex + 2 * mid;
+            comparedCount++;
+            if (isGroupBefore(out.getQuick(index), out.getQuick(index + 1), firstLo, firstHi)) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
-            landing = lo;
         }
+        final int landing = low;
         // The merged groups before the landing place stay. Run the union's merge pass from the last of
         // them, or from the first new group, over the merged and the new groups in sorted order, and
         // write its output after the list. Once the new groups run out, stop at the first merged group
@@ -6357,27 +6438,7 @@ public final class IntervalUtils {
         // Sort intervals in-place by lo value
         LongGroupSort.quickSort(2, out, startIndex / 2, startIndex / 2 + bracketCount);
 
-        // Merge overlapping intervals in-place (single linear pass since sorted)
-        int writeIdx = startIndex + 2;  // First interval is already in place
-        for (int readIdx = startIndex + 2; readIdx < out.size(); readIdx += 2) {
-            long lo = out.getQuick(readIdx);
-            long hi = out.getQuick(readIdx + 1);
-            long prevHi = out.getQuick(writeIdx - 1);
-
-            if (lo <= prevHi || lo == prevHi + 1) {
-                // Overlapping or adjacent to previous interval - extend it. The two-clause check
-                // avoids prevHi + 1 wrapping around when prevHi == Long.MAX_VALUE: the adjacency
-                // clause is only evaluated when lo > prevHi, which is unreachable at that maximum.
-                out.setQuick(writeIdx - 1, Math.max(hi, prevHi));
-            } else {
-                // Non-overlapping - write new interval
-                out.setQuick(writeIdx, lo);
-                out.setQuick(writeIdx + 1, hi);
-                writeIdx += 2;
-            }
-        }
-
-        out.setPos(writeIdx);
+        mergeSortedIntervalsInPlace(out, startIndex + 2);
     }
 
     // The incremental merge state of a bracket expansion: the merge range that its merges union.

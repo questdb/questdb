@@ -31,14 +31,18 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.FixedTimeZoneRule;
+import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
-
 import java.util.Random;
 
 public class IntervalUtilsTest {
@@ -374,6 +378,146 @@ public class IntervalUtilsTest {
         add(intervals, 205, 206);
 
         runTestUnionInPlace(intervals, 6, "[1,2], [3,4], [50,250]");
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcCachedTransitions() throws NumericException {
+        final long hour = Micros.HOUR_MICROS;
+
+        // Europe/Berlin (positive UTC offsets: +1h winter, +2h summer).
+        // Spring forward 2024-03-31 02:00 -> 03:00 (01:00Z); fall back 2024-10-27 03:00 -> 02:00 (01:00Z).
+        final TimeZoneRules berlin = new TimeZoneRulesMicros(ZoneId.of("Europe/Berlin").getRules());
+        final long berlinWinterDay1 = MicrosTimestampDriver.floor("2024-01-10T09:00:00.000000Z");
+        final long berlinWinterDay2 = MicrosTimestampDriver.floor("2024-01-11T09:00:00.000000Z");
+        final long berlinSummerPreFall = MicrosTimestampDriver.floor("2024-10-26T09:00:00.000000Z");
+        final long berlinFallDay = MicrosTimestampDriver.floor("2024-10-27T00:00:00.000000Z");
+        final long berlinSpringDay = MicrosTimestampDriver.floor("2024-03-31T00:00:00.000000Z");
+
+        final LongList intervals = new LongList();
+        // Prefix outside startIndex stays untouched.
+        add(intervals, 1, 2);
+        // 1. Cold miss in winter -> caches [start, 2024-03-31T01:00Z) with +1h.
+        intervals.add(berlinWinterDay1, berlinWinterDay1 + hour - 1);
+        // 2. Cache hit for both lo and hi in winter.
+        intervals.add(berlinWinterDay2, berlinWinterDay2 + hour - 1);
+        // 3. Spring-forward gap [02:15, 02:45] falls completely inside the skipped hour -> dropped.
+        intervals.add(berlinSpringDay + 2 * hour + 15 * Micros.MINUTE_MICROS, berlinSpringDay + 2 * hour + 45 * Micros.MINUTE_MICROS);
+        // 4. Cold miss in summer -> caches [start, 2024-10-27T01:00Z) with +2h, offsetAfter = +1h.
+        intervals.add(berlinSummerPreFall, berlinSummerPreFall + hour - 1);
+        // 5. Cache hit for both lo and hi across fall-back repeat: [02:30, 02:45] repeats at 00:30Z..00:45Z and 01:30Z..01:45Z.
+        intervals.add(berlinFallDay + 2 * hour + 30 * Micros.MINUTE_MICROS, berlinFallDay + 2 * hour + 45 * Micros.MINUTE_MICROS);
+        // 6. Cache hit where hi repeats right on transition boundary: [00:00, 02:00] -> [22:00Z, 00:00Z] and [01:00Z, 01:00Z].
+        intervals.add(berlinFallDay, berlinFallDay + 2 * hour);
+        // 7. Jump backward before cached nextTransitionFrom -> cache miss, resolves with +1h.
+        intervals.add(berlinWinterDay1 - 24 * hour, berlinWinterDay1 - 23 * hour - 1);
+        // 8. Unbounded endpoints stay unbounded.
+        intervals.add(Long.MIN_VALUE, berlinWinterDay1 - 48 * hour);
+        intervals.add(berlinFallDay + 48 * hour, Long.MAX_VALUE);
+
+        IntervalUtils.localIntervalsToUtc(berlin, intervals, 2);
+        // Expected intervals from startIndex=2 onward, sorted & merged because fall-back splits ran unionBracketExpandedIntervals.
+        final LongList expected = new LongList();
+        add(expected, 1, 2);
+        expected.add(Long.MIN_VALUE, berlinWinterDay1 - 48 * hour - hour);
+        expected.add(berlinWinterDay1 - 25 * hour, berlinWinterDay1 - 24 * hour - 1);
+        expected.add(berlinWinterDay1 - hour, berlinWinterDay1 - 1);
+        expected.add(berlinWinterDay2 - hour, berlinWinterDay2 - 1);
+        expected.add(berlinSummerPreFall - 2 * hour, berlinSummerPreFall - hour - 1);
+        // [2024-10-27 00:00, 02:00] -> [2024-10-26T22:00Z, 2024-10-27T00:00Z] + [01:00Z, 01:00Z]
+        expected.add(berlinFallDay - 2 * hour, berlinFallDay);
+        // [2024-10-27 02:30, 02:45] -> [00:30Z, 00:45Z] + [01:30Z, 01:45Z]
+        expected.add(berlinFallDay + 30 * Micros.MINUTE_MICROS, berlinFallDay + 45 * Micros.MINUTE_MICROS);
+        expected.add(berlinFallDay + hour, berlinFallDay + hour);
+        expected.add(berlinFallDay + hour + 30 * Micros.MINUTE_MICROS, berlinFallDay + hour + 45 * Micros.MINUTE_MICROS);
+        expected.add(berlinFallDay + 47 * hour, Long.MAX_VALUE);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Near-underflow with positive cached offset (canSubtractOffset false branch for offset >= 0):
+        // cached multi-interval conversion must match an uncached single-interval conversion.
+        final LongList uncached = new LongList();
+        uncached.add(Long.MIN_VALUE + 1, Long.MIN_VALUE + 10);
+        IntervalUtils.localIntervalsToUtc(berlin, uncached, 0);
+        intervals.clear();
+        intervals.add(berlinWinterDay1, berlinWinterDay1 + hour);
+        intervals.add(Long.MIN_VALUE + 1, Long.MIN_VALUE + 10);
+        IntervalUtils.localIntervalsToUtc(berlin, intervals, 0);
+        Assert.assertEquals(2 + uncached.size(), intervals.size());
+        Assert.assertEquals(berlinWinterDay1 - hour, intervals.getQuick(0));
+        Assert.assertEquals(berlinWinterDay1, intervals.getQuick(1));
+        for (int i = 0; i < uncached.size(); i++) {
+            Assert.assertEquals(uncached.getQuick(i), intervals.getQuick(2 + i));
+        }
+
+        // America/New_York (negative UTC offsets: -5h winter, -4h summer) + near-overflow (canSubtractOffset false branch for offset < 0).
+        final TimeZoneRules newYork = new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules());
+        final long nyWinterDay1 = MicrosTimestampDriver.floor("2024-01-10T09:00:00.000000Z");
+        final long nyWinterDay2 = MicrosTimestampDriver.floor("2024-01-11T09:00:00.000000Z");
+        uncached.clear();
+        uncached.add(Long.MAX_VALUE - 10, Long.MAX_VALUE - 1);
+        IntervalUtils.localIntervalsToUtc(newYork, uncached, 0);
+        intervals.clear();
+        intervals.add(nyWinterDay1, nyWinterDay1 + hour - 1);
+        intervals.add(nyWinterDay2, nyWinterDay2 + hour - 1);
+        intervals.add(Long.MAX_VALUE - 10, Long.MAX_VALUE - 1);
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
+        Assert.assertEquals(4 + uncached.size(), intervals.size());
+        Assert.assertEquals(nyWinterDay1 + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(nyWinterDay1 + 6 * hour - 1, intervals.getQuick(1));
+        Assert.assertEquals(nyWinterDay2 + 5 * hour, intervals.getQuick(2));
+        Assert.assertEquals(nyWinterDay2 + 6 * hour - 1, intervals.getQuick(3));
+        for (int i = 0; i < uncached.size(); i++) {
+            Assert.assertEquals(uncached.getQuick(i), intervals.getQuick(4 + i));
+        }
+
+        // Asia/Tokyo (non-fixed historic transitions, no future DST -> nextTransition == Long.MAX_VALUE).
+        final TimeZoneRules tokyo = new TimeZoneRulesMicros(ZoneId.of("Asia/Tokyo").getRules());
+        final long tokyoDay1 = MicrosTimestampDriver.floor("2025-01-10T09:00:00.000000Z");
+        final long tokyoDay2 = MicrosTimestampDriver.floor("2025-01-11T09:00:00.000000Z");
+        intervals.clear();
+        intervals.add(tokyoDay1, tokyoDay1 + hour - 1);
+        intervals.add(tokyoDay2, tokyoDay2 + hour - 1);
+        IntervalUtils.localIntervalsToUtc(tokyo, intervals, 0);
+        Assert.assertEquals(4, intervals.size());
+        Assert.assertEquals(tokyoDay1 - 9 * hour, intervals.getQuick(0));
+        Assert.assertEquals(tokyoDay1 - 8 * hour - 1, intervals.getQuick(1));
+        Assert.assertEquals(tokyoDay2 - 9 * hour, intervals.getQuick(2));
+        Assert.assertEquals(tokyoDay2 - 8 * hour - 1, intervals.getQuick(3));
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcFixedOffset() throws NumericException {
+        final long hour = Micros.HOUR_MICROS;
+        final long day = MicrosTimestampDriver.floor("2025-01-15T10:00:00.000000Z");
+
+        // Positive fixed offset: empty tail is a no-op, prefix stays untouched, empty (start > end) drops and compacts.
+        final TimeZoneRules plusTwo = new FixedTimeZoneRule(2 * hour);
+        final LongList intervals = new LongList();
+        add(intervals, 10, 20);
+        IntervalUtils.localIntervalsToUtc(plusTwo, intervals, 2);
+        TestUtils.assertEquals("[10,20]", toIntervalString(intervals, 0));
+
+        intervals.add(day, day + hour - 1);
+        intervals.add(day + 2 * hour, day + hour); // inverted / empty -> dropped
+        intervals.add(Long.MIN_VALUE, day - 1);
+        intervals.add(day + 3 * hour, Long.MAX_VALUE);
+        IntervalUtils.localIntervalsToUtc(plusTwo, intervals, 2);
+
+        final LongList expected = new LongList();
+        add(expected, 10, 20);
+        expected.add(day - 2 * hour, day - hour - 1);
+        expected.add(Long.MIN_VALUE, day - 2 * hour - 1);
+        expected.add(day + hour, Long.MAX_VALUE);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Negative fixed offset via IANA named zone (Etc/GMT+5 is UTC-5).
+        final TimeZoneRules minusFive = new TimeZoneRulesMicros(ZoneId.of("Etc/GMT+5").getRules());
+        Assert.assertTrue(minusFive.hasFixedOffset());
+        intervals.clear();
+        intervals.add(day, day + hour - 1);
+        IntervalUtils.localIntervalsToUtc(minusFive, intervals, 0);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(day + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(day + 6 * hour - 1, intervals.getQuick(1));
     }
 
     @Test

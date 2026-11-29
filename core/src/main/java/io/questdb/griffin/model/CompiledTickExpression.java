@@ -149,12 +149,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final LongList exchangeSchedule;
     private final String expression;
     private final boolean hasDurationWithExchange;
+    private final boolean hasElementSteps;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
     // see HDR_BOUND_ONLY_BIT
     private final boolean isBoundOnly;
     // see HDR_PARSE_FIRST_BIT
     private final boolean isParseFirst;
+    // DST transition window reused across intervals of a non-fixed named zone
+    private final long[] nextDstCache;
+    private final long numericTzOffset;
     // set only for an expression that evaluate() parses
     private final StringSink parseSink;
     // the position of the expression, for errors
@@ -211,6 +215,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // IntervalUtils.compileTickExpr() parses the '#' suffix as a day filter only when it names no
         // tick calendar, so the day filter of evaluate() never meets both.
         assert dayFilterMask == 0 || exchangeSchedule == null;
+        this.numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
+        this.hasElementSteps = dayFilterMask != 0 || numericTzOffset != Long.MIN_VALUE || tzRules != null;
+        this.nextDstCache = tzRules != null && !tzRules.hasFixedOffset()
+                ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L, 0L}
+                : null;
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationPartCount;
         this.elemOff = toOff + timeOverrideCount * 3;
@@ -238,7 +247,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.dateLocale = null;
         this.exchangeSchedule = null;
         this.hasDurationWithExchange = false;
+        this.hasElementSteps = false;
         this.dayFilterMask = 0;
+        this.numericTzOffset = Long.MIN_VALUE;
+        this.nextDstCache = null;
         this.durationPartCount = 0;
         this.timeOverrideCount = 0;
         this.elemCount = 0;
@@ -261,17 +273,27 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             LongList out,
             int startIndex
     ) {
+        applyTimezone(numericTzOffset, tzRules, out, startIndex, null);
+    }
+
+    static long encodeHeader(boolean hasDurationWithExchange, int dayFilterMask) {
+        return (hasDurationWithExchange ? HDR_DWE_BIT : 0L) | (dayFilterMask & HDR_DAY_MASK);
+    }
+
+    private static void applyTimezone(
+            long numericTzOffset,
+            @Nullable TimeZoneRules tzRules,
+            LongList out,
+            int startIndex,
+            @Nullable long[] nextDstCache
+    ) {
         if (numericTzOffset != Long.MIN_VALUE) {
             for (int i = startIndex, size = out.size(); i < size; i++) {
                 out.setQuick(i, out.getQuick(i) - numericTzOffset);
             }
         } else if (tzRules != null) {
-            IntervalUtils.localIntervalsToUtc(tzRules, out, startIndex);
+            IntervalUtils.localIntervalsToUtc(tzRules, out, startIndex, nextDstCache);
         }
-    }
-
-    static long encodeHeader(boolean hasDurationWithExchange, int dayFilterMask) {
-        return (hasDurationWithExchange ? HDR_DWE_BIT : 0L) | (dayFilterMask & HDR_DAY_MASK);
     }
 
     // The size of the list at which a date range merges the intervals after mergedEnd into the merged
@@ -654,30 +676,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private void applyDayFilter(LongList out, int startIndex) {
-        int originalSize = out.size();
-        int totalIntervals = 0;
+        final int originalSize = out.size();
+        int writeIdx = startIndex;
         for (int readIdx = startIndex; readIdx < originalSize; readIdx += 2) {
-            long lo = out.getQuick(readIdx);
-            int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1;
+            final long lo = out.getQuick(readIdx);
+            final int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1;
             if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
-                totalIntervals++;
+                if (writeIdx != readIdx) {
+                    out.setQuick(writeIdx, lo);
+                    out.setQuick(writeIdx + 1, out.getQuick(readIdx + 1));
+                }
+                writeIdx += 2;
             }
         }
-        out.setPos(originalSize + totalIntervals * 2);
-        int writeIdx = originalSize;
-        for (int readIdx = startIndex; readIdx < originalSize; readIdx += 2) {
-            long lo = out.getQuick(readIdx);
-            long hi = out.getQuick(readIdx + 1);
-            int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1;
-            if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
-                out.setQuick(writeIdx++, lo);
-                out.setQuick(writeIdx++, hi);
-            }
-        }
-        for (int i = 0; i < totalIntervals * 2; i++) {
-            out.setQuick(startIndex + i, out.getQuick(originalSize + i));
-        }
-        out.setPos(startIndex + totalIntervals * 2);
+        out.setPos(writeIdx);
     }
 
     private void applyDurationToAllIntervals(LongList out, int startIndex) {
@@ -694,10 +706,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * for every "now", so neither may read "now".
      */
     private void applyElementSteps(LongList out, int startIndex) {
+        if (!hasElementSteps) {
+            return;
+        }
         if (dayFilterMask != 0 && exchangeSchedule == null) {
             applyDayFilter(out, startIndex);
         }
-        applyTimezone(timestampDriver, ir.getQuick(IR_TZ_OFFSET_INDEX), tzRules, out, startIndex);
+        applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache);
     }
 
     // The intervals that the timezone step makes at most of those of a day-aligned element with a
@@ -875,6 +890,46 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long currentDay = timestampDriver.startOfDay(start, 0);
         long endDay = timestampDriver.startOfDay(end, 0);
         while (currentDay <= endDay) {
+            currentDay = emitRangeUntilMerge(
+                    currentDay,
+                    endDay,
+                    isBusinessDay,
+                    isClipped,
+                    clipLo,
+                    clipHi,
+                    out,
+                    outStart,
+                    mergeThresholdSize,
+                    mergeSize
+            );
+            if (currentDay > endDay) {
+                break;
+            }
+            assert countUnsortedMerge(out, mergedEnd);
+            rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
+            mergedEnd = out.size();
+            mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+            currentDay = timestampDriver.addDays(currentDay, 1);
+        }
+        return mergedEnd;
+    }
+
+    // Separate helper from the outer merge loop so the hot per-day loop stays out of the merge
+    // locals' live ranges and avoids register spilling. Returns the day that reached mergeSize
+    // (still <= endDay), or a day > endDay when the range finishes without needing another merge.
+    private long emitRangeUntilMerge(
+            long currentDay,
+            long endDay,
+            boolean isBusinessDay,
+            boolean isClipped,
+            long clipLo,
+            long clipHi,
+            LongList out,
+            int outStart,
+            long mergeThresholdSize,
+            long mergeSize
+    ) {
+        while (currentDay <= endDay) {
             if (isBusinessDay) {
                 int dow = timestampDriver.getDayOfWeek(currentDay);
                 if (dow == SATURDAY || dow == SUNDAY) {
@@ -912,15 +967,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     rangeMergeIntervalCount += daySize / 2;
                 }
                 if (out.size() >= mergeSize) {
-                    assert countUnsortedMerge(out, mergedEnd);
-                    rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
-                    mergedEnd = out.size();
-                    mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+                    return currentDay;
                 }
             }
             currentDay = timestampDriver.addDays(currentDay, 1);
         }
-        return mergedEnd;
+        return currentDay;
     }
 
     private void emitSingleVar(long encoded, LongList out) {
@@ -1025,7 +1077,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * Used for per-element timezone entries that are already in UTC.
      */
     private long utcToGlobalLocal(long utc) {
-        long numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
         if (numericTzOffset != Long.MIN_VALUE) {
             return utc + numericTzOffset;
         } else if (tzRules != null) {
