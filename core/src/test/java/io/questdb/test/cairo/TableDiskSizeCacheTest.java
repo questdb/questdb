@@ -646,49 +646,15 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDoesNotCacheFirstSightingMeasuredBeforeWriterTrimsIt() throws Exception {
+        // the cache holds nothing of the table, so the call finds no _txn entry to compare with
+        assertDoesNotCacheSizeMeasuredBeforeWriterTrimsIt(true);
+    }
+
+    @Test
     public void testDoesNotCachePartitionMeasuredBeforeWriterTrimsIt() throws Exception {
-        // A merge-append commit reserves file space for every row it may write, commits _txn and only
-        // then gives back what it did not write: a call in between measures files about to shrink.
-        final InterleavingFilesFacade ff = new InterleavingFilesFacade();
-        assertMemoryLeak(ff, () -> {
-            execute("CREATE TABLE x (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
-            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, rpad('a', 4_000, 'b') FROM long_sequence(50)");
-            drainWalQueue();
-            // the first late write makes 2024-01-02 composite and leaves its files open in the writer
-            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 8_640_000_000L), x, rpad('c', 4_000, 'd') FROM long_sequence(10)");
-            drainWalQueue();
-            setClockPastRacyWindow();
-            assertDiskSize("x");
-
-            // replaces the 10 rows of 2024-01-02 and adds 10: the commit reserves room for 30 rows and writes 20
-            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 4_320_000_000L), x, rpad('e', 4_000, 'f') FROM long_sequence(20)");
-            final AtomicLong sizeBeforeTrim = new AtomicLong(-1);
-            ff.onTruncate(() -> {
-                try (TableReader reader = engine.getReader("x")) {
-                    if (reader.getTxFile().getPartitionSize(1) != 20) {
-                        // the commit has not landed in _txn yet
-                        return;
-                    }
-                }
-                try (Path path = new Path()) {
-                    sizeBeforeTrim.accumulateAndGet(Files.getDirSize(tableDir(path, "x")), Math::max);
-                }
-                measureDiskSizeOnThisThread("x");
-            });
-            drainWalQueue();
-            ff.assertFired();
-            ff.onTruncate(null);
-
-            final long size;
-            try (Path path = new Path()) {
-                size = Files.getDirSize(tableDir(path, "x"));
-            }
-            Assert.assertTrue(
-                    "the writer trimmed nothing after the commit [before=" + sizeBeforeTrim.get() + ", after=" + size + ']',
-                    sizeBeforeTrim.get() > size
-            );
-            assertDiskSize("x");
-        });
+        // the cache holds the partition, so the call finds its _txn entry changed
+        assertDoesNotCacheSizeMeasuredBeforeWriterTrimsIt(false);
     }
 
     @Test
@@ -877,6 +843,54 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
             setCurrentMicros((now + 60_001) * 1000L);
             Assert.assertEquals(before + 4096, assertDiskSize("x"));
+        });
+    }
+
+    @Test
+    public void testKeepsCompositePartitionOnlyAfterFirstSightingSettles() throws Exception {
+        // The first call that sees a composite partition cannot tell whether the writer still has the
+        // reservation of a merge-append commit to give back, so the cache walks the partition until the
+        // window passes. It keeps a plain partition from the first call on.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(50)");
+            drainWalQueue();
+            // the late write makes 2024-01-02 composite
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 8_640_000_000L), x, rpad('a', 2_000, 'b') FROM long_sequence(10)");
+            drainWalQueue();
+            try (TableReader reader = engine.getReader("x")) {
+                Assert.assertEquals(PARTITIONS.length, reader.getTxFile().getPartitionCount());
+                for (int i = 0; i < PARTITIONS.length; i++) {
+                    Assert.assertEquals(PARTITIONS[i], i == 1, reader.getTxFile().isPartitionComposite(i));
+                }
+            }
+            setClockPastRacyWindow();
+            Assert.assertEquals(0, engine.getTableDiskSizeCache().getTableCount());
+
+            // the first call walks every partition
+            assertDiskSize("x");
+            for (String partition : PARTITIONS) {
+                Assert.assertEquals(partition, 1, ff.countWalks(partition));
+            }
+
+            // the next call walks the composite partition again and, as always, the last one
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-04"));
+            Assert.assertEquals(1, ff.countWalks("2024-01-05"));
+
+            // past the window the cache walks the composite partition once more and keeps its size
+            setCurrentMicros(currentMicros + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS * 1000L);
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
         });
     }
 
@@ -1135,6 +1149,56 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
         Assert.assertEquals(expected, measureDiskSize(tableName));
         return expected;
+    }
+
+    // A merge-append commit reserves file space for every row it may write, commits _txn and only
+    // then gives back what it did not write: a call in between measures files about to shrink.
+    // The call is either the first one that sees the table, or one that finds the partition's _txn
+    // entry changed.
+    private static void assertDoesNotCacheSizeMeasuredBeforeWriterTrimsIt(boolean isFirstSighting) throws Exception {
+        final InterleavingFilesFacade ff = new InterleavingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, rpad('a', 4_000, 'b') FROM long_sequence(50)");
+            drainWalQueue();
+            // the first late write makes 2024-01-02 composite and leaves its files open in the writer
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 8_640_000_000L), x, rpad('c', 4_000, 'd') FROM long_sequence(10)");
+            drainWalQueue();
+            setClockPastRacyWindow();
+            if (!isFirstSighting) {
+                assertDiskSize("x");
+            }
+            Assert.assertEquals(isFirstSighting ? 0 : 1, engine.getTableDiskSizeCache().getTableCount());
+
+            // replaces the 10 rows of 2024-01-02 and adds 10: the commit reserves room for 30 rows and writes 20
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02', 4_320_000_000L), x, rpad('e', 4_000, 'f') FROM long_sequence(20)");
+            final AtomicLong sizeBeforeTrim = new AtomicLong(-1);
+            ff.onTruncate(() -> {
+                try (TableReader reader = engine.getReader("x")) {
+                    if (reader.getTxFile().getPartitionSize(1) != 20) {
+                        // the commit has not landed in _txn yet
+                        return;
+                    }
+                }
+                try (Path path = new Path()) {
+                    sizeBeforeTrim.accumulateAndGet(Files.getDirSize(tableDir(path, "x")), Math::max);
+                }
+                measureDiskSizeOnThisThread("x");
+            });
+            drainWalQueue();
+            ff.assertFired();
+            ff.onTruncate(null);
+
+            final long size;
+            try (Path path = new Path()) {
+                size = Files.getDirSize(tableDir(path, "x"));
+            }
+            Assert.assertTrue(
+                    "the writer trimmed nothing after the commit [before=" + sizeBeforeTrim.get() + ", after=" + size + ']',
+                    sizeBeforeTrim.get() > size
+            );
+            assertDiskSize("x");
+        });
     }
 
     private static void createDailyTable(String tableName, boolean isWal) throws SqlException {

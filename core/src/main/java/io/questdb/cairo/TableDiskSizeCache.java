@@ -108,6 +108,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * that are about to shrink. A partition that got such a write is walked on every call inside the
  * window and once more after it.
  * <p>
+ * A call that holds no earlier entry of a partition cannot see a change, so the window also
+ * starts when the cache first measures a composite partition, which is what such a commit leaves
+ * behind: after a server start, an eviction of the table or a TTL of 0, and when a newer partition
+ * replaces it as the last one. Any other partition measured for the first time is kept at once.
+ * <p>
  * Callers measuring the same table serialize on a per-table lock; different tables proceed in
  * parallel.
  * <p>
@@ -269,7 +274,8 @@ public class TableDiskSizeCache {
         private long rowCount = -1;
         // cached size, -1 when there is none
         private long size = -1;
-        // time of the measurement that first saw the current _txn entry replace another one
+        // time of the measurement that first saw the current _txn entry replace another one, or that
+        // first saw the partition as a composite one
         private long txnEntryChangedAt = Long.MIN_VALUE / 2;
         // index of the partition in the _txn snapshot of the current measurement round
         private int txnIndex;
@@ -451,10 +457,11 @@ public class TableDiskSizeCache {
             }
             final long now = clock.getTicks();
             if (partition.rowCount != rowCount || partition.versionWord != versionWord) {
-                if (partition.rowCount > -1) {
+                if (partition.rowCount > -1 || txReader.isPartitionComposite(index)) {
                     // A commit changed the partition's files in place. The writer may still give back
                     // the space the commit reserved and did not write, which it does right after the
                     // commit and which nothing shows, so the cache keeps no size until the window passes.
+                    // A composite partition seen for the first time may be right after such a commit.
                     partition.txnEntryChangedAt = now;
                 }
                 partition.rowCount = rowCount;
