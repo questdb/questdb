@@ -182,6 +182,33 @@ public class BindVariableServiceImplTest {
             // a value after NULL, set through the STRING setter
             bindVariableService.setStr(0, "R");
             assertCharConversions("R", 1, function);
+
+            // setters of other types: a number from 0 to 9 becomes its digit
+            bindVariableService.setByte(0, (byte) 1);
+            assertCharConversions("1", 1, function);
+            bindVariableService.setShort(0, (short) 2);
+            assertCharConversions("2", 1, function);
+            bindVariableService.setInt(0, 3);
+            assertCharConversions("3", 1, function);
+            bindVariableService.setLong(0, 4);
+            assertCharConversions("4", 1, function);
+            bindVariableService.setDate(0, 5);
+            assertCharConversions("5", 1, function);
+            bindVariableService.setVarchar(0, new Utf8String("é"));
+            assertCharConversions("é", 2, function);
+
+            // a NULL number is a NULL CHAR
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getVarcharA(null));
+            bindVariableService.setLong(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+            bindVariableService.setInt(0, 6);
+            assertCharConversions("6", 1, function);
+            bindVariableService.setDate(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharB(null));
         });
     }
 

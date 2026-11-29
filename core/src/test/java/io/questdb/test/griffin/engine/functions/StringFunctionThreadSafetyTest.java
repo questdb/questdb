@@ -115,6 +115,9 @@ public class StringFunctionThreadSafetyTest extends BaseFunctionFactoryTest {
                     {"'abc'::VARCHAR", true},
                     {"'a'", true},
                     {"'é'::CHAR", true},
+                    // the user functions resolve the identity once, in init(), and only read it after
+                    {"current_user()", true},
+                    {"session_user()", true},
                     // functions with no string-like part
                     {"x + 1", true},
                     {"x > 0", true},
@@ -128,15 +131,13 @@ public class StringFunctionThreadSafetyTest extends BaseFunctionFactoryTest {
                     {"nullif(CASE WHEN x > 0 THEN 'PNP' ELSE 'QQ' END, 'QQ')", false},
                     {"nullif(CASE WHEN x > 0 THEN 'PNP'::VARCHAR ELSE 'QQ'::VARCHAR END, 'QQ'::VARCHAR)", false},
                     {"nullif(CASE WHEN x > 0 THEN 'P' ELSE 'Q' END, 'Q')", false},
-                    // casts and catalogue functions that used to follow their argument or report true
+                    // casts that used to follow their argument
                     {"(x > 0)::STRING", false},
                     {"(x > 0)::SYMBOL", false},
                     {"(x > 0)::CHAR", false},
                     {"x::CHAR", false},
                     {"(x > 0)::SYMBOL::STRING", false},
                     {"(x > 0)::SYMBOL::VARCHAR", false},
-                    {"current_user()", false},
-                    {"session_user()", false},
                     // a consumer follows its string-like argument
                     {"length(CASE WHEN x > 0 THEN 'PNP' ELSE 'QQ' END)", false},
                     {"length_bytes(CASE WHEN x > 0 THEN 'PNP' ELSE 'QQ' END) = 3", false},
