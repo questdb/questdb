@@ -37,7 +37,6 @@ import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.LiveViewWindowDescription;
 import io.questdb.griffin.model.ExpressionNode;
@@ -997,7 +996,8 @@ final class WindowBinder {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode selected = model.getColumns().getQuick(i).getAst();
             final ExpressionNode ast = copyWindowSyntax(selected, selected);
-            if (ast.windowExpression != null && isConstantCount(ast)) {
+            ctx.classifyRowCount(ast, executionContext);
+            if (ast.windowExpression != null && ctx.isConstantRowCount(ast)) {
                 ast.rhs = null;
                 ast.paramCount = 0;
             }
@@ -1114,7 +1114,7 @@ final class WindowBinder {
         final Function constant = ctx.preparedRoot(bound);
         final long value;
         try {
-            if (constant instanceof CharConstant) {
+            if (ColumnType.tagOf(constant.getType()) == ColumnType.CHAR) {
                 final long digit = constant.getChar(null) - '0';
                 value = digit > -1 && digit < 10 ? digit : Numbers.LONG_NULL;
             } else {

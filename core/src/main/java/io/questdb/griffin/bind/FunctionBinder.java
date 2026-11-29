@@ -247,7 +247,24 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return bindRoot(null, name, position, args, input, null, ColumnType.UNDEFINED, executionContext);
+        return bindCall(name, position, args, 0, args.size(), input, executionContext);
+    }
+
+    /**
+     * Binds a call over the already-bound arguments {@code args} holds from {@code lo} up to {@code hi}, as
+     * {@link #bindCall(CharSequence, int, ObjList, OutputSchema, SqlExecutionContext)} binds one over all of them, so a
+     * caller can stack the arguments of the calls it nests in one list.
+     */
+    public BoundExpression bindCall(
+            CharSequence name,
+            int position,
+            ObjList<? extends BoundExpression> args,
+            int lo,
+            int hi,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return bindRoot(null, name, position, args, lo, hi, input, null, ColumnType.UNDEFINED, executionContext);
     }
 
     @Override
@@ -270,6 +287,23 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         callArguments.add(left);
         callArguments.add(right);
         return bindCall(name, position, input, executionContext);
+    }
+
+    @Override
+    public BoundExpression bindEmptyGroupValue(
+            FunctionFactory.EmptyGroupValue value,
+            int type,
+            int position,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ConstantExpression constant = switch (value) {
+            case NULL -> ctx.planNodes.constants.next().ofNull(position);
+            case ZERO -> ctx.planNodes.constants.next().ofInt(0, position);
+            case TRUE -> ctx.planNodes.constants.next().ofBoolean(true, position);
+        };
+        return constant.getDataType() == type ? constant
+                : bindCall("cast", position, constant, ctx.planNodes.types.next().of(type, position), input, executionContext);
     }
 
     /**
@@ -812,7 +846,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         scope.nativeTimestampIds = nativeTimestampIds;
         scope.nestedWindowPosition = -1;
         try {
-            return bindRoot(node, null, 0, null, input, inputAlias, preferredType, executionContext);
+            return bindRoot(node, null, 0, null, 0, 0, input, inputAlias, preferredType, executionContext);
         } finally {
             scope.bindingRole = null;
             scope.replacementNodes = null;
@@ -822,14 +856,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Pushes the bound arguments as the operands of the named call, last argument first as a post-order walk visits
-     * them, then resolves the call over them.
+     * Pushes the bound arguments {@code args} holds from {@code lo} up to {@code hi} as the operands of the named call,
+     * last argument first as a post-order walk visits them, then resolves the call over them.
      */
-    private void bindCallArguments(CharSequence name, int position, ObjList<? extends BoundExpression> args) throws SqlException {
-        for (int i = args.size() - 1; i >= 0; i--) {
+    private void bindCallArguments(CharSequence name, int position, ObjList<? extends BoundExpression> args, int lo, int hi) throws SqlException {
+        for (int i = hi - 1; i >= lo; i--) {
             pushArgument(args.getQuick(i));
         }
-        pushFunction(resolveCall(name, position, isGroupBy(name) ? CallRole.AGGREGATE_ROOT : CallRole.ROOT, false, args.size()), position);
+        pushFunction(resolveCall(name, position, isGroupBy(name) ? CallRole.AGGREGATE_ROOT : CallRole.ROOT, false, hi - lo), position);
     }
 
     /**
@@ -851,14 +885,16 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Binds one root, the expression tree of the node or, without a node, the named call over already-bound
-     * arguments, and hands its built root to the prepared functions.
+     * Binds one root, the expression tree of the node or, without a node, the named call over the already-bound
+     * arguments {@code args} holds from {@code lo} up to {@code hi}, and hands its built root to the prepared functions.
      */
     private BoundExpression bindRoot(
             ExpressionNode node,
             CharSequence callName,
             int callPosition,
             ObjList<? extends BoundExpression> args,
+            int lo,
+            int hi,
             OutputSchema input,
             CharSequence inputAlias,
             int preferredType,
@@ -881,7 +917,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final boolean isUpdateAssignment = scope.bindingRole == BindingRole.UPDATE_ASSIGNMENT;
         try {
             if (node == null) {
-                bindCallArguments(callName, callPosition, args);
+                bindCallArguments(callName, callPosition, args, lo, hi);
             } else {
                 bindTree(node, executionContext);
             }
@@ -911,7 +947,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             for (int i = functionStack.size() - 1; i >= functionMark; i--) {
                 Misc.free(functionStack.getQuick(i), th);
             }
-            ctx.preparedFunctions.closeOnFailure(preparationMark, th);
+            ctx.preparedFunctions.closeSince(preparationMark, th);
             throw th;
         } finally {
             sqlExecutionContext = previousContext;

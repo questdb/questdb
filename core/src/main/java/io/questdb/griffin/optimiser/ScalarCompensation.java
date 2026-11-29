@@ -626,9 +626,7 @@ final class ScalarCompensation implements Mutable {
 
     private BoundExpression zeroCoalesce(ColumnExpression value, OutputSchema input) throws SqlException {
         final int position = value.getPosition();
-        final ConstantExpression zero = ColumnType.tagOf(value.getDataType()) == ColumnType.DOUBLE
-                ? planNodes.constants.next().ofDouble(0.0, position) : planNodes.constants.next().ofInt(0, position);
-        return context.bindCall("coalesce", position, value, zero, input);
+        return context.bindCall("coalesce", position, value, context.bindEmptyGroupValue(EmptyGroupValue.ZERO, value.getDataType(), position, input), input);
     }
 
 

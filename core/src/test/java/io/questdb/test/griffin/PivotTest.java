@@ -36,6 +36,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.griffin.CompiledQuery;
@@ -54,6 +55,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -4033,6 +4035,68 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotFillerBindsOnceUnlessItReadsAForKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v LONG)");
+            execute("INSERT INTO t VALUES ('a', 1), ('b', 2), ('a', 4)");
+            final AtomicInteger constructionCount = new AtomicInteger();
+            registerAdminScalar(new AtomicInteger(SqlExecutionRequirements.NONE), constructionCount);
+            try {
+                final String[] lists = {"'a', 'c'", "'a', 'c', 'd', 'e', 'f', 'g'"};
+                final int[] counts = new int[lists.length];
+                for (int i = 0; i < lists.length; i++) {
+                    constructionCount.set(0);
+                    Misc.free(select("SELECT * FROM t PIVOT (count() + length(admin_scalar()) FOR k IN (" + lists[i] + "))"));
+                    counts[i] = constructionCount.get();
+                }
+                Assert.assertEquals(counts[0], counts[1]);
+                for (int i = 0; i < lists.length; i++) {
+                    constructionCount.set(0);
+                    Misc.free(select("SELECT * FROM t PIVOT (count() + length(admin_scalar()) + length(k) FOR k IN (" + lists[i] + "))"));
+                    counts[i] = constructionCount.get();
+                }
+                Assert.assertEquals(counts[0] + 4, counts[1]);
+
+                final String expected = """
+                        a\tc\td
+                        3\t1\t1
+                        """;
+                assertQuery("SELECT * FROM t PIVOT (count() + length(admin_scalar()) FOR k IN ('a', 'c', 'd'))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("""
+                        SELECT count(CASE WHEN k = 'a' THEN 1 END) + length('a') a, count(CASE WHEN k = 'c' THEN 1 END) + length('a') c,
+                            count(CASE WHEN k = 'd' THEN 1 END) + length('a') d
+                        FROM t
+                        """)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                final String keyed = """
+                        a\tc\tdd
+                        4\t2\t3
+                        """;
+                assertQuery("SELECT * FROM t PIVOT (count() + length(admin_scalar()) + length(k) FOR k IN ('a', 'c', 'dd'))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(keyed);
+                assertQuery("""
+                        SELECT count(CASE WHEN k = 'a' THEN 1 END) + length('a') + length('a') a,
+                            count(CASE WHEN k = 'c' THEN 1 END) + length('a') + length('c') c,
+                            count(CASE WHEN k = 'dd' THEN 1 END) + length('a') + length('dd') dd
+                        FROM t
+                        """)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(keyed);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "admin_scalar");
+            }
+        });
+    }
+
+    @Test
     public void testPivotFloatingKeyBindsLinearlyInItsInValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d DOUBLE, f FLOAT, l LONG, v LONG)");
@@ -4112,7 +4176,97 @@ public class PivotTest extends AbstractSqlParserTest {
             bindVariableService.setDouble(0, 0.0);
             bindVariableService.setDouble(1, 1.0);
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN ($1, $2))")
-                    .fails(40, "constant expected");
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            $1\t$2
+                            3\t4
+                            """);
+            assertQuery("SELECT sum(CASE WHEN d = $1 THEN v END) a, sum(CASE WHEN d = $2 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            3\t4
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyRuntimeConstantInValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, s SYMBOL, v LONG)");
+            execute("""
+                    INSERT INTO t VALUES (0.5, 0.5, 'a', 1), (1.5, 1.5, 'a', 2), (1.5, 1.5, 'b', 4), (0.5, 0.5, 'b', 8),
+                        (1.50000000005, 1.5, 'a', 16), (2.5, 2.5, 'b', 32), (NULL, NULL, 'a', 64)
+                    """);
+            final String twoColumns = """
+                    a_a\ta_b\tb_a\tb_b
+                    1\t8\t18\t4
+                    """;
+            final String oneColumn = """
+                    a\tb
+                    9\t22
+                    """;
+            final String reference = """
+                    SELECT sum(CASE WHEN d = 0.5 AND s = 'a' THEN v END) a_a, sum(CASE WHEN d = 0.5 AND s = 'b' THEN v END) a_b,
+                        sum(CASE WHEN d = $1 AND s = 'a' THEN v END) b_a, sum(CASE WHEN d = $1 AND s = 'b' THEN v END) b_b
+                    FROM t
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 1.5);
+            for (String key : new String[]{"d", "f"}) {
+                assertQuery("SELECT * FROM t PIVOT (sum(v) FOR " + key + " IN (0.5 AS a, $1 AS b) s IN ('a' AS a, 'b' AS b))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(twoColumns);
+                assertQuery("SELECT * FROM t PIVOT (sum(v) FOR " + key + " IN (0.5 AS a, $1 AS b))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(oneColumn);
+            }
+            assertQuery(reference).noRandomAccess().expectSize().returns(twoColumns);
+            assertQuery("SELECT sum(CASE WHEN d = 0.5 THEN v END) a, sum(CASE WHEN d = $1 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(oneColumn);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, $1) s IN ('a', 'b'))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("keyFunctions: [case([d=0.5,0.5,d=$0::double,$0::double,d])]")
+                    .returns("""
+                            0.5_a\t0.5_b\t$1_a\t$1_b
+                            1\t8\t18\t4
+                            """);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, 1.5) s IN ('a', 'b'))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("keyFunctions: [case([0.5,1.5,d,d])]")
+                    .returns("""
+                            0.5_a\t0.5_b\t1.5_a\t1.5_b
+                            1\t8\t18\t4
+                            """);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, now()::long::double) s IN ('a', 'b'))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            0.5_a\t0.5_b\tnow()::long::double_a\tnow()::long::double_b
+                            1\t8\tnull\tnull
+                            """);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0, 1.2e-10, $1))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+
+            // the same compiled query over new values: = finds the key 1.50000000005 equal to both IN values
+            try (RecordCursorFactory factory = select("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5 AS a, $1 AS b) s IN ('a' AS a, 'b' AS b))")) {
+                for (double value : new double[]{1.5, 2.5, 0.5, Double.NaN, 1.50000000005}) {
+                    bindVariableService.setDouble(0, value);
+                    final StringSink expected = new StringSink();
+                    printSql(reference, expected);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    }
+                }
+            }
         });
     }
 
@@ -4129,6 +4283,15 @@ public class PivotTest extends AbstractSqlParserTest {
                     .fails(45, "PIVOT IN values 0.0 and 2.0E-10 are too close to tell apart");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (2e-10, 0.0))")
                     .fails(47, "PIVOT IN values 2.0E-10 and 0.0 are too close to tell apart");
+            // the computed middle of the two misses the one DOUBLE that equals both, 2e-10
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (1e-10, 3e-10))")
+                    .fails(47, "PIVOT IN values 1.0E-10 and 3.0E-10 are too close to tell apart");
+            assertQuery("SELECT 2e-10 = 1e-10 a, 2e-10 = 3e-10 b, 1e-10 = 3e-10 c")
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            true\ttrue\tfalse
+                            """);
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9e-10))")
                     .fails(45, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.99999988792e-10))")
@@ -4182,6 +4345,128 @@ public class PivotTest extends AbstractSqlParserTest {
                             a\tb
                             null\tnull
                             """);
+        });
+    }
+
+    @Test
+    public void testPivotInTextValuesOfTemporalKeyReadAsInstants() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tt (g SYMBOL, ts TIMESTAMP, ns TIMESTAMP_NS, dt DATE, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tt VALUES
+                        ('g1', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000Z', 1),
+                        ('g1', '2024-01-05T10:00:00.000000Z', '2024-01-05T10:00:00.000000000Z', '2024-01-05T10:00:00.000Z', 2),
+                        ('g2', '2024-01-07T10:00:00.000000Z', '2024-01-07T10:00:00.000000000Z', '2024-01-07T10:00:00.000Z', 4),
+                        ('g3', '2024-02-01T10:00:00.000000Z', '2024-02-01T10:00:00.000000000Z', '2024-02-01T10:00:00.000Z', 8)
+                    """);
+            for (String key : new String[]{"ts", "ns", "dt"}) {
+                final String one = """
+                        g\tc
+                        g1\t1
+                        """;
+                assertQuery("SELECT * FROM tt PIVOT (count() c FOR " + key + " IN ('2024-01' AS a) GROUP BY g)")
+                        .expectSize()
+                        .returns(one.replace("\tc", "\ta_c"));
+                assertQuery("SELECT g, count() c FROM tt WHERE " + key + " = '2024-01' GROUP BY g")
+                        .expectSize()
+                        .returns(one);
+                final String two = """
+                        g\ta\tb
+                        g1\t1\t0
+                        """;
+                assertQuery("SELECT * FROM tt PIVOT (count() FOR " + key + " IN ('2024-01' AS a, '2024-02' AS b) GROUP BY g)")
+                        .expectSize()
+                        .returns(two);
+                assertQuery("SELECT g, count(CASE WHEN " + key + " = '2024-01' THEN 1 END) a, count(CASE WHEN " + key + " = '2024-02' THEN 1 END) b FROM tt "
+                        + "WHERE " + key + " = '2024-01' OR " + key + " = '2024-02' GROUP BY g")
+                        .expectSize()
+                        .returns(two);
+                assertQuery("SELECT * FROM tt PIVOT (sum(x) FOR " + key + " IN ('2024-01-05T10:00:00', '2024-01'))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                2024-01-05T10:00:00\t2024-01
+                                2\t1
+                                """);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "2024-01");
+                assertQuery("SELECT * FROM tt PIVOT (count() c FOR " + key + " IN ($1 AS a) GROUP BY g)")
+                        .expectSize()
+                        .returns(one.replace("\tc", "\ta_c"));
+                assertQuery("SELECT g, count() c FROM tt WHERE " + key + " = $1 GROUP BY g")
+                        .expectSize()
+                        .returns(one);
+                final String query = "SELECT * FROM tt PIVOT (sum(x) FOR " + key + " IN ('2024-01-01;1d'))";
+                assertQuery(query).fails(query.indexOf('\''), "Invalid date [str=2024-01-01;1d]");
+                final String count = "SELECT * FROM tt PIVOT (count() FOR " + key + " IN ('2024-01', '2024-01-01;1d'))";
+                assertQuery(count).fails(count.lastIndexOf("'2024"), "Invalid date [str=2024-01-01;1d]");
+            }
+            assertQuery("SELECT * FROM tt PIVOT (count() FOR ts IN (SELECT '2024-01' FROM long_sequence(1)))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            2024-01
+                            1
+                            """);
+            assertQuery("SELECT * FROM tt PIVOT (count() FOR ts IN ('2024-01-01T00:00:00.000000001' AS a, '2024-01-05T10:00:00.000000000' AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            0\t1
+                            """);
+            assertQuery("SELECT count(CASE WHEN ts = '2024-01-01T00:00:00.000000001' THEN 1 END) a, count(CASE WHEN ts = '2024-01-05T10:00:00.000000000' THEN 1 END) b FROM tt")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            0\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotRuntimeConstantInValueOfLoneForColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL, k VARCHAR, n STRING, v LONG)");
+            execute("INSERT INTO t VALUES ('a', 'a', 'a', 1), ('b', 'b', 'b', 2), ('a', 'a', 'a', 4), ('c', 'c', 'c', 8), (NULL, NULL, NULL, 16)");
+            final String expected = """
+                    x\ty
+                    5\t2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            for (String key : new String[]{"s", "k", "n"}) {
+                assertQuery("SELECT * FROM t PIVOT (sum(v) FOR " + key + " IN ($1 AS x, 'b' AS y))")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("SELECT sum(CASE WHEN " + key + " = $1 THEN v END) x, sum(CASE WHEN " + key + " = 'b' THEN v END) y FROM t")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            }
+            try (RecordCursorFactory factory = select("SELECT * FROM t PIVOT (sum(v) FOR s IN ($1 AS x, 'b' AS y))")) {
+                for (String value : new String[]{"c", "b", null, "z"}) {
+                    bindVariableService.setStr(0, value);
+                    final StringSink expectedSink = new StringSink();
+                    printSql("SELECT sum(CASE WHEN s = $1 THEN v END) x, sum(CASE WHEN s = 'b' THEN v END) y FROM t", expectedSink);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedSink, cursor, factory.getMetadata(), true, new StringSink());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPivotInListValueReadsNoColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, s SYMBOL, v LONG)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (v))").fails(40, "Invalid column: v");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, v + 1) s IN ('a'))").fails(45, "Invalid column: v");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (rnd_double()))").fails(40, "constant expected");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR s IN ('a', (SELECT max(s) FROM t)))").fails(46, "constant expected");
         });
     }
 
@@ -4411,7 +4696,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
                                 GroupBy vectorized: false
                                   keys: [s]
-                                  values: [sum(sum)]
+                                  values: [sum(sum(px))]
                                     Window Fast Join
                                       vectorized: true
                                       symbol: s=sym
@@ -4503,7 +4788,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
                                 GroupBy vectorized: false
                                   keys: [s]
-                                  values: [sum(sum)]
+                                  values: [sum(sum(px))]
                                     Empty table
                             """)
                     .returns("""
@@ -4857,6 +5142,25 @@ public class PivotTest extends AbstractSqlParserTest {
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (first_not_null(px) FOR s IN ('a', 'b'))", 103, "PIVOT over WINDOW JOIN supports only sum, count, min, max, avg, first and last aggregates");
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (count() FOR count IN (1))", 115, "Invalid column: count");
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (avg(px) FOR sum IN (1))", 115, "Invalid column: sum");
+        });
+    }
+
+    @Test
+    public void testPivotWindowJoinAggregatesTakeTheNamesOfTheirMeasures() throws Exception {
+        assertMemoryLeak(() -> {
+            createWindowJoinTables();
+            assertQuery("""
+                    SELECT * FROM t
+                    WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    PIVOT (sum(px) total, max(px) hi, first(px) f, count() c FOR s IN ('a', 'b'))
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("values: [sum(total),max(hi),first_not_null(f),sum(count),")
+                    .returns("""
+                            a_total\ta_hi\ta_f\ta_c\tb_total\tb_hi\tb_f\tb_c
+                            250.0\t100.0\t10.0\t5\t45.0\t20.0\t20.0\t3
+                            """);
         });
     }
 
@@ -6180,7 +6484,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           keys: [name]
                             GroupBy vectorized: false
                               keys: [name]
-                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0])),sum(case([(year=2000 and country='NL'),count_dis,0])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0])),sum(case([(year=2000 and country='US'),count_dis,0])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0])),sum(case([(year=2010 and country='NL'),count_dis,0])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0])),sum(case([(year=2010 and country='US'),count_dis,0]))]
+                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),sum(case([(year=2000 and country='NL'),count_dis,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),sum(case([(year=2000 and country='US'),count_dis,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),sum(case([(year=2010 and country='NL'),count_dis,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L])),sum(case([(year=2010 and country='US'),count_dis,0L]))]
                                 Async Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population),count_distinct(population)]
@@ -6218,7 +6522,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           keys: [name]
                             GroupBy vectorized: false
                               keys: [name]
-                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0]))]
+                              values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L]))]
                                 Async Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population)]

@@ -292,20 +292,17 @@ final class BindScope implements Mutable {
     }
 
     /**
-     * The index of the aggregate of the block that is {@code node} or computes the same value: the same node, an equal
-     * expression tree, or another row count; -1 when there is none.
+     * The index of the aggregate of the block that is {@code node} or computes the same value as an equal expression
+     * tree; -1 when there is none.
      */
     int findAggregateNode(ExpressionNode node) {
         final int identity = aggregateNodes.indexOf(node);
         if (identity >= 0) {
             return identity;
         }
-        final boolean isRowCount = BindContext.isRowCount(node);
         final int hash = ExpressionNode.hashNodesExact(node);
         for (int i = 0, n = aggregateNodes.size(); i < n; i++) {
-            final ExpressionNode aggregate = aggregateNodes.getQuick(i);
-            if (aggregateHashes.getQuick(i) == hash && ExpressionNode.compareNodesExact(node, aggregate)
-                    || isRowCount && BindContext.isRowCount(aggregate)) {
+            if (aggregateHashes.getQuick(i) == hash && ExpressionNode.compareNodesExact(node, aggregateNodes.getQuick(i))) {
                 return i;
             }
         }

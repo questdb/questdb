@@ -6329,6 +6329,41 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMasterErrorsBeforeSlaveErrors() throws Exception {
+        // timestamp types don't matter for this test
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            prepareTable();
+            final String window = " WINDOW JOIN nope2 p ON (t.sym = p.sym) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW";
+            assertQuery("SELECT t.sym, sum(p.price) FROM nope1 t" + window)
+                    .noLeakCheck()
+                    .fails(32, "table does not exist [table=nope1]");
+            assertQuery("SELECT t.sym, sum(p.price) FROM trades t" + window)
+                    .noLeakCheck()
+                    .fails(53, "table does not exist [table=nope2]");
+            assertQuery("SELECT t.sym, sum(p.price) FROM nope1 t JOIN nope3 u ON t.sym = u.sym" + window)
+                    .noLeakCheck()
+                    .fails(32, "table does not exist [table=nope1]");
+            assertQuery("SELECT * FROM nope1 t" + window + " PIVOT (sum(price) FOR sym IN ('A', 'B'))")
+                    .noLeakCheck()
+                    .fails(14, "table does not exist [table=nope1]");
+            assertQuery("""
+                    SELECT t.sym, sum(p.price) FROM (SELECT nope1 FROM trades) t
+                    WINDOW JOIN (SELECT nope2 FROM prices) p ON (t.sym = p.sym) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW
+                    """)
+                    .noLeakCheck()
+                    .fails(40, "Invalid column: nope1");
+            assertQuery("""
+                    SELECT t.sym, sum(p.price) FROM trades t
+                    WINDOW JOIN (SELECT nope2 FROM prices) p ON (t.sym = p.sym) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW
+                    """)
+                    .noLeakCheck()
+                    .fails(61, "Invalid column: nope2");
+        });
+    }
+
+    @Test
     public void testMasterFilterLimit() throws Exception {
         // timestamp types don't matter for this test
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);

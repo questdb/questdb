@@ -149,6 +149,44 @@ public final class DoubleKeyIndex {
     }
 
     /**
+     * Returns the index of a key that {@link Numbers#equals(double, double)} tells apart from the value although a
+     * value of the type of the keys, FLOAT where {@code isFloat} holds and DOUBLE otherwise, equals both, or -1 when no
+     * key is such. The value equals no key.
+     * <p>
+     * A value that equals both lies in the cell of the value or a cell next to it, and the cell of that value holds
+     * both keys, so the three cells hold every such key. From 2^19 up equal values are identical, so no key but the
+     * value itself shares a value with it.
+     */
+    public int indexOfIndistinct(double value, boolean isFloat) {
+        assert indexOf(value) == -1 : "the value equals a key";
+        final long bits = Double.doubleToRawLongBits(value);
+        if (isNull(bits) || !isOnGrid(bits)) {
+            return -1;
+        }
+        final int keyCount = keys.size();
+        if (isScanned(keyCount)) {
+            for (int i = 0; i < keyCount; i++) {
+                if (hasCommonKey(keys.getQuick(i), value, isFloat)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        final long home = cellOf(value);
+        for (long cell = home - 1; cell <= home + 1; cell++) {
+            int slot = homeSlot(cell);
+            long slotCell;
+            while ((slotCell = cells[slot]) != EMPTY) {
+                if (slotCell == cell && hasCommonKey(keyValues[slot], value, isFloat)) {
+                    return keyIndexes[slot];
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Returns how many entries {@link #indexOf(double)} may compare the value with: every key when it
      * scans them, otherwise the full slots from the value's home slot to the next empty one. Tests
      * check that it stays small however many keys there are.
@@ -178,6 +216,44 @@ public final class DoubleKeyIndex {
         return (long) (value * CELLS_PER_UNIT);
     }
 
+    /**
+     * The greatest double, or the least, that {@link Numbers#equals(double, double)} finds equal to {@code value},
+     * which is not NULL. The rounded difference of a double and the value grows with their distance, so the doubles
+     * equal to the value form a range around it, which ends within four tolerances of it: a binary search over the
+     * doubles in their order finds its end, which near zero lies many doubles from where the tolerance puts it.
+     */
+    private static double equalBound(double value, boolean isUp) {
+        long equal = orderOf(value);
+        long unequal = orderOf(isUp ? Math.nextUp(value + 4 * Numbers.DOUBLE_TOLERANCE) : Math.nextDown(value - 4 * Numbers.DOUBLE_TOLERANCE));
+        while (Math.abs(unequal - equal) > 1) {
+            final long middle = equal + (unequal - equal) / 2;
+            if (Numbers.equals(valueOf(middle), value)) {
+                equal = middle;
+            } else {
+                unequal = middle;
+            }
+        }
+        return valueOf(equal);
+    }
+
+    /**
+     * Whether a FLOAT value, or a DOUBLE value, equals both {@code a} and {@code b}: one lies in both the ranges of the
+     * doubles equal to each, see {@link #equalBound}.
+     */
+    private static boolean hasCommonKey(double a, double b, boolean isFloat) {
+        // the values that equal both lie within a tolerance of each, a few ulps of rounding aside
+        if (!(Math.abs(a - b) <= 4 * Numbers.DOUBLE_TOLERANCE)) {
+            return false;
+        }
+        final double lo = Math.max(equalBound(a, false), equalBound(b, false));
+        final double hi = Math.min(equalBound(a, true), equalBound(b, true));
+        if (!isFloat) {
+            return lo <= hi;
+        }
+        final float least = (float) lo;
+        return (least < lo ? Math.nextUp(least) : least) <= hi;
+    }
+
     private static boolean isNull(long bits) {
         return (bits & EXPONENT_BITS) == EXPONENT_BITS;
     }
@@ -193,6 +269,16 @@ public final class DoubleKeyIndex {
     // the cell a value is looked up under: its grid cell, or its bits from 2^30 up
     private static long lookupCell(double value, long bits) {
         return isOnGrid(bits) ? cellOf(value) : bits;
+    }
+
+    // the doubles in ascending order as longs, -0.0 and 0.0 alike
+    private static long orderOf(double value) {
+        final long bits = Double.doubleToRawLongBits(value);
+        return bits < 0 ? Long.MIN_VALUE - bits : bits;
+    }
+
+    private static double valueOf(long order) {
+        return Double.longBitsToDouble(order < 0 ? Long.MIN_VALUE - order : order);
     }
 
     private void allocate(int capacity) {

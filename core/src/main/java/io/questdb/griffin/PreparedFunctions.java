@@ -42,7 +42,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
-import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -115,27 +115,19 @@ public final class PreparedFunctions implements Mutable {
     }
 
     /**
-     * Closes the roots prepared since {@code mark} for an expression the binder abandons before any consumer adopts
-     * it; the roots prepared earlier stay with their consumers.
+     * Closes the roots prepared since {@code mark}, which no consumer adopted: those of an expression the binder
+     * abandons, or, with the {@code primary} failure that close failures chain onto, those of a binding that fails, in
+     * which the parser owns its partial roots. The roots prepared earlier stay with their consumers.
      */
-    public void closeAbandoned(int mark) {
+    public void closeSince(int mark, @Nullable Throwable primary) {
         for (int i = mark, n = prepared.size(); i < n; i++) {
             final Entry entry = prepared.getQuick(i);
             if (isOwned(entry)) {
-                Misc.free(detach(entry));
-            }
-        }
-    }
-
-    /**
-     * Closes the roots prepared since {@code mark} when their binding fails; the parser owns its partial roots and
-     * the roots prepared earlier stay with their consumers.
-     */
-    public void closeOnFailure(int mark, @NotNull Throwable primary) {
-        for (int i = mark, n = prepared.size(); i < n; i++) {
-            final Entry entry = prepared.getQuick(i);
-            if (isOwned(entry)) {
-                Misc.free(detach(entry), primary);
+                if (primary == null) {
+                    Misc.free(detach(entry));
+                } else {
+                    Misc.free(detach(entry), primary);
+                }
             }
         }
     }
@@ -203,7 +195,7 @@ public final class PreparedFunctions implements Mutable {
     }
 
     /**
-     * The position of the next root, from which {@link #closeOnFailure} closes.
+     * The position of the next root, from which {@link #closeSince} closes.
      */
     public int mark() {
         return prepared.size();

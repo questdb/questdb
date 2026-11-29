@@ -463,6 +463,22 @@ final class TemporalJoinBinder {
         setter.set(bound, null, 0, timeUnit, position);
     }
 
+    /**
+     * Binds the sources of the WINDOW JOIN from {@code first} on, its slaves, as the steps of {@code plan}.
+     */
+    private void bindWindowJoinSlaves(WindowJoinPlan plan, ObjList<QueryModel> sources, int first, CharSequence masterAlias,
+                                      SqlExecutionContext executionContext) throws SqlException {
+        for (int i = first, n = sources.size(); i < n; i++) {
+            final QueryModel occurrence = sources.getQuick(i);
+            final LogicalPlan slave = binder.bindSource(occurrence, executionContext);
+            final WindowJoinStep step = ctx.planNodes.windowJoinSteps.next().of(slave, masterAlias, sourceAlias(occurrence),
+                    occurrence.getWindowJoinContext().isIncludePrevailing(), occurrence.getJoinKeywordPosition());
+            step.setTableSource(occurrence.getNestedModel() == null && occurrence.getTableNameExpr() != null
+                    && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
+            plan.getSteps().add(step);
+        }
+    }
+
     private void bindWindowJoinBounds(WindowJoinStep step, WindowJoinContext syntax, OutputSchema master,
                                       SqlExecutionContext executionContext) throws SqlException {
         bindWindowJoinBound(step::setLo, syntax.getLoKind(), syntax.getLoKindPos(), WindowJoinContext.PRECEDING, syntax.getLoExpr(),
@@ -996,26 +1012,25 @@ final class TemporalJoinBinder {
         rejectWindows(model, source, "WINDOW functions are not allowed in WINDOW JOIN queries");
         final QueryModel masterModel = sources.getQuick(0);
         final CharSequence masterAlias = first > 1 ? null : sourceAlias(masterModel);
-        // The slaves bind first: a conjunct the caller adds to the master's WHERE rejects a read of a slave column
-        // before it binds over the master, which does not hold the column.
+        // The inputs bind in the order of the query, except that a conjunct the caller adds to the WHERE of a master
+        // that joins several sources rejects a read of a slave column as it binds over the join, so the slaves bind
+        // before that join.
         final WindowJoinPlan plan = ctx.planNodes.windowJoinPlans.next();
-        for (int i = first, n = sources.size(); i < n; i++) {
-            final QueryModel occurrence = sources.getQuick(i);
-            final LogicalPlan slave = binder.bindSource(occurrence, executionContext);
-            final WindowJoinStep step = ctx.planNodes.windowJoinSteps.next().of(slave, masterAlias, sourceAlias(occurrence),
-                    occurrence.getWindowJoinContext().isIncludePrevailing(), occurrence.getJoinKeywordPosition());
-            step.setTableSource(occurrence.getNestedModel() == null && occurrence.getTableNameExpr() != null
-                    && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
-            plan.getSteps().add(step);
-        }
         LogicalPlan master;
         if (first > 1) {
+            if (conjuncts != null) {
+                bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
+            }
             master = joinBinder.bindJoins(source, where, conjuncts == null ? null : windowJoinConjuncts.next().of(conjuncts, plan), first,
                     executionContext);
+            if (conjuncts == null) {
+                bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
+            }
             where = null;
             conjuncts = null;
         } else {
             master = binder.bindSource(masterModel, executionContext);
+            bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
             for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
                 rejectWindowJoinReads(conjuncts.getConjunctColumns(i), master.getOutput(), masterAlias, plan);
             }
@@ -1054,7 +1069,7 @@ final class TemporalJoinBinder {
 
         bindScope.clearAggregateNodes();
         for (int i = 0, n = aggregateColumns == null ? 0 : aggregateColumns.size(); i < n; i++) {
-            aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true);
+            aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true, executionContext);
         }
         bindScope.windowJoinAggregateSteps.clear();
         for (int i = 0, n = bindScope.aggregateNodes.size(); i < n; i++) {

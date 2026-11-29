@@ -318,10 +318,15 @@ final class OrderBinder implements Mutable {
         return false;
     }
 
-    static boolean isRowCountOrder(QueryColumn column, QueryModel source) {
+    /**
+     * Whether every ORDER BY expression of {@code source}, whose one select column {@code column} counts its rows, orders
+     * one row as it is: a constant, a row count, see {@link BindContext#isRowCount}, or the name of the column.
+     */
+    boolean isRowCountOrder(QueryColumn column, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if (order.type != ExpressionNode.CONSTANT && !isRowCount(order)
+            ctx.classifyRowCount(order, executionContext);
+            if (order.type != ExpressionNode.CONSTANT && !ctx.isRowCount(order)
                     && (order.type != ExpressionNode.LITERAL || FunctionBinder.qualifierEnd(order, null) >= 0
                     || !isNameSpelling(column.getName(), order.token))) {
                 return false;
@@ -457,7 +462,7 @@ final class OrderBinder implements Mutable {
             final SortPlan sort = ctx.planNodes.sorts.next().of(aggregate, source.getOrderByPosition());
             for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
                 final ExpressionNode order = source.getOrderBy().getQuick(i);
-                if (orderProjectionIndex(order, aggregate.getOutput(), 1) < 0 && !isRowCount(order)) {
+                if (orderProjectionIndex(order, aggregate.getOutput(), 1) < 0 && !ctx.isRowCount(order)) {
                     throw new IllegalStateException("unresolved row count order");
                 }
                 if (i == 0) {
@@ -678,11 +683,12 @@ final class OrderBinder implements Mutable {
     }
 
     /**
-     * The call {@code count()} in place of a count of a non-null constant, which counts the same rows, see
-     * {@link BindContext#isConstantCount}; any other expression as it is. The parser's expression stays unchanged.
+     * The call without arguments in place of a call of one argument that counts every row, which counts the same rows,
+     * see {@link BindContext#isConstantRowCount}; any other expression as it is. The parser's expression stays
+     * unchanged.
      */
     ExpressionNode rowCountCall(ExpressionNode expression) {
-        return isConstantCount(expression)
+        return ctx.isConstantRowCount(expression)
                 ? normalizedCount.of(ExpressionNode.FUNCTION, expression.token, expression.precedence, expression.position) : expression;
     }
 

@@ -1423,11 +1423,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             // payloads of one byte, then 64, then 256, so that the rows outgrow the window their sample plans, and then the
-            // windows that the first rows to outgrow it plan; 25 of the 64 keys hold rows in each of the 80 row groups
+            // windows that the first rows to outgrow it plan; 25 of the 100 keys hold rows in each of the 80 row groups,
+            // and over more than 64 keys the model of the passes probes the index more than a row group of few rows
+            // costs to decode, so the read keeps its windows without the model
             execute("CREATE TABLE w (id LONG, s SYMBOL INDEX, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO w
-                    SELECT x, ('k' || lpad((x % 64)::STRING, 3, '0'))::SYMBOL,
+                    SELECT x, ('k' || lpad((x % 100)::STRING, 3, '0'))::SYMBOL,
                         (CASE WHEN x <= 250 THEN 'a' WHEN x <= 1_000 THEN rpad('m', 64, 'm') ELSE rpad('w', 256, 'w') END)::VARCHAR,
                         timestamp_sequence(0, 1_000)
                     FROM long_sequence(2_000)
@@ -1436,7 +1438,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
             final StringSink keys = new StringSink();
             keys.put("'k000'");
-            for (int i = 1; i < 64; i++) {
+            for (int i = 1; i < 100; i++) {
                 keys.put(", 'k").put(i / 100).put(i / 10 % 10).put(i % 10).put('\'');
             }
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s IN (" + keys + ") AND id > 0 ORDER BY s, ts";
@@ -3011,9 +3013,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     }
 
     /**
-     * Creates the table w of {@code rowCount} rows over row groups of 100 rows of a Parquet partition, whose 40 keys
-     * outnumber a third of those rows, and whose payloads are one byte long where {@code isNarrow} holds and
-     * {@code width} bytes long elsewhere.
+     * Creates the table w of {@code rowCount} rows in a Parquet partition, in row groups of the size the test sets, of
+     * 50 or 100 rows, whose 40 keys outnumber a third of the rows of a row group, and whose payloads are one byte long
+     * where {@code isNarrow} holds and {@code width} bytes long elsewhere.
      */
     private static void createCachedRowGroupsTable(int rowCount, String isNarrow, int width) throws Exception {
         execute("CREATE TABLE w (id LONG, s SYMBOL INDEX, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
