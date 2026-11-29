@@ -429,6 +429,20 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\tb\t2
                             """);
             assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP AND s = 'a' ORDER BY ts DESC",
+                    "DeferredSingleSymbolFilterPageFrame", """
+                            ts\ts\tv
+                            2024-01-03T00:00:00.000000Z\ta\t3
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            """);
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP AND s = 'a' ORDER BY s",
+                    "DeferredSingleSymbolFilterPageFrame", """
+                            ts\ts\tv
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            2024-01-03T00:00:00.000000Z\ta\t3
+                            """);
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
                     "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP AND s = 'b' AND v > 0",
                     "Index forward scan on: s deferred: true", """
                             ts\ts\tv
@@ -450,6 +464,12 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\tb\t2
                             2024-01-03T00:00:00.000000Z\ta\t3
                             """);
+            // the key column orders the index scan of one partition
+            try (SqlCompiler compiler = faultEngine.getSqlCompiler()) {
+                final String sql = "SELECT * FROM ti WHERE ts IN '2024-01-03' AND s = 'a' ORDER BY s";
+                TestUtils.assertContains(printSql(compiler, context, "EXPLAIN " + sql), "DeferredSingleSymbolFilterPageFrame");
+                TestUtils.assertEquals(sql, "ts\ts\tv\n2024-01-03T00:00:00.000000Z\ta\t3\n", printSql(compiler, context, sql));
+            }
         });
     }
 
@@ -589,6 +609,10 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                         ts\tsym\tval
                         2024-01-01T00:00:00.000000Z\tA\t10.0
                         """, printSql(compiler, sqlExecutionContext, sql));
+                // the hint drops the backup a key that can be null gets, and the column has no top to break its promise
+                final String forced = "SELECT /*+ force_use_covering */ ts, sym, val FROM tc WHERE sym = null";
+                TestUtils.assertContains(printSql(compiler, sqlExecutionContext, "EXPLAIN " + forced), "CoveringIndex on: sym with: ts, val");
+                TestUtils.assertEquals("ts\tsym\tval\n", printSql(compiler, sqlExecutionContext, forced));
             }
         });
     }
@@ -742,6 +766,9 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     "SELECT t.x, t.ts, u.v FROM t ASOF JOIN u ON (s)",
                     "SELECT t.x, t.ts, u.v FROM t LT JOIN u ON (s)",
                     "SELECT t.x, u.v FROM t LEFT JOIN u ON t.x = u.v ORDER BY t.x",
+                    "SELECT t.x, u.v FROM t LEFT JOIN u ON t.x < u.v ORDER BY t.x, u.v",
+                    "SELECT t.x, u.v FROM t RIGHT JOIN u ON t.x < u.v ORDER BY t.x, u.v",
+                    "SELECT t.x, u.v FROM t FULL JOIN u ON t.x > u.v + 35 ORDER BY t.x, u.v",
                     "SELECT t.x, u.v FROM t CROSS JOIN u WHERE t.x < 3 ORDER BY t.x, u.v",
                     "SELECT s FROM t UNION SELECT s FROM u ORDER BY s",
                     "SELECT x FROM t WHERE x < 3 UNION ALL SELECT v FROM u WHERE v > 4 ORDER BY x",
@@ -756,6 +783,31 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     "SELECT ts, s, d FROM t WHERE d > 5 AND s != 'k0' ORDER BY ts DESC LIMIT 4",
                     "SELECT s, x % 2 p, count() FROM t GROUP BY s, x % 2 ORDER BY s, p",
             }) {
+                assertPlannersAgree(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFillSortsMatchTheNewPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // a GROUP BY that does not stream delivers its buckets out of order, so the fill sorts them
+            sqlExecutionContext.setStreamGroupByEnabled(false);
+            final String sql = "SELECT ts, s, sum(d) FROM t SAMPLE BY 1h FILL(NULL) ORDER BY ts, s";
+            final String[][] strategies = {
+                    {"light_encoded", "Encode sort light"},
+                    {"full_encoded", "Encode sort\n"},
+                    {"light_recordchain", "Sort light"},
+                    {"full_recordchain", "Sort\n"}
+            };
+            for (String[] strategy : strategies) {
+                setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_FILL_SORT_STRATEGY, strategy[0]);
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                final StringSink plan = new StringSink();
+                printSql("EXPLAIN " + sql, plan);
+                TestUtils.assertContains(strategy[0], plan, "Sample By Fill");
+                TestUtils.assertContains(strategy[0], plan, strategy[1]);
                 assertPlannersAgree(sql);
             }
         });
@@ -1113,6 +1165,16 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             ts\tv
                             2024-01-02T03:20:00.000000Z\t16
                             """);
+            // a sub-query that returns no timestamp bounds nothing
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(ts)::STRING FROM su)")
+                    .withPlanContaining("Frame forward scan on: si")
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2024-01-02T03:20:00.000000Z\t16
+                            """);
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(x) FROM su)")
+                    .fails(47, "cannot compare TIMESTAMP and LONG");
             assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM su)")
                     .withPlan("""
                             Async Filter workers: 1
