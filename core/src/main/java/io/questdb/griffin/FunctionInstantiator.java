@@ -38,7 +38,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
-import io.questdb.cairo.sql.WeakDimsArrayFunction;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
@@ -49,7 +48,6 @@ import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.columns.RecordColumn;
-import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
@@ -786,10 +784,10 @@ public final class FunctionInstantiator implements Mutable {
                 function = resolver.functionToConstant(function, call.getPosition());
             }
             try {
-                // CAST can type an empty array without retaining a cast node, and an UPDATE assignment gives
-                // its target type to an array function whose arguments' dimensionality is unknown.
-                if ((function instanceof ArrayConstant || function instanceof WeakDimsArrayFunction) && ColumnType.isUndefined(function.getType())
-                        && ColumnType.isArray(call.getDataType()) && function.getType() != call.getDataType()) {
+                // The binder may type a function whose own type is undefined, such as an empty array a CAST types
+                // without a cast node or an array function an UPDATE assignment types; the rebuilt function takes
+                // the type the binding records, as a bind variable does.
+                if (ColumnType.isUndefined(function.getType()) && !ColumnType.isUndefined(call.getDataType())) {
                     function.assignType(call.getDataType(), executionContext.getBindVariableService());
                 }
                 // Optimiser-built calls may record a weaker stability than the built function proves; the bound
