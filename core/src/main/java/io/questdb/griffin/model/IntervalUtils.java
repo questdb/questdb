@@ -412,6 +412,19 @@ public final class IntervalUtils {
             }
         }
 
+        // Phase 7: The IR writes the fixed dates of a list where the first of them stands, see
+        // compileBracketListElements(), so the interval limit check after each day of a range of date
+        // variables after the first fixed date counts the fixed dates after the range too, which the
+        // parser counts only after the range: the check would fail where the bind variable does not,
+        // or with another error. Such a list parses as its bind variable on each evaluation, and keeps
+        // the IR only to bound its intervals, see CompiledTickExpression.HDR_BOUND_ONLY_BIT.
+        if (!isBareVar && compileHasRangeBetweenStaticElements(effectiveSeq, elemListLo, elemListHi)) {
+            irList.setQuick(
+                    CompiledTickExpression.IR_HEADER_INDEX,
+                    irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
+            );
+        }
+
         return new CompiledTickExpression(
                 timestampDriver,
                 configuration,
@@ -2691,6 +2704,43 @@ public final class IntervalUtils {
             }
         }
         return lim;
+    }
+
+    /**
+     * Returns whether the bracket list holds a range of date variables, an element that starts with '$'
+     * and holds the range operator, after a static element and before another one, split at the commas
+     * outside brackets and trimmed as {@link #compileBracketListElements} splits it, which has compiled
+     * the list, so no element is empty.
+     */
+    private static boolean compileHasRangeBetweenStaticElements(CharSequence seq, int elemListLo, int elemListHi) {
+        boolean hasStaticElement = false;
+        boolean hasRangeAfterStaticElement = false;
+        int depth = 0;
+        int elementStart = elemListLo;
+        for (int i = elemListLo; i <= elemListHi; i++) {
+            final char c = i < elemListHi ? seq.charAt(i) : ',';
+            if (c == '[') {
+                depth++;
+            } else if (c == ']') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                int es = elementStart;
+                while (Chars.isAsciiWhitespace(seq.charAt(es))) {
+                    es++;
+                }
+                assert es < i : "empty element in a compiled date list";
+                if (seq.charAt(es) != '$') {
+                    if (hasRangeAfterStaticElement) {
+                        return true;
+                    }
+                    hasStaticElement = true;
+                } else if (hasStaticElement && findRangeOperator(seq, es, i) >= 0) {
+                    hasRangeAfterStaticElement = true;
+                }
+                elementStart = i + 1;
+            }
+        }
+        return false;
     }
 
     /**

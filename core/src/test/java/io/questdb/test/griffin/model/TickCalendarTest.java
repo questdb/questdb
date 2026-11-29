@@ -1854,6 +1854,117 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testCompiledStaticDateRangeBetweenParsesAsBindVariable() throws SqlException {
+        // The IR writes the fixed dates of a list where the first of them stands, so a range of date
+        // variables after the first fixed date counted the fixed dates after the range too, at the
+        // interval limit check after each of its days, where the parser, which a bind variable takes,
+        // counts them only after the range: the literal failed where the bind variable did not, or
+        // failed with another error. Such a list parses as its bind variable on every evaluation, and
+        // keeps its IR to bound its intervals for the JIT filter. At a merge threshold of 8 and a limit
+        // of 16:
+        // - on Monday 2025-01-27, XHKG trades on Friday 01-24 and Monday 01-27 only, so of the 14
+        //   minutes of Saturday 01-18, the Sundays 01-19 and 01-12 and the four days of the range,
+        //   the four sessions of the range stay, each a minute longer;
+        // - on 2025-01-10, the ten days of the range to today hold the 15 minutes of 2025-01-10,
+        //   which leaves 2024-12-01 and the range; on 2025-01-20 the range holds none of them, and
+        //   2024-12-01, the range and the 15 minutes are 17 intervals once the parser counts the
+        //   minutes, after the range;
+        // - on 2025-03-10, the 15 intervals of the fixed dates before the range, the 21 days of the
+        //   range and 2025-01-24 stay within the limit until XHKG cuts the days into sessions.
+        final CairoConfiguration smallLimits = calendarConfiguration(8, 16);
+        final String dateRangeError = "error: Date range expansion produces too many intervals (max 16)";
+        final String bracketError = "error: Bracket expansion produces too many intervals (max 16)";
+        final String minutes = "[2024-12-01, $today-9d..$today, 2025-01-10T[00..14]:00]";
+        final String rangeLast = "[2024-12-01, 2025-01-10T[00..14]:00, $today-9d..$today]";
+        final String sessions = "[2025-01-27T[14..20]:[00,30], 2025-01-20, $today-20d..$today, 2025-01-24]@-05:00#XHKG;1m";
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            assertCompiledStaticDate(
+                    smallLimits,
+                    driver,
+                    "[2025-01-18T[14..20]:[00,30], 2025-01-19, $today-3d..$today, 2025-01-12]#XHKG;1m",
+                    driver.parseFloorLiteral(MONDAY_NOON),
+                    sessionsToString(
+                            driver,
+                            "XHKG",
+                            driver.parseFloorLiteral("2025-01-24T00:00:00.000000Z"),
+                            driver.parseFloorLiteral("2025-01-28T00:00:00.000000Z") - 1,
+                            driver.fromMinutes(1),
+                            4
+                    ),
+                    true,
+                    true
+            );
+            final long jan10 = driver.parseFloorLiteral("2025-01-10T12:00:00.000000Z");
+            final long jan20 = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+            final long mar10 = driver.parseFloorLiteral("2025-03-10T12:00:00.000000Z");
+            final String rangeDays = expectedIntervals(
+                    timestampType,
+                    "2024-12-01T00:00", "2024-12-01T23:59:59.999999",
+                    "2025-01-01T00:00", "2025-01-10T23:59:59.999999"
+            );
+            assertCompiledStaticDate(smallLimits, driver, minutes, jan10, rangeDays, true, true);
+            assertCompiledStaticDateFails(smallLimits, driver, minutes, jan20, true, bracketError);
+            Assert.assertEquals(minutes, bracketError, parseTickExpr(smallLimits, driver, minutes, jan20, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDateFails(smallLimits, driver, sessions, mar10, true, bracketError);
+            Assert.assertEquals(sessions, bracketError, parseTickExpr(smallLimits, driver, sessions, mar10, IntervalUtils.TICK_CHECK_ALL));
+
+            // the IR evaluates a range before the first fixed date, a range after the last one and a
+            // single date variable between them, which count as the parser counts them
+            assertCompiledStaticDate(smallLimits, driver, "[$today-9d..$today, 2024-12-01, 2025-01-10T[00..14]:00]", jan10, rangeDays, true);
+            assertCompiledStaticDateFails(smallLimits, driver, rangeLast, jan10, false, dateRangeError);
+            Assert.assertEquals(rangeLast, dateRangeError, parseTickExpr(smallLimits, driver, rangeLast, jan10, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDate(
+                    smallLimits,
+                    driver,
+                    "[2024-12-01, $today, 2025-01-10T[00..14]:00]",
+                    jan10,
+                    expectedIntervals(
+                            timestampType,
+                            "2024-12-01T00:00", "2024-12-01T23:59:59.999999",
+                            "2025-01-10T00:00", "2025-01-10T23:59:59.999999"
+                    ),
+                    true
+            );
+
+            // At the default limits, the IR bounds the intervals of the list that parses as it bounds
+            // those of the list that ends with the range: 2024-12-01 and the 15 minutes form 16 runs,
+            // and the contiguous range one more interval
+            try (
+                    CompiledTickExpression between = IntervalUtils.compileTickExpr(driver, configuration, minutes, 0, minutes.length(), 0);
+                    CompiledTickExpression last = IntervalUtils.compileTickExpr(driver, configuration, rangeLast, 0, rangeLast.length(), 0)
+            ) {
+                Assert.assertTrue(minutes, between.isParsedOnEvaluation());
+                Assert.assertEquals(minutes, 17, between.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(rangeLast, last.isParsedOnEvaluation());
+                Assert.assertEquals(rangeLast, 17, last.getMaxIntervalCount(Integer.MAX_VALUE));
+            }
+            // An expression without IR, one that parses first as the own extents of its fixed date
+            // exceed the limit, and a list that parses but has a tick calendar get no bound, while a
+            // bare range, which holds no fixed date, keeps its IR and its bound
+            final String noIr = "[$today#Mon]";
+            final String parsesFirst = "[$today, 2025-01-24T[00..23]:00:00]#XNYS;1h";
+            final String weekends = "[2025-01-18T[14..20]:[00,30], 2025-01-19, $today-3d..$today, 2025-01-12]#XHKG;1m";
+            final String bareRange = "$today-9d..$today";
+            try (
+                    CompiledTickExpression noIrCompiled = IntervalUtils.compileTickExpr(driver, configuration, noIr, 0, noIr.length(), 0);
+                    CompiledTickExpression parsesFirstCompiled = IntervalUtils.compileTickExpr(driver, smallLimits, parsesFirst, 0, parsesFirst.length(), 0);
+                    CompiledTickExpression weekendsCompiled = IntervalUtils.compileTickExpr(driver, configuration, weekends, 0, weekends.length(), 0);
+                    CompiledTickExpression bareRangeCompiled = IntervalUtils.compileTickExpr(driver, configuration, bareRange, 0, bareRange.length(), 0)
+            ) {
+                Assert.assertTrue(noIr, noIrCompiled.isParsedOnEvaluation());
+                Assert.assertEquals(noIr, -1, noIrCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertTrue(parsesFirst, parsesFirstCompiled.isParsedOnEvaluation());
+                Assert.assertEquals(parsesFirst, -1, parsesFirstCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertTrue(weekends, weekendsCompiled.isParsedOnEvaluation());
+                Assert.assertEquals(weekends, -1, weekendsCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(bareRange, bareRangeCompiled.isParsedOnEvaluation());
+                Assert.assertEquals(bareRange, 1, bareRangeCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            }
+        }
+    }
+
+    @Test
     public void testCompiledStaticDateRunOneDropsEveryWindow() throws SqlException {
         // A fixed date keeps its own extent where the window that the compiled form used to make of it
         // was empty, so that nothing of it remained: a zero or an empty duration made each time slot an
@@ -4014,9 +4125,27 @@ public class TickCalendarTest {
             String expected,
             boolean isBindAlike
     ) throws SqlException {
+        assertCompiledStaticDate(configuration, driver, expression, now, expected, isBindAlike, false);
+    }
+
+    /**
+     * Asserts that the compiled form of a tick expression evaluates its IR, or parses the expression
+     * on evaluation as isParsedOnEvaluation tells, that it validates the expression at "now" and
+     * evaluates it to the expected intervals, and, with isBindAlike, that the parser, which a bind
+     * variable takes, parses the same text to them too.
+     */
+    private static void assertCompiledStaticDate(
+            CairoConfiguration configuration,
+            TimestampDriver driver,
+            String expression,
+            long now,
+            String expected,
+            boolean isBindAlike,
+            boolean isParsedOnEvaluation
+    ) throws SqlException {
         final String context = expression + " [" + ColumnType.nameOf(driver.getTimestampType()) + ']';
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 0)) {
-            Assert.assertFalse(context, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(context, isParsedOnEvaluation, compiled.isParsedOnEvaluation());
             compiled.validate(now);
             final LongList out = new LongList();
             compiled.evaluate(out, now);
@@ -5452,6 +5581,7 @@ public class TickCalendarTest {
         private int overflowBridgedCount;
         private int overflowErrorCount;
         private int pastOrFutureCount;
+        private int rangeBetweenFixedDatesCount;
         private int rangeOrderErrorCount;
         private int separateCountCount;
         private int slotZoneCount;
@@ -5468,6 +5598,11 @@ public class TickCalendarTest {
         private boolean hasOwnSemicolon;
         // a ';' of a fixed date in a bracket, which the parser does not read without a tick calendar either
         private boolean hasOwnSemicolonInBracket;
+        // the list has a range of date variables after a fixed date
+        private boolean hasRangeAfterFixedDate;
+        // the list has a range of date variables after a fixed date and a fixed date after that range,
+        // which the compiled form parses as its bind variable on every evaluation
+        private boolean hasRangeBetweenFixedDates;
         private boolean hasSlotZone;
         private boolean isBindAlike;
         private boolean isDurationModelled;
@@ -5492,6 +5627,7 @@ public class TickCalendarTest {
             // after the range grew by the merge threshold finds more intervals than the limit, which
             // random lists seldom reach. testCompiledStaticDateIntervalLimit pins that case.
             Assert.assertTrue("a range that starts after it ends", rangeOrderErrorCount > 0);
+            Assert.assertTrue("a range of date variables between fixed dates", rangeBetweenFixedDatesCount > 0);
             Assert.assertTrue("a time slot with a timezone of its own", slotZoneCount > 0);
             Assert.assertTrue("a time slot with a timezone of its own under a timezone of the list", slotZoneUnderListZoneCount > 0);
             Assert.assertTrue("an empty duration", emptyDurationCount > 0);
@@ -5533,6 +5669,11 @@ public class TickCalendarTest {
                 return;
             }
             try {
+                if (hasRangeBetweenFixedDates) {
+                    // the IR would count the fixed dates after the range with the range
+                    rangeBetweenFixedDatesCount++;
+                    Assert.assertTrue(context, compiled.isParsedOnEvaluation());
+                }
                 final LongList out = new LongList();
                 String evaluated;
                 try {
@@ -5583,6 +5724,7 @@ public class TickCalendarTest {
                     .$(", dateRangeLimits=").$(dateRangeLimitCount)
                     .$(", finalLimits=").$(finalLimitCount)
                     .$(", separateCounts=").$(separateCountCount)
+                    .$(", rangesBetweenFixedDates=").$(rangeBetweenFixedDatesCount)
                     .$(", rangeOrderErrors=").$(rangeOrderErrorCount)
                     .$(", slotZones=").$(slotZoneCount)
                     .$(", slotZonesUnderListZone=").$(slotZoneUnderListZoneCount)
@@ -5654,10 +5796,13 @@ public class TickCalendarTest {
                 case 1 -> {
                     final int i = rnd.nextInt(DAY_RANGES.length);
                     sb.append(DAY_RANGES[i]);
+                    hasRangeAfterFixedDate |= hasFixedDate;
                     addDays(localToday + driver.fromDays(DAY_RANGE_DAYS[i][0]), DAY_RANGE_DAYS[i][1] - DAY_RANGE_DAYS[i][0] + 1, listTime.isEmpty() ? null : "15:00");
                 }
                 case 2 -> {
-                    sb.append(OTHER_VARIABLES[rnd.nextInt(OTHER_VARIABLES.length)]);
+                    final String variable = OTHER_VARIABLES[rnd.nextInt(OTHER_VARIABLES.length)];
+                    sb.append(variable);
+                    hasRangeAfterFixedDate |= hasFixedDate && variable.contains("..");
                     isModelled = false;
                 }
                 case 3 -> {
@@ -5752,6 +5897,8 @@ public class TickCalendarTest {
                     }
                 }
             }
+            // the kinds from 3 on append a fixed date
+            hasRangeBetweenFixedDates |= kind >= 3 && hasRangeAfterFixedDate;
         }
 
         /**
@@ -5764,7 +5911,7 @@ public class TickCalendarTest {
             nestedCount += isNested ? 1 : 0;
             final boolean isAlike = isBindAlike;
             if (evaluated.startsWith("error: ")) {
-                if (isParsedOnEvaluation) {
+                if (isParsedOnEvaluation && !hasRangeBetweenFixedDates) {
                     overflowErrorCount++;
                 }
                 dateRangeLimitCount += evaluated.startsWith("error: Date range expansion") ? 1 : 0;
@@ -5776,7 +5923,7 @@ public class TickCalendarTest {
                 }
                 return;
             }
-            if (isParsedOnEvaluation) {
+            if (isParsedOnEvaluation && !hasRangeBetweenFixedDates) {
                 overflowBridgedCount++;
             }
             if (isModelled && isDurationModelled) {
@@ -5834,6 +5981,8 @@ public class TickCalendarTest {
             hasOwnSemicolonInBracket = false;
             hasSlotZone = false;
             hasBracketedFixedDateAfterElement = false;
+            hasRangeAfterFixedDate = false;
+            hasRangeBetweenFixedDates = false;
             extents.clear();
             sb.setLength(0);
             sb.append('[');

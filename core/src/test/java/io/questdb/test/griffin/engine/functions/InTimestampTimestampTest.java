@@ -3352,6 +3352,53 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickRangeBetweenFixedDatesSelectsAsBindVariable() throws Exception {
+        // With a merge after every 8 intervals and a limit of 16, a literal with a range of date
+        // variables between two fixed dates selects the rows that the same text selects as a bind
+        // variable, and fails where it fails, with the same error. On 2025-01-10 the ten days of the
+        // range to today hold the 15 minutes of 2025-01-10, so 2024-12-01 and the range keep 22 rows.
+        // On 2025-01-20 the range holds none of them, and 2024-12-01, the range and the 15 minutes
+        // are 17 intervals once the parser reaches the minutes, after the range. The literal counted
+        // the minutes with the range, at the check after its first day, and failed on both days.
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 8);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 16);
+        final String tickExpr = "[2024-12-01, $today-9d..$today, 2025-01-10T[00..14]:00]";
+        final String sql = "SELECT count(), min(ts), max(ts) FROM t WHERE ts IN '" + tickExpr + "'";
+        final String bindSql = "SELECT count(), min(ts), max(ts) FROM t WHERE ts IN $1";
+        final String expected = "count\tmin\tmax\n22\t2024-12-01T09:30:00.000000Z\t2025-01-10T10:30:00.000000Z\n";
+        final String error = "Bracket expansion produces too many intervals (max 16)";
+        assertMemoryLeak(() -> {
+            createLongRangeTable("TIMESTAMP");
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-10T12:00:00.000000Z"));
+            try {
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
+                    // the factory runs ten days later
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-20T12:00:00.000000Z"));
+                    assertRunFails(factory, sql, sql.indexOf('\''), error);
+                }
+                assertExceptionNoLeakCheck(sql, sql.indexOf('\''), error);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, tickExpr);
+                assertExceptionNoLeakCheck(bindSql, -1, error);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-10T12:00:00.000000Z"));
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testTickValueThatFailsWhenQueryCompilesKeepsJit() throws Exception {
         // The JIT compiler opens the interval scan of a filter as the query compiles, which parses a
         // bind variable that is set by then, and runs a scalar sub-query, with the filters of its

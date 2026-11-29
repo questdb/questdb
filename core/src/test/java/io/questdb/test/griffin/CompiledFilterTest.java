@@ -703,6 +703,23 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableIntervalRangeBetweenStaticDatesRunsOnJit() throws Exception {
+        // A list with a range of date variables between two fixed dates parses as its bind variable on
+        // every evaluation, as its IR would count the fixed date after the range with the range, but
+        // its IR still bounds its intervals: 2024-01-01, the range and 2024-01-14 take three range
+        // checks, within the IN list threshold (10 by default), so the JIT runs the filter. Each row
+        // lies at 12:00 on day k of January 2024.
+        final String list = "'[2024-01-01, $yesterday..$today, 2024-01-14]'";
+        assertMemoryLeak(() -> {
+            createTemporalDaysTable();
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(c + " IN " + list, true, jan2024(12), keys(1, 11, 12, 14), jan2024(13), keys(1, 12, 13, 14));
+                assertFilterFollowsClock(c + " NOT IN " + list, true, jan2024(12), allDayKeysExcept(1, 11, 12, 14), jan2024(13), allDayKeysExcept(1, 12, 13, 14));
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableIntervalRepeatedElementsRunOnJit() throws Exception {
         // The list stores a repeated date variable once, so eleven copies of $today take one range
         // check, and $yesterday, nine copies of $today and $yesterday again take two: within the IN

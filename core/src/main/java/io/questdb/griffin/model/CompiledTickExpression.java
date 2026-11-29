@@ -65,7 +65,8 @@ import org.jetbrains.annotations.TestOnly;
  *   <li>SINGLE_VAR (tag 00): 1 long — encoded DateVariableExpr</li>
  *   <li>STATIC (tag 01): 3 longs — tag, lo, hi of an interval of a fixed date, after the day filter
  *   and in UTC; the compiler writes those of all fixed dates where the first fixed date of the list
- *   stands</li>
+ *   stands, so a range after it would count the fixed dates after the range too, see
+ *   {@link #HDR_BOUND_ONLY_BIT}</li>
  *   <li>RANGE (tag 10): 2 longs — tag+isBusinessDay+startExpr, endExpr</li>
  * </ul>
  * {@link #evaluate} runs the steps of the parser in the same order, and stops at the interval
@@ -78,7 +79,10 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * An expression that the IR cannot represent exactly has no IR: {@link #evaluate} parses it with
  * {@link IntervalUtils#parseTickExpr} instead, the way a bind variable is parsed, so that a
- * literal and a bind variable with the same expression always produce the same intervals.
+ * literal and a bind variable with the same expression always produce the same intervals. A list
+ * whose IR stops at the interval limit elsewhere than the parser, see {@link #HDR_BOUND_ONLY_BIT},
+ * parses the same way, and keeps its IR only to bound its intervals, see
+ * {@link #getMaxIntervalCount}.
  * <p>
  * A query that a user runs fails on a range that starts after it ends, on more intervals than
  * the limit, and on an expression without IR that does not parse, except on a range of the EXPIRE
@@ -99,6 +103,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final long TAG_SINGLE_VAR = 0x0000_0000_0000_0000L;
     static final long TAG_STATIC = 0x4000_0000_0000_0000L;
     // ---- Header (ir[0]) bits that IntervalUtils.compileTickExpr() sets ----
+    // evaluate() parses the expression as its bind variable, and the IR only bounds its intervals, see
+    // getMaxIntervalCount(). The compiler sets it for a list with a range of date variables between two
+    // fixed dates: the IR writes the fixed dates where the first of them stands, so the interval limit
+    // check after each day of the range would count the fixed dates after the range too, which the
+    // parser counts only after the range, and would fail where the bind variable does not, or with
+    // another error. The parse yields the intervals that the IR yields without the limit.
+    static final long HDR_BOUND_ONLY_BIT = 1L << 26;
     // evaluate() parses the expression as its bind variable, with the dates of the list keeping their
     // own extent, and evaluates the IR, whose static dates are windows as long as the duration, only
     // where the evaluation is lenient and the parse fails
@@ -139,6 +150,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean hasDurationWithExchange;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
+    // see HDR_BOUND_ONLY_BIT
+    private final boolean isBoundOnly;
     // see HDR_PARSE_FIRST_BIT
     private final boolean isParseFirst;
     // set only for an expression that evaluate() parses
@@ -183,7 +196,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // Pre-decode header, counts and section offsets
         long header = ir.getQuick(IR_HEADER_INDEX);
         this.isParseFirst = (header & HDR_PARSE_FIRST_BIT) != 0;
-        this.parseSink = isParseFirst ? new StringSink() : null;
+        this.isBoundOnly = (header & HDR_BOUND_ONLY_BIT) != 0;
+        this.parseSink = isParseFirst || isBoundOnly ? new StringSink() : null;
         this.elemCount = (int) ir.getQuick(IR_ELEM_COUNT_INDEX);
         this.timeOverrideCount = (int) ir.getQuick(IR_TIME_OVERRIDE_COUNT_INDEX);
         this.durationPartCount = (int) ir.getQuick(IR_DURATION_COUNT_INDEX);
@@ -214,6 +228,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.parseSink = new StringSink();
         this.ir = null;
         this.isParseFirst = false;
+        this.isBoundOnly = false;
         this.tzRules = null;
         this.dateLocale = null;
         this.exchangeSchedule = null;
@@ -295,9 +310,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * An expression whose IR holds windows for static dates whose own extents alone exceed the limit,
      * see {@link #HDR_PARSE_FIRST_BIT}, parses as its bind variable, with the limit also where the
      * evaluation is lenient, and there the IR evaluates it as it always has where the parse fails.
+     * An expression whose IR only bounds its intervals, see {@link #HDR_BOUND_ONLY_BIT}, parses as an
+     * expression without IR does.
      */
     public void evaluate(LongList outIntervals) {
-        if (ir == null) {
+        if (ir == null || isBoundOnly) {
             parse(outIntervals);
             return;
         }
@@ -364,8 +381,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * bound has to hold for every clock value, not only for the current one: '$today#workday' yields
      * one interval on a weekday and none at a weekend.
      * <p>
-     * An expression that {@link #evaluate} parses, see {@link #isParsedOnEvaluation()}, gets no bound.
-     * Otherwise the bound is the sum of the element bounds, where the STATIC entries count together.
+     * An expression without IR, or one that {@link #evaluate} parses first, see
+     * {@link #HDR_PARSE_FIRST_BIT}, gets no bound. An expression whose IR only bounds its intervals,
+     * see {@link #HDR_BOUND_ONLY_BIT}, gets the bound of its IR: the parse yields the intervals that
+     * the IR yields without the interval limit, and fails where the limit stops it. Otherwise the
+     * bound is the sum of the element bounds, where the STATIC entries count together.
      * The final merge joins the intervals that overlap or touch, so it yields no more intervals than
      * the STATIC bound below plus the intervals that the date variable elements emit.
      * <ul>
@@ -409,7 +429,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * filter compares a NULL bound unlike the Java filter.
      */
     public int getMaxIntervalCount(int cap) {
-        if (isParsedOnEvaluation() || exchangeSchedule != null) {
+        if (ir == null || isParseFirst || exchangeSchedule != null) {
             return -1;
         }
         for (int i = 0; i < durationPartCount; i++) {
@@ -539,11 +559,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     /**
      * Returns whether {@link #evaluate} parses the expression, as it does for one without IR, or
-     * parses it first, see {@link #HDR_PARSE_FIRST_BIT}, rather than evaluating the IR. The parse
-     * produces the intervals that an IR would, so only tests tell the forms apart this way.
+     * parses it first, see {@link #HDR_PARSE_FIRST_BIT}, or parses it while the IR only bounds its
+     * intervals, see {@link #HDR_BOUND_ONLY_BIT}, rather than evaluating the IR. The parse produces
+     * the intervals that an IR would, so only tests tell the forms apart this way.
      */
     public boolean isParsedOnEvaluation() {
-        return ir == null || isParseFirst;
+        return ir == null || isParseFirst || isBoundOnly;
     }
 
     @Override

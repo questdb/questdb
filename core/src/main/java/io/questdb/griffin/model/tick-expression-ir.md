@@ -24,17 +24,18 @@ Each count takes a whole slot, so no count overflows its slot.
 
 ```
 bit 63                                                              bit 0
-          ┤PF ┤     ┤DWE┤          ┤dayMask┤
- [63 .. 26] [25] [24] [23] [22 .. 7] [6 .. 0]
+          ┤BO ┤┤PF ┤     ┤DWE┤          ┤dayMask┤
+ [63 .. 27] [26] [25] [24] [23] [22 .. 7] [6 .. 0]
 ```
 
 | Bits    | Name                     | Description                              |
 |---------|--------------------------|------------------------------------------|
+| 26      | `boundOnly`              | `evaluate()` parses the list, the IR only bounds it, see below |
 | 25      | `parseFirst`             | `evaluate()` parses the list first, see below |
 | 23      | `hasDurationWithExchange`| Duration applied after exchange schedule |
 | 6 – 0   | `dayFilterMask`         | Bitmask of allowed days (Mon=bit 0, Sun=bit 6) |
 
-Bits 63–26, 24 and 22–7 are reserved (zero).
+Bits 63–27, 24 and 22–7 are reserved (zero).
 
 ## Expressions Parsed on Evaluation
 
@@ -57,7 +58,16 @@ whose fixed dates are windows as long as the duration and sets `parseFirst`:
 `evaluate()` parses the list as its bind variable, and evaluates the IR only
 where the evaluation is lenient and the parse fails.
 
-`isParsedOnEvaluation()` tells both forms apart from an evaluated IR.
+The compiler writes the STATIC entries of a list where its first static
+element stands, so the interval limit check after each day of a range of date
+variables after it counts the static elements after the range too, which
+`parseTickExpr()` counts only after the range. For a list with a range between
+two static elements, that check would fail where the bind variable does not,
+or with another error, so the compiler sets `boundOnly`: `evaluate()` parses
+the list as its bind variable, and the IR only bounds its intervals, see
+"Interval Count Bound".
+
+`isParsedOnEvaluation()` tells these forms apart from an evaluated IR.
 
 ## Timezone Offset — `ir[1]`
 
@@ -268,10 +278,11 @@ numeric offset maps each interval to one. A named timezone with clock changes
 converts an interval that starts or ends inside a repeated hour to up to three;
 a whole day stays whole unless the clocks fall back across midnight, where
 `CompiledFilterTickBounds` fails the query rather than lose rows. Phase 5 only
-joins intervals. The method returns -1 (no bound) for an expression parsed
-on evaluation, for an exchange calendar, for an offset or duration unit the
-timestamp driver does not know, for any other range, and when the sum exceeds
-`cap`.
+joins intervals. The method returns -1 (no bound) for an expression without
+IR or with `parseFirst`, for an exchange calendar, for an offset or duration
+unit the timestamp driver does not know, for any other range, and when the sum
+exceeds `cap`. A list with `boundOnly` gets the bound of its IR: the parse
+yields the intervals that the IR yields without the interval limit.
 
 ## Compile-Time Construction
 
@@ -284,7 +295,8 @@ timestamp driver does not know, for any other range, and when the sum exceeds
 4. Append elements at `ir[5+D+3T..)`: the distinct date variable elements in
    list order, with the STATIC entries of the list in place of its first
    static element
-5. Write the header at `ir[0]` and the counts at `ir[2..5)`
+5. Write the header at `ir[0]` and the counts at `ir[2..5)`, with `boundOnly`
+   for a list with a range of date variables between two static elements
 
 The compiler collects the intervals of the static elements of a list in a
 scratch list before it writes them. Each static element, and each day of a
