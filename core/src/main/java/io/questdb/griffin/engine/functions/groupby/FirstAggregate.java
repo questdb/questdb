@@ -27,14 +27,19 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.griffin.FunctionFactory;
 
 /**
- * A factory of first(), which reads the first row of a group and merges the parts of a group by the value of the first
- * part with a row.
+ * A factory of first(), which reads the first row of a group in table order and merges the parts of a group by the
+ * value of the first part with a row.
  */
 public interface FirstAggregate extends FunctionFactory {
 
     @Override
     default EndpointRow getEndpointRow() {
         return EndpointRow.FIRST;
+    }
+
+    @Override
+    default OrderDependence getOrderDependence() {
+        return OrderDependence.TABLE_ORDER;
     }
 
     @Override

@@ -41,8 +41,8 @@ public class TimestampEndpointTest extends AbstractCairoTest {
             for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
                 final String table = "lp_endpoint_" + type;
                 createRows(table, type);
-                for (String function : new String[]{"first", "min", "last", "max"}) {
-                    final boolean isBackward = function.equals("last") || function.equals("max");
+                for (String function : new String[]{"first", "first_not_null", "min", "last", "last_not_null", "max"}) {
+                    final boolean isBackward = function.startsWith("last") || function.equals("max");
                     final String value = (isBackward ? "2024-01-04" : "2024-01-01")
                             + (type.equals("TIMESTAMP") ? "T00:00:00.000000Z\n" : "T00:00:00.000000000Z\n");
                     assertEndpoint("SELECT " + function + "(ts) endpoint FROM " + table, "endpoint\n" + value,
@@ -59,8 +59,8 @@ public class TimestampEndpointTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_endpoint_empty(x INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             createRows("lp_endpoint", "TIMESTAMP");
-            for (String function : new String[]{"first", "min", "last", "max"}) {
-                final boolean isBackward = function.equals("last") || function.equals("max");
+            for (String function : new String[]{"first", "first_not_null", "min", "last", "last_not_null", "max"}) {
+                final boolean isBackward = function.startsWith("last") || function.equals("max");
                 final String call = function + "(ts) endpoint";
                 final String[] emptyQueries = {
                         "SELECT " + call + " FROM lp_endpoint_empty",

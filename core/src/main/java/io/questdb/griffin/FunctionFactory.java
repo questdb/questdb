@@ -381,7 +381,8 @@ public interface FunctionFactory {
     }
 
     /**
-     * The row of a group whose argument a group by function reports, over rows that ascend by the argument.
+     * The row of a group whose argument a group by function reports, over rows that ascend by the argument and hold no
+     * NULL in it.
      */
     enum EndpointRow {
         /**
@@ -389,11 +390,11 @@ public interface FunctionFactory {
          */
         NONE,
         /**
-         * The first row, as min() and first() report.
+         * The first row, as min(), first() and first_not_null() report.
          */
         FIRST,
         /**
-         * The last row, as max() and last() report.
+         * The last row, as max(), last() and last_not_null() report.
          */
         LAST
     }

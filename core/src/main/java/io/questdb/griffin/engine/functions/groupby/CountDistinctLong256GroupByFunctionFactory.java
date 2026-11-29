@@ -27,17 +27,11 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class CountDistinctLong256GroupByFunctionFactory implements FunctionFactory {
-
-    @Override
-    public EmptyGroupValue getEmptyGroupValue() {
-        return EmptyGroupValue.ZERO;
-    }
+public class CountDistinctLong256GroupByFunctionFactory implements CountDistinctAggregate {
 
     @Override
     public int getResultType(IntList argTypes) {

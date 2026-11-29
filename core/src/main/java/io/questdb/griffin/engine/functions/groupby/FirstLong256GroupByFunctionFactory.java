@@ -33,11 +33,6 @@ import io.questdb.std.ObjList;
 
 public class FirstLong256GroupByFunctionFactory implements FirstAggregate {
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG256;
     }

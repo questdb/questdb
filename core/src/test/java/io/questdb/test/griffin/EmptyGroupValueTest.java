@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactory.EmptyGroupValue;
 import io.questdb.griffin.FunctionFactory.EndpointRow;
+import io.questdb.griffin.FunctionFactory.OrderDependence;
 import io.questdb.griffin.FunctionFactory.PartialMerge;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
@@ -112,8 +113,16 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
     @Test
     public void testEveryGroupByOverloadOfANameDeclaresOneEndpointRow() {
         Assert.assertEquals(
-                "{first=FIRST, last=LAST, max=LAST, min=FIRST}",
+                "{first=FIRST, first_not_null=FIRST, last=LAST, last_not_null=LAST, max=LAST, min=FIRST}",
                 declared(engine.getFunctionFactoryCache(), FunctionFactory::getEndpointRow, EndpointRow.NONE).toString()
+        );
+    }
+
+    @Test
+    public void testEveryGroupByOverloadOfANameDeclaresWhetherItReadsTableOrder() {
+        Assert.assertEquals(
+                "{array_agg=true, first=true, first_not_null=true, last=true, last_not_null=true, sparkline=true, twap=true}",
+                declared(engine.getFunctionFactoryCache(), factory -> factory.getOrderDependence() == OrderDependence.TABLE_ORDER, false).toString()
         );
     }
 
