@@ -35,6 +35,8 @@ import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.regex.Matcher;
+
 /**
  * A WHERE conjunct on a table that runs before a RIGHT or FULL join filters after that join, where it
  * also drops the rows that the join NULL-extends. When a conjunct of the table is false on its NULL
@@ -172,21 +174,27 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
 
     @Test
     public void testBooleanColumnsNamedAsOperators() throws Exception {
-        // A BOOLEAN column named "between" or "in" reads as a column, not as the operator. The NULL row of tb
-        // holds false, so a copy of the column filters the scan. t2 row 0 matches the true row of tb three
-        // times over t1; the false row, and the NULL rows of t2 rows 2 and 9, fail it, and pass NOT. NOT
-        // holds on the NULL row, so only tb.k < 1, which does not, takes it along to the scan: the false row
-        // has k 1, so no row remains.
+        // A BOOLEAN column named "between", "in", "and", "or" or "not" reads as a column, not as the operator.
+        // The NULL row of tb holds false, so a copy of the column filters the scan. t2 row 0 matches the true
+        // row of tb three times over t1; the false row, and the NULL rows of t2 rows 2 and 9, fail it, and pass
+        // NOT. NOT holds on the NULL row, so only tb.k < 1, which does not, takes it along to the scan: the
+        // false row has k 1, so no row remains. Every tb row matches a t2 row, so the FULL join returns the
+        // rows of the RIGHT join. The unqualified "and", "or" and "not" still fail in SqlOptimiser, see #8633.
         assertMemoryLeak(() -> {
             createJoinedTables();
-            execute("CREATE TABLE tb (k INT, \"between\" BOOLEAN, \"in\" BOOLEAN)");
-            execute("INSERT INTO tb VALUES (0, true, true), (1, false, false)");
-            for (String column : new String[]{"\"between\"", "tb.\"between\"", "\"in\"", "tb.\"in\""}) {
+            execute("CREATE TABLE tb (k INT, \"between\" BOOLEAN, \"in\" BOOLEAN, \"and\" BOOLEAN, \"or\" BOOLEAN, \"not\" BOOLEAN)");
+            execute("INSERT INTO tb VALUES (0, true, true, true, true, true), (1, false, false, false, false, false)");
+            for (String column : new String[]{
+                    "\"between\"", "tb.\"between\"", "\"in\"", "tb.\"in\"", "tb.\"and\"", "tb.\"AND\"", "tb.\"or\"", "tb.\"not\""
+            }) {
                 assertCount("SELECT count(*) FROM tb WHERE " + column, 1);
                 assertCount("SELECT count(*) FROM tb WHERE NOT " + column, 1);
-                assertScanFilteredCount("SELECT count(*) FROM tb CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = tb.k WHERE " + column, 3, true);
-                assertScanFilteredCount("SELECT count(*) FROM tb CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = tb.k WHERE NOT " + column, 5, false);
-                assertScanFilteredCount("SELECT count(*) FROM tb CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = tb.k WHERE NOT " + column + " AND tb.k < 1", 0, true);
+                for (String join : new String[]{"RIGHT", "FULL"}) {
+                    final String joins = "SELECT count(*) FROM tb CROSS JOIN t1 " + join + " JOIN t2 ON t2.k = tb.k WHERE ";
+                    assertScanFilteredCount(joins + column, 3, true);
+                    assertScanFilteredCount(joins + "NOT " + column, 5, false);
+                    assertScanFilteredCount(joins + "NOT " + column + " AND tb.k < 1", 0, true);
+                }
             }
         });
     }
@@ -208,122 +216,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
 
     @Test
     public void testColumnTypes() throws Exception {
-        // Per type, t0 holds a value row (k 0) and a NULL row (k 1). Over shape Y, each matches
-        // three times, and t2 rows 2 and 9 add two NULL-extended rows, which hold the same NULL as
-        // the NULL row: false for BOOLEAN and 0 for BYTE and SHORT, which have no NULL. A predicate
-        // that keeps the value row and rejects NULL counts 3 and filters the scan; one true on NULL
-        // counts 5 more and does not.
-        assertMemoryLeak(() -> {
-            assertTypeCases("INT", "1",
-                    typeCase("x = 1", true, false),
-                    typeCase("x != 1", false, true),
-                    typeCase("x BETWEEN 0 AND 2", true, false),
-                    typeCase("x IN (1, 2)", true, false),
-                    typeCase("x::string = '1'", true, false),
-                    typeCase("x > $1", true, false, s -> s.setInt(0, 0))
-            );
-            assertTypeCases("LONG", "1",
-                    typeCase("x = 1", true, false),
-                    typeCase("x IN (1, 2)", true, false),
-                    typeCase("x > $1", true, false, s -> s.setLong(0, 0))
-            );
-            for (String symbolType : new String[]{"SYMBOL", "SYMBOL INDEX"}) {
-                assertTypeCases(symbolType, "'a'",
-                        typeCase("x = 'a'", true, false),
-                        typeCase("x != 'a'", false, true),
-                        typeCase("x IN ('a', 'b')", true, false),
-                        typeCase("x NOT IN ('a')", false, true),
-                        typeCase("x ~ 'a'", true, false),
-                        typeCase("x LIKE 'a%'", true, false),
-                        typeCase("x ILIKE 'A%'", true, false),
-                        typeCase("x::string = 'a'", true, false),
-                        typeCase("length(x) = 1", true, false),
-                        typeCase("x IS NULL", false, true),
-                        typeCase("x > $1", true, false, s -> s.setStr(0, ""))
-                );
-            }
-            for (String stringType : new String[]{"VARCHAR", "STRING"}) {
-                assertTypeCases(stringType, "'a'",
-                        typeCase("x = 'a'", true, false),
-                        typeCase("x IN ('a', 'b')", true, false),
-                        typeCase("x ~ 'a'", true, false),
-                        typeCase("x LIKE 'a%'", true, false),
-                        typeCase("x ILIKE 'A%'", true, false),
-                        typeCase("length(x) = 1", true, false),
-                        typeCase("coalesce(x, 'a') = 'a'", true, true),
-                        typeCase("x > $1", true, false, s -> s.setStr(0, ""))
-                );
-            }
-            assertTypeCases("CHAR", "'a'",
-                    typeCase("x = 'a'", true, false),
-                    typeCase("x != 'a'", false, true),
-                    typeCase("x > $1", true, false, s -> s.setChar(0, '0'))
-            );
-            for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
-                assertTypeCases(timestampType, "'2024-01-05T01:00:00.000000Z'",
-                        typeCase("x = '2024-01-05T01:00:00.000000Z'", true, false),
-                        typeCase("x IN '2024-01-05'", true, false),
-                        typeCase("x BETWEEN '2024-01-05' AND '2024-01-06'", true, false),
-                        typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
-                );
-            }
-            assertTypeCases("DATE", "'2024-01-05T01:00:00.000Z'",
-                    typeCase("x = '2024-01-05T01:00:00.000Z'", true, false),
-                    typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
-            );
-            for (String decimalType : new String[]{"DECIMAL(18, 2)", "DECIMAL(38, 10)"}) {
-                assertTypeCases(decimalType, "1.25m",
-                        typeCase("x = 1.25m", true, false),
-                        typeCase("x > 1m", true, false),
-                        typeCase("x > $1", true, false, s -> s.setInt(0, 1))
-                );
-            }
-            assertTypeCases("DOUBLE", "1.5",
-                    typeCase("x = 1.5", true, false),
-                    typeCase("x = 'NaN'", false, true),
-                    typeCase("x > $1", true, false, s -> s.setDouble(0, 0))
-            );
-            assertTypeCases("FLOAT", "1.5",
-                    typeCase("x = 1.5", true, false),
-                    typeCase("x > $1", true, false, s -> s.setFloat(0, 0))
-            );
-            assertTypeCases("UUID", "'11111111-1111-1111-1111-111111111111'",
-                    typeCase("x = '11111111-1111-1111-1111-111111111111'", true, false),
-                    typeCase("x != '11111111-1111-1111-1111-111111111111'", false, true)
-            );
-            assertTypeCases("IPv4", "'1.2.3.4'",
-                    typeCase("x = '1.2.3.4'", true, false),
-                    typeCase("x <<= '1.2.3.0/24'", true, false),
-                    typeCase("x > $1", true, false, s -> s.setStr(0, "0.0.0.1"))
-            );
-            assertTypeCases("LONG256", "'0x01'",
-                    typeCase("x = '0x01'", true, false),
-                    typeCase("x != '0x01'", false, true)
-            );
-            assertTypeCases("GEOHASH(5c)", "#u33d8",
-                    typeCase("x = #u33d8", true, false),
-                    typeCase("x WITHIN (#u33)", true, false)
-            );
-            // the join reads x[1] unqualified: t0.x[1] fails with "Invalid column: t0.x", as it does
-            // without the join
-            assertTypeCases("DOUBLE[]", "ARRAY[1.0, 2.0]",
-                    typeCase("x[1] = 1.0", true, false)
-            );
-            // BOOLEAN, BYTE and SHORT have no NULL: their NULL row holds false or 0
-            assertTypeCases("BOOLEAN", "true",
-                    typeCase("x = true", true, false),
-                    typeCase("x = false", false, true)
-            );
-            for (String shortType : new String[]{"BYTE", "SHORT"}) {
-                assertTypeCases(shortType, "1",
-                        typeCase("x = 1", true, false),
-                        typeCase("x = 0", false, true),
-                        typeCase("x::int BETWEEN 1 AND 2", true, false),
-                        // false on the NULL row for a value of 0, but true for a value of -1
-                        new TypeCase("x > $1", true, false, false, s -> s.setInt(0, 0))
-                );
-            }
-        });
+        assertMemoryLeak(() -> assertColumnTypes("x"));
+    }
+
+    @Test
+    public void testColumnTypesNamedAnd() throws Exception {
+        // a column named "and" reads as a column, not as the AND operator, in the WHERE of t0, after the join
+        // and in the copy that filters the scan of t0
+        assertMemoryLeak(() -> assertColumnTypes("\"and\""));
     }
 
     @Test
@@ -1710,6 +1610,123 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 .assertBinds(list);
     }
 
+    // Per type, t0 holds a value row (k 0) and a NULL row (k 1) in the column, which the predicates write as x.
+    // Over shape Y, each matches three times, and t2 rows 2 and 9 add two NULL-extended rows, which hold the
+    // same NULL as the NULL row: false for BOOLEAN and 0 for BYTE and SHORT, which have no NULL. A predicate
+    // that keeps the value row and rejects NULL counts 3 and filters the scan; one true on NULL counts 5 more
+    // and does not.
+    private void assertColumnTypes(String column) throws Exception {
+        assertTypeCases(column, "INT", "1",
+                typeCase("x = 1", true, false),
+                typeCase("x != 1", false, true),
+                typeCase("x BETWEEN 0 AND 2", true, false),
+                typeCase("x IN (1, 2)", true, false),
+                typeCase("x::string = '1'", true, false),
+                typeCase("x > $1", true, false, s -> s.setInt(0, 0))
+        );
+        assertTypeCases(column, "LONG", "1",
+                typeCase("x = 1", true, false),
+                typeCase("x IN (1, 2)", true, false),
+                typeCase("x > $1", true, false, s -> s.setLong(0, 0))
+        );
+        for (String symbolType : new String[]{"SYMBOL", "SYMBOL INDEX"}) {
+            assertTypeCases(column, symbolType, "'a'",
+                    typeCase("x = 'a'", true, false),
+                    typeCase("x != 'a'", false, true),
+                    typeCase("x IN ('a', 'b')", true, false),
+                    typeCase("x NOT IN ('a')", false, true),
+                    typeCase("x ~ 'a'", true, false),
+                    typeCase("x LIKE 'a%'", true, false),
+                    typeCase("x ILIKE 'A%'", true, false),
+                    typeCase("x::string = 'a'", true, false),
+                    typeCase("length(x) = 1", true, false),
+                    typeCase("x IS NULL", false, true),
+                    typeCase("x > $1", true, false, s -> s.setStr(0, ""))
+            );
+        }
+        for (String stringType : new String[]{"VARCHAR", "STRING"}) {
+            assertTypeCases(column, stringType, "'a'",
+                    typeCase("x = 'a'", true, false),
+                    typeCase("x IN ('a', 'b')", true, false),
+                    typeCase("x ~ 'a'", true, false),
+                    typeCase("x LIKE 'a%'", true, false),
+                    typeCase("x ILIKE 'A%'", true, false),
+                    typeCase("length(x) = 1", true, false),
+                    typeCase("coalesce(x, 'a') = 'a'", true, true),
+                    typeCase("x > $1", true, false, s -> s.setStr(0, ""))
+            );
+        }
+        assertTypeCases(column, "CHAR", "'a'",
+                typeCase("x = 'a'", true, false),
+                typeCase("x != 'a'", false, true),
+                typeCase("x > $1", true, false, s -> s.setChar(0, '0'))
+        );
+        for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+            assertTypeCases(column, timestampType, "'2024-01-05T01:00:00.000000Z'",
+                    typeCase("x = '2024-01-05T01:00:00.000000Z'", true, false),
+                    typeCase("x IN '2024-01-05'", true, false),
+                    typeCase("x BETWEEN '2024-01-05' AND '2024-01-06'", true, false),
+                    typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
+            );
+        }
+        assertTypeCases(column, "DATE", "'2024-01-05T01:00:00.000Z'",
+                typeCase("x = '2024-01-05T01:00:00.000Z'", true, false),
+                typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
+        );
+        for (String decimalType : new String[]{"DECIMAL(18, 2)", "DECIMAL(38, 10)"}) {
+            assertTypeCases(column, decimalType, "1.25m",
+                    typeCase("x = 1.25m", true, false),
+                    typeCase("x > 1m", true, false),
+                    typeCase("x > $1", true, false, s -> s.setInt(0, 1))
+            );
+        }
+        assertTypeCases(column, "DOUBLE", "1.5",
+                typeCase("x = 1.5", true, false),
+                typeCase("x = 'NaN'", false, true),
+                typeCase("x > $1", true, false, s -> s.setDouble(0, 0))
+        );
+        assertTypeCases(column, "FLOAT", "1.5",
+                typeCase("x = 1.5", true, false),
+                typeCase("x > $1", true, false, s -> s.setFloat(0, 0))
+        );
+        assertTypeCases(column, "UUID", "'11111111-1111-1111-1111-111111111111'",
+                typeCase("x = '11111111-1111-1111-1111-111111111111'", true, false),
+                typeCase("x != '11111111-1111-1111-1111-111111111111'", false, true)
+        );
+        assertTypeCases(column, "IPv4", "'1.2.3.4'",
+                typeCase("x = '1.2.3.4'", true, false),
+                typeCase("x <<= '1.2.3.0/24'", true, false),
+                typeCase("x > $1", true, false, s -> s.setStr(0, "0.0.0.1"))
+        );
+        assertTypeCases(column, "LONG256", "'0x01'",
+                typeCase("x = '0x01'", true, false),
+                typeCase("x != '0x01'", false, true)
+        );
+        assertTypeCases(column, "GEOHASH(5c)", "#u33d8",
+                typeCase("x = #u33d8", true, false),
+                typeCase("x WITHIN (#u33)", true, false)
+        );
+        // the join reads x[1] unqualified: t0.x[1] fails with "Invalid column: t0.x", as it does
+        // without the join
+        assertTypeCases(column, "DOUBLE[]", "ARRAY[1.0, 2.0]",
+                typeCase("x[1] = 1.0", true, false)
+        );
+        // BOOLEAN, BYTE and SHORT have no NULL: their NULL row holds false or 0
+        assertTypeCases(column, "BOOLEAN", "true",
+                typeCase("x = true", true, false),
+                typeCase("x = false", false, true)
+        );
+        for (String shortType : new String[]{"BYTE", "SHORT"}) {
+            assertTypeCases(column, shortType, "1",
+                    typeCase("x = 1", true, false),
+                    typeCase("x = 0", false, true),
+                    typeCase("x::int BETWEEN 1 AND 2", true, false),
+                    // false on the NULL row for a value of 0, but true for a value of -1
+                    new TypeCase("x > $1", true, false, false, s -> s.setInt(0, 0))
+            );
+        }
+    }
+
     private void assertCount(String sql, int expectedCount) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
@@ -1798,20 +1815,24 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         Assert.assertEquals(sql + '\n' + belowJoin, isScanFiltered, belowJoin.contains("ilter"));
     }
 
-    private void assertTypeCases(String type, String value, TypeCase... typeCases) throws Exception {
+    // t0 holds the column of the type under the given name, which the predicates of the cases write as x
+    private void assertTypeCases(String column, String type, String value, TypeCase... typeCases) throws Exception {
         execute("DROP TABLE IF EXISTS t0");
-        execute("CREATE TABLE t0 (x " + type + ", k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE t0 (" + column + ' ' + type + ", k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("INSERT INTO t0 VALUES (" + value + ", 0, '2024-01-05T01:00:00.000000Z'), (NULL, 1, '2024-01-05T02:00:00.000000Z')");
         execute("DROP TABLE IF EXISTS t1");
         execute("DROP TABLE IF EXISTS t2");
         createJoinedTables();
         for (TypeCase typeCase : typeCases) {
-            final String description = type + ": " + typeCase.predicate;
+            final String description = column + ' ' + type + ": " + typeCase.predicate;
             // the plain WHERE confirms the hand-derived truth on the value and the NULL row
             final int plainCount = (typeCase.isValueKept ? 1 : 0) + (typeCase.isNullKept ? 1 : 0);
             final int joinCount = (typeCase.isValueKept ? 3 : 0) + (typeCase.isNullKept ? 5 : 0);
-            final String plainSql = "SELECT count(*) FROM t0 WHERE " + typeCase.predicate;
-            final String joinSql = "SELECT count(*) " + Y_JOINS + " WHERE " + typeCase.predicate.replaceAll("\\bx\\b(?!\\[)", "t0.x");
+            final String plainSql = "SELECT count(*) FROM t0 WHERE " + typeCase.predicate.replaceAll("\\bx\\b", Matcher.quoteReplacement(column));
+            // the join qualifies the column, but not before [, see the DOUBLE[] case
+            final String joinSql = "SELECT count(*) " + Y_JOINS + " WHERE " + typeCase.predicate
+                    .replaceAll("\\bx\\b(?!\\[)", Matcher.quoteReplacement("t0." + column))
+                    .replaceAll("\\bx\\b(?=\\[)", Matcher.quoteReplacement(column));
             try {
                 bindVariableService.clear();
                 typeCase.binds.assignBindVariables(bindVariableService);

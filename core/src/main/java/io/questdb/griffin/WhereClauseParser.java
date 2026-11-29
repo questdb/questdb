@@ -371,8 +371,8 @@ public final class WhereClauseParser implements Mutable {
                 if (node != null) {
                     // tokenless nodes (e.g. sub-queries used as boolean predicates) are not
                     // intrinsic candidates; fall through to the poll branch so they stay in
-                    // the residual filter
-                    if (node.token != null && isAndKeyword(node.token)) {
+                    // the residual filter, as does a column whose name spells "and"
+                    if (node.token != null && node.type != ExpressionNode.LITERAL && isAndKeyword(node.token)) {
                         if (!removeAndIntrinsics(
                                 timestampDriver,
                                 translator,
@@ -2829,7 +2829,9 @@ public final class WhereClauseParser implements Mutable {
         if (node == null || node.intrinsicValue == IntrinsicModel.TRUE) {
             return null;
         }
-        if (node.queryModel == null && isAndKeyword(node.token)) {
+        // a column whose name spells "and" is a LITERAL without operands: collapsing it as an AND would
+        // replace it with its missing operand and drop it from the filter
+        if (node.queryModel == null && node.type != ExpressionNode.LITERAL && isAndKeyword(node.token)) {
             if (node.lhs == null || node.lhs.intrinsicValue == IntrinsicModel.TRUE) {
                 return node.rhs;
             }

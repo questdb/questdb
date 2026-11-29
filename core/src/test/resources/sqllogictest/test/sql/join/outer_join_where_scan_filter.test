@@ -390,3 +390,92 @@ DROP TABLE l0
 
 statement ok
 DROP TABLE l1
+
+# A column named "and" reads as a column, not as the AND operator, in the filter after the RIGHT or FULL
+# join and in the copy that filters the scan before the join. o0 holds it as BOOLEAN, o2 as INT.
+
+statement ok
+DROP TABLE IF EXISTS o0
+
+statement ok
+DROP TABLE IF EXISTS o1
+
+statement ok
+DROP TABLE IF EXISTS o2
+
+statement ok
+CREATE TABLE o0 (rn INT, k INT, "and" BOOLEAN)
+
+statement ok
+CREATE TABLE o1 (k INT)
+
+statement ok
+CREATE TABLE o2 (rn INT, k INT, "and" INT)
+
+statement ok
+INSERT INTO o0 VALUES (1, 1, true), (2, 2, false), (3, 3, true), (4, 4, true)
+
+statement ok
+INSERT INTO o1 VALUES (1), (2), (3), (5)
+
+statement ok
+INSERT INTO o2 VALUES (1, 1, 10), (2, 2, 20), (3, 3, NULL), (4, 4, 10)
+
+query I rowsort
+SELECT o0.rn FROM o0 WHERE o0."and"
+----
+1
+3
+4
+
+query II rowsort
+SELECT o0.rn, o1.k FROM o0 RIGHT JOIN o1 ON o0.k = o1.k WHERE o0."and"
+----
+1	1
+3	3
+
+query II rowsort
+SELECT o0.rn, o1.k FROM o0 FULL JOIN o1 ON o0.k = o1.k WHERE o0."and"
+----
+1	1
+3	3
+4	NULL
+
+query II rowsort
+SELECT o0.rn, o1.k FROM o0 RIGHT JOIN o1 ON o0.k = o1.k WHERE o0."and" AND o0.rn > 1
+----
+3	3
+
+query II rowsort
+SELECT o0.rn, o1.k FROM o0 FULL JOIN o1 ON o0.k = o1.k WHERE o0."and" = true
+----
+1	1
+3	3
+4	NULL
+
+query I rowsort
+SELECT o2.rn FROM o2 WHERE o2."and" = 10
+----
+1
+4
+
+query II rowsort
+SELECT o2.rn, o1.k FROM o2 RIGHT JOIN o1 ON o2.k = o1.k WHERE o2."and" = 10
+----
+1	1
+
+query II rowsort
+SELECT o2.rn, o1.k FROM o2 FULL JOIN o1 ON o2.k = o1.k WHERE o2."and" > 5
+----
+1	1
+2	2
+4	NULL
+
+statement ok
+DROP TABLE o0
+
+statement ok
+DROP TABLE o1
+
+statement ok
+DROP TABLE o2
