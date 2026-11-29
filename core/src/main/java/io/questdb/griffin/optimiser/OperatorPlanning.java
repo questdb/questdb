@@ -1171,32 +1171,33 @@ final class OperatorPlanning implements Mutable {
             final LogicalPlan slave = step.getInput();
             if (step.getJoinType().isRelational()) {
                 planRelationalStep(join, i, step);
-                copyStepInputs(join, i);
-                step.setFilterAlgorithm(joinFilterAlgorithm(step));
-                continue;
-            }
-            switch (step.getJoinType()) {
-                case UNNEST -> {
-                    step.setAlgorithm(JoinInput.Algorithm.UNNEST);
-                    copyStepInputs(join, i);
-                }
-                case ASOF, LT -> {
-                    validateTimeSeriesOrders(join, i, slave, step.getPosition());
-                    final JoinInput.Algorithm algorithm = temporalAlgorithm(join, i, step);
-                    if (algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
-                        validateFullFatTemporalSlave(step);
+            } else {
+                switch (step.getJoinType()) {
+                    case UNNEST -> step.setAlgorithm(JoinInput.Algorithm.UNNEST);
+                    case ASOF, LT -> {
+                        validateTimeSeriesOrders(join, i, slave, step.getPosition());
+                        final JoinInput.Algorithm algorithm = temporalAlgorithm(join, i, step);
+                        if (algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
+                            validateFullFatTemporalSlave(step);
+                        }
+                        step.setAlgorithm(algorithm);
                     }
-                    step.setAlgorithm(algorithm);
-                    copyStepInputs(join, i);
+                    case SPLICE -> {
+                        validateTimeSeriesOrders(join, i, slave, step.getPosition());
+                        step.setAlgorithm(JoinInput.Algorithm.SPLICE);
+                    }
+                }
+            }
+            copyStepInputs(join, i);
+            // The random access SPLICE needs and the tables the time-frame scan maps symbol keys by include the copies.
+            switch (step.getJoinType()) {
+                case ASOF, LT -> {
                     step.setKeyCheck(planKeyLookups(step.getKeys(), ordered.getQuick(i - 1).getOutput()));
-                    step.setTimeFrameScan(algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
+                    step.setTimeFrameScan(step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
                             && isKeyedTemporalStep(join, i, step) ? timeFrameScan(join, i, step) : null);
                 }
-                case SPLICE -> {
-                    validateTimeSeriesOrders(join, i, slave, step.getPosition());
-                    step.setAlgorithm(JoinInput.Algorithm.SPLICE);
-                    copyStepInputs(join, i);
-                    validateSplice(join, i, step);
+                case SPLICE -> validateSplice(join, i, step);
+                default -> {
                 }
             }
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
