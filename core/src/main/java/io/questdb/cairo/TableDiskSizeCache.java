@@ -61,6 +61,10 @@ import java.util.concurrent.locks.ReentrantLock;
  *     <li>the modification time of the partition directory, which the file system updates
  *     whenever a file is created, deleted or renamed in it: new column versions, purges of
  *     superseded files. It does not change while a file grows or shrinks in place;</li>
+ *     <li>for a partition that holds Delta data, the modification time of its {@code _delta}
+ *     directory. The Delta store changes the files below it in place, which neither {@code _txn}
+ *     nor the partition directory shows, and sets that time after every change. The cache reads
+ *     it only for the partitions {@code _txn} flags, one more stat for each;</li>
  *     <li>the metadata version recorded in {@code _txn}. A schema change such as ADD INDEX or a
  *     column type change creates files in every partition and then grows them in place before it
  *     commits, so a size measured in the middle of it would pass every check above. Its commit
@@ -252,7 +256,8 @@ public class TableDiskSizeCache {
     }
 
     private static class PartitionEntry {
-        // modification time of the partition directory when the size was measured
+        // modification time of the partition directory when the size was measured, or that of its
+        // _delta directory when it is the later one
         private long dirMtime;
         // measurement round in which _txn last listed the partition
         private long epoch;
@@ -436,7 +441,14 @@ public class TableDiskSizeCache {
 
             final long rowCount = txReader.getPartitionSize(index);
             final long versionWord = txReader.getPartitionVersionWord(index);
-            final long dirMtime = ff.getLastModified(path.$());
+            long dirMtime = ff.getLastModified(path.$());
+            if (txReader.getPartitionHasDelta(index)) {
+                // The Delta store changes files below _delta in place and sets the modification time
+                // of that directory after each change. A missing directory reads as -1.
+                final int partitionLen = path.size();
+                dirMtime = Math.max(dirMtime, ff.getLastModified(path.concat(TableUtils.DELTA_DIR_NAME).$()));
+                path.trimTo(partitionLen).$();
+            }
             final long now = clock.getTicks();
             if (partition.rowCount != rowCount || partition.versionWord != versionWord) {
                 if (partition.rowCount > -1) {
