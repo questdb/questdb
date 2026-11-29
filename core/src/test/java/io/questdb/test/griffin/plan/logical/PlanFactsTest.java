@@ -47,6 +47,30 @@ public class PlanFactsTest extends AbstractCairoTest {
     private static final String SQL = "SELECT x FROM t WHERE x > 1 ORDER BY x LIMIT 3";
 
     @Test
+    public void testClearChecksObjectsPoolsHandedOut() {
+        final PlanNodePools pools = new PlanNodePools(configuration);
+        pools.clear();
+        Assert.assertEquals(0, pools.getCheckedObjectCount());
+        pools.scans.next();
+        pools.scans.next();
+        pools.limits.next();
+        pools.clear();
+        Assert.assertEquals(3, pools.getCheckedObjectCount());
+        pools.scans.next();
+        pools.clear();
+        Assert.assertEquals(3, pools.getCheckedObjectCount());
+        pools.scans.peekQuick(1).setHints(ScanPlan.HINT_NO_INDEX);
+        final AssertionError error = Assert.assertThrows(AssertionError.class, pools::clear);
+        TestUtils.assertContains(error.getMessage(), PlanFacts.CLEARED_FACT + ": ScanPlan.hints");
+        pools.scans.peekQuick(1).clear();
+        for (int i = 0; i < 9; i++) {
+            pools.projects.next();
+        }
+        pools.clear();
+        Assert.assertEquals(12, pools.getCheckedObjectCount());
+    }
+
+    @Test
     public void testClearedPoolObjectKeepsFact() {
         final PlanNodePools pools = new PlanNodePools(configuration);
         pools.scans.next().of(tableToken(), 2, 0).setHints(ScanPlan.HINT_NO_INDEX);

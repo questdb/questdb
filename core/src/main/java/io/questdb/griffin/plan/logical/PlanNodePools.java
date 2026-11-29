@@ -29,8 +29,10 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.StaticTypeFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The pools the binder, at every nesting depth, and the optimiser draw plan nodes, sub-queries and bound expressions from. A
@@ -84,7 +86,11 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<WindowPlan> windowPlans;
     public final ObjectPool<WindowSpec> windowSpecs;
     private final PlanFactRecorder clearedFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
-    private final PlanFactRecorder newFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
+    // the pools verifyCleared() checks, the facts of a new object of each, and the most objects each handed out at once
+    private final ObjList<ObjectPool<? extends PlanFactSource>> factPools = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
+    private final IntList factPoolPeaks = ParanoiaState.PLAN_PARANOIA_MODE ? new IntList() : null;
+    private final ObjList<PlanFactRecorder> newFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
+    private int checkedObjectCount;
     private boolean hasSharedSources;
     private int nextColumnId;
 
@@ -129,10 +135,39 @@ public final class PlanNodePools implements Mutable {
         this.windowJoinSteps = new ObjectPool<>(WindowJoinStep.FACTORY, 2, planCapacity);
         this.windowPlans = new ObjectPool<>(WindowPlan.FACTORY, 4, planCapacity);
         this.windowSpecs = new ObjectPool<>(WindowSpec.FACTORY, 4, planCapacity);
+        if (factPools != null) {
+            addFactPool(aggregates, AggregatePlan.FACTORY);
+            addFactPool(distincts, DistinctPlan.FACTORY);
+            addFactPool(domainReads, DomainReadPlan.FACTORY);
+            addFactPool(fills, FillPlan.FACTORY);
+            addFactPool(filters, FilterPlan.FACTORY);
+            addFactPool(functionSources, FunctionSourcePlan.FACTORY);
+            addFactPool(horizonJoinPlans, HorizonJoinPlan.FACTORY);
+            addFactPool(horizonJoinSlaves, HorizonJoinSlave.FACTORY);
+            addFactPool(joinInputs, JoinInput.FACTORY);
+            addFactPool(joins, JoinPlan.FACTORY);
+            addFactPool(latestByPlans, LatestByPlan.FACTORY);
+            addFactPool(limits, LimitPlan.FACTORY);
+            addFactPool(projects, ProjectPlan.FACTORY);
+            addFactPool(sampleByPlans, SampleByPlan.FACTORY);
+            addFactPool(scans, ScanPlan.FACTORY);
+            addFactPool(setOperations, SetOperationPlan.FACTORY);
+            addFactPool(sorts, SortPlan.FACTORY);
+            addFactPool(unnestSpecs, UnnestSpec.FACTORY);
+            addFactPool(windowJoinPlans, WindowJoinPlan.FACTORY);
+            addFactPool(windowJoinSteps, WindowJoinStep.FACTORY);
+            addFactPool(windowPlans, WindowPlan.FACTORY);
+            addFactPool(windowSpecs, WindowSpec.FACTORY);
+        }
     }
 
     @Override
     public void clear() {
+        if (factPools != null) {
+            for (int i = 0, n = factPools.size(); i < n; i++) {
+                factPoolPeaks.setQuick(i, Math.max(factPoolPeaks.getQuick(i), factPools.getQuick(i).getPeakPos()));
+            }
+        }
         clearExpressions();
         aggregates.clear();
         distincts.clear();
@@ -185,6 +220,15 @@ public final class PlanNodePools implements Mutable {
     }
 
     /**
+     * Returns how many plan nodes and parts the last {@link #clear()} checked under
+     * {@link ParanoiaState#PLAN_PARANOIA_MODE}.
+     */
+    @TestOnly
+    public int getCheckedObjectCount() {
+        return checkedObjectCount;
+    }
+
+    /**
      * Whether a decorrelation domain of the statement re-reads a join input it shares with its master, see
      * {@link #recordSharedSource()}.
      */
@@ -207,42 +251,31 @@ public final class PlanNodePools implements Mutable {
         hasSharedSources = true;
     }
 
-    private void verifyCleared() {
-        verifyCleared(aggregates, AggregatePlan.FACTORY);
-        verifyCleared(distincts, DistinctPlan.FACTORY);
-        verifyCleared(domainReads, DomainReadPlan.FACTORY);
-        verifyCleared(fills, FillPlan.FACTORY);
-        verifyCleared(filters, FilterPlan.FACTORY);
-        verifyCleared(functionSources, FunctionSourcePlan.FACTORY);
-        verifyCleared(horizonJoinPlans, HorizonJoinPlan.FACTORY);
-        verifyCleared(horizonJoinSlaves, HorizonJoinSlave.FACTORY);
-        verifyCleared(joinInputs, JoinInput.FACTORY);
-        verifyCleared(joins, JoinPlan.FACTORY);
-        verifyCleared(latestByPlans, LatestByPlan.FACTORY);
-        verifyCleared(limits, LimitPlan.FACTORY);
-        verifyCleared(projects, ProjectPlan.FACTORY);
-        verifyCleared(sampleByPlans, SampleByPlan.FACTORY);
-        verifyCleared(scans, ScanPlan.FACTORY);
-        verifyCleared(setOperations, SetOperationPlan.FACTORY);
-        verifyCleared(sorts, SortPlan.FACTORY);
-        verifyCleared(unnestSpecs, UnnestSpec.FACTORY);
-        verifyCleared(windowJoinPlans, WindowJoinPlan.FACTORY);
-        verifyCleared(windowJoinSteps, WindowJoinStep.FACTORY);
-        verifyCleared(windowPlans, WindowPlan.FACTORY);
-        verifyCleared(windowSpecs, WindowSpec.FACTORY);
+    private <T extends PlanFactSource> void addFactPool(ObjectPool<T> pool, ObjectFactory<T> factory) {
+        final PlanFactRecorder facts = new PlanFactRecorder();
+        facts.record(factory.newInstance());
+        factPools.add(pool);
+        factPoolPeaks.add(0);
+        newFacts.add(facts);
     }
 
     /**
-     * Fails when an object the pool keeps, which clearing the pool cleared, holds a fact a new object does not.
+     * Fails when an object a pool keeps, which clearing the pool cleared, holds a fact a new object does not. A pool
+     * keeps the objects past the most it handed out at once as it created them, cleared, out of every user's reach.
      */
-    private <T extends PlanFactSource> void verifyCleared(ObjectPool<T> pool, ObjectFactory<T> factory) {
-        newFacts.record(factory.newInstance());
-        for (int i = 0, n = pool.getCapacity(); i < n; i++) {
-            final T object = pool.peekQuick(i);
-            clearedFacts.record(object);
-            final String fact = clearedFacts.firstDifference(newFacts);
-            if (fact != null) {
-                throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + object.getClass().getSimpleName() + '.' + fact);
+    private void verifyCleared() {
+        checkedObjectCount = 0;
+        for (int i = 0, n = factPools.size(); i < n; i++) {
+            final ObjectPool<? extends PlanFactSource> pool = factPools.getQuick(i);
+            final PlanFactRecorder facts = newFacts.getQuick(i);
+            for (int j = 0, m = Math.min(factPoolPeaks.getQuick(i), pool.getCapacity()); j < m; j++) {
+                final PlanFactSource object = pool.peekQuick(j);
+                checkedObjectCount++;
+                clearedFacts.record(object);
+                final String fact = clearedFacts.firstDifference(facts);
+                if (fact != null) {
+                    throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + object.getClass().getSimpleName() + '.' + fact);
+                }
             }
         }
     }

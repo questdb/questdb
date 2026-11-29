@@ -97,6 +97,14 @@ public class ObjectPool<T extends Mutable> implements Mutable {
         return size;
     }
 
+    /**
+     * Returns the most objects the pool handed out at once since {@link #clear()}: no user has had the objects at this
+     * position and above since then.
+     */
+    public int getPeakPos() {
+        return Math.max(peakPos, pos);
+    }
+
     public int getPos() {
         return pos;
     }
