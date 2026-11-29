@@ -44,6 +44,7 @@ public class NegLongFunctionFactory implements FunctionFactory, ArithmeticFuncti
     public Operation getArithmeticOperation() {
         return Operation.NEGATE;
     }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG;

@@ -43,6 +43,7 @@ public class NegShortFunctionFactory implements FunctionFactory, ArithmeticFunct
     public Operation getArithmeticOperation() {
         return Operation.NEGATE;
     }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SHORT;

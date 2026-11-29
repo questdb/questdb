@@ -44,6 +44,7 @@ public class NegIntFunctionFactory implements FunctionFactory, ArithmeticFunctio
     public Operation getArithmeticOperation() {
         return Operation.NEGATE;
     }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.INT;
