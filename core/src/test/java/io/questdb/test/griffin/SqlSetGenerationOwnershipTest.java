@@ -59,7 +59,7 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             try (OwnershipFixture fixture = new OwnershipFixture(engine)) {
                 for (int i = 0; i < 3; i++) {
-                    fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.INT).timestamp(0);
+                    fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.INT).timestamp(0).isTimestampOrdered = true;
                 }
                 final RecordCursorFactory retained;
                 try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {

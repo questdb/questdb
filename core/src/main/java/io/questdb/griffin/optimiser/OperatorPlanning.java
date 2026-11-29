@@ -1439,8 +1439,9 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Decides whether a UNION ALL merges its branches in the requested timestamp order, sorting the right branch
-     * into it when the branch emits its timestamp in the other direction.
+     * Decides whether a UNION ALL merges its branches in the requested timestamp order: the left branch must emit
+     * that order, and the right branch emits it or is sorted into it. A right branch is sorted only for the merge, as
+     * the consumer of a concatenation sorts all of its rows again.
      */
     private void planSetOperation(SetOperationPlan operation) {
         final SortDirection direction = operation.getRequestedOrderDirection();
@@ -1452,26 +1453,19 @@ final class OperatorPlanning implements Mutable {
         final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(direction);
         final LogicalPlan left = operation.getLeft();
         final LogicalPlan right = operation.getRight();
-        final int rightTimestampIndex = PhysicalProperties.timestampIndex(right);
-        PhysicalProperties.ScanDirection rightDirection = PhysicalProperties.orderOf(right, orderIndex);
-        SortPlan.Algorithm rightSort = null;
-        if (operation.isTimestampOrderPushable(orderIndex) && !(LogicalPlans.skipProjects(right) instanceof SortPlan)
-                && rightTimestampIndex == orderIndex) {
-            readOrder(right, false, true);
-            if (rightDirection != requested) {
-                rightSort = sortAlgorithm(right);
-                rightDirection = requested;
-            }
-        }
+        final PhysicalProperties.ScanDirection rightDirection = PhysicalProperties.orderOf(right, orderIndex);
         boolean isMerged = false;
-        if (orderIndex == PhysicalProperties.timestampIndex(left) && orderIndex == rightTimestampIndex
+        SortPlan.Algorithm rightSort = null;
+        if (orderIndex == PhysicalProperties.timestampIndex(left) && orderIndex == PhysicalProperties.timestampIndex(right)
                 && left.getOutput().getColumnType(orderIndex) == right.getOutput().getColumnType(orderIndex)) {
             readOrder(left, false, true);
             if (PhysicalProperties.orderOf(left, orderIndex) == requested) {
-                if (rightSort == null) {
-                    readOrder(right, false, true);
+                readOrder(right, false, true);
+                if (rightDirection != requested && operation.isTimestampOrderPushable(orderIndex)
+                        && !(LogicalPlans.skipProjects(right) instanceof SortPlan)) {
+                    rightSort = sortAlgorithm(right);
                 }
-                isMerged = rightDirection == requested;
+                isMerged = rightDirection == requested || rightSort != null;
             }
         }
         operation.setMerge(isMerged, rightSort);
