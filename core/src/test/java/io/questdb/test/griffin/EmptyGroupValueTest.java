@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
@@ -33,15 +34,21 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactory.EmptyGroupValue;
 import io.questdb.griffin.FunctionFactory.EndpointRow;
+import io.questdb.griffin.FunctionFactory.OrderDependence;
 import io.questdb.griffin.FunctionFactory.PartialMerge;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -112,8 +119,16 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
     @Test
     public void testEveryGroupByOverloadOfANameDeclaresOneEndpointRow() {
         Assert.assertEquals(
-                "{first=FIRST, last=LAST, max=LAST, min=FIRST}",
+                "{first=FIRST, first_not_null=FIRST, last=LAST, last_not_null=LAST, max=LAST, min=FIRST}",
                 declared(engine.getFunctionFactoryCache(), FunctionFactory::getEndpointRow, EndpointRow.NONE).toString()
+        );
+    }
+
+    @Test
+    public void testEveryGroupByOverloadOfANameDeclaresWhetherItReadsTableOrder() {
+        Assert.assertEquals(
+                "{array_agg=true, first=true, first_not_null=true, last=true, last_not_null=true, sparkline=true, twap=true}",
+                declared(engine.getFunctionFactoryCache(), factory -> factory.getOrderDependence() == OrderDependence.TABLE_ORDER, false).toString()
         );
     }
 
@@ -153,6 +168,102 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
                 "{sum=true}",
                 declared(engine.getFunctionFactoryCache(), FunctionFactory::isArgumentSum, false).toString()
         );
+    }
+
+    @Test
+    public void testEveryEndpointRowAggregateReportsThatRowOfAscendingRows() throws Exception {
+        // a parallel GROUP BY over the page frames of a table that ascends by the argument and holds no NULL in it
+        // reports the argument at the first or the last row, which a serial scan reads
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (engine, compiler, context) -> {
+            createTraitRows(compiler, context);
+            final TreeMap<String, EndpointRow> endpointRows = declared(engine.getFunctionFactoryCache(), FunctionFactory::getEndpointRow, EndpointRow.NONE);
+            final TreeSet<String> calls = new TreeSet<>();
+            GroupByCallSweep.collectCalls(engine.getFunctionFactoryCache(), "", f -> f.isGroupBy() && f.getEndpointRow() != EndpointRow.NONE, calls, new TreeSet<>());
+            final HashMap<String, Boolean> isAscendingTable = new HashMap<>();
+            final TreeSet<String> checkedNames = new TreeSet<>();
+            int checked = 0;
+            for (String call : calls) {
+                final String argument = firstArgument(call);
+                final String table = "czw_asc_" + argument;
+                if (!isAscendingTable.containsKey(argument)) {
+                    try {
+                        execute(compiler, "CREATE TABLE " + table + " AS (SELECT * FROM czw_traits WHERE " + argument + " IS NOT NULL ORDER BY " + argument + ')', context);
+                        isAscendingTable.put(argument, true);
+                    } catch (SqlException e) {
+                        // ORDER BY sorts no BINARY or array, so no rows ascend by one
+                        isAscendingTable.put(argument, false);
+                    }
+                }
+                if (!isAscendingTable.get(argument)) {
+                    continue;
+                }
+                final String name = call.substring(0, call.indexOf('('));
+                final String aggregate = "SELECT " + call + " v FROM " + table;
+                final int type = assertParallel(compiler, context, aggregate);
+                final String row = "SELECT " + castTo(argument, type) + " v FROM " + table
+                        + (endpointRows.get(name) == EndpointRow.FIRST ? " LIMIT 1" : " LIMIT -1");
+                assertSameRows(compiler, context, call, row, aggregate);
+                checkedNames.add(name);
+                checked++;
+            }
+            Assert.assertEquals("[first, first_not_null, last, last_not_null, max, min]", checkedNames.toString());
+            Assert.assertTrue("too few endpoint row calls: " + checked, checked >= 80);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testEveryPartialMergeMergesTheValuesOverThePartsOfAGroup() throws Exception {
+        // a parallel GROUP BY over several page frames merges what its workers computed over parts of the rows; its
+        // value must be what the declared merge of the values over consecutive parts gives, computed by a serial merge
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (engine, compiler, context) -> {
+            createTraitRows(compiler, context);
+            final TreeMap<String, PartialMerge> merges = declared(engine.getFunctionFactoryCache(), FunctionFactory::getPartialMerge, PartialMerge.NONE);
+            final TreeSet<String> calls = new TreeSet<>();
+            GroupByCallSweep.collectCalls(engine.getFunctionFactoryCache(), "", f -> f.isGroupBy() && f.getPartialMerge() != PartialMerge.NONE, calls, new TreeSet<>());
+            final TreeSet<String> checkedNames = new TreeSet<>();
+            int checked = 0;
+            for (String call : calls) {
+                final String name = call.substring(0, call.indexOf('('));
+                final PartialMerge merge = merges.get(name);
+                final String argument = firstArgument(call);
+                final String aggregate = "SELECT " + call + " v FROM czw_traits";
+                final String parts = "SELECT p, " + call + " v FROM czw_traits";
+                final int type;
+                try {
+                    type = assertParallel(compiler, context, aggregate);
+                } catch (SqlException e) {
+                    // the aggregate rejects these arguments
+                    continue;
+                }
+                final String mergeName = merge.getMergeFunctionName();
+                switch (merge) {
+                    case SUM, MIN, MAX -> assertSameRows(compiler, context, call,
+                            "SELECT " + castTo(mergeName + "(v)", type) + " v FROM (" + parts + ')', aggregate);
+                    case AVERAGE -> {
+                        final String value = argument.equals("b") ? "CASE WHEN b THEN 1.0 ELSE 0.0 END" : argument + "::DOUBLE";
+                        assertSameRows(compiler, context, call,
+                                "SELECT " + mergeName + "(s) / " + mergeName + "(c) v FROM (SELECT p, sum(" + value + ") s,"
+                                        + " sum(CASE WHEN " + argument + " IS NULL THEN 0.0 ELSE 1.0 END) c FROM czw_traits)",
+                                "SELECT v::DOUBLE v FROM (" + aggregate + ')');
+                    }
+                    case FIRST, LAST -> {
+                        final String direction = merge == PartialMerge.FIRST ? "" : " DESC";
+                        assertSameRows(compiler, context, call, "SELECT v FROM (" + parts + ") ORDER BY p" + direction + " LIMIT 1", aggregate);
+                        // the value is the argument at the first or the last row alone
+                        assertSameRows(compiler, context, call,
+                                "SELECT " + castTo(argument, type) + " v FROM czw_traits LIMIT " + (merge == PartialMerge.FIRST ? "1" : "-1"),
+                                aggregate);
+                    }
+                    default -> throw new AssertionError(merge);
+                }
+                checkedNames.add(name);
+                checked++;
+            }
+            Assert.assertEquals("[avg, count, first, last, max, min, sum]", checkedNames.toString());
+            Assert.assertTrue("too few partial merge calls: " + checked, checked >= 100);
+        }, configuration, LOG));
     }
 
     @Test
@@ -196,6 +307,57 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
     public void testZeroArgumentAggregateCountsEveryRowOnlyWhenItCountsNonNullRows() throws SqlException {
         Assert.assertFalse(new FunctionFactoryDescriptor(zeroArgumentAggregate(false)).isRowCount());
         Assert.assertTrue(new FunctionFactoryDescriptor(zeroArgumentAggregate(true)).isRowCount());
+    }
+
+    // Asserts that the aggregate runs as a parallel GROUP BY, or reads one row as a timestamp endpoint, and returns the
+    // type of its value.
+    private static int assertParallel(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final StringSink plan = new StringSink();
+        TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
+        Assert.assertTrue(sql + '\n' + plan, Chars.contains(plan, "workers: 4") || Chars.contains(plan, "Timestamp Endpoint")
+                || Chars.equals(plan, "QUERY PLAN\nCount\n    PageFrame\n        Row forward scan\n        Frame forward scan on: czw_traits\n"));
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            return factory.getMetadata().getColumnType(0);
+        }
+    }
+
+    private static void assertSameRows(SqlCompiler compiler, SqlExecutionContext context, String call, String expected, String actual) throws SqlException {
+        try {
+            TestUtils.assertSqlCursors(compiler, context, expected, actual, LOG);
+        } catch (AssertionError e) {
+            throw new AssertionError(call + ": " + expected + " vs " + actual + ": " + e.getMessage(), e);
+        }
+    }
+
+    // CAST rather than ::, which reads FLOAT as DOUBLE
+    private static String castTo(String expression, int type) {
+        return "CAST(" + expression + " AS " + ColumnType.nameOf(type) + ')';
+    }
+
+    // 2_700 rows in two partitions of many page frames, a seventh of their nullable values NULL, with a part p of
+    // 900 consecutive rows; every key of the decimal columns occurs as often, so their average is exact.
+    private static void createTraitRows(SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        execute(compiler, "CREATE TABLE czw_traits (" + GroupByCallSweep.PRICES_COLUMNS + ", p INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
+        execute(compiler, """
+                INSERT INTO czw_traits SELECT
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE 'k' || (x % 5) END, x % 2 = 0, (x % 100)::BYTE, (x % 1000)::SHORT, rnd_char(),
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::INT END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE x * 3 END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::FLOAT END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::DOUBLE END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000 + (x % 100) * 86_400_000)::DATE END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000 + x * 1_000_000)::TIMESTAMP END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000_000 + x * 1_000)::TIMESTAMP_NS END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE 's' || (x % 100) END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE ('v' || (x % 100))::VARCHAR END,
+                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::LONG256 END,
+                    rnd_uuid4(), rnd_ipv4(), rnd_geohash(5), rnd_geohash(10), rnd_geohash(20), rnd_geohash(40), rnd_bin(4, 4, 0),
+                    ARRAY[x::DOUBLE, 2.0],
+                    (x % 9)::DECIMAL(2,1), (x % 9)::DECIMAL(4,1), (x % 9)::DECIMAL(9,2), (x % 9)::DECIMAL(18,2),
+                    (x % 9)::DECIMAL(38,2), (x % 9)::DECIMAL(76,2),
+                    ((x - 1) / 900)::INT, (1_704_067_200_000_000 + x * 2_000_000)::TIMESTAMP
+                FROM long_sequence(2_700)
+                """, context);
     }
 
     /**
@@ -243,6 +405,12 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
             }
         });
         return declared;
+    }
+
+    private static String firstArgument(String call) {
+        final int open = call.indexOf('(') + 1;
+        final int comma = call.indexOf(',', open);
+        return call.substring(open, comma < 0 ? call.length() - 1 : comma).trim();
     }
 
     private static FunctionFactory zeroArgumentAggregate(boolean isNonNullRowCount) {

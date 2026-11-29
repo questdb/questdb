@@ -27,14 +27,19 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.griffin.FunctionFactory;
 
 /**
- * A factory of last(), which reads the last row of a group and merges the parts of a group by the value of the last
- * part with a row.
+ * A factory of last(), which reads the last row of a group in table order and merges the parts of a group by the
+ * value of the last part with a row.
  */
 public interface LastAggregate extends FunctionFactory {
 
     @Override
     default EndpointRow getEndpointRow() {
         return EndpointRow.LAST;
+    }
+
+    @Override
+    default OrderDependence getOrderDependence() {
+        return OrderDependence.TABLE_ORDER;
     }
 
     @Override

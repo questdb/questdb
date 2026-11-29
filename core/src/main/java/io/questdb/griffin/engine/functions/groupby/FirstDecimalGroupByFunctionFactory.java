@@ -46,11 +46,6 @@ import org.jetbrains.annotations.NotNull;
 public class FirstDecimalGroupByFunctionFactory implements FirstAggregate {
 
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return argTypes.getQuick(0);
     }

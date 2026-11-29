@@ -34,11 +34,6 @@ import io.questdb.std.ObjList;
 
 public class FirstSymbolGroupByFunctionFactory implements FirstAggregate {
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SYMBOL;
     }

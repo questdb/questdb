@@ -37,11 +37,6 @@ import io.questdb.std.Unsafe;
 
 public class LastGeoHashGroupByFunctionFactory implements LastAggregate {
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return argTypes.getQuick(0);
     }

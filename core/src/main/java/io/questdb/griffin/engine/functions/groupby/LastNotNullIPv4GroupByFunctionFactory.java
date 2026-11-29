@@ -31,7 +31,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.std.IntList;
@@ -40,12 +39,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
-public class LastNotNullIPv4GroupByFunctionFactory implements FunctionFactory {
-    @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
+public class LastNotNullIPv4GroupByFunctionFactory implements LastNotNullAggregate {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.IPv4;

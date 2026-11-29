@@ -105,6 +105,12 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     }
 
     @Override
+    public int getSqlSmallMapKeyCapacity() {
+        throwIfArmed(FaultMethod.SQL_SMALL_MAP_KEY_CAPACITY);
+        return super.getSqlSmallMapKeyCapacity();
+    }
+
+    @Override
     public int getSqlSmallPageFrameMinRows() {
         throwIfArmed(FaultMethod.SQL_SMALL_PAGE_FRAME_MIN_ROWS);
         return super.getSqlSmallPageFrameMinRows();
@@ -153,6 +159,7 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
         SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE,
         SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD,
         SQL_PARQUET_CACHE_MEMORY_SIZE,
+        SQL_SMALL_MAP_KEY_CAPACITY,
         SQL_SMALL_PAGE_FRAME_MIN_ROWS,
         SQL_SORT_KEY_MAX_BYTES,
         SQL_WINDOW_STORE_PAGE_SIZE

@@ -33,11 +33,6 @@ import io.questdb.std.ObjList;
 
 public class FirstVarcharGroupByFunctionFactory implements FirstAggregate {
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.VARCHAR;
     }

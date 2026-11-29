@@ -33,11 +33,6 @@ import io.questdb.std.ObjList;
 
 public class LastTimestampGroupByFunctionFactory implements LastAggregate {
     @Override
-    public OrderDependence getOrderDependence() {
-        return OrderDependence.TABLE_ORDER;
-    }
-
-    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.getTimestampType(argTypes.getQuick(0));
     }
