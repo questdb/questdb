@@ -635,6 +635,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                 Assert.assertEquals(appliedSeqTxn, engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
                 for (int position = 1; position < 5; position++) {
                     if (position == definitionPositions[round]) {
+                        rollViewWalSegment();
                         try (WalWriter writer = engine.getWalWriter(viewToken())) {
                             writer.appendMatViewDefinition("base", MAX_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
                         }
@@ -642,6 +643,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                         commitViewRowsWithoutState(1);
                     }
                 }
+                rollViewWalSegment();
                 try (WalWriter writer = engine.getWalWriter(viewToken())) {
                     writer.resetMatViewState(1, 77 + round, false, null, Numbers.LONG_NULL, null, -1, 12_345);
                 }
@@ -707,6 +709,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                 writer.appendMatViewDefinition("base", X_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
             }
             execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra DOUBLE");
+            rollViewWalSegment();
             engine.getMatViewStateStore().enqueueInvalidate(viewToken(), "test invalidation");
             drainMatViewQueue(engine);
             Assert.assertEquals(appliedSeqTxn + 3, viewSeqTxn());
@@ -1202,6 +1205,9 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     @Test
     public void testLoadWithUnreadableTxnScansWholeWal() throws Exception {
         // When the load cannot read the view's applied seqTxn, it scans every transaction of the view's WAL for the id.
+        // Each refresh commit starts a segment, which the cache event before it, without rows, does not, so the load
+        // opens an event file for each event it reads, see rollViewWalSegment().
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 1);
         final AtomicBoolean isTxnReadFailArmed = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
         final StringSink viewTxnFile = new StringSink();
@@ -1383,6 +1389,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
         final AtomicInteger eventOpens = new AtomicInteger();
         assertMemoryLeak(newViewEventOpenCountingFacade(isCounting, eventOpens), () -> {
             createViewWithAppliedRefreshCommits();
+            rollViewWalSegment();
             try (WalWriter writer = engine.getWalWriter(viewToken())) {
                 writer.resetMatViewState(1, 77, true, "test reason", Numbers.LONG_NULL, null, -1, 12_345);
             }
@@ -2251,16 +2258,27 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
     // Commits of one row each in the 00:00 bucket, written straight to the view's WAL without view state, as a range
     // refresh commits.
+    // Each commit goes to a segment of its own, see rollViewWalSegment().
     private void commitViewRowsWithoutState(int count) {
         final long ts = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
         try (WalWriter writer = engine.getWalWriter(viewToken())) {
             for (int i = 0; i < count; i++) {
+                writer.rollSegment();
                 final TableWriter.Row row = writer.newRow(ts);
                 row.putSym(1, "a");
                 row.putDouble(2, 100 + i);
                 row.append();
                 writer.commitWithParams(ts, ts + 3_600_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
             }
+        }
+    }
+
+    // Rolls the view's WAL to a new segment, so that its next transaction gets a segment of its own. The load opens the
+    // event file of a segment once for all of the segment's transactions it reads, so the tests that count the event
+    // files the load opens, to tell how far it reads, give each transaction it may read a segment.
+    private void rollViewWalSegment() {
+        try (WalWriter writer = engine.getWalWriter(viewToken())) {
+            writer.rollSegment();
         }
     }
 
