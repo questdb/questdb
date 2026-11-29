@@ -148,6 +148,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
     private final SingleKeyCoveringCursor singleKeyCursor;
     private final SingleKeyCoveringPageFrameCursor singleKeyPageFrameCursor;
     private final Function symbolFunction;
+    private boolean isClosed;
     private int symbolKeyCache = SymbolTable.VALUE_NOT_FOUND;
 
     public CoveringIndexRecordCursorFactory(
@@ -296,6 +297,10 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
     @Override
     public void close() {
+        if (isClosed) {
+            return;
+        }
+        isClosed = true;
         // The backup runs the same scan over the same table with the same key, so the two
         // share the partition-frame factory, the LATEST ON filter and the key functions rather
         // than duplicating them. The BACKUP owns that shared set -- there is no non-owning

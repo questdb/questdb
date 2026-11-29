@@ -1354,7 +1354,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * double-own the function.
      * <p>
      * The returned factory OWNS {@code dfcFactory} and {@code symbolFunc}: the covering factory
-     * shares both with it rather than duplicating them, and frees them through this backup.
+     * shares both with it rather than duplicating them, and frees them through this backup. It owns
+     * them from the call on, freeing them when it throws.
      */
     private static RecordCursorFactory buildSingleSymbolIndexScan(
             CairoConfiguration configuration,
@@ -5646,34 +5647,39 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         default -> sortStrategy;
                     };
                 }
-                // LIGHT_RECORDCHAIN and FULL_RECORDCHAIN need null-before-risky:
-                // SortedLight/SortedRecordCursorFactory's ctor catch cascades close()
-                // and frees `base`, so the outer catch's Misc.free(groupByFactory)
-                // would double-free unless we null first. Risky-arg calls (newInstance,
-                // RecordSinkFactory.getInstance, copy) run BEFORE the null so the
-                // outer catch still owns base on their failure. LIGHT_ENCODED and
-                // FULL_ENCODED have no such ctor catch -- the caller is the single
-                // owner there.
+                // Every sort factory's ctor catch cascades close() and frees `base`, so
+                // the outer catch's Misc.free(groupByFactory) would double-free unless we
+                // null first. Risky-arg calls (newInstance, RecordSinkFactory.getInstance,
+                // copy, configuration reads) run BEFORE the null so the outer catch still
+                // owns base on their failure.
                 switch (sortStrategy) {
                     case SampleBySortStrategy.LIGHT_ENCODED -> {
                         assert SortKeyEncoder.isSupported(sortMetadata, listColumnFilterA)
                                 && groupByFactory.recordCursorSupportsRandomAccess();
+                        final ListColumnFilter filterCopy = listColumnFilterA.copy();
+                        final RecordCursorFactory base = groupByFactory;
+                        groupByFactory = null;
                         groupByFactory = new EncodedSortLightRecordCursorFactory(
                                 configuration,
                                 sortMetadata,
-                                groupByFactory,
-                                listColumnFilterA.copy()
+                                base,
+                                filterCopy
                         );
                     }
                     case SampleBySortStrategy.FULL_ENCODED -> {
                         assert SortKeyEncoder.isSupported(sortMetadata, listColumnFilterA);
+                        final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, sortMetadata, entityColumnFilter);
+                        final ListColumnFilter filterCopy = listColumnFilterA.copy();
+                        final long valueMaxBytes = configuration.getSqlSortValueMaxBytes();
+                        final RecordCursorFactory base = groupByFactory;
+                        groupByFactory = null;
                         groupByFactory = new EncodedSortRecordCursorFactory(
                                 configuration,
                                 sortMetadata,
-                                groupByFactory,
-                                RecordSinkFactory.getInstance(configuration, asm, sortMetadata, entityColumnFilter),
-                                listColumnFilterA.copy(),
-                                configuration.getSqlSortValueMaxBytes()
+                                base,
+                                recordSink,
+                                filterCopy,
+                                valueMaxBytes
                         );
                     }
                     case SampleBySortStrategy.LIGHT_RECORDCHAIN -> {
@@ -5694,6 +5700,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, sortMetadata, entityColumnFilter);
                         final RecordComparator comparator = recordComparatorCompiler.newInstance(sortMetadata, listColumnFilterA);
                         final ListColumnFilter filterCopy = listColumnFilterA.copy();
+                        final long valueMaxBytes = configuration.getSqlSortValueMaxBytes();
                         final RecordCursorFactory base = groupByFactory;
                         groupByFactory = null;
                         groupByFactory = new SortedRecordCursorFactory(
@@ -5703,7 +5710,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 recordSink,
                                 comparator,
                                 filterCopy,
-                                configuration.getSqlSortValueMaxBytes()
+                                valueMaxBytes
                         );
                     }
                     default -> throw new IllegalStateException("unknown sample-by fill sort strategy: "
@@ -7687,32 +7694,45 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveToFree = null;
                                     slaveToFree = materialize(slaveToMaterialize, true);
                                 }
+                                final Record masterNullRecord = joinType == IQueryModel.JOIN_CROSS_LEFT ? null : NullRecordFactory.getInstance(masterMetadata);
+                                final Record slaveNullRecord = joinType == IQueryModel.JOIN_CROSS_RIGHT ? null : NullRecordFactory.getInstance(slaveMetadata);
+                                // The nested loop owns its metadata, both sides and the filter from the call on,
+                                // freeing them on its own failure; clear the references the catch below would
+                                // otherwise free a second time.
+                                final RecordMetadata nestedLoopMetadata = joinMetadata;
+                                final RecordCursorFactory nestedLoopMaster = master;
+                                final RecordCursorFactory nestedLoopSlave = slaveToFree;
+                                final Function nestedLoopFilter = joinFilter;
+                                joinMetadata = null;
+                                master = null;
+                                closeSlaveOnFailure = false;
+                                joinFilter = null;
                                 master = switch (joinType) {
                                     case IQueryModel.JOIN_CROSS_LEFT -> new NestedLoopLeftJoinRecordCursorFactory(
-                                            joinMetadata,
-                                            master,
-                                            slaveToFree,
+                                            nestedLoopMetadata,
+                                            nestedLoopMaster,
+                                            nestedLoopSlave,
                                             masterMetadata.getColumnCount(),
-                                            joinFilter,
-                                            NullRecordFactory.getInstance(slaveMetadata)
+                                            nestedLoopFilter,
+                                            slaveNullRecord
                                     );
                                     case IQueryModel.JOIN_CROSS_RIGHT -> new NestedLoopRightJoinRecordCursorFactory(
-                                            joinMetadata,
-                                            master,
-                                            slaveToFree,
+                                            nestedLoopMetadata,
+                                            nestedLoopMaster,
+                                            nestedLoopSlave,
                                             masterMetadata.getColumnCount(),
-                                            joinFilter,
-                                            NullRecordFactory.getInstance(masterMetadata)
+                                            nestedLoopFilter,
+                                            masterNullRecord
                                     );
                                     case IQueryModel.JOIN_CROSS_FULL -> new NestedLoopFullJoinRecordCursorFactory(
                                             configuration,
-                                            joinMetadata,
-                                            master,
-                                            slaveToFree,
+                                            nestedLoopMetadata,
+                                            nestedLoopMaster,
+                                            nestedLoopSlave,
                                             masterMetadata.getColumnCount(),
-                                            joinFilter,
-                                            NullRecordFactory.getInstance(masterMetadata),
-                                            NullRecordFactory.getInstance(slaveMetadata)
+                                            nestedLoopFilter,
+                                            masterNullRecord,
+                                            slaveNullRecord
                                     );
                                     default -> throw new AssertionError("unreachable");
                                 };
@@ -14649,6 +14669,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         // plan for those two and let the factory choose per open.
                                         final PartitionFrameCursorFactory sharedDfc = dfcFactory;
                                         final Function sharedKeyFunc = symbolFunc;
+                                        // The backup, and the covering factory after it, own them from the
+                                        // call on, freeing them on their own failure; clear the references the
+                                        // outer catch and the finally would otherwise free a second time.
+                                        dfcFactory = null;
+                                        symbolFunc = null;
                                         RecordCursorFactory backup = null;
                                         if (isBackupNeeded(sharedKeyFunc, model)) {
                                             backup = buildSingleSymbolIndexScan(
@@ -14656,36 +14681,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                     sharedKeyFunc, indexDirection,
                                                     orderByKeyColumn || orderByTimestamp, columnIndexes,
                                                     columnSizeShifts, supportsRandomAccess);
-                                            // The backup owns them now; clear the references the outer
-                                            // catch and the finally would otherwise free a second time.
-                                            dfcFactory = null;
-                                            symbolFunc = null;
                                         }
-                                        CoveringIndexRecordCursorFactory coveringFactory;
-                                        try {
-                                            coveringFactory = new CoveringIndexRecordCursorFactory(
-                                                    queryMeta,
-                                                    sharedDfc,
-                                                    keyReaderColIdx,
-                                                    sharedKeyFunc,
-                                                    columnIndexes,
-                                                    coveringMapping,
-                                                    null,
-                                                    false,
-                                                    null,
-                                                    null,
-                                                    backup,
-                                                    backup == null && canKeyBeNull(sharedKeyFunc)
-                                            );
-                                        } catch (Throwable th) {
-                                            Misc.free(backup);
-                                            throw th;
-                                        }
-                                        // coveringFactory now owns dfcFactory and symbolFunc -- or, when a
-                                        // backup exists, owns the backup which owns them. Either way clear
-                                        // our references so the outer catch and finally do not double-free.
-                                        dfcFactory = null;
-                                        symbolFunc = null;
+                                        final CoveringIndexRecordCursorFactory coveringFactory = new CoveringIndexRecordCursorFactory(
+                                                queryMeta,
+                                                sharedDfc,
+                                                keyReaderColIdx,
+                                                sharedKeyFunc,
+                                                columnIndexes,
+                                                coveringMapping,
+                                                null,
+                                                false,
+                                                null,
+                                                null,
+                                                backup,
+                                                backup == null && canKeyBeNull(sharedKeyFunc)
+                                        );
                                         if (filter != null) {
                                             return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
                                         }
@@ -14708,29 +14718,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     );
                                 }
 
+                                // The factory owns the frames and the row cursor factory, which owns the key, from
+                                // the call on, freeing them on its own failure; clear the references the outer catch
+                                // and the finally would otherwise free a second time.
+                                final PartitionFrameCursorFactory adoptedFrameFactory = dfcFactory;
+                                final Function adoptedSymbolFunc = symbolFunc;
+                                dfcFactory = null;
+                                symbolFunc = null;
                                 if (filter == null) {
                                     // This special case factory can later be disassembled to framing and index
                                     // cursors in SAMPLE BY processing
-                                    RecordCursorFactory result = new DeferredSingleSymbolFilterPageFrameRecordCursorFactory(
+                                    return new DeferredSingleSymbolFilterPageFrameRecordCursorFactory(
                                             configuration,
                                             keyColumnIndex,
-                                            symbolFunc,
+                                            adoptedSymbolFunc,
                                             rcf,
                                             queryMeta,
-                                            dfcFactory,
+                                            adoptedFrameFactory,
                                             orderByKeyColumn || orderByTimestamp,
                                             columnIndexes,
                                             columnSizeShifts,
                                             supportsRandomAccess
                                     );
-                                    symbolFunc = null;
-                                    return result;
                                 }
-                                symbolFunc = null;
                                 return new PageFrameRecordCursorFactory(
                                         configuration,
                                         queryMeta,
-                                        dfcFactory,
+                                        adoptedFrameFactory,
                                         rcf,
                                         orderByKeyColumn || orderByTimestamp,
                                         filter,
@@ -14991,10 +15005,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC);
 
                 model.setWhereClause(intrinsicModel.filter);
+                final boolean isTimeFrameSupported = PageFrameRecordCursorFactory.isTimeFrameScan(queryMeta, dfcFactory, rowFactory, true, columnIndexes, supportsRandomAccess, null);
+                // the factory owns the frames from the call on, freeing them on its own failure
+                final PartitionFrameCursorFactory adoptedFrameFactory = dfcFactory;
+                dfcFactory = null;
                 return new PageFrameRecordCursorFactory(
                         configuration,
                         queryMeta,
-                        dfcFactory,
+                        adoptedFrameFactory,
                         rowFactory,
                         false,
                         null,
@@ -15002,7 +15020,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         columnIndexes,
                         columnSizeShifts,
                         supportsRandomAccess,
-                        PageFrameRecordCursorFactory.isTimeFrameScan(queryMeta, dfcFactory, rowFactory, true, columnIndexes, supportsRandomAccess, null),
+                        isTimeFrameSupported,
                         false
                 );
             } catch (Throwable e) {

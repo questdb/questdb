@@ -44,6 +44,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
 import io.questdb.mp.SOCountDownLatch;
@@ -280,6 +281,42 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstructorFailureClosesIndexScanFramesOnce() throws Exception {
+        assertConstructorFailuresCloseOnce(FaultMethod.SQL_PARQUET_CACHE_MEMORY_SIZE, (config, faultEngine, context, fixture) -> {
+            // a runtime-constant interval bound lives in the scan's frame factory
+            fixture.setLongRuntimeConstant(true);
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP AND s = 'b'",
+                    "DeferredSingleSymbolFilterPageFrame", """
+                            ts\ts\tv
+                            2024-01-02T00:00:00.000000Z\tb\t2
+                            """);
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP AND s = 'b' AND v > 0",
+                    "Index forward scan on: s deferred: true", """
+                            ts\ts\tv
+                            2024-01-02T00:00:00.000000Z\tb\t2
+                            """);
+            // a key that can be null gets the plain index scan as the covering scan's backup
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT sym, val FROM tc WHERE ts >= owned_long(0)::TIMESTAMP AND sym = null",
+                    "CoveringIndex backup: true", """
+                            sym\tval
+                            \t10.0
+                            \t20.0
+                            """);
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP",
+                    "Interval forward scan on: ti", """
+                            ts\ts\tv
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            2024-01-02T00:00:00.000000Z\tb\t2
+                            2024-01-03T00:00:00.000000Z\ta\t3
+                            """);
+        });
+    }
+
+    @Test
     public void testConstructorFailureClosesLatestByFilterOnce() throws Exception {
         assertConstructorFailuresCloseOnce(FaultMethod.SQL_PARQUET_CACHE_MEMORY_SIZE, (config, faultEngine, context, fixture) -> {
             final String latestRows = """
@@ -345,6 +382,22 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstructorFailureClosesNestedLoopJoinFilterOnce() throws Exception {
+        assertConstructorFailuresCloseOnce(FaultMethod.SQL_SMALL_MAP_KEY_CAPACITY, (config, faultEngine, context, fixture) ->
+                assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                        "SELECT a.v, b.v FROM t a FULL JOIN t b ON a.v < owned_long(b.v)",
+                        "Nested Loop Full Join", """
+                                v\tv1
+                                1\t2
+                                1\t3
+                                2\t3
+                                3\tnull
+                                null\t1
+                                """)
+        );
+    }
+
+    @Test
     public void testConstructorFailureClosesSortBaseOnce() throws Exception {
         assertConstructorFailuresCloseOnce(FaultMethod.SQL_SORT_KEY_MAX_BYTES, (config, faultEngine, context, fixture) -> {
             assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
@@ -368,6 +421,39 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                                 2024-01-02T00:00:00.000000Z\tb\ty\t2
                                 """)
         );
+    }
+
+    @Test
+    public void testCoveringIndexClosedTwiceClosesItsFilterOnce() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tc (ts TIMESTAMP, sym SYMBOL, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO tc VALUES ('2024-01-01T00:00:00', 'A', 10.0), ('2024-01-01T01:00:00', 'B', 20.0), ('2024-01-01T02:00:00', 'A', 30.0)");
+            execute("ALTER TABLE tc ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (ts, val)");
+            // a key that cannot be null needs no backup, so the covering factory owns the LATEST ON filter itself
+            final String sql = "SELECT * FROM tc WHERE sym = 'A' AND owned_long(val::LONG) < 25 LATEST ON ts PARTITION BY sym";
+            try (OwnershipFixture fixture = new OwnershipFixture(LegacyPlannerImpl.getFunctionFactoryCache(engine));
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                fixture.setLongRuntimeConstant(false);
+                TestUtils.assertEquals("""
+                        QUERY PLAN
+                        CoveringIndex op: latest on: sym with: ts, val
+                          filter: sym='A'
+                        """, printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql));
+                fixture.reset();
+                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    final RecordCursorFactory covering = factory.getBaseFactory();
+                    Assert.assertTrue(covering instanceof CoveringIndexRecordCursorFactory);
+                    covering.close();
+                    covering.close();
+                }
+                fixture.assertAllClosedOnce();
+                TestUtils.assertEquals("""
+                        ts\tsym\tval
+                        2024-01-01T00:00:00.000000Z\tA\t10.0
+                        """, printSql(compiler, sqlExecutionContext, sql));
+            }
+        });
     }
 
     @Test
