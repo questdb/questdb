@@ -586,6 +586,8 @@ final class OperatorPlanning implements Mutable {
             }
             case ONCE -> {
             }
+            case MAYBE_BY_ROW_ID ->
+                    throw new IllegalStateException("input read is undecided after its consumer is planned");
         }
     }
 

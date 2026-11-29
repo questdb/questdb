@@ -171,6 +171,15 @@ final class OrderPlanning implements OptimiserPass {
         return true;
     }
 
+    /**
+     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
+     * before operator planning decides how the plan reads them, see {@link PlanToFactoryRules#inputAccess}.
+     */
+    private static boolean isReadByRowId(LogicalPlan plan, int index) {
+        final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, index);
+        return access == PlanToFactoryRules.InputAccess.BY_ROW_ID || access == PlanToFactoryRules.InputAccess.MAYBE_BY_ROW_ID;
+    }
+
     private static boolean isSingleRow(LogicalPlan plan) {
         plan = LogicalPlans.skipProjectsAndFilters(plan);
         return plan instanceof AggregatePlan aggregate && aggregate.isSingleGroup();
@@ -464,7 +473,7 @@ final class OrderPlanning implements OptimiserPass {
 
     /**
      * Records what the consumer of {@code plan} requires, see {@link OrderRequirement}, and pushes it on to the inputs.
-     * A consumer that may read its input by row id, see {@link PlanToFactoryRules#mayReadByRowId}, needs an input
+     * A consumer that may read its input by row id, see {@link PlanToFactoryRules#inputAccess}, needs an input
      * a merged UNION ALL does not provide, so a set operation it reads through projections, filters, limits and sorts
      * gets no order request, and the sort over it sorts. A sort it reads so records it with the nearest plan above that
      * may read the page frames of the rows instead, see {@link SortPlan#isRowIdRead}, and sorts rows that arrive in its
@@ -501,7 +510,7 @@ final class OrderPlanning implements OptimiserPass {
             case FillPlan fill -> {
                 // a fill that reads PREV rows again by row id reads them from a stream GROUP BY's copy, not a sort
                 require(fill.getChild(), requirements.next().inputOf(requirement).orderBy(fill.getTimestampColumnId(), SortDirection.ASCENDING)
-                        .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(fill, 0), null));
+                        .randomAccessRequired(isReadByRowId(fill, 0), null));
             }
             case ScanPlan scan -> requireScan(scan, requirement.getOrderColumnId() >= 0
                     ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection()) : SortDirection.ASCENDING, requirements.next().inputOf(requirement));
@@ -517,10 +526,10 @@ final class OrderPlanning implements OptimiserPass {
                 // Expansion counts output rows, not master rows. Neither LIMIT nor a requested
                 // descending output order may cross it; every operand needs temporal row order.
                 require(horizon.getMaster(), requirements.next().inputOf(requirement)
-                        .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(horizon, 0), horizon).rowOrderRequired(true));
+                        .randomAccessRequired(isReadByRowId(horizon, 0), horizon).rowOrderRequired(true));
                 for (int i = 1, n = horizon.inputCount(); i < n; i++) {
                     require(horizon.inputAt(i), requirements.next().inputOf(requirement)
-                            .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(horizon, i), null).rowOrderRequired(true));
+                            .randomAccessRequired(isReadByRowId(horizon, i), null).rowOrderRequired(true));
                 }
             }
             case SetOperationPlan operation when isRandomAccessRequired ->
@@ -542,7 +551,7 @@ final class OrderPlanning implements OptimiserPass {
         final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
         if (horizon != null) {
             require(horizon.getMaster(), requirements.next().inputOf(requirement)
-                    .randomAccessRequired(PlanToFactoryRules.mayReadByRowId(aggregate, 0), aggregate));
+                    .randomAccessRequired(isReadByRowId(aggregate, 0), aggregate));
             for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
                 requireNothing(horizon.getSlaves().getQuick(i).getInput(), requirement);
             }
@@ -580,10 +589,9 @@ final class OrderPlanning implements OptimiserPass {
         final int orderColumnId = requirement.getOrderColumnId();
         final LimitPlan limit = requirement.getLimit();
         final boolean isOrdered = !requirement.getOrder().isEmpty();
-        final PlanToFactoryRules.InputAccess masterRead = PlanToFactoryRules.inputAccess(join, 0);
         final OrderRequirement masterRequirement = requirements.next().inputOf(requirement)
-                .rewound(masterRead == PlanToFactoryRules.InputAccess.REWOUND)
-                .randomAccessRequired(masterRead == PlanToFactoryRules.InputAccess.BY_ROW_ID, null);
+                .rewound(PlanToFactoryRules.inputAccess(join, 0) == PlanToFactoryRules.InputAccess.REWOUND)
+                .randomAccessRequired(isReadByRowId(join, 0), null);
         if (isMasterOrderPreserved && orderColumnId >= 0 && masterOutput.getColumnIndexById(orderColumnId) >= 0) {
             masterRequirement.orderBy(orderColumnId, requirement.getDirection()).order(requirement, masterOutput)
                     .rowOrderRequired(requirement.isRowOrderRequired());
@@ -602,9 +610,8 @@ final class OrderPlanning implements OptimiserPass {
             if (joinType != JoinKind.UNNEST) {
                 final boolean isLimited = !isOrdered && limit != null && i == n - 1 && joinType == JoinKind.CROSS
                         && step.getPostJoinFilter() == null && limit.getLo() instanceof ConstantExpression;
-                final PlanToFactoryRules.InputAccess read = PlanToFactoryRules.inputAccess(join, i);
-                require(step.getInput(), requirements.next().inputOf(requirement).joinSlave(read == PlanToFactoryRules.InputAccess.BY_ROW_ID)
-                        .rewound(read == PlanToFactoryRules.InputAccess.REWOUND)
+                require(step.getInput(), requirements.next().inputOf(requirement).joinSlave(isReadByRowId(join, i))
+                        .rewound(PlanToFactoryRules.inputAccess(join, i) == PlanToFactoryRules.InputAccess.REWOUND)
                         .limit(isLimited ? limit : null).rowOrderRequired(joinType.isTemporal() || requirement.isRowOrderRequired()));
             }
         }

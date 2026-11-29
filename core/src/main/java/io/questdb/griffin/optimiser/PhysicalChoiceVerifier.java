@@ -293,15 +293,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether operator planning decided how the plan reads its input {@code index}, see
-     * {@link PlanToFactoryRules#inputAccess}: a join reads an input as the step that reads it decides, and its master as
-     * its first step decides; any other plan reads its inputs as far as it decided.
-     */
-    private static boolean isReadDecided(LogicalPlan plan, int index) {
-        return !(plan instanceof JoinPlan join) || join.getOrderedInputs().getQuick(Math.max(index, 1)).getAlgorithm() != null;
-    }
-
-    /**
      * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
      * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
      * see {@link PlanToFactoryRules#copyRejectedColumn}.
@@ -478,7 +469,7 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks how the node reads its inputs, see {@link PlanToFactoryRules#inputAccess}: an input it decided to read by
-     * row id, see {@link #isReadDecided}, has random access, of its own or from its copy, and one it reads again
+     * row id has random access, of its own or from its copy, and one it reads again
      * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator builds into the node's factory
      * carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
      */
@@ -487,7 +478,7 @@ final class PhysicalChoiceVerifier {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
             switch (PlanToFactoryRules.inputAccess(plan, i)) {
                 case BY_ROW_ID -> {
-                    if (isReadDecided(plan, i) && isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
+                    if (isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
                         return PlanVerifier.INPUT_RANDOM_ACCESS;
                     }
                 }
@@ -496,7 +487,7 @@ final class PhysicalChoiceVerifier {
                         return PlanVerifier.INPUT_RECOMPUTED;
                     }
                 }
-                case ONCE -> {
+                case MAYBE_BY_ROW_ID, ONCE -> {
                 }
             }
         }

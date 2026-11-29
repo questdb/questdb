@@ -71,6 +71,15 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         return stage;
     }
 
+    /**
+     * Whether a read of a physical fact of the node sees what physical planning recorded, null while it is undecided:
+     * at every stage physical planning reads, see {@link PlanStage#isRewritten}, and at any stage outside paranoia,
+     * which alone records the stage on the node, see {@link #getStage}.
+     */
+    public final boolean isPhysicalFactReadable() {
+        return stage == null || stage.isRewritten();
+    }
+
     public abstract LogicalPlan inputAt(int index);
 
     public abstract int inputCount();
@@ -158,7 +167,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      * decides it, see {@link #getStage} and {@link PlanStage#isRewritten}.
      */
     protected final void checkPhysicalRead(String fact) {
-        PlanFacts.checkDecided(stage == null || stage.isRewritten(), fact);
+        PlanFacts.checkDecided(isPhysicalFactReadable(), fact);
     }
 
     /**
