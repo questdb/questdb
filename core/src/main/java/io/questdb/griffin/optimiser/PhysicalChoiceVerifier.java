@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -318,7 +319,7 @@ final class PhysicalChoiceVerifier {
                 || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
             return false;
         }
-        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, null);
+        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, OrderProof.NONE);
     }
 
     /**
@@ -335,8 +336,8 @@ final class PhysicalChoiceVerifier {
      * {@link PhysicalProperties#isKeyOrdered}.
      */
     private static boolean isOrderDelivered(SortPlan sort) {
-        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), null)
-                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, null);
+        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), OrderProof.NONE)
+                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, OrderProof.NONE);
     }
 
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
@@ -622,7 +623,7 @@ final class PhysicalChoiceVerifier {
         if (PhysicalProperties.timestampIndex(input) == PhysicalProperties.UNKNOWN_TIMESTAMP) {
             return null;
         }
-        final boolean isTimeSeriesInput = PhysicalProperties.isTimeSeriesInput(distinct, null);
+        final boolean isTimeSeriesInput = PhysicalProperties.isTimeSeriesInput(distinct, OrderProof.NONE);
         final boolean isValid = switch (algorithm) {
             case TIME_SERIES -> isTimeSeriesInput;
             case HASH ->
@@ -664,7 +665,7 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isValid = algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS
                 ? inputTimestampIndex == fill.derivedTimestampIndex()
-                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill, null);
+                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill, OrderProof.NONE);
         return isValid ? null : PlanVerifier.FILL_ALGORITHM;
     }
 
@@ -744,7 +745,7 @@ final class PhysicalChoiceVerifier {
             case SPLICE -> joinType == JoinKind.SPLICE;
             case MARKOUT -> joinType.isRelational() && step.getMarkoutTimestampColumnId() >= 0 && position > 0
                     && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD
-                    && PhysicalProperties.isMarkoutOffsetOrdered(step, null);
+                    && PhysicalProperties.isMarkoutOffsetOrdered(step, OrderProof.NONE);
             case NESTED_LOOP -> step.isNestedLoop();
             case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
@@ -803,7 +804,7 @@ final class PhysicalChoiceVerifier {
         if (algorithm == null) {
             return isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
-        return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, null)
+        return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, OrderProof.NONE)
                 ? PlanVerifier.LATEST_BY_ORDER : null;
     }
 
@@ -829,11 +830,11 @@ final class PhysicalChoiceVerifier {
         }
         if (isCopiedLimited(algorithm)) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
-                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, null)
+                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, OrderProof.NONE)
                     || sort.isScanAgainstOrder() != PhysicalProperties.isScanAgainstOrder(sort))
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
-        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, null)
+        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, OrderProof.NONE)
                 || isTopK(algorithm) && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
                 ? PlanVerifier.LIMIT_APPLICATION : null;
     }
@@ -1003,11 +1004,11 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final LogicalPlan input = window.getChild();
-        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, null);
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, OrderProof.NONE);
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             if (spec.isOrderDelivered() && !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
-                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, null))) {
+                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, OrderProof.NONE))) {
                 return PlanVerifier.WINDOW_ORDER;
             }
         }
