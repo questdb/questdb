@@ -681,14 +681,8 @@ final class PivotBinder implements Mutable {
     private FunctionExpression bindWindowJoinPivotMerge(ExpressionNode call, WindowJoinPivotAggregate aggregate, boolean isHidden,
                                                         OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         final int position = call.position;
-        final CharSequence merge = switch (aggregate.merge) {
-            case SUM, AVERAGE -> "sum";
-            case MIN -> "min";
-            case MAX -> "max";
-            case FIRST -> "first_not_null";
-            case LAST -> "last_not_null";
-            case NONE -> throw new AssertionError("a PIVOT window measure that does not merge fails to bind");
-        };
+        final CharSequence merge = aggregate.merge.getMergeFunctionName();
+        assert merge != null : "a PIVOT window measure that does not merge fails to bind";
         final BoundExpression argument = switch (aggregate.merge) {
             case AVERAGE -> copyColumn(isHidden ? aggregate.count : aggregate.value, position);
             case FIRST, LAST -> isHidden ? windowJoinPivotNullFlag(aggregate, position, input, executionContext)

@@ -427,30 +427,50 @@ public interface FunctionFactory {
         /**
          * The values over the parts do not give the value over the group.
          */
-        NONE,
+        NONE(null),
         /**
          * The sum of the values over the parts, as for sum() and count().
          */
-        SUM,
+        SUM("sum"),
         /**
          * The least of the values over the parts, as for min().
          */
-        MIN,
+        MIN("min"),
         /**
          * The greatest of the values over the parts, as for max().
          */
-        MAX,
+        MAX("max"),
         /**
          * The sum of the sums of the argument over the parts divided by the sum of its counts, as for avg().
          */
-        AVERAGE,
+        AVERAGE("sum"),
         /**
-         * The value over the first part that has a row, as for first().
+         * The value over the first part that has a row, as for first(). The function reports its argument at the first
+         * row of its input, so the planner may read the value from that row alone, as a SAMPLE BY over the index of its
+         * symbol key does.
          */
-        FIRST,
+        FIRST("first_not_null"),
         /**
-         * The value over the last part that has a row, as for last().
+         * The value over the last part that has a row, as for last(). The function reports its argument at the last
+         * row of its input, so the planner may read the value from that row alone, as a SAMPLE BY over the index of its
+         * symbol key does.
          */
-        LAST
+        LAST("last_not_null");
+
+        private final String mergeFunctionName;
+
+        PartialMerge(String mergeFunctionName) {
+            this.mergeFunctionName = mergeFunctionName;
+        }
+
+        /**
+         * The name of the aggregate that merges the values over the parts of a group, given NULL as the value over a part
+         * with no rows, or null for {@link #NONE}. It merges both the sums and the counts of {@link #AVERAGE}. For
+         * {@link #FIRST} and {@link #LAST} it skips NULL values, so a part with a row whose value is NULL has to report
+         * a value that is not NULL in its place, as a PIVOT over a WINDOW JOIN does.
+         */
+        public String getMergeFunctionName() {
+            return mergeFunctionName;
+        }
     }
 }
