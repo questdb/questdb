@@ -1381,8 +1381,7 @@ final class OperatorPlanning implements Mutable {
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
-            final boolean isSlaveRandomAccess = PlanToFactoryRules.isSlaveEmptied(step) || isRandomAccess(slave)
-                    || PhysicalProperties.readsStreamRows(slave) && isRandomAccessCopyable(slave);
+            final boolean isSlaveRandomAccess = PlanToFactoryRules.isSlaveEmptied(step) || isRandomAccess(slave) || isRandomAccessCopyable(slave);
             step.setAlgorithm(isSlaveRandomAccess && !isFullFatJoins ? JoinInput.Algorithm.LIGHT_HASH : JoinInput.Algorithm.HASH);
             if (step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH) {
                 planLightBuildSide(join, inputIndex, step);

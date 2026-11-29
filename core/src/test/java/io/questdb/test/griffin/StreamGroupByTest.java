@@ -2096,6 +2096,39 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeylessGroupByOverStreamGroupByRewound() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("INSERT INTO t VALUES ('2024-01-01T00:10', 1), ('2024-01-01T01:10', 2), ('2024-01-01T01:20', 3)", context);
+            // A keyless GROUP BY or count computes its row once, so a nested loop that rewinds it reads no copy of it.
+            final String buckets = "(SELECT ts, count() c FROM t SAMPLE BY 1h)";
+            final String[] totals = {"SELECT sum(c) s FROM " + buckets, "SELECT count() s FROM " + buckets};
+            final String[] expected = {"""
+                    x\ts
+                    1\t3
+                    2\t3
+                    """, """
+                    x\ts
+                    1\t2
+                    2\t2
+                    """};
+            for (boolean isStream : new boolean[]{true, false}) {
+                context.setStreamGroupByEnabled(isStream);
+                for (int i = 0; i < totals.length; i++) {
+                    final String sql = "SELECT a.x, b.s FROM long_sequence(2) a CROSS JOIN (" + totals[i] + ") b";
+                    assertRows(compiler, context, sql, expected[i]);
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        final String plan = plan(factory, context);
+                        Assert.assertTrue(plan, plan.contains("Cross Join") && !plan.contains("Materialize")
+                                && plan.contains("Stream Group By") == isStream);
+                    }
+                }
+            }
+            context.setStreamGroupByEnabled(true);
+        });
+    }
+
+    @Test
     public void testRecordValuesOverStreamGroupByReadByRowId() throws Exception {
         run((engine, compiler, context) -> {
             engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY", context);

@@ -498,7 +498,8 @@ final class PhysicalChoiceVerifier {
      * Checks the copy of the node's rows its consumer reads, see {@link LogicalPlan#getOutputCopy()}: the copy holds
      * every column of the node and gives what the node lacks. A copy outside the join budget stands in for the map of a
      * hash GROUP BY: it gives row ids to a node that lacks random access because a stream GROUP BY under it does, or
-     * replays the rows of a node whose rewind computes them again; one within it caches the rows of a slave join a
+     * replays the rows of a node whose rewind computes them again, with row ids for a consumer that reads them again
+     * for each row of another input or passes their row ids on; one within it caches the rows of a slave join a
      * nested loop reads again, or gives row ids to a node without random access.
      */
     private static String outputCopy(LogicalPlan plan) {
@@ -508,7 +509,10 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isNeeded = switch (copy) {
             case REPLAY -> PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
-            case RANDOM_ACCESS, RANDOM_ACCESS_IN_BATCHES ->
+            case RANDOM_ACCESS ->
+                    PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES
+                            || PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
+            case RANDOM_ACCESS_IN_BATCHES ->
                     PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES;
             case JOIN_CACHE -> plan instanceof JoinPlan;
             case JOIN_RANDOM_ACCESS ->

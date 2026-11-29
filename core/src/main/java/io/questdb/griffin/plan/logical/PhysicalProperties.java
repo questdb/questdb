@@ -576,8 +576,8 @@ public final class PhysicalProperties {
 
     /**
      * Whether the cursor of the factory lacks random access because a stream GROUP BY under it does, which a hash
-     * GROUP BY would give: the rows of the stream reach the cursor as they do for {@link #rewindRecomputes}, through
-     * copies that only replay them as well.
+     * GROUP BY would give: the rows of the stream reach the cursor through operators whose random access is their
+     * input's, see {@link #randomAccessInput}, and through copies that only replay them.
      */
     public static Capability isRandomAccessLostToStream(LogicalPlan plan) {
         return streamInput(plan, true);
@@ -1621,19 +1621,40 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the rows of the plan, as its consumer reads them, come from a stream GROUP BY, see {@link #streamRead}:
-     * a copy holds them instead, unless it only replays them and {@code isReplayRead}.
+     * The input whose random access the factory of the plan's own operator has, null when it has random access of its
+     * own or none: the input of the operators that pass its rows on with its random access, see
+     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
+     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
+     * input of a single-input join.
      */
-    private static Capability streamInput(LogicalPlan plan, boolean isReplayRead) {
-        final RowCopy copy = plan.getOutputCopy();
-        return copy != null && (copy.isRandomAccess() || !isReplayRead) ? Capability.NO : streamRead(plan, isReplayRead);
+    private static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
+        return switch (plan) {
+            case LatestByPlan latest ->
+                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
+                            ? PlanToFactoryRules.latestByBase(latest) : null;
+            case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
+            case JoinPlan join ->
+                    join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
+            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
+        };
     }
 
     /**
-     * Whether the rows of the plan's own operator come from a stream GROUP BY through operators without random access,
-     * see {@link #rewindRecomputes}, reading them through copies that only replay them when {@code isReplayRead}.
+     * Whether the rows of the plan, as its consumer reads them, come from a stream GROUP BY, see {@link #streamRead}:
+     * a copy holds them instead, unless it only replays them and {@code isRandomAccessRead}.
      */
-    private static Capability streamRead(LogicalPlan plan, boolean isReplayRead) {
+    private static Capability streamInput(LogicalPlan plan, boolean isRandomAccessRead) {
+        final RowCopy copy = plan.getOutputCopy();
+        return copy != null && (copy.isRandomAccess() || !isRandomAccessRead) ? Capability.NO : streamRead(plan, isRandomAccessRead);
+    }
+
+    /**
+     * Whether the rows of the plan's own operator come from a stream GROUP BY through operators without random access:
+     * for {@link #rewindRecomputes}, through the inputs a rewind reads again, see {@link PlanToFactoryRules#isRewoundInput};
+     * for {@link #isRandomAccessLostToStream}, {@code isRandomAccessRead}, through the inputs whose random access an
+     * operator has, see {@link #randomAccessInput}, and the copies that only replay them.
+     */
+    private static Capability streamRead(LogicalPlan plan, boolean isRandomAccessRead) {
         final Capability isRandomAccess = supportsRandomAccessWithoutCopy(plan);
         if (isRandomAccess != Capability.NO) {
             return isRandomAccess == Capability.YES ? Capability.NO : Capability.UNKNOWN;
@@ -1642,14 +1663,18 @@ public final class PhysicalProperties {
             case AggregatePlan aggregate when isStream(aggregate) -> Capability.YES;
             case DomainReadPlan read -> switch (read.getAlgorithm()) {
                 case SHARED -> Capability.NO;
-                case REGENERATED -> streamInput(read.getProducer(), isReplayRead);
+                case REGENERATED -> streamInput(read.getProducer(), isRandomAccessRead);
                 case null -> Capability.UNKNOWN;
             };
             default -> {
+                if (isRandomAccessRead) {
+                    final LogicalPlan input = randomAccessInput(plan);
+                    yield input != null ? streamInput(input, true) : Capability.NO;
+                }
                 Capability isStreamRead = Capability.NO;
                 for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
                     if (PlanToFactoryRules.isRewoundInput(plan, i)) {
-                        isStreamRead = or(isStreamRead, streamInput(PlanToFactoryRules.accessedInput(plan, i), isReplayRead));
+                        isStreamRead = or(isStreamRead, streamInput(PlanToFactoryRules.accessedInput(plan, i), false));
                     }
                 }
                 yield isStreamRead;

@@ -854,15 +854,27 @@ public final class PlanToFactoryRules {
     /**
      * True when the factory of the plan reads its input {@code index}, see {@link #accessedInput}, again when it
      * rewinds: the master of a join and every slave a rewind reads again, see {@link #isSlaveRereadOnRewind}; both
-     * inputs of UNION and UNION ALL and the left input of EXCEPT and INTERSECT, which hash their right input once; every
-     * input of any other operator.
+     * inputs of UNION and UNION ALL and the left input of EXCEPT and INTERSECT, which hash their right input once; the
+     * input of an aggregate that does not compute its one row once, see {@link #isRowComputedOnce}; every input of any
+     * other operator.
      */
     public static boolean isRewoundInput(LogicalPlan plan, int index) {
         return switch (plan) {
             case JoinPlan join -> index == 0 || isSlaveRereadOnRewind(join.getOrderedInputs().getQuick(index));
             case SetOperationPlan operation -> index == 0 || operation.getOperation().isUnion();
+            case AggregatePlan aggregate -> !isRowComputedOnce(aggregate);
             default -> true;
         };
+    }
+
+    /**
+     * True when the aggregate computes its one row once and emits it again on a rewind, reading its input no more: a
+     * count, and a GROUP BY without keys or grouping sets, of every algorithm but the GROUP BY fused into a hash join.
+     */
+    private static boolean isRowComputedOnce(AggregatePlan aggregate) {
+        final AggregateFactory factory = aggregateFactory(aggregate);
+        return (factory == AggregateFactory.COUNT || factory == AggregateFactory.GROUP_BY && aggregate.getGroupingExpressions().size() == 0
+                && !aggregate.hasGroupingSets()) && aggregate.getAlgorithm() != AggregatePlan.Algorithm.HASH_JOIN;
     }
 
     /**
