@@ -4634,7 +4634,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
                                 GroupBy vectorized: false
                                   keys: [s]
-                                  values: [sum(sum)]
+                                  values: [sum(sum(px))]
                                     Window Fast Join
                                       vectorized: true
                                       symbol: s=sym
@@ -4726,7 +4726,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
                                 GroupBy vectorized: false
                                   keys: [s]
-                                  values: [sum(sum)]
+                                  values: [sum(sum(px))]
                                     Empty table
                             """)
                     .returns("""
@@ -5080,6 +5080,25 @@ public class PivotTest extends AbstractSqlParserTest {
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (first_not_null(px) FOR s IN ('a', 'b'))", 103, "PIVOT over WINDOW JOIN supports only sum, count, min, max, avg, first and last aggregates");
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (count() FOR count IN (1))", 115, "Invalid column: count");
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (avg(px) FOR sum IN (1))", 115, "Invalid column: sum");
+        });
+    }
+
+    @Test
+    public void testPivotWindowJoinAggregatesTakeTheNamesOfTheirMeasures() throws Exception {
+        assertMemoryLeak(() -> {
+            createWindowJoinTables();
+            assertQuery("""
+                    SELECT * FROM t
+                    WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    PIVOT (sum(px) total, max(px) hi, first(px) f, count() c FOR s IN ('a', 'b'))
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("values: [sum(total),max(hi),first_not_null(f),sum(count),")
+                    .returns("""
+                            a_total\ta_hi\ta_f\ta_c\tb_total\tb_hi\tb_f\tb_c
+                            250.0\t100.0\t10.0\t5\t45.0\t20.0\t20.0\t3
+                            """);
         });
     }
 

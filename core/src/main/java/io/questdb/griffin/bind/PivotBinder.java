@@ -606,6 +606,7 @@ final class PivotBinder implements Mutable {
             bindScope.windowJoinPivotAggregates.add(windowJoinPivotAggregatePool.next().of(call.position));
         }
         bindScope.resetAliases(plan.getOutput());
+        final ObjList<QueryColumn> measures = pivot.getPivotGroupByColumns();
         for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
             final OutputSchema scope = temporalJoinBinder.windowJoinStepScope(plan, s);
             for (int i = 0, n = calls.size(); i < n; i++) {
@@ -614,6 +615,7 @@ final class PivotBinder implements Mutable {
                     continue;
                 }
                 final int position = call.position;
+                final CharSequence name = pivotAggregateName(call, measures);
                 final FunctionExpression measure = (FunctionExpression) ctx.functionBinder.bindGroupByExpression(call, scope, null, executionContext);
                 final FunctionFactory.PartialMerge merge = measure.getPartialMerge();
                 final WindowJoinPivotAggregate aggregate = bindScope.windowJoinPivotAggregates.getQuick(i);
@@ -635,13 +637,13 @@ final class PivotBinder implements Mutable {
                                 addWindowJoinPivotAggregate(plan, s, count, "count", position));
                     }
                     case FIRST, LAST -> {
-                        final ColumnExpression value = addWindowJoinPivotAggregate(plan, s, measure, TemporalJoinBinder.windowJoinAggregateName(call, pivot), position);
+                        final ColumnExpression value = addWindowJoinPivotAggregate(plan, s, measure, name, position);
                         ctx.functionBinder.getCallArguments().clear();
                         aggregate.ofWindow(merge, value,
                                 addWindowJoinPivotAggregate(plan, s, ctx.functionBinder.bindCall("count", position, scope, executionContext), "count", position));
                     }
-                    default -> aggregate.ofWindow(merge,
-                            addWindowJoinPivotAggregate(plan, s, measure, TemporalJoinBinder.windowJoinAggregateName(call, pivot), position), null);
+                    default ->
+                            aggregate.ofWindow(merge, addWindowJoinPivotAggregate(plan, s, measure, name, position), null);
                 }
             }
         }
