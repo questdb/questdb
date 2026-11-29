@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
@@ -137,10 +138,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             final String sql = "SELECT k, count() FROM (" + SWAPPABLE_JOIN + ") GROUP BY k";
             sqlExecutionContext.pushTimestampRequiredFlag(true);
             try {
-                // The GROUP BY over the join reads the direction of its input for its order-sensitive functions,
-                // which fixes the master.
+                // A GROUP BY whose functions do not depend on the order of its input reads no order of the join, which
+                // lets the smaller input drive it; one whose functions do fixes the master.
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                 assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
+                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                assertPlanned(engine, sqlExecutionContext, "SELECT k, first(v) FROM (" + SWAPPABLE_JOIN + ") GROUP BY k", JoinPlan.class,
                         join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
                 // The GROUP BY fused into the join builds its own hash table and computes only aggregates whose result
                 // does not depend on the order of rows, and its output designates no timestamp, so nothing reads the
@@ -562,6 +565,29 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             ts\tx
                             2024-01-01T01:00:00.000000Z\t2
                             2024-01-01T02:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testLimitedFullSortLeavesJoinMasterFree() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            createTables();
+            // Without encoded sorts the LIMIT over a join sorts every row, so nothing reads the timestamp order the
+            // first key would give, and the smaller input drives the join.
+            final String sql = "SELECT a.ts, a.x, b.y FROM t a JOIN u b ON a.x = b.x ORDER BY a.ts, b.y LIMIT 3";
+            assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class,
+                    sort -> Assert.assertEquals(SortPlan.Algorithm.MATERIALIZED, sort.getAlgorithm()));
+            assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+            assertQuery(sql)
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\ty
+                            2024-01-01T00:00:00.000000Z\t1\t4
+                            2024-01-01T00:00:00.000000Z\t1\t8
+                            2024-01-01T00:00:00.000000Z\t1\t12
                             """);
         });
     }

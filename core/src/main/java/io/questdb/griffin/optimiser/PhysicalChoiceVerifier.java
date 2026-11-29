@@ -327,7 +327,7 @@ final class PhysicalChoiceVerifier {
                 || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
             return false;
         }
-        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel);
+        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, null);
     }
 
     /**
@@ -344,8 +344,8 @@ final class PhysicalChoiceVerifier {
      * {@link PhysicalProperties#isKeyOrdered}.
      */
     private static boolean isOrderDelivered(SortPlan sort) {
-        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild())
-                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort);
+        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), null)
+                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, null);
     }
 
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
@@ -668,7 +668,7 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isValid = algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS
                 ? inputTimestampIndex == fill.derivedTimestampIndex()
-                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill);
+                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill, null);
         return isValid ? null : PlanVerifier.FILL_ALGORITHM;
     }
 
@@ -823,11 +823,11 @@ final class PhysicalChoiceVerifier {
         }
         if (isCopiedLimited(algorithm)) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
-                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort)
+                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, null)
                     || sort.isScanAgainstOrder() != PhysicalProperties.isScanAgainstOrder(sort))
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
-        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort)
+        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, null)
                 || isTopK(algorithm) && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
                 ? PlanVerifier.LIMIT_APPLICATION : null;
     }
@@ -978,11 +978,11 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final LogicalPlan input = window.getChild();
-        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input);
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, null);
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             if (spec.isOrderDelivered() && !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
-                    || PhysicalProperties.isTimestampKeyOrdered(input, spec))) {
+                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, null))) {
                 return PlanVerifier.WINDOW_ORDER;
             }
         }
