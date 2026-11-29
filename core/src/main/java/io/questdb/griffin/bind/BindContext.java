@@ -32,6 +32,7 @@ import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -226,11 +227,12 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * A call {@code count(k)} of a non-null constant {@code k}, which counts the rows as {@code count()} does.
+     * A call {@code count(k)} of a non-null constant {@code k}, which counts the rows as {@code count()} does; a count of
+     * NULL or NaN, the untyped NULL, counts none, see {@link FunctionResolver#isNullConstant}.
      */
     static boolean isConstantCount(ExpressionNode expression) {
         return expression.type == ExpressionNode.FUNCTION && SqlKeywords.isCountKeyword(expression.token) && expression.paramCount == 1
-                && expression.rhs.type == ExpressionNode.CONSTANT && !SqlKeywords.isNullKeyword(expression.rhs.token);
+                && expression.rhs.type == ExpressionNode.CONSTANT && !FunctionResolver.isNullConstant(expression.rhs.token);
     }
 
     /**

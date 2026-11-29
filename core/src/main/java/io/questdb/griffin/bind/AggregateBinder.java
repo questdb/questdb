@@ -1534,13 +1534,20 @@ final class AggregateBinder implements Mutable {
         if (argument.type == ExpressionNode.ARRAY_CONSTRUCTOR) {
             throw SqlException.$(argument.position, "unsupported type of expression");
         }
+        // An array cannot key the distinct values, so its count_distinct call binds unrewritten and reports its own error.
         final LogicalPlan input = aggregate.getChild();
-        if (argument.type == ExpressionNode.LITERAL
-                && ColumnType.isSymbol(input.getOutput().getColumnType(ctx.bindColumnIndex(argument, input.getOutput(), source)))) {
+        if (argument.type == ExpressionNode.LITERAL) {
+            final int type = input.getOutput().getColumnType(ctx.bindColumnIndex(argument, input.getOutput(), source));
+            if (ColumnType.isSymbol(type) || ColumnType.isArray(type)) {
+                return false;
+            }
+        }
+        final int preparationMark = ctx.preparedFunctions.mark();
+        final BoundExpression key = ctx.functionBinder.bindValue(argument, input.getOutput(), sourceAlias(source), executionContext);
+        if (ColumnType.isArray(key.getDataType())) {
+            ctx.preparedFunctions.closeAbandoned(preparationMark);
             return false;
         }
-
-        final BoundExpression key = ctx.functionBinder.bindValue(argument, input.getOutput(), sourceAlias(source), executionContext);
         BoundExpression predicate = ctx.functionBinder.bindCall("!=", 0, ctx.planNodes.constants.next().ofNull(0).markLiteral(),
                 ctx.expressionRewriter.copy(key), input.getOutput(), executionContext);
         LogicalPlan filtered = input;

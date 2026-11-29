@@ -337,6 +337,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Whether constant token {@code token} spells the untyped NULL, which {@link #createConstant} builds for it: NULL or
+     * NaN.
+     */
+    public static boolean isNullConstant(CharSequence token) {
+        return isNullKeyword(token) || isNanKeyword(token);
+    }
+
+    /**
      * Whether the operator orders two values: {@code <}, {@code <=}, {@code >} or {@code >=}.
      */
     public static boolean isOrderingOperator(CharSequence operator) {
@@ -735,7 +743,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     public Function createConstant(int position, final CharSequence tok, SqlExecutionContext executionContext) throws SqlException {
         final int len = tok.length();
 
-        if (isNullKeyword(tok) || isNanKeyword(tok)) {
+        if (isNullConstant(tok)) {
             return NullConstant.NULL;
         }
 

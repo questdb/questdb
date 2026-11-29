@@ -33,7 +33,6 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -268,19 +267,7 @@ final class ColumnReads implements Mutable {
      * True when the aggregate computes only the count of its input rows.
      */
     boolean isRowCount(AggregatePlan aggregate) {
-        if (!aggregate.isSingleGroup()) {
-            return false;
-        }
-        FunctionExpression count = null;
-        for (int i = 0, n = aggregate.getAggregates().size(); i < n; i++) {
-            if (readColumnIds.contains(aggregate.getOutput().getColumnId(i))) {
-                if (count != null) {
-                    return false;
-                }
-                count = aggregate.getAggregates().getQuick(i);
-            }
-        }
-        return count != null && count.isRowCount();
+        return LogicalPlans.isCount(aggregate, readColumnIds);
     }
 
     /**

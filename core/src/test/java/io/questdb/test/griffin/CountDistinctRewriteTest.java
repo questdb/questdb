@@ -259,6 +259,33 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testArrayArgumentBindsUnrewritten() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cd_array (arr DOUBLE[], grid DOUBLE[][])");
+            execute("INSERT INTO cd_array VALUES (ARRAY[1.0, 2.0], ARRAY[[1.0]]), (ARRAY[1.0, 3.0], NULL), (NULL, NULL)");
+            assertQuery("SELECT count_distinct(arr) c FROM cd_array")
+                    .noLeakCheck()
+                    .fails(7, "there is no matching function `count_distinct` with the argument types: (DOUBLE[])");
+            assertQuery("SELECT count_distinct(grid) c FROM cd_array")
+                    .noLeakCheck()
+                    .fails(7, "there is no matching function `count_distinct` with the argument types: (DOUBLE[][])");
+            assertQuery("SELECT count_distinct(arr[1:2]) c FROM cd_array")
+                    .noLeakCheck()
+                    .fails(7, "there is no matching function `count_distinct` with the argument types: (DOUBLE[])");
+            assertCountDistinct("SELECT count_distinct(arr[2]) c FROM cd_array", "c\n2\n", """
+                    Count
+                        Async Group By workers: 1
+                          keys: [[]]
+                          keyFunctions: [arr[2]]
+                          filter: arr[2] is not null
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: cd_array
+                    """);
+        });
+    }
+
+    @Test
     public void testScalarSubQueryArgumentIsRejected() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE cd_scalar (i INT)");

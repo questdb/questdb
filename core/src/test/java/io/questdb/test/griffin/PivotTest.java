@@ -42,6 +42,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -4032,6 +4033,159 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotFloatingKeyBindsLinearlyInItsInValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, l LONG, v LONG)");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String key : new String[]{"d", "f", "l"}) {
+                    final boolean isFloating = !key.equals("l");
+                    final int count100 = preparedFunctionCount(compiler, inListPivot(key, 100, isFloating));
+                    final int count200 = preparedFunctionCount(compiler, inListPivot(key, 200, isFloating));
+                    final int count400 = preparedFunctionCount(compiler, inListPivot(key, 400, isFloating));
+                    Assert.assertEquals(key, 2 * (count200 - count100), count400 - count200);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyInListAtColumnLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, v LONG)");
+            execute("INSERT INTO t VALUES (0.5, 1), (1.5, 2), (1.5 + 5e-11, 4), (4999.5, 8), (7000.5, 16), (NULL, 32)");
+            final String expected = """
+                    c0\tc1\tc2\tc4999
+                    1\t6\tnull\t8
+                    """;
+            assertQuery("SELECT c0, c1, c2, c4999 FROM (" + inListPivot("d", 5_000, true) + ")")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN d = 0.5 THEN v END) c0, sum(CASE WHEN d = 1.5 THEN v END) c1,
+                        sum(CASE WHEN d = 2.5 THEN v END) c2, sum(CASE WHEN d = 4999.5 THEN v END) c4999
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyInValuesOfOtherTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, v LONG)");
+            execute("""
+                    INSERT INTO t VALUES (0.0, 0.0, 1), (-0.0, -0.0, 2), (1.0, 1.0, 4), (2.0, 2.0, 8), (3.0, 3.0, 16),
+                        (NULL, NULL, 32), (2.00000000005, 2.0, 64)
+                    """);
+            final String expected = """
+                    i\tz\ts\tl\tf\tn
+                    3\t3\t4\t72\t16\t32
+                    """;
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0 AS i, 0.0 AS z, 1::short AS s, 2::long AS l, 3::float AS f, NULL AS n))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN d = 0 THEN v END) i, sum(CASE WHEN d = 0.0 THEN v END) z, sum(CASE WHEN d = 1::short THEN v END) s,
+                        sum(CASE WHEN d = 2::long THEN v END) l, sum(CASE WHEN d = 3::float THEN v END) f, sum(CASE WHEN d = NULL THEN v END) n
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0 AS i, 0.0 AS z, 1::short AS s, 2::long AS l, 3::float AS f, NULL AS n))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT sum(CASE WHEN f = 0 THEN v END) i, sum(CASE WHEN f = 0.0 THEN v END) z, sum(CASE WHEN f = 1::short THEN v END) s,
+                        sum(CASE WHEN f = 2::long THEN v END) l, sum(CASE WHEN f = 3::float THEN v END) f, sum(CASE WHEN f = NULL THEN v END) n
+                    FROM t
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 0.0);
+            bindVariableService.setDouble(1, 1.0);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN ($1, $2))")
+                    .fails(40, "constant expected");
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyRejectsInValuesTooCloseToTellApart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DOUBLE, f FLOAT, v LONG)");
+            execute("INSERT INTO t VALUES (0.0, 0.0, 4), (6e-11, 6e-11, 1), (1.2e-10, 1.2e-10, 2), (2.0000001e-10, 2.0000001e-10, 8)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0, 1.2e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (1.2e-10, 0.0))")
+                    .fails(49, "PIVOT IN values 1.2E-10 and 0.0 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0, 2e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 2.0E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (2e-10, 0.0))")
+                    .fails(47, "PIVOT IN values 2.0E-10 and 0.0 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.99999988792e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.99999988792E-10 are too close to tell apart");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9999999439600002e-10))")
+                    .fails(45, "PIVOT IN values 0.0 and 1.9999999439600002E-10 are too close to tell apart");
+            final String apart = """
+                    a\tb
+                    5\t10
+                    """;
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.0 AS a, 2.0000001e-10 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT sum(CASE WHEN d = 0.0 THEN v END) a, sum(CASE WHEN d = 2.0000001e-10 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0 AS a, 2e-10 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            assertQuery("SELECT sum(CASE WHEN f = 0.0 THEN v END) a, sum(CASE WHEN f = 2e-10 THEN v END) b FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(apart);
+            execute("CREATE TABLE vals (d DOUBLE)");
+            execute("INSERT INTO vals VALUES (0.0), (1.2e-10)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (SELECT d FROM vals))")
+                    .fails(40, "PIVOT IN values 0.0 and 1.2E-10 are too close to tell apart");
+            execute("CREATE TABLE apart (d DOUBLE)");
+            execute("INSERT INTO apart VALUES (NULL), (0.0), (NULL), (-0.0), (2.0000001e-10)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (SELECT d FROM apart))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            NULL\t0.0\t2.0000001E-10
+                            null\t5\t10
+                            """);
+            assertQuery("SELECT sum(CASE WHEN d = NULL THEN v END) a, sum(CASE WHEN d = 0.0 THEN v END) b, sum(CASE WHEN d = 2.0000001e-10 THEN v END) c FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            null\t5\t10
+                            """);
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (9007199254740992 AS a, 9007199254740993 AS b))")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            null\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testPivotInSubqueryValuesCompareAtTheirOwnType() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, ns TIMESTAMP_NS, d DATE, sym SYMBOL, i INT, l LONG, v LONG)");
@@ -4360,6 +4514,10 @@ public class PivotTest extends AbstractSqlParserTest {
                     86, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
             assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR nosuch IN ('a', 'b'))",
                     86, "Invalid column: nosuch");
+            assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR concat(s, sym) IN ('aa', 'bb'))",
+                    96, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
+            assertExceptionNoLeakCheck("SELECT * FROM t HORIZON JOIN q ON (t.s = q.sym) LIST (0s, 1s) AS h PIVOT (sum(px) FOR s IN ('a', 'b') sym IN ('a', 'b'))",
+                    102, "PIVOT FOR key of HORIZON JOIN can only reference left-hand side columns");
         });
     }
 
@@ -4553,6 +4711,50 @@ public class PivotTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             createWindowJoinTables();
             assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))", 115, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    143, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW WHERE false PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    127, "WINDOW join cannot reference right table non-aggregate column: sym");
+            execute("CREATE TABLE u (s SYMBOL, w INT)");
+            execute("INSERT INTO u VALUES ('a', 1), ('b', 2)");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    135, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    163, "WINDOW join cannot reference right table non-aggregate column: sym");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN u ON t.s = u.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR w + px IN (1, 2))",
+                    139, "WINDOW join cannot reference right table non-aggregate column: px");
+            execute("CREATE TABLE us (s SYMBOL, sym SYMBOL)");
+            assertExceptionNoLeakCheck("SELECT * FROM t JOIN us ON t.s = us.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
+                    137, "Ambiguous column [name=sym]");
+        });
+    }
+
+    @Test
+    public void testPivotWindowJoinOverJoinedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createWindowJoinTables();
+            execute("CREATE TABLE u (s SYMBOL, w INT)");
+            execute("INSERT INTO u VALUES ('a', 1), ('b', 2)");
+            final String pivot = """
+                    SELECT * FROM t JOIN u ON t.s = u.s
+                    WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    PIVOT (sum(px) FOR w IN (1, 2))
+                    """;
+            assertSqlCursors("""
+                    SELECT sum(CASE WHEN w = 1 THEN px END) "1", sum(CASE WHEN w = 2 THEN px END) "2"
+                    FROM (
+                        SELECT w, sum(px) px FROM t JOIN u ON t.s = u.s
+                        WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    )
+                    """, pivot);
+            assertQuery(pivot)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            1\t2
+                            250.0\t45.0
+                            """);
         });
     }
 
@@ -7191,6 +7393,23 @@ public class PivotTest extends AbstractSqlParserTest {
         }
         Assert.assertEquals(pivot, expected.toString(), actual.toString());
         assertSqlCursors(reference, pivot);
+    }
+
+    private static String inListPivot(String key, int valueCount, boolean isFloating) {
+        final StringBuilder sql = new StringBuilder("SELECT * FROM t PIVOT (sum(v) FOR ").append(key).append(" IN (");
+        for (int i = 0; i < valueCount; i++) {
+            if (i > 0) {
+                sql.append(", ");
+            }
+            sql.append(i).append(isFloating ? ".5" : "").append(" AS c").append(i);
+        }
+        return sql.append("))").toString();
+    }
+
+    private static int preparedFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {
+        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            return compiler.getPreparedFunctionCount();
+        }
     }
 
     private static void assertViewCompileFlagsClear() {

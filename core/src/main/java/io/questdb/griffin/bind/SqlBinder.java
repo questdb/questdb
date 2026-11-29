@@ -222,6 +222,7 @@ public final class SqlBinder implements Mutable {
         pivotBinder.clear();
         orderBinder.clear();
         joinBinder.clear();
+        temporalJoinBinder.clear();
         lateralBinder.clear();
         hintScopes.clear();
         updateBinder.clear();

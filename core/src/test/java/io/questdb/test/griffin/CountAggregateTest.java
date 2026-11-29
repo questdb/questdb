@@ -191,6 +191,46 @@ public class CountAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCountOfNullConstantCountsNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            for (String count : new String[]{"count(NaN)", "count(nan)", "count(NULL)", "count(NaN::double)", "count(NaN::float)", "count('NaN'::double)"}) {
+                assertAggregate("SELECT " + count + " FROM lp_count", "count\n0\n", 0);
+                assertAggregate("SELECT " + count + " FROM lp_count WHERE id > 1", "count\n0\n", 0);
+                assertAggregate("SELECT * FROM (SELECT " + count + " c FROM lp_count)", "c\n0\n", 0);
+                assertAggregate("SELECT " + count + " c FROM lp_count ORDER BY " + count, "c\n0\n", 0);
+                assertAggregate("SELECT " + count + " c, count() n FROM lp_count", "c\tn\n0\t4\n", 0);
+                assertAggregate("SELECT count() n, " + count + " c FROM lp_count", "n\tc\n4\t0\n", 0);
+                assertAggregate("SELECT id, " + count + " c FROM lp_count ORDER BY id", "id\tc\n1\t0\n2\t0\n3\t0\n", 1);
+                assertAggregate("SELECT id FROM lp_count GROUP BY id ORDER BY " + count + ", id DESC", "id\n3\n2\n1\n", 1);
+                assertAggregate("SELECT ts, " + count + " c FROM lp_count SAMPLE BY 2d", """
+                        ts\tc
+                        2020-01-01T00:00:00.000000Z\t0
+                        2020-01-03T00:00:00.000000Z\t0
+                        """, 1);
+            }
+            assertAggregate("SELECT count('NaN') FROM lp_count", "count\n4\n", 0);
+            assertAggregate("SELECT id, count('NaN') c FROM lp_count ORDER BY id", "id\tc\n1\t2\n2\t1\n3\t1\n", 1);
+            assertQuery("SELECT id, count(NaN::double) OVER () c FROM lp_count")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            3\t0
+                            2\t0
+                            1\t0
+                            """);
+            assertQuery("SELECT id, count(NaN) OVER () FROM lp_count")
+                    .noLeakCheck()
+                    .fails(11, "window function count does not support an untyped NULL argument; cast it to a concrete type, e.g. null::double");
+            assertQuery("SELECT id, count(NULL) OVER () FROM lp_count")
+                    .noLeakCheck()
+                    .fails(11, "window function count does not support an untyped NULL argument; cast it to a concrete type, e.g. null::double");
+        });
+    }
+
+    @Test
     public void testRebuiltAggregatesAndWhereAggregateFails() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

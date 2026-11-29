@@ -938,6 +938,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return preparedFunctions.getEntryCapacity();
     }
 
+    /**
+     * Returns how many roots the binder prepared for the last statement this compiler bound, until it binds another.
+     */
+    @TestOnly
+    public int getPreparedFunctionCount() {
+        return preparedFunctions.mark();
+    }
+
     @TestOnly
     public int getQueryModelPoolCapacity() {
         return queryModelPool.getCapacity();

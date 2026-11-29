@@ -56,6 +56,31 @@ public class DoubleKeyIndexTest {
     private static final double[] PADDING = {77_700_001.5, 77_700_003.5, 77_700_005.5, 77_700_007.5, 77_700_009.5};
 
     @Test
+    public void testClearForgetsKeys() {
+        final DoubleKeyIndex index = new DoubleKeyIndex();
+        for (int keyCount : new int[]{3, 100}) {
+            for (int i = 0; i < keyCount; i++) {
+                Assert.assertEquals(-1, index.add(i * 0.5));
+            }
+            Assert.assertEquals(-1, index.add(Double.NaN));
+            Assert.assertEquals(keyCount, index.indexOf(Double.POSITIVE_INFINITY));
+            index.clear();
+            Assert.assertEquals(0, index.probeLength(0.5));
+            Assert.assertEquals(-1, index.indexOf(Double.NaN));
+            for (int i = 0; i < keyCount; i++) {
+                Assert.assertEquals(-1, index.indexOf(i * 0.5));
+            }
+            for (int i = 0; i < keyCount; i++) {
+                Assert.assertEquals(-1, index.add((keyCount - i) * 0.5));
+            }
+            Assert.assertEquals(0, index.indexOf(keyCount * 0.5 + TOL / 2));
+            Assert.assertEquals(keyCount - 1, index.add(0.5));
+            Assert.assertEquals(-1, index.indexOf(0.0));
+            index.clear();
+        }
+    }
+
+    @Test
     public void testPointsAroundBoundaries() {
         // each anchor with both signs: the 4 doubles next to it on each side, and the values a
         // few tolerances away with the doubles next to them
