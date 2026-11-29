@@ -473,6 +473,7 @@ public class QwpBackwardReadAheadTest {
             }
         });
     }
+
     @Test
     public void testLargeWindowsInMemoryAreNotAskedFor() throws Exception {
         // The stream checks each window after its first one and asks for none that is in
@@ -890,6 +891,7 @@ public class QwpBackwardReadAheadTest {
             }
         });
     }
+
     @Test
     public void testSmallFrameGoesInOneWindow() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -950,6 +952,7 @@ public class QwpBackwardReadAheadTest {
             }
         });
     }
+
     @Test
     public void testStreamAllocatesNothingPerFrame() throws Exception {
         // The read-ahead runs on the egress data path, frame after frame: once warm, it allocates
@@ -1758,6 +1761,7 @@ public class QwpBackwardReadAheadTest {
             }
         });
     }
+
     @Test
     public void testTrustedWindowsReadNothingOutsideThePublishedExtents() throws Exception {
         // A frame source that publishes fewer bytes than the frame's rows take cannot steer the
