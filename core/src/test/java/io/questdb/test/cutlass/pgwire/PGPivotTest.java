@@ -237,22 +237,15 @@ public class PGPivotTest extends BasePGTest {
             }
 
             try (PreparedStatement ps = connection.prepareStatement("foo PIVOT (sum(y) FOR x IN (?))")) {
+                // the simple protocol inlines the value, which then names the column; a bound value is named as written
+                final String column = mode == Mode.SIMPLE ? "'1'::INT" : "$1";
                 ps.setInt(1, 1);
                 try (ResultSet rs = ps.executeQuery()) {
-                    assertResultSet(
-                            """
-                                    '1'::INT[BIGINT]
-                                    5
-                                    """,
-                            sink,
-                            rs
-                    );
-                    if (mode != Mode.SIMPLE) {
-                        Assert.fail("should not be supported");
-                    }
-                } catch (SQLException e) {
-                    Assert.assertEquals("ERROR: constant expected\n" +
-                            "  Position: 29", e.getMessage());
+                    assertResultSet(column + "[BIGINT]\n5\n", sink, rs);
+                }
+                ps.setInt(1, 2);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet((mode == Mode.SIMPLE ? "'2'::INT" : "$1") + "[BIGINT]\n6\n", sink, rs);
                 }
             }
         });
