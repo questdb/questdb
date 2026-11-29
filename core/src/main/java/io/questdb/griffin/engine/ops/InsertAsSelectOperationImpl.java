@@ -315,22 +315,29 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
             // and every statement after it would otherwise run against the simple circuit breaker.
+            // A cursor is opened before the copy's rollback scope: a stale plan fails there before it appends,
+            // and the rows an earlier statement of the transaction left in the writer must survive its retry.
             try {
-                try {
-                    if (writer.getColumnarRowAppender() != null
-                            // Evaluated after the appender lookup: a pooled WAL writer switches its token to Delta there.
-                            && writer.getTableToken().isDelta()
-                            && canCopyPageFrames(executionContext, factory)
-                            && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {
-                        try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {
+                if (writer.getColumnarRowAppender() != null
+                        // Evaluated after the appender lookup: a pooled WAL writer switches its token to Delta there.
+                        && writer.getTableToken().isDelta()
+                        && canCopyPageFrames(executionContext, factory)
+                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {
+                    try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {
+                        try {
                             rowCount = copyPageFrames(executionContext, writer, factory, cursor, destinationWriterIndexes,
                                     intermediateCommitsAllowed ? timestampIndex : -1,
                                     intermediateCommitsAllowed && isAdaptive,
                                     intermediateCommitsAllowed ? batchSize : -1,
                                     o3MaxLag);
+                        } catch (Throwable e) {
+                            rollbackFailedCopy();
+                            throw e;
                         }
-                    } else {
-                        try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                    }
+                } else {
+                    try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                        try {
                             if (timestampIndex == -1) {
                                 rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
                             } else {
@@ -349,17 +356,11 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
                                 }
                             }
+                        } catch (Throwable e) {
+                            rollbackFailedCopy();
+                            throw e;
                         }
                     }
-                } catch (Throwable e) {
-                    // rollback data when system error occurs
-                    try {
-                        writer.rollback();
-                    } catch (Throwable e2) {
-                        // Writer is distressed, exception already logged, the pool will handle it when writer is returned
-                        LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
-                    }
-                    throw e;
                 }
             } finally {
                 executionContext.setUseSimpleCircuitBreaker(false);
@@ -377,6 +378,16 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             TableWriterAPI w = writer;
             this.writer = null;
             return w;
+        }
+
+        // Rolls back the data a failed copy appended.
+        private void rollbackFailedCopy() {
+            try {
+                writer.rollback();
+            } catch (Throwable e) {
+                // Writer is distressed, exception already logged, the pool will handle it when writer is returned
+                LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
+            }
         }
     }
 
