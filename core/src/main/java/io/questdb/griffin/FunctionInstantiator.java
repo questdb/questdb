@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.cairo.sql.WeakDimsArrayFunction;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
@@ -785,8 +786,9 @@ public final class FunctionInstantiator implements Mutable {
                 function = resolver.functionToConstant(function, call.getPosition());
             }
             try {
-                // CAST can type an empty array without retaining a cast node.
-                if (function instanceof ArrayConstant && ColumnType.isUndefined(function.getType())
+                // CAST can type an empty array without retaining a cast node, and an UPDATE assignment gives
+                // its target type to an array function whose arguments' dimensionality is unknown.
+                if ((function instanceof ArrayConstant || function instanceof WeakDimsArrayFunction) && ColumnType.isUndefined(function.getType())
                         && ColumnType.isArray(call.getDataType()) && function.getType() != call.getDataType()) {
                     function.assignType(call.getDataType(), executionContext.getBindVariableService());
                 }

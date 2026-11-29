@@ -172,8 +172,7 @@ final class SetOperationFactoryGenerator {
             int fromTag,
             int fromType,
             int toTag,
-            int toType,
-            int modelPosition
+            int toType
     ) throws SqlException {
         return switch (toTag) {
             case BOOLEAN -> BooleanColumn.newInstance(i);
@@ -236,12 +235,12 @@ final class SetOperationFactoryGenerator {
             case BINARY -> BinColumn.newInstance(i);
             case VARCHAR -> castToVarchar(castFromMetadata, i, fromTag, fromType);
             case INTERVAL -> IntervalColumn.newInstance(i, toType);
-            case ARRAY -> castToArray(i, fromTag, fromType, toType, modelPosition);
+            case ARRAY -> castToArray(i, fromTag, fromType, toType);
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToArray(int i, int fromTag, int fromType, int toType, int modelPosition) {
+    private static Function castToArray(int i, int fromTag, int fromType, int toType) {
         switch (fromTag) {
             case ARRAY: {
                 assert decodeArrayElementType(fromType) == DOUBLE;
@@ -249,12 +248,9 @@ final class SetOperationFactoryGenerator {
                 final int fromDims = decodeWeakArrayDimensionality(fromType);
                 final int toDims = decodeWeakArrayDimensionality(toType);
                 assert toDims != -1 && fromDims <= toDims;
+                assert fromDims != -1 : "getUnionCastType() rejects arrays of unknown dimensionality";
                 if (fromDims == toDims) {
                     return ArrayColumn.newInstance(i, fromType);
-                }
-                if (fromDims == -1) {
-                    // must be a bind variable, i.e. weak dimensionality case
-                    return new CastDoubleArrayToDoubleArrayFunctionFactory.WeakDimsFunc(ArrayColumn.newInstance(i, fromType), toType, modelPosition);
                 }
                 return new CastDoubleArrayToDoubleArrayFunctionFactory.Func(ArrayColumn.newInstance(i, fromType), toType, toDims - fromDims);
             }
@@ -412,8 +408,7 @@ final class SetOperationFactoryGenerator {
     private static ObjList<Function> generateCastFunctions(
             SqlExecutionContext executionContext,
             RecordMetadata castToMetadata,
-            RecordMetadata castFromMetadata,
-            int modelPosition
+            RecordMetadata castFromMetadata
     ) throws SqlException {
         final ObjList<Function> castFunctions = new ObjList<>();
         try {
@@ -430,7 +425,7 @@ final class SetOperationFactoryGenerator {
                 if (fromTag == NULL) {
                     castFunctions.add(NullConstant.NULL);
                 } else {
-                    castFunctions.add(castColumn(executionContext, castFromMetadata, i, fromTag, fromType, tagOf(toType), toType, modelPosition));
+                    castFunctions.add(castColumn(executionContext, castFromMetadata, i, fromTag, fromType, tagOf(toType), toType));
                 }
             }
             return castFunctions;
@@ -449,7 +444,7 @@ final class SetOperationFactoryGenerator {
         for (int i = 0, n = toMetadata.getColumnCount(); i < n; i++) {
             SetOperationCasts.validateCast(fromMetadata.getColumnType(i), toMetadata.getColumnType(i), fromMetadata.getColumnName(i), position);
         }
-        return generateCastFunctions(executionContext, toMetadata, fromMetadata, position);
+        return generateCastFunctions(executionContext, toMetadata, fromMetadata);
     }
 
     private static Function geoHashColumn(int tag, int i, int type) {
@@ -499,8 +494,8 @@ final class SetOperationFactoryGenerator {
                 for (int i = 0, n = leftMetadata.getColumnCount(); i < n; i++) {
                     metadata.add(new TableColumnMetadata(Chars.toString(plan.getOutput().getColumnName(i)), plan.getCastTypes().getQuick(i)));
                 }
-                leftCasts = generateCastFunctions(executionContext, metadata, leftMetadata, plan.getPosition());
-                rightCasts = generateCastFunctions(executionContext, metadata, rightMetadata, plan.getRightPosition());
+                leftCasts = generateCastFunctions(executionContext, metadata, leftMetadata);
+                rightCasts = generateCastFunctions(executionContext, metadata, rightMetadata);
             } else {
                 metadata = GenericRecordMetadata.copyOfNew(leftMetadata);
                 if (plan.getOperation().isUnion()) {

@@ -189,6 +189,12 @@ public class EngineMigration {
                                 return;
                             }
                             final int storedTableVersion = TableUtils.readIntOrFail(ff, fdMeta, META_OFFSET_VERSION, mem, path);
+                            if (storedTableVersion <= 0) {
+                                LOG.error().$("meta file holds no table version, skipping table [path=").$(path)
+                                        .$(", version=").$(storedTableVersion)
+                                        .I$();
+                                return;
+                            }
                             final boolean hasCompositeOrDeltaPartitions = ColumnType.isCompositeStorageVersion(storedTableVersion)
                                     || ColumnType.isDeltaStorageVersion(storedTableVersion);
                             // Known storage markers keep their _meta version and receive migrations recorded in _upgrade.d.

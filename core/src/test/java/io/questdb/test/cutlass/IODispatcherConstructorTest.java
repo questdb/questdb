@@ -80,7 +80,7 @@ public class IODispatcherConstructorTest {
     ) throws Exception {
         assertMemoryLeak(() -> {
             try {
-                dispatcherFactory.newInstance(configuration, _ -> null).close();
+                dispatcherFactory.newInstance(configuration, _ -> null, false).close();
                 Assert.fail("expected InjectedFailure");
             } catch (InjectedFailure ignore) {
             }
@@ -91,7 +91,8 @@ public class IODispatcherConstructorTest {
     private interface DispatcherFactory {
         IODispatcher<HttpConnectionContext> newInstance(
                 IODispatcherConfiguration configuration,
-                IOContextFactory<HttpConnectionContext> ioContextFactory
+                IOContextFactory<HttpConnectionContext> ioContextFactory,
+                boolean isPortShared
         );
     }
 

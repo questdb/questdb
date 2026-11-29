@@ -36,9 +36,10 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
 
     public IODispatcherWindows(
             IODispatcherConfiguration configuration,
-            IOContextFactory<C> ioContextFactory
+            IOContextFactory<C> ioContextFactory,
+            boolean isPortShared
     ) {
-        super(configuration, ioContextFactory);
+        super(configuration, ioContextFactory, isPortShared);
         try {
             this.sf = configuration.getSelectFacade();
             this.readFdSet = new FDSet(configuration.getEventCapacity());
