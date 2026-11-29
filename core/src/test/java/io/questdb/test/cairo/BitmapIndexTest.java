@@ -3838,17 +3838,18 @@ public class BitmapIndexTest extends AbstractCairoTest {
             writer.closeNoTruncate();
         }
         // The writer extends the key file by a key append page once the keys outgrow the page the file starts with.
-        // They outgrow a page of 4 KiB and fit in the 64 KiB page of Windows, where the file stays a page long:
-        // extend it there to the length the rollback leaves it elsewhere.
-        final FilesFacade ff = configuration.getFilesFacade();
-        final long fd = TableUtils.openRW(ff, BitmapIndexUtils.keyFileName(path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE), LOG, configuration.getWriterFileOpenOpts());
-        path.trimTo(plen);
-        try {
-            if (ff.length(fd) < 512 * 1024) {
+        // They outgrow a page of 4 KiB or 16 KiB and fit in the 64 KiB page of Windows, where the file stays a page
+        // long: only there, extend it to the length the rollback leaves it elsewhere.
+        if (Files.PAGE_SIZE >= BitmapIndexUtils.getKeyEntryOffset(1_000)) {
+            Assert.assertEquals(Files.PAGE_SIZE, keyFileLength());
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long fd = TableUtils.openRW(ff, BitmapIndexUtils.keyFileName(path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE), LOG, configuration.getWriterFileOpenOpts());
+            path.trimTo(plen);
+            try {
                 Assert.assertTrue(ff.truncate(fd, 512 * 1024));
+            } finally {
+                ff.close(fd);
             }
-        } finally {
-            ff.close(fd);
         }
         Assert.assertEquals(512 * 1024, keyFileLength());
     }
