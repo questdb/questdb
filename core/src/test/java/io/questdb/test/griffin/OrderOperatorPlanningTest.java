@@ -1958,6 +1958,43 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowTimestampOrderSorts() throws Exception {
+        assertMemoryLeak(() -> {
+            createDeclaredTable();
+            final String sorted = """
+                    v\tf
+                    2\t2024-01-01T00:00:00.000000Z
+                    4\t2024-01-02T00:00:00.000000Z
+                    1\t2024-01-03T00:00:00.000000Z
+                    3\t2024-01-04T00:00:00.000000Z
+                    """;
+            assertQuery("SELECT v, last_value(k) OVER (ORDER BY ts) f FROM d WHERE v < 5 ORDER BY f")
+                    .noLeakCheck()
+                    .timestamp("f")
+                    .withPlan("""
+                            Encode sort
+                              keys: [f]
+                                Window
+                                  functions: [last_value(k) over (range between unbounded preceding and current row)]
+                                    Async JIT Filter workers: 1
+                                      filter: v<5
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: d
+                            """)
+                    .returns(sorted);
+            assertSqlCursors(
+                    "SELECT v, k f FROM d WHERE v < 5 ORDER BY k",
+                    "SELECT v, last_value(k) OVER (ORDER BY ts) f FROM d WHERE v < 5 ORDER BY f"
+            );
+            assertQuery("SELECT v, max(k) OVER (PARTITION BY sym ORDER BY ts) f FROM d WHERE v < 5 ORDER BY f")
+                    .noLeakCheck()
+                    .timestamp("f")
+                    .returns(sorted);
+        });
+    }
+
+    @Test
     public void testWindowOrderDelivered() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

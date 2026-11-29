@@ -65,6 +65,14 @@ public class TimestampDesignationTest extends AbstractCairoTest {
                     "SELECT id,other FROM lp_timestamp TIMESTAMP(other) ORDER BY other DESC",
                     """
                             id	other
+                            1	2020-01-03T00:00:00.000000000Z
+                            2	2020-01-02T00:00:00.000000000Z
+                            """
+            );
+            assertQueryRows(
+                    "SELECT id,other FROM lp_timestamp TIMESTAMP(other) ORDER BY other",
+                    """
+                            id	other
                             2	2020-01-02T00:00:00.000000000Z
                             1	2020-01-03T00:00:00.000000000Z
                             """
