@@ -224,36 +224,19 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         // The row and partition counts of a table that holds Delta data come from a table reader,
         // which a query that reads neither must not open.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x FROM long_sequence(50)");
-            engine.releaseAllWriters();
-            // marks 2024-01-02 as holding Delta data, the way the Enterprise Delta store does
-            try (
-                    Path path = new Path();
-                    TxWriter writer = new TxWriter(configuration.getFilesFacade(), configuration)
-            ) {
-                path.of(configuration.getDbRoot()).concat(engine.verifyTableName("x")).concat(TableUtils.TXN_FILE_NAME);
-                writer.ofRW(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
-                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
-                writer.setPartitionHasDelta(1, true);
-                writer.finishPartitionSizeUpdate();
-                writer.commit(new ObjList<>());
-            }
-            engine.releaseAllReaders();
+            createTable("x", false);
+            markDeltaData("x");
 
             assertQuery("SELECT tableName, rowCount, partitionCount FROM table_storage()")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .returns("tableName\trowCount\tpartitionCount\nx\t50\t5\n");
+                    .returns("tableName\trowCount\tpartitionCount\nx\t3\t3\n");
             Assert.assertEquals(1, countPooledReaders("x"));
             engine.releaseAllReaders();
             Assert.assertEquals(0, countPooledReaders("x"));
 
-            final long expectedDiskSize;
-            try (Path path = new Path()) {
-                expectedDiskSize = Files.getDirSize(path.of(configuration.getDbRoot()).concat(engine.verifyTableName("x")));
-            }
+            final long expectedDiskSize = getDirSize("x");
             assertQuery("SELECT tableName, walEnabled, partitionBy, diskSize FROM table_storage()")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -266,7 +249,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .returns("diskSize\trowCount\tpartitionCount\n" + expectedDiskSize + "\t50\t5\n");
+                    .returns("diskSize\trowCount\tpartitionCount\n" + expectedDiskSize + "\t3\t3\n");
             Assert.assertEquals(1, countPooledReaders("x"));
         });
     }
@@ -358,8 +341,20 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReaderFailureOfLiveTableWithDeltaDataFailsQuery() throws Exception {
+        // the reader of the live table does not open: the failure says nothing about a DROP or
+        // RENAME, so the query fails instead of hiding the table behind NULLs
+        assertRowWhenReaderOpenFails(false);
+    }
+
+    @Test
     public void testTableDroppedBeforeMetadataRead() throws Exception {
         assertRowOfVanishingTable("DROP TABLE x", false);
+    }
+
+    @Test
+    public void testTableDroppedBeforeReaderOpens() throws Exception {
+        assertRowWhenReaderOpenFails(true);
     }
 
     @Test
@@ -622,6 +617,42 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         }
     }
 
+    // Reads the counts of the WAL table x, which holds Delta data, after the query read _txn and
+    // while the open of the table reader fails. With isDropped, a DROP of x completes first.
+    private static void assertRowWhenReaderOpenFails(boolean isDropped) throws Exception {
+        final ReaderFaultFilesFacade ff = new ReaderFaultFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", true);
+            markDeltaData("x");
+            try (
+                    RecordCursorFactory factory = select("SELECT * FROM table_storage() WHERE tableName = 'x'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final Record record = cursor.getRecord();
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertTrue(record.getLong(5) > 0);
+                ff.failNextReaderOpen(
+                        sqlExecutionContext.getTableToken("x").getDirName(),
+                        isDropped ? () -> executeOnOtherThread("DROP TABLE x") : () -> {
+                        }
+                );
+                if (isDropped) {
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                } else {
+                    try {
+                        record.getLong(4);
+                        Assert.fail("the query hid a live table it could not read");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
+                    }
+                }
+            }
+            Assert.assertEquals(isDropped, engine.getTableTokenIfExists("x") == null);
+        });
+    }
+
     // Reads the row of the non-WAL table x while a DROP or RENAME of x is in flight: the DDL runs on
     // another thread, deletes or moves the table directory, and parks before the engine retires the
     // name x, so the token of x stays current while its files are gone. With isMetadataRead, the
@@ -720,6 +751,23 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             drainWalQueue();
         }
         engine.releaseAllWriters();
+    }
+
+    // Flags the second partition of a table as holding Delta data, the way the Enterprise Delta store
+    // does in _txn. No writer may hold the table.
+    private static void markDeltaData(String tableName) {
+        try (
+                Path path = new Path();
+                TxWriter writer = new TxWriter(configuration.getFilesFacade(), configuration)
+        ) {
+            path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.TXN_FILE_NAME);
+            writer.ofRW(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+            writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
+            writer.setPartitionHasDelta(1, true);
+            writer.finishPartitionSizeUpdate();
+            writer.commit(new ObjList<>());
+        }
+        engine.releaseAllReaders();
     }
 
     // Runs the statements on another thread, as another connection would, and waits for them.
@@ -868,6 +916,38 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         public long getDirSize(Path path) {
             listedDirs.add(path.toString());
             return super.getDirSize(path);
+        }
+    }
+
+    // Fails the next open of the column version file of one table, which only a table reader opens,
+    // after it ran a hook.
+    private static class ReaderFaultFilesFacade extends TestFilesFacadeImpl {
+        private volatile String cvFileSuffix;
+        private volatile Runnable hook;
+
+        @Override
+        public long openRO(LPSZ name) {
+            return isFaulted(name) ? -1 : super.openRO(name);
+        }
+
+        @Override
+        public long openRONoCache(LPSZ path) {
+            return isFaulted(path) ? -1 : super.openRONoCache(path);
+        }
+
+        private void failNextReaderOpen(String dirName, Runnable hook) {
+            this.hook = hook;
+            this.cvFileSuffix = Files.SEPARATOR + dirName + Files.SEPARATOR + TableUtils.COLUMN_VERSION_FILE_NAME;
+        }
+
+        private boolean isFaulted(LPSZ path) {
+            final String cvFileSuffix = this.cvFileSuffix;
+            if (cvFileSuffix != null && Utf8s.endsWithAscii(path, cvFileSuffix)) {
+                this.cvFileSuffix = null;
+                hook.run();
+                return true;
+            }
+            return false;
         }
     }
 

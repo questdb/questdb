@@ -692,6 +692,24 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDoesNotCachePartitionsWithoutModificationTime() throws Exception {
+        // a file system that reports no modification time for directories gives the cache no sign
+        // of files created or deleted in a partition
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", false);
+            setClockPastRacyWindow();
+            ff.hasNoModificationTimes = true;
+            assertDiskSize("x");
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            for (String partition : PARTITIONS) {
+                Assert.assertEquals(partition, 1, ff.countWalks(partition));
+            }
+        });
+    }
+
+    @Test
     public void testDoesNotCacheRecentlyModifiedPartitions() throws Exception {
         final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
         assertMemoryLeak(ff, () -> {
@@ -1383,6 +1401,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private final ObjList<String> walkedDirs = new ObjList<>();
         // counts the reads of the modification time of _delta directories
         private int deltaStatCount;
+        private boolean hasNoModificationTimes;
 
         @Override
         public long getDirSize(Path path) {
@@ -1394,6 +1413,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         public long getLastModified(LPSZ path) {
             if (Utf8s.endsWithAscii(path, Files.SEPARATOR + TableUtils.DELTA_DIR_NAME)) {
                 deltaStatCount++;
+            }
+            if (hasNoModificationTimes) {
+                return -1;
             }
             return super.getLastModified(path);
         }
