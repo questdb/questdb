@@ -5811,14 +5811,17 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             fillPostingSealPurgeQueue(token);
             try {
                 for (int minute = 10; minute < 12; minute++) {
-                    execute("INSERT INTO t_held VALUES ('2024-02-01T00:" + minute + ":00.500000Z', 'A', 1.0), "
-                            + "('2024-02-02T00:" + minute + ":00.500000Z', 'A', 1.0), "
-                            + "('2024-02-03T00:" + minute + ":00.500000Z', 'A', 1.0)");
+                    execute("""
+                            INSERT INTO t_held VALUES
+                            ('2024-02-01T00:%1$d:00.500000Z', 'A', 1.0),
+                            ('2024-02-02T00:%1$d:00.500000Z', 'A', 1.0),
+                            ('2024-02-03T00:%1$d:00.500000Z', 'A', 1.0)
+                            """.formatted(minute));
                 }
                 for (String day : days) {
                     final long partitionTimestamp = MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z");
                     Assert.assertTrue(
-                            "the writer must hold the purges of the superseded value files of " + day,
+                            "the O3 commits must leave superseded value files in " + day,
                             countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
                     );
                 }
