@@ -703,6 +703,52 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMarkoutJoinKeepsNoMasterOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            execute("INSERT INTO orders VALUES (1, 0::TIMESTAMP), (2, 500_000::TIMESTAMP), (3, 2_000_000::TIMESTAMP)");
+            final String horizon = """
+                    SELECT /*+ markout_horizon(orders offsets) */ id, order_ts, order_ts + usec_offs ts
+                    FROM orders CROSS JOIN (SELECT 1_000_000 * (x-1) AS usec_offs FROM long_sequence(2)) offsets
+                    ORDER BY order_ts + usec_offs
+                    """;
+            assertQuery("SELECT * FROM (" + horizon + ") ORDER BY order_ts LIMIT 2")
+                    .noLeakCheck()
+                    .timestamp("order_ts")
+                    .expectSize()
+                    .returns("""
+                            id\torder_ts\tts
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:01.000000Z
+                            """);
+            assertQuery("SELECT * FROM (" + horizon + ") ORDER BY ts LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: 3 skip-rows: 0 take-rows: 3
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [orders.id,orders.order_ts,orders.order_ts+offsets.usec_offs]
+                                        Markout Horizon Join timestampColumn: 1 offsetColumn: 0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
+                                            VirtualRecord
+                                              functions: [1000000*x-1]
+                                                long_sequence count: 2
+                            """)
+                    .returns("""
+                            id\torder_ts\tts
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z
+                            2\t1970-01-01T00:00:00.500000Z\t1970-01-01T00:00:00.500000Z
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:01.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderPreservingProjectionDeliversOrder() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

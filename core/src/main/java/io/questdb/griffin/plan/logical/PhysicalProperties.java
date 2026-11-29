@@ -283,11 +283,12 @@ public final class PhysicalProperties {
      * designated timestamp instead, which only a consumer that requires a designated timestamp trusts.
      * <p>
      * A table's own designated timestamp, in the direction the scan reports for it, a column a source function declares
-     * ordered, the key of a stream GROUP BY, the first key of a sort that sorts and the column a UNION ALL merges by
-     * start an order. A LATEST BY that scans a table keeps the order of the table's timestamp, and a SAMPLE BY bucket
-     * and a fill that does not sort the order of their timestamp. A projection column keeps the order of the input
-     * column its calls keep the order of, see {@link LogicalPlans#orderSourceColumnId}, and any other plan the order of
-     * its ordered input, see {@link #orderedInput}. A TIMESTAMP clause starts none: it only designates the column.
+     * ordered, the key of a stream GROUP BY, the first key of a sort, which sorts or proved its input delivers that
+     * order, and the column a UNION ALL merges by start an order. A LATEST BY that scans a table keeps the order of the
+     * table's timestamp, and a SAMPLE BY bucket and a fill that does not sort the order of their timestamp. A projection
+     * column keeps the order of the input column its calls keep the order of, see {@link LogicalPlans#orderSourceColumnId},
+     * and any other plan the order of its ordered input, see {@link #orderedInput}. A TIMESTAMP clause starts none: it
+     * only designates the column.
      */
     public static ScanDirection orderOf(LogicalPlan plan, int columnIndex) {
         return orderOf(plan, columnIndex, null);
@@ -1132,16 +1133,17 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the step emits its rows in the order of its master, with the master's values: a markout join does, and
-     * any other step that neither NULL-extends its master nor lets the smaller input drive it, see
-     * {@link JoinInput#isSmallerDriven}. A SPLICE or key-less RIGHT or FULL step still reports the direction of its
-     * timestamp, see {@link #join}, but the rows it NULL-extends break the order of every master column.
+     * Whether the step emits its rows in the order of its master, with the master's values: any step that neither
+     * NULL-extends its master nor lets the smaller input drive it, see {@link JoinInput#isSmallerDriven}, except a
+     * markout join, which emits them by the master's timestamp plus each offset. A SPLICE or key-less RIGHT or FULL step
+     * still reports the direction of its timestamp, see {@link #join}, but the rows it NULL-extends break the order of
+     * every master column.
      */
     private static Capability masterOrder(JoinInput step) {
         if (step.getAlgorithm() == null) {
             return Capability.UNKNOWN;
         }
-        return or(markout(step), Capability.of(!step.getJoinType().isMasterNulling() && !step.isSmallerDriven()));
+        return Capability.of(step.getAlgorithm() != JoinInput.Algorithm.MARKOUT && !step.getJoinType().isMasterNulling() && !step.isSmallerDriven());
     }
 
     private static int merge(int left, int right) {
@@ -1235,9 +1237,15 @@ public final class PhysicalProperties {
                     assert aggregate.getOutput().getColumnType(columnIndex) == aggregate.getGroupingExpressions().getQuick(columnIndex).getDataType();
                     return aggregate.isStreamBackward() ? ScanDirection.BACKWARD : ScanDirection.FORWARD;
                 }
-                case SortPlan sort when sort.getAlgorithm() == null || !sort.getAlgorithm().isInputOrder() -> {
-                    return sort.getChild().getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == columnIndex
-                            ? ScanDirection.of(sort.getDirections().getQuick(0)) : ScanDirection.OTHER;
+                case SortPlan sort -> {
+                    input = sort.getChild();
+                    if (input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == columnIndex) {
+                        return ScanDirection.of(sort.getDirections().getQuick(0));
+                    }
+                    if (sort.getAlgorithm() == null || !sort.getAlgorithm().isInputOrder()) {
+                        return ScanDirection.OTHER;
+                    }
+                    columnIndex = input.getOutput().getColumnIndexById(sort.getOutput().getColumnId(columnIndex));
                 }
                 case SetOperationPlan operation when operation.getOperation() == SetOperationKind.UNION_ALL -> {
                     return operation.isMerged() && columnIndex == operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId())
