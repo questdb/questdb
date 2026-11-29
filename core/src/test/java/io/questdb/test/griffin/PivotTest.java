@@ -4129,6 +4129,15 @@ public class PivotTest extends AbstractSqlParserTest {
                     .fails(45, "PIVOT IN values 0.0 and 2.0E-10 are too close to tell apart");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (2e-10, 0.0))")
                     .fails(47, "PIVOT IN values 2.0E-10 and 0.0 are too close to tell apart");
+            // the computed middle of the two misses the one DOUBLE that equals both, 2e-10
+            assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (1e-10, 3e-10))")
+                    .fails(47, "PIVOT IN values 1.0E-10 and 3.0E-10 are too close to tell apart");
+            assertQuery("SELECT 2e-10 = 1e-10 a, 2e-10 = 3e-10 b, 1e-10 = 3e-10 c")
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            true\ttrue\tfalse
+                            """);
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.9e-10))")
                     .fails(45, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR f IN (0.0, 1.99999988792e-10))")

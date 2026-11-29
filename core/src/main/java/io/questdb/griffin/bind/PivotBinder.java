@@ -62,7 +62,6 @@ import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.StringSink;
@@ -150,31 +149,11 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Whether a key value of a FLOAT key, or of a DOUBLE key, equals both {@code a} and {@code b} as = finds it. The
-     * values that equal both lie around the middle of the two, so the values of the key's type nearest the middle
-     * decide: the middle itself for a DOUBLE key, and the FLOAT values below and above it for a FLOAT key.
-     */
-    private static boolean hasCommonKey(double a, double b, boolean isFloat) {
-        final double middle = a + (b - a) / 2;
-        if (!isFloat) {
-            return isEqualToBoth(middle, a, b);
-        }
-        final float nearest = (float) middle;
-        final float below = nearest <= middle ? nearest : Math.nextDown(nearest);
-        final float above = nearest >= middle ? nearest : Math.nextUp(nearest);
-        return isEqualToBoth(below, a, b) || isEqualToBoth(above, a, b);
-    }
-
-    /**
      * Whether a PIVOT over a WINDOW JOIN merges the window values of its rows by one aggregate of the same values: sums,
      * least or greatest values, see {@link FunctionFactory.PartialMerge}.
      */
     private static boolean isDirectMerge(FunctionFactory.PartialMerge merge) {
         return merge == FunctionFactory.PartialMerge.SUM || merge == FunctionFactory.PartialMerge.MIN || merge == FunctionFactory.PartialMerge.MAX;
-    }
-
-    private static boolean isEqualToBoth(double key, double a, double b) {
-        return Numbers.equals(key, a) && Numbers.equals(key, b);
     }
 
     /**
@@ -953,7 +932,11 @@ final class PivotBinder implements Mutable {
                 if (inKeys.indexOf(inKey) > -1) {
                     continue;
                 }
-                rejectIndistinctInValue(inKey, ColumnType.tagOf(keyType) == ColumnType.FLOAT, value.getPosition());
+                final int indistinct = inKeys.indexOfIndistinct(inKey, ColumnType.tagOf(keyType) == ColumnType.FLOAT);
+                if (indistinct > -1) {
+                    throw SqlException.$(value.getPosition(), "PIVOT IN values ").put(inKeys.getKey(indistinct)).put(" and ").put(inKey)
+                            .put(" are too close to tell apart");
+                }
                 inKeys.add(inKey);
                 inArguments.add(when);
                 final BoundExpression copy = ctx.expressionRewriter.copy(when);
@@ -963,20 +946,6 @@ final class PivotBinder implements Mutable {
             return bindStackedCall("switch", position, whenBase, scope, executionContext);
         } finally {
             inArguments.setPos(base);
-        }
-    }
-
-    /**
-     * Rejects IN value {@code inKey} of a FLOAT or DOUBLE key, which = finds unequal to every earlier IN value, when a key
-     * value equals it and an earlier IN value too: = finds the values it can equal both within twice its tolerance.
-     */
-    private void rejectIndistinctInValue(double inKey, boolean isFloat, int position) throws SqlException {
-        for (int side = -1; side <= 1; side += 2) {
-            final int index = inKeys.indexOf(inKey + side * Numbers.DOUBLE_TOLERANCE);
-            if (index > -1 && hasCommonKey(inKeys.getKey(index), inKey, isFloat)) {
-                throw SqlException.$(position, "PIVOT IN values ").put(inKeys.getKey(index)).put(" and ").put(inKey)
-                        .put(" are too close to tell apart");
-            }
         }
     }
 

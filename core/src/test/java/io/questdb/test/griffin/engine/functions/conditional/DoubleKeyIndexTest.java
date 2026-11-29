@@ -81,29 +81,53 @@ public class DoubleKeyIndexTest {
     }
 
     @Test
-    public void testPointsAroundBoundaries() {
-        // each anchor with both signs: the 4 doubles next to it on each side, and the values a
-        // few tolerances away with the doubles next to them
-        final DoubleList points = new DoubleList();
-        final int pointsPerAnchor = 8 + 4 * OFFSETS.length;
-        for (double anchor : ANCHORS) {
-            for (double a : new double[]{anchor, -anchor}) {
-                double up = a;
-                double down = a;
-                for (int i = 0; i < 4; i++) {
-                    points.add(up);
-                    points.add(down);
-                    up = Math.nextUp(up);
-                    down = Math.nextDown(down);
-                }
-                for (double offset : OFFSETS) {
-                    points.add(a + offset * TOL);
-                    points.add(a - offset * TOL);
-                    points.add(Math.nextUp(a + offset * TOL));
-                    points.add(Math.nextDown(a - offset * TOL));
+    public void testIndistinctKeysAroundBoundaries() {
+        final DoubleList points = boundaryPoints();
+        final DoubleList values = new DoubleList();
+        for (int i = 0, n = points.size(); i < n; i++) {
+            final double a = points.getQuick(i);
+            values.clear();
+            addAround(values, a);
+            for (int k = 0; k < OFFSETS.length; k++) {
+                values.add(a + (OFFSETS[k] + 1) * TOL);
+                values.add(a - (OFFSETS[k] + 1) * TOL);
+                values.add(Math.nextUp(a + (OFFSETS[k] + 1) * TOL));
+                values.add(Math.nextDown(a - (OFFSETS[k] + 1) * TOL));
+            }
+            assertIndistinctAgrees(values, new double[]{a});
+            for (int j = i + 1; j < n; j++) {
+                final double b = points.getQuick(j);
+                if (Math.abs(a - b) <= 8 * TOL && !Numbers.equals(a, b)) {
+                    values.clear();
+                    addAround(values, (a + b) / 2);
+                    assertIndistinctAgrees(values, new double[]{a, b});
                 }
             }
         }
+    }
+
+    @Test
+    public void testIndistinctKeysOfRandomKeySets() {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final DoubleList values = new DoubleList();
+        for (int iteration = 0; iteration < 500; iteration++) {
+            final double[] keys = new double[1 + rnd.nextInt(64)];
+            values.clear();
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = nextDouble(rnd);
+                addAround(values, keys[i]);
+                values.add(keys[i] + (1 + rnd.nextDouble()) * TOL);
+                values.add(keys[i] - (1 + rnd.nextDouble()) * TOL);
+                values.add(nextDouble(rnd));
+            }
+            assertIndistinctAgrees(values, keys);
+        }
+    }
+
+    @Test
+    public void testPointsAroundBoundaries() {
+        final DoubleList points = boundaryPoints();
+        final int pointsPerAnchor = 8 + 4 * OFFSETS.length;
         points.add(Double.NaN);
         points.add(Double.POSITIVE_INFINITY);
         points.add(Double.NEGATIVE_INFINITY);
@@ -203,6 +227,100 @@ public class DoubleKeyIndexTest {
         }
     }
 
+    // Adds the keys that equal no earlier one, with the padding as well, and checks each value that equals no key
+    // against the bounds of the doubles = finds equal to each key: a FLOAT or DOUBLE equals a key and the value when
+    // one lies between the bounds of both.
+    private static void assertIndistinctAgrees(DoubleList values, double[] keys) {
+        for (int padding = 0; padding <= PADDING.length; padding += PADDING.length) {
+            final DoubleKeyIndex index = new DoubleKeyIndex();
+            final DoubleList added = new DoubleList();
+            for (double key : keys) {
+                if (index.add(key) < 0) {
+                    added.add(key);
+                }
+            }
+            for (int i = 0; i < padding; i++) {
+                if (index.add(PADDING[i]) < 0) {
+                    added.add(PADDING[i]);
+                }
+            }
+            for (int i = 0, n = values.size(); i < n; i++) {
+                final double value = values.getQuick(i);
+                if (firstEqual(added, value) > -1) {
+                    continue;
+                }
+                for (boolean isFloat : new boolean[]{false, true}) {
+                    final int indistinct = index.indexOfIndistinct(value, isFloat);
+                    final String message = "value " + value + " in " + added + ", float: " + isFloat + ", found: " + indistinct;
+                    boolean hasIndistinct = false;
+                    for (int k = 0, m = added.size(); k < m; k++) {
+                        hasIndistinct |= hasCommonKey(added.getQuick(k), value, isFloat);
+                    }
+                    Assert.assertEquals(message, hasIndistinct, indistinct > -1);
+                    Assert.assertTrue(message, indistinct < 0 || hasCommonKey(added.getQuick(indistinct), value, isFloat));
+                }
+            }
+        }
+    }
+
+    // each anchor with both signs: the 4 doubles next to it on each side, and the values a few tolerances away with the
+    // doubles next to them
+    private static DoubleList boundaryPoints() {
+        final DoubleList points = new DoubleList();
+        for (double anchor : ANCHORS) {
+            for (double a : new double[]{anchor, -anchor}) {
+                double up = a;
+                double down = a;
+                for (int i = 0; i < 4; i++) {
+                    points.add(up);
+                    points.add(down);
+                    up = Math.nextUp(up);
+                    down = Math.nextDown(down);
+                }
+                for (double offset : OFFSETS) {
+                    points.add(a + offset * TOL);
+                    points.add(a - offset * TOL);
+                    points.add(Math.nextUp(a + offset * TOL));
+                    points.add(Math.nextDown(a - offset * TOL));
+                }
+            }
+        }
+        return points;
+    }
+
+    // The bound in the direction of the doubles that = finds equal to a non-NULL value, which form a range: a binary
+    // search over the doubles in their order, between the value and one past four tolerances from it.
+    private static double equalBound(double value, boolean isUp) {
+        long equal = orderOf(value);
+        long unequal = orderOf(isUp ? Math.nextUp(value + 4 * TOL) : Math.nextDown(value - 4 * TOL));
+        while (Math.abs(unequal - equal) > 1) {
+            final long middle = equal + (unequal - equal) / 2;
+            if (Numbers.equals(valueOf(middle), value)) {
+                equal = middle;
+            } else {
+                unequal = middle;
+            }
+        }
+        return valueOf(equal);
+    }
+
+    private static boolean hasCommonKey(double a, double b, boolean isFloat) {
+        // a value equals each of the two within the tolerance, a few ulps of rounding aside
+        if (Numbers.isNull(a) || Numbers.isNull(b) || !(Math.abs(a - b) <= 4 * TOL)) {
+            return false;
+        }
+        final double lo = Math.max(equalBound(a, false), equalBound(b, false));
+        final double hi = Math.min(equalBound(a, true), equalBound(b, true));
+        if (!isFloat) {
+            return lo <= hi;
+        }
+        float lowest = (float) lo;
+        if (lowest < lo) {
+            lowest = Math.nextUp(lowest);
+        }
+        return lowest <= hi;
+    }
+
     // A lookup must compare a value with a few slots however many keys there are. The bounds sit
     // above what a table at most half full needs, where keys a few tolerances apart, which share
     // cells, come closest, and below what a scan of the keys, keys piled into one run of slots or
@@ -247,6 +365,16 @@ public class DoubleKeyIndexTest {
             }
         }
         return -1;
+    }
+
+    // the doubles in ascending order as longs, -0.0 and 0.0 alike
+    private static long orderOf(double value) {
+        final long bits = Double.doubleToRawLongBits(value);
+        return bits < 0 ? Long.MIN_VALUE - bits : bits;
+    }
+
+    private static double valueOf(long order) {
+        return Double.longBitsToDouble(order < 0 ? Long.MIN_VALUE - order : order);
     }
 
     // whole numbers, decimals, values a few tolerances or ulps from an anchor, values just over
