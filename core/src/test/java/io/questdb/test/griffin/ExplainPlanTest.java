@@ -10573,7 +10573,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: ['S2']
                                         long_sequence count: 1
-                                Frame backward scan on: a
+                                Frame forward scan on: a
                         """);
     }
 
@@ -10593,7 +10593,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: ['S2']
                                         long_sequence count: 1
-                                Frame backward scan on: a
+                                Frame forward scan on: a
                         """);
     }
 

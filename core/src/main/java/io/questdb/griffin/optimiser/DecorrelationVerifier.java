@@ -38,7 +38,6 @@ import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -266,7 +265,7 @@ final class DecorrelationVerifier {
                     addConjuncts(call.argumentAt(1));
                     return;
                 }
-                case FunctionExpression call when call.getArgumentCount() == 2 && Chars.equals(call.getName(), '=') && isColumnReference(call.argumentAt(0)) && isColumnReference(call.argumentAt(1)) -> {
+                case FunctionExpression call when call.isEquality() && isColumnReference(call.argumentAt(0)) && isColumnReference(call.argumentAt(1)) -> {
                     final boolean isLeftOuter = call.argumentAt(0) instanceof OuterColumnExpression;
                     final boolean isRightOuter = call.argumentAt(1) instanceof OuterColumnExpression;
                     if (isLeftOuter != isRightOuter) {

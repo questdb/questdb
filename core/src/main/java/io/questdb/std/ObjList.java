@@ -99,11 +99,11 @@ public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
         }
     }
 
-    @SuppressWarnings("unchecked")
     public int capacity() {
         return buffer.length;
     }
 
+    @SuppressWarnings("unchecked")
     public void checkCapacity(int capacity) {
         int l = buffer.length;
         if (capacity > l) {

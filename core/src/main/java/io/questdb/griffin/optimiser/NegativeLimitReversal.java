@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -38,7 +39,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
@@ -77,10 +77,10 @@ final class NegativeLimitReversal implements OptimiserPass {
         if (lo instanceof ConstantExpression) {
             return LogicalPlans.mayBeNegativeLimit(lo);
         }
-        if (!(lo instanceof FunctionExpression call) || call.getArgumentCount() != 1 || !Chars.equals(call.getName(), '-')) {
+        if (ArithmeticFunctionFactory.operationOf(lo) != ArithmeticFunctionFactory.Operation.NEGATE) {
             return false;
         }
-        return switch (call.argumentAt(0).getDataType()) {
+        return switch (((FunctionExpression) lo).argumentAt(0).getDataType()) {
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
             default -> false;
         };

@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
@@ -42,7 +43,13 @@ import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
-public class AddLongToTimestampFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+public class AddLongToTimestampFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.ADD;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.getTimestampType(argTypes.getQuick(0));

@@ -281,6 +281,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return derived != PhysicalProperties.Capability.UNKNOWN && (derived == PhysicalProperties.Capability.YES) == actual;
     }
 
+    /**
+     * Whether the plan derives that rewinding the factory computes its rows again, see
+     * {@link PhysicalProperties#rewindRecomputes}, wherever the factory does, so the planner copies the rows a consumer
+     * reads again. The plan may derive a recomputation the factory does not run: a decorrelation domain that reads the
+     * leading branch of its input from the head of its shared source's set operation, see
+     * {@link AggregatePlan.SharedRead#SET_OPERATION_HEAD}, keeps the branch's own plan, which may stream, while the
+     * generator builds a shared cursor of the head in its place.
+     */
+    private static boolean isRecomputationDerived(PhysicalProperties.Capability derived, boolean isRecomputing) {
+        return !isRecomputing || derived == PhysicalProperties.Capability.YES;
+    }
+
     private static String physicalPropertyMismatch(LogicalPlan plan, RecordCursorFactory factory) {
         if (!isAgreed(PhysicalProperties.supportsRandomAccess(plan), factory.recordCursorSupportsRandomAccess())) {
             return "derived random access differs from the factory's";
@@ -296,6 +308,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         if (!isAgreed(PhysicalProperties.followsOrderAdvice(plan), factory.followedOrderByAdvice())) {
             return "derived order advice differs from the factory's";
+        }
+        if (!isRecomputationDerived(PhysicalProperties.rewindRecomputes(plan), factory.isRewindRecomputing())) {
+            return "factory recomputes its rows on rewind where the plan derives no recomputation";
         }
         if (PhysicalProperties.scanDirection(plan) != PhysicalProperties.ScanDirection.of(factory.getScanDirection())) {
             return "derived scan direction differs from the factory's";
@@ -338,8 +353,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } else if (scan != null && scan.getAccessPath() == ScanPlan.AccessPath.EMPTY && !(factory instanceof EmptyTableRecordCursorFactory)) {
                 mismatch = "empty access path differs from the factory";
             } else if (plan.getOutputCopy() != null) {
-                mismatch = isAgreed(PhysicalProperties.supportsRandomAccessWithoutCopy(plan), factory.recordCursorSupportsRandomAccess())
-                        ? null : "derived random access of the copied operator differs from the factory's";
+                mismatch = !isAgreed(PhysicalProperties.supportsRandomAccessWithoutCopy(plan), factory.recordCursorSupportsRandomAccess())
+                        ? "derived random access of the copied operator differs from the factory's"
+                        : !isRecomputationDerived(PhysicalProperties.rewindRecomputesWithoutCopy(plan), factory.isRewindRecomputing())
+                          ? "copied operator recomputes its rows on rewind where the plan derives no recomputation" : null;
             } else {
                 mismatch = physicalPropertyMismatch(plan, factory);
             }

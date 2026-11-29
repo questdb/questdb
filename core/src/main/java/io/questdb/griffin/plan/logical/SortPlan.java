@@ -252,7 +252,7 @@ public final class SortPlan extends ForwardingPlan {
          * Whether the algorithm reads the rows of its input back by row id, which requires an input with random
          * access: the light sort, the limited sorts that keep row ids and the long top-K.
          */
-        public boolean isRowIdRead() {
+        public boolean isInputReadByRowId() {
             return this == LIGHT || this == LIMITED || this == PRESORTED_LIMITED || this == LONG_TOP_K;
         }
     }

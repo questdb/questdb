@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -41,6 +42,8 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Arrays;
 
 import static io.questdb.test.griffin.PlanShape.assertPlanned;
 
@@ -293,6 +296,47 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\t1
                             2024-01-03T00:00:00.000000Z\t1
                             2024-01-04T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testDistinctTimeSeriesRequiresProvenOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dt (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO dt VALUES ('1970-01-01T00:00:01.000000Z', 1), ('1970-01-01T00:00:02.000000Z', 2), ('1970-01-01T00:00:03.000000Z', 3)");
+            final String declared = "SELECT DISTINCT ts, v, max(v) OVER () m FROM ((SELECT ts, v FROM dt UNION ALL SELECT ts, v FROM dt) TIMESTAMP(ts))";
+            assertPlanned(engine, sqlExecutionContext, declared, DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm()));
+            assertQuery(declared)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv\tm
+                            1970-01-01T00:00:01.000000Z\t1\t3
+                            1970-01-01T00:00:02.000000Z\t2\t3
+                            1970-01-01T00:00:03.000000Z\t3\t3
+                            """);
+            assertPlanned(engine, sqlExecutionContext, "SELECT DISTINCT ts, v, max(v) OVER () m FROM dt", DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.TIME_SERIES, distinct.getAlgorithm()));
+
+            createSwappableJoinTables();
+            final String join = "SELECT DISTINCT a.ts, a.k, sum(b.v) OVER (PARTITION BY a.k) s FROM a JOIN b ON a.k = b.k";
+            assertPlanned(engine, sqlExecutionContext, join, DistinctPlan.class,
+                    distinct -> Assert.assertEquals(DistinctPlan.Algorithm.TIME_SERIES, distinct.getAlgorithm()));
+            assertPlanned(engine, sqlExecutionContext, join, JoinPlan.class,
+                    plan -> Assert.assertEquals(BuildSide.FIXED_MASTER, plan.getOrderedInputs().getQuick(1).getBuildSide()));
+            assertQuery(join)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\ts
+                            1970-01-01T00:00:01.000000Z\t2\t30.0
+                            1970-01-01T00:00:02.000000Z\t1\t80.0
+                            1970-01-01T00:00:03.000000Z\t2\t30.0
+                            1970-01-01T00:00:04.000000Z\t1\t80.0
                             """);
         });
     }
@@ -703,6 +747,113 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMarkoutJoinRequiresAscendingOffsets() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            execute("INSERT INTO orders VALUES (1, 10_000_000::TIMESTAMP), (2, 10_500_000::TIMESTAMP)");
+            execute("CREATE TABLE offs (usec_offs LONG)");
+            execute("INSERT INTO offs VALUES (-1_000_000), (-3_000_000), (-2_000_000)");
+            final String horizonRows = """
+                    id\tts
+                    1\t1970-01-01T00:00:07.000000Z
+                    2\t1970-01-01T00:00:07.500000Z
+                    1\t1970-01-01T00:00:08.000000Z
+                    2\t1970-01-01T00:00:08.500000Z
+                    1\t1970-01-01T00:00:09.000000Z
+                    2\t1970-01-01T00:00:09.500000Z
+                    """;
+            final String descending = """
+                    WITH offsets AS (SELECT -1_000_000 * x AS usec_offs FROM long_sequence(3))
+                    SELECT /*+ markout_horizon(orders offsets) */ id, order_ts + usec_offs AS ts
+                    FROM orders CROSS JOIN offsets
+                    ORDER BY order_ts + usec_offs
+                    """;
+            assertPlanned(engine, sqlExecutionContext, descending, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.NESTED_LOOP, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            assertQuery(descending)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("sort")
+                    .returns(horizonRows);
+
+            final String sorted = """
+                    SELECT /*+ markout_horizon(orders offsets) */ id, order_ts + usec_offs AS ts
+                    FROM orders CROSS JOIN (SELECT usec_offs FROM offs ORDER BY usec_offs) offsets
+                    ORDER BY order_ts + usec_offs
+                    """;
+            assertPlanned(engine, sqlExecutionContext, sorted, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.MARKOUT, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            assertQuery(sorted)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Markout Horizon Join")
+                    .returns(horizonRows);
+
+            final String unordered = """
+                    SELECT /*+ markout_horizon(orders offsets) */ id, order_ts + usec_offs AS ts
+                    FROM orders CROSS JOIN offs offsets
+                    ORDER BY order_ts + usec_offs
+                    """;
+            assertPlanned(engine, sqlExecutionContext, unordered, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.NESTED_LOOP, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            assertQuery(unordered)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("sort")
+                    .returns(horizonRows);
+        });
+    }
+
+    @Test
+    public void testMarkoutJoinKeepsNoMasterOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            execute("INSERT INTO orders VALUES (1, 0::TIMESTAMP), (2, 500_000::TIMESTAMP), (3, 2_000_000::TIMESTAMP)");
+            final String horizon = """
+                    SELECT /*+ markout_horizon(orders offsets) */ id, order_ts, order_ts + usec_offs ts
+                    FROM orders CROSS JOIN (SELECT 1_000_000 * (x-1) AS usec_offs FROM long_sequence(2)) offsets
+                    ORDER BY order_ts + usec_offs
+                    """;
+            assertQuery("SELECT * FROM (" + horizon + ") ORDER BY order_ts LIMIT 2")
+                    .noLeakCheck()
+                    .timestamp("order_ts")
+                    .expectSize()
+                    .returns("""
+                            id\torder_ts\tts
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:01.000000Z
+                            """);
+            assertQuery("SELECT * FROM (" + horizon + ") ORDER BY ts LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: 3 skip-rows: 0 take-rows: 3
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [orders.id,orders.order_ts,orders.order_ts+offsets.usec_offs]
+                                        Markout Horizon Join timestampColumn: 1 offsetColumn: 0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
+                                            VirtualRecord
+                                              functions: [1000000*x-1]
+                                                long_sequence count: 2
+                            """)
+                    .returns("""
+                            id\torder_ts\tts
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z
+                            2\t1970-01-01T00:00:00.500000Z\t1970-01-01T00:00:00.500000Z
+                            1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:01.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderPreservingProjectionDeliversOrder() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -763,6 +914,42 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             1\t1
                             2\t1
                             3\t1
+                            """);
+            // LONG arithmetic wraps around at the bounds of the type, so no order passes through it.
+            for (String arithmetic : new String[]{"x + 5", "5 + x", "x - 5", "x * 2", "2 * x", "1_000_000 * (x - 601)", "5 - x", "x * -2",
+                    "-2 * x", "x * 0", "x * x", "x + x"}) {
+                assertQuery("SELECT " + arithmetic + " y FROM long_sequence(3) ORDER BY y")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("keys: [y]")
+                        .returns(longSequenceRows(arithmetic));
+            }
+            execute("CREATE TABLE n (v LONG)");
+            execute("INSERT INTO n VALUES (3), (NULL), (1), (9_223_372_036_854_775_800), (9_223_372_036_854_775_805)");
+            assertQuery("SELECT v + 10 w FROM (SELECT v FROM n ORDER BY v LIMIT 10) ORDER BY w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [v]")
+                    .withPlanContaining("keys: [w]")
+                    .returns("""
+                            w
+                            null
+                            -9223372036854775806
+                            -9223372036854775801
+                            11
+                            13
+                            """);
+            assertQuery("SELECT v * -1 w FROM (SELECT v FROM n ORDER BY v LIMIT 10) ORDER BY w DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [w desc]")
+                    .returns("""
+                            w
+                            -1
+                            -3
+                            -9223372036854775800
+                            -9223372036854775805
+                            null
                             """);
             assertQuery("SELECT coalesce(ts, ts) d, x FROM t ORDER BY d")
                     .noLeakCheck()
@@ -2164,6 +2351,30 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             1970-01-01T00:00:04.000000Z\t1\t6\t10
                             """);
         });
+    }
+
+    private static String longSequenceRows(String expression) {
+        final long[] values = new long[3];
+        for (int x = 1; x <= 3; x++) {
+            values[x - 1] = switch (expression) {
+                case "x + 5", "5 + x" -> x + 5;
+                case "x - 5" -> x - 5;
+                case "x * 2", "2 * x" -> x * 2;
+                case "1_000_000 * (x - 601)" -> 1_000_000L * (x - 601);
+                case "5 - x" -> 5 - x;
+                case "x * -2", "-2 * x" -> -2L * x;
+                case "x * 0" -> 0;
+                case "x * x" -> (long) x * x;
+                case "x + x" -> 2L * x;
+                default -> throw new IllegalArgumentException(expression);
+            };
+        }
+        Arrays.sort(values);
+        final StringBuilder rows = new StringBuilder("y\n");
+        for (long value : values) {
+            rows.append(value).append('\n');
+        }
+        return rows.toString();
     }
 
     private static void assertSortAlgorithm(SortPlan.Algorithm expected, String sql) throws Exception {

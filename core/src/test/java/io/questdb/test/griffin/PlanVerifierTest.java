@@ -471,6 +471,11 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
             }, PlanVerifier.DISTINCT_ALGORITHM);
             assertAlgorithmUnplanned("SELECT DISTINCT v, max(v) OVER () m FROM dt", DistinctPlan.class, distinct -> distinct.setAlgorithm(null));
+            assertAlgorithmContradicts("SELECT DISTINCT ts, v, max(v) OVER () m FROM ((SELECT ts, v FROM dt UNION ALL SELECT ts, v FROM dt) TIMESTAMP(ts))",
+                    DistinctPlan.class, distinct -> {
+                        Assert.assertEquals(DistinctPlan.Algorithm.HASH, distinct.getAlgorithm());
+                        distinct.setAlgorithm(DistinctPlan.Algorithm.TIME_SERIES);
+                    }, PlanVerifier.DISTINCT_ALGORITHM);
         });
     }
 
@@ -1509,6 +1514,41 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertEquals(SampleByPlan.Algorithm.FILL_NONE, sample.getAlgorithm());
                 sample.setAlgorithm(SampleByPlan.Algorithm.FILL_VALUE);
             }, PlanVerifier.SAMPLE_BY_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testLatestByAscendingOrderUnproved() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lt (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT ts, k, x FROM ((SELECT ts, k, x FROM lt ORDER BY k LIMIT 100) TIMESTAMP(ts)) LATEST ON ts PARTITION BY k",
+                    LatestByPlan.class, latest -> {
+                        Assert.assertEquals(LatestByPlan.Algorithm.LIGHT, latest.getAlgorithm());
+                        latest.setAlgorithm(LatestByPlan.Algorithm.ASCENDING_LIGHT);
+                    }, PlanVerifier.LATEST_BY_ORDER);
+        });
+    }
+
+    @Test
+    public void testSetOperationMergeOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ma (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE mb (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String concatenation = "SELECT ts, k FROM ma UNION ALL SELECT ts, k FROM mb";
+            assertAlgorithmContradicts(concatenation, SetOperationPlan.class, operation -> {
+                Assert.assertFalse(operation.isMerged());
+                operation.setMerge(true, null);
+            }, PlanVerifier.SET_OPERATION_MERGE_ORDER);
+            assertAlgorithmContradicts(concatenation, SetOperationPlan.class, operation -> {
+                Assert.assertNull(operation.getRightBranchSort());
+                operation.setMerge(false, SortPlan.Algorithm.LIGHT);
+            }, PlanVerifier.SET_OPERATION_MERGE_ORDER);
+            assertAlgorithmContradicts("SELECT ts, k FROM (SELECT ts, k FROM ma UNION ALL (SELECT max(ts) ts, k FROM mb GROUP BY k) TIMESTAMP(ts)) ORDER BY ts",
+                    SetOperationPlan.class, operation -> {
+                        Assert.assertTrue(operation.isMerged());
+                        Assert.assertNotNull(operation.getRightBranchSort());
+                        operation.setMerge(true, null);
+                    }, PlanVerifier.SET_OPERATION_MERGE_ORDER);
         });
     }
 

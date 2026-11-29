@@ -31,12 +31,18 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.ShortFunction;
 
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class NegShortFunctionFactory implements FunctionFactory {
+public class NegShortFunctionFactory implements FunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.NEGATE;
+    }
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SHORT;

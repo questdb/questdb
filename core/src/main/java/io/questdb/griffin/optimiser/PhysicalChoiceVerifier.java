@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -293,15 +294,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether operator planning decided how the plan reads its input {@code index}, see
-     * {@link PlanToFactoryRules#inputAccess}: a join reads an input as the step that reads it decides, and its master as
-     * its first step decides; any other plan reads its inputs as far as it decided.
-     */
-    private static boolean isReadDecided(LogicalPlan plan, int index) {
-        return !(plan instanceof JoinPlan join) || join.getOrderedInputs().getQuick(Math.max(index, 1)).getAlgorithm() != null;
-    }
-
-    /**
      * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
      * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
      * see {@link PlanToFactoryRules#copyRejectedColumn}.
@@ -327,7 +319,7 @@ final class PhysicalChoiceVerifier {
                 || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
             return false;
         }
-        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, null);
+        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, OrderProof.NONE);
     }
 
     /**
@@ -344,8 +336,8 @@ final class PhysicalChoiceVerifier {
      * {@link PhysicalProperties#isKeyOrdered}.
      */
     private static boolean isOrderDelivered(SortPlan sort) {
-        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), null)
-                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, null);
+        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), OrderProof.NONE)
+                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, OrderProof.NONE);
     }
 
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
@@ -478,7 +470,7 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks how the node reads its inputs, see {@link PlanToFactoryRules#inputAccess}: an input it decided to read by
-     * row id, see {@link #isReadDecided}, has random access, of its own or from its copy, and one it reads again
+     * row id has random access, of its own or from its copy, and one it reads again
      * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator builds into the node's factory
      * carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
      */
@@ -487,7 +479,7 @@ final class PhysicalChoiceVerifier {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
             switch (PlanToFactoryRules.inputAccess(plan, i)) {
                 case BY_ROW_ID -> {
-                    if (isReadDecided(plan, i) && isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
+                    if (isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
                         return PlanVerifier.INPUT_RANDOM_ACCESS;
                     }
                 }
@@ -496,7 +488,7 @@ final class PhysicalChoiceVerifier {
                         return PlanVerifier.INPUT_RECOMPUTED;
                     }
                 }
-                case ONCE -> {
+                case MAYBE_BY_ROW_ID, ONCE -> {
                 }
             }
         }
@@ -507,7 +499,8 @@ final class PhysicalChoiceVerifier {
      * Checks the copy of the node's rows its consumer reads, see {@link LogicalPlan#getOutputCopy()}: the copy holds
      * every column of the node and gives what the node lacks. A copy outside the join budget stands in for the map of a
      * hash GROUP BY: it gives row ids to a node that lacks random access because a stream GROUP BY under it does, or
-     * replays the rows of a node whose rewind computes them again; one within it caches the rows of a slave join a
+     * replays the rows of a node whose rewind computes them again, with row ids for a consumer that reads them again
+     * for each row of another input or passes their row ids on; one within it caches the rows of a slave join a
      * nested loop reads again, or gives row ids to a node without random access.
      */
     private static String outputCopy(LogicalPlan plan) {
@@ -517,7 +510,10 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isNeeded = switch (copy) {
             case REPLAY -> PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
-            case RANDOM_ACCESS, RANDOM_ACCESS_IN_BATCHES ->
+            case RANDOM_ACCESS ->
+                    PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES
+                            || PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
+            case RANDOM_ACCESS_IN_BATCHES ->
                     PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES;
             case JOIN_CACHE -> plan instanceof JoinPlan;
             case JOIN_RANDOM_ACCESS ->
@@ -614,8 +610,9 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks the algorithm operator planning records for the DISTINCT, see {@link DistinctPlan.Algorithm}: the
-     * time-series one over an input with a designated timestamp, whose random access {@link #inputReads} checks, and
-     * the hash one where the input lacks either.
+     * time-series one over an input that keeps the rows of each designated timestamp together, see
+     * {@link PhysicalProperties#isTimeSeriesInput}, whose random access {@link #inputReads} checks, and the hash one
+     * where the input lacks either.
      */
     static String distinct(DistinctPlan distinct, boolean isPlanned) {
         final DistinctPlan.Algorithm algorithm = distinct.getAlgorithm();
@@ -623,14 +620,14 @@ final class PhysicalChoiceVerifier {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final LogicalPlan input = distinct.getChild();
-        final int timestampIndex = PhysicalProperties.timestampIndex(input);
-        if (timestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {
+        if (PhysicalProperties.timestampIndex(input) == PhysicalProperties.UNKNOWN_TIMESTAMP) {
             return null;
         }
+        final boolean isTimeSeriesInput = PhysicalProperties.isTimeSeriesInput(distinct, OrderProof.NONE);
         final boolean isValid = switch (algorithm) {
-            case TIME_SERIES -> timestampIndex >= 0;
+            case TIME_SERIES -> isTimeSeriesInput;
             case HASH ->
-                    timestampIndex < 0 || PhysicalProperties.supportsRandomAccess(input) != PhysicalProperties.Capability.YES;
+                    !isTimeSeriesInput || PhysicalProperties.supportsRandomAccess(input) != PhysicalProperties.Capability.YES;
         };
         return isValid ? null : PlanVerifier.DISTINCT_ALGORITHM;
     }
@@ -668,7 +665,7 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isValid = algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS
                 ? inputTimestampIndex == fill.derivedTimestampIndex()
-                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill, null);
+                : algorithm != FillPlan.Algorithm.INPUT_ORDER || PhysicalProperties.isFillBucketOrdered(fill, OrderProof.NONE);
         return isValid ? null : PlanVerifier.FILL_ALGORITHM;
     }
 
@@ -747,7 +744,8 @@ final class PhysicalChoiceVerifier {
                     joinType == JoinKind.ASOF && !isLinear(step) && isTimeFrameFilterStolen(step, isPlanned);
             case SPLICE -> joinType == JoinKind.SPLICE;
             case MARKOUT -> joinType.isRelational() && step.getMarkoutTimestampColumnId() >= 0 && position > 0
-                    && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD;
+                    && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD
+                    && PhysicalProperties.isMarkoutOffsetOrdered(step, OrderProof.NONE);
             case NESTED_LOOP -> step.isNestedLoop();
             case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
@@ -792,13 +790,22 @@ final class PhysicalChoiceVerifier {
                 ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a LATEST BY that does not scan a table: the ascending one,
+     * which takes the last row of each key as its latest, over an input whose ascending timestamp order the plan
+     * proves, see {@link PhysicalProperties#isAscendingLatestBy}.
+     */
     static String latestBy(LatestByPlan latest, boolean isPlanned) {
         final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
         final boolean isScanned = PlanToFactoryRules.latestByScan(latest) != null;
         if (algorithm != null && isScanned) {
             return PlanVerifier.LATEST_BY_ALGORITHM;
         }
-        return algorithm == null && isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        if (algorithm == null) {
+            return isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, OrderProof.NONE)
+                ? PlanVerifier.LATEST_BY_ORDER : null;
     }
 
     static String limit(LimitPlan limit, boolean isPlanned) {
@@ -823,11 +830,11 @@ final class PhysicalChoiceVerifier {
         }
         if (isCopiedLimited(algorithm)) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
-                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, null)
+                    || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, OrderProof.NONE)
                     || sort.isScanAgainstOrder() != PhysicalProperties.isScanAgainstOrder(sort))
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
-        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, null)
+        return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, OrderProof.NONE)
                 || isTopK(algorithm) && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
                 ? PlanVerifier.LIMIT_APPLICATION : null;
     }
@@ -898,11 +905,30 @@ final class PhysicalChoiceVerifier {
                 ? PlanVerifier.FILTER_ALGORITHM : null;
     }
 
+    /**
+     * Checks the merge operator planning records for a set operation: only a UNION ALL merges its branches, by the
+     * column {@link PhysicalProperties#mergeColumnIndex} names, in the order the plan proves its left branch emits, see
+     * {@link PhysicalProperties#orderOf}, and its right branch too, unless the merge sorts that branch, which only a merge
+     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows.
+     */
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
-        return (operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
-                ? PlanVerifier.SET_OPERATION_MERGE : null;
+        if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
+            return PlanVerifier.SET_OPERATION_MERGE;
+        }
+        if (!operation.isMerged()) {
+            return rightSort != null ? PlanVerifier.SET_OPERATION_MERGE_ORDER : null;
+        }
+        final int orderIndex = PhysicalProperties.mergeColumnIndex(operation);
+        if (orderIndex < 0) {
+            return PlanVerifier.SET_OPERATION_MERGE_ORDER;
+        }
+        final PhysicalProperties.ScanDirection requested = PhysicalProperties.ScanDirection.of(operation.getRequestedOrderDirection());
+        final boolean isRightRead = rightSort != null ? OperatorPlanning.isRightBranchSortable(operation, orderIndex)
+                : PhysicalProperties.orderOf(operation.getRight(), orderIndex) == requested;
+        return isRightRead && PhysicalProperties.orderOf(operation.getLeft(), orderIndex) == requested
+                ? null : PlanVerifier.SET_OPERATION_MERGE_ORDER;
     }
 
     static String sort(SortPlan sort, boolean isPlanned) {
@@ -978,11 +1004,11 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final LogicalPlan input = window.getChild();
-        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, null);
+        final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, OrderProof.NONE);
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             if (spec.isOrderDelivered() && !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
-                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, null))) {
+                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, OrderProof.NONE))) {
                 return PlanVerifier.WINDOW_ORDER;
             }
         }

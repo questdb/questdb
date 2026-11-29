@@ -174,15 +174,21 @@ public final class AggregateFactoryGenerator {
                 final Function function = instantiator.instantiate(key, input, inputMetadata, executionContext);
                 keyFunctions.add(function);
                 final int slot = valueTypes.getColumnCount() + keyTypes.getColumnCount() + 1;
-                Function keyColumn = GroupByUtils.createColumnFunction(null, slot, function.getType(), -1);
-                keyTypes.add(keyColumn.getType());
+                final Function slotColumn = GroupByUtils.createColumnFunction(null, slot, function.getType(), -1);
+                keyTypes.add(slotColumn.getType());
                 keySlots.setQuick(i, slot);
-                if (function.getType() == ColumnType.SYMBOL && keyColumn.getType() == ColumnType.STRING) {
-                    keyColumn = new CastStrToSymbolFunctionFactory.Func(keyColumn);
-                }
-                recordFunctions.setQuick(i, keyColumn);
+                recordFunctions.setQuick(i, keyColumn(slotColumn, function.getType()));
             }
         }
+    }
+
+    /**
+     * The function that reads a computed key of {@code keyType} from the map slot {@code slotColumn} reads: a SYMBOL
+     * key, which the map stores as the STRING its slot column reads, through a cast back to SYMBOL.
+     */
+    private static Function keyColumn(Function slotColumn, int keyType) {
+        return keyType == ColumnType.SYMBOL && slotColumn.getType() == ColumnType.STRING
+                ? new CastStrToSymbolFunctionFactory.Func(slotColumn) : slotColumn;
     }
 
     private static GenericRecordMetadata metadata(AggregatePlan plan, RecordMetadata input, ObjList<Function> functions) {
@@ -256,13 +262,8 @@ public final class AggregateFactoryGenerator {
                 functions.setQuick(i, GroupByUtils.createColumnFunction(inputMetadata, keySlots.getQuick(i), column.getDataType(),
                         input.getColumnIndexById(column.getColumnId())));
             } else {
-                final Function owner = recordFunctions.getQuick(i);
-                final int type = owner instanceof CastStrToSymbolFunctionFactory.Func ? ColumnType.STRING : owner.getType();
-                Function keyColumn = GroupByUtils.createColumnFunction(null, keySlots.getQuick(i), type, -1);
-                if (owner instanceof CastStrToSymbolFunctionFactory.Func) {
-                    keyColumn = new CastStrToSymbolFunctionFactory.Func(keyColumn);
-                }
-                functions.setQuick(i, keyColumn);
+                final int type = recordFunctions.getQuick(i).getType();
+                functions.setQuick(i, keyColumn(GroupByUtils.createColumnFunction(null, keySlots.getQuick(i), type, -1), type));
             }
         }
     }
@@ -905,13 +906,17 @@ public final class AggregateFactoryGenerator {
 
     /**
      * Builds the DISTINCT as operator planning records it, see {@link DistinctPlan#getAlgorithm}; the hash one stops at
-     * the LIMIT over it, {@code limitAdvice}, when one is given.
+     * the LIMIT over it, {@code limitAdvice}, when one is given. Frees the input when the time-series one, which reads
+     * earlier rows of the current timestamp back by row id, gets an input without random access or a designated
+     * timestamp.
      */
     RecordCursorFactory generateDistinct(GenerationFrame frame, DistinctPlan distinct, LimitPlan limitAdvice, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory base = codeGenerator.generate(frame, distinct.getChild(), executionContext);
         final boolean isTimeSeries = distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
-        assert isTimeSeries == (base.recordCursorSupportsRandomAccess() && base.getMetadata().getTimestampIndex() >= 0)
-                : "DISTINCT algorithm differs from its input";
+        if (isTimeSeries && (!base.recordCursorSupportsRandomAccess() || base.getMetadata().getTimestampIndex() < 0)) {
+            Misc.free(base);
+            throw new AssertionError("time-series DISTINCT input lacks random access or a designated timestamp");
+        }
         if (limitAdvice == null || isTimeSeries) {
             return generateDistinct(base, null, isTimeSeries);
         }

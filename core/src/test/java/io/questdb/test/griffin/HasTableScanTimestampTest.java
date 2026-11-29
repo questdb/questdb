@@ -157,6 +157,10 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
             assertLeaf("SELECT * FROM t WHERE s IN ('a', 'b') ORDER BY ts DESC", "FilterOnValuesRecordCursorFactory", true, OTHER);
             assertTrue("SELECT * FROM t WHERE s != 'a' ORDER BY ts DESC", 5, BACKWARD, "Encode sort light", "keys: [ts desc]", "FilterOnExcludedValues", "Table-order scan", "Index forward scan on: s", "Frame backward scan on: t");
             assertLeaf("SELECT * FROM t WHERE s != 'a' ORDER BY ts DESC", "FilterOnExcludedValuesRecordCursorFactory", true, OTHER);
+            // The sub-query scan merges the rows of its keys by row id, so it reads the frames forward under ORDER BY ts DESC
+            // too, and the sort above it orders the rows by the designated timestamp.
+            assertTrue("SELECT * FROM t WHERE s IN (SELECT s FROM k) ORDER BY ts DESC", 10, BACKWARD, "Encode sort light", "keys: [ts desc]", "FilterOnSubQuery", "Frame forward scan on: t");
+            assertLeaf("SELECT * FROM t WHERE s IN (SELECT s FROM k) ORDER BY ts DESC", "FilterOnSubQueryRecordCursorFactory", true, FORWARD);
 
             // Filters, a runtime constant gate and LIMIT hand out the rows of their base in its order.
             assertTrue("SELECT * FROM t WHERE x > 1", 9, FORWARD, "Async JIT Filter", "filter: 1<x", "Frame forward scan on: t");
@@ -237,8 +241,6 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
             assertFalse("SELECT * FROM (SELECT * FROM t WHERE s IN ('a', 'b') ORDER BY s) timestamp(ts)", FORWARD, "SelectedRecord", "keys: [s]");
             assertFalse("SELECT * FROM (SELECT * FROM t ORDER BY x DESC LIMIT 5) timestamp(ts)", BACKWARD, "SelectedRecord", "keys: [x desc]");
             assertFalse("SELECT * FROM t ORDER BY other_ts", FORWARD, "Encode sort light", "keys: [other_ts]");
-            assertFalse("SELECT * FROM t WHERE s IN (SELECT s FROM k) ORDER BY ts DESC", BACKWARD, "Encode sort light", "keys: [ts desc]", "FilterOnSubQuery", "Frame backward scan on: t");
-            assertLeaf("SELECT * FROM t WHERE s IN (SELECT s FROM k) ORDER BY ts DESC", "FilterOnSubQueryRecordCursorFactory", false, FORWARD);
             // The multi-key ORDER BY with a negative LIMIT forces a backward frame scan, and the index walks each frame
             // backward with it, so the rows arrive in descending timestamp order and the sorts above order them back.
             assertTrue("SELECT * FROM t WHERE s = 'a' ORDER BY ts, x LIMIT -3", 3, FORWARD, "Encode sort light", "keys: [ts, x]", "Index backward scan on: s", "Frame backward scan on: t");
@@ -369,7 +371,8 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
             Assert.assertNotNull(query + ": no " + leafClassName + " in the plan", leaf);
             Assert.assertEquals(query + ": hasTableScanTimestamp() of " + leafClassName, expectedAnswer, leaf.hasTableScanTimestamp());
             Assert.assertEquals(query + ": getScanDirection() of " + leafClassName, expectedDirection, leaf.getScanDirection());
-            Assert.assertFalse(query + ": hasStreamableTimestamp() of " + leafClassName, ParquetExportMode.hasStreamableTimestamp(leaf));
+            Assert.assertEquals(query + ": hasStreamableTimestamp() of " + leafClassName,
+                    expectedAnswer && (expectedDirection == FORWARD || expectedDirection == BACKWARD), ParquetExportMode.hasStreamableTimestamp(leaf));
         } catch (Throwable th) {
             recordFailure(query, th);
         }

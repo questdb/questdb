@@ -102,7 +102,7 @@ public final class PlanVerifier {
     public static final String DECORRELATION_CARRIER_UNRESOLVED = "decorrelation carrier is a column of neither its step nor a step before it";
     public static final String DECORRELATION_STEP_LOST = "join step that does not commute is missing from the plan after decorrelation";
     public static final String DEPENDENT_STEP = "dependent join step survives decorrelation";
-    public static final String DISTINCT_ALGORITHM = "DISTINCT algorithm contradicts the random access or the designated timestamp of its input";
+    public static final String DISTINCT_ALGORITHM = "DISTINCT algorithm contradicts the random access or the designated timestamp order of its input";
     public static final String DOMAIN_READ_ALGORITHM = "domain read reads its domain otherwise than the domain serves it";
     public static final String DOMAIN_READ_COLUMNS = "domain read column is paired with no key of its domain for the same outer column";
     public static final String DOMAIN_READ_PRODUCER = "domain read reads a decorrelation domain outside the plan";
@@ -139,6 +139,7 @@ public final class PlanVerifier {
     public static final String JOIN_TIMESTAMP = "join designated timestamp is not the one its steps designate";
     public static final String JOIN_UNORDERED = "join keeps its unordered join graph after join ordering";
     public static final String LATEST_BY_ALGORITHM = "LATEST BY over a table scan has an algorithm for a derived input";
+    public static final String LATEST_BY_ORDER = "ascending LATEST BY reads an input whose ascending timestamp order the plan does not prove";
     public static final String LIMIT_APPLICATION = "LIMIT application contradicts the sort, the scan or the join under it";
     public static final String NODE_SHARED = "node is reached through two paths";
     public static final String OPERAND_COLUMN = "LIMIT, SAMPLE BY or FILL operand reads a column";
@@ -165,6 +166,7 @@ public final class PlanVerifier {
     public static final String SCAN_SHAPE = "scan source column indexes differ in length from its output";
     public static final String SET_OPERATION_CAST = "set operation cast facts differ from its branch types";
     public static final String SET_OPERATION_MERGE = "merge facts of a set operation other than UNION ALL";
+    public static final String SET_OPERATION_MERGE_ORDER = "UNION ALL merge reads a branch order the plan does not prove, or sorts its right branch without a merge";
     public static final String SET_OPERATION_SHAPE = "set operation branches and output differ in column count";
     public static final String SET_OPERATION_SYMBOLS = "set operation symbol columns are not ascending output indexes";
     public static final String SHARED_READ = "decorrelation domain reads its input in a way its shared source does not serve";
