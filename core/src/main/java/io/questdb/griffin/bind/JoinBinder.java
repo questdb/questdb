@@ -1306,6 +1306,7 @@ final class JoinBinder implements Mutable {
                     keyFilter = ctx.expressionRewriter.combineConjunction(keyFilter, equality, equality.getPosition());
                 } else {
                     final int origin = statedOrigin(key.getOwners());
+                    // joinOnNodes holds the ON clauses as parse trees, so the key returns to its clause as an "=" tree.
                     final ExpressionNode onConjunct = routeJoinResidual(
                             comparison(key.getLeftName(), key.getLeftPosition(), key.getRightName(), key.getRightPosition()), join, origin);
                     if (onConjunct != null) {

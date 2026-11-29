@@ -376,7 +376,7 @@ final class SampleByBinder {
      * convertible to STRING: the node {@link #sampleByOffset} returns, and, for an offset other than a literal,
      * {@code coalesce(offset, '00:00')}, which reads a NULL offset as the default when the cursor opens, so that a NULL
      * offset aligns the buckets as an omitted one does. Binds the offset once; an untyped bind variable offset, which
-     * {@code coalesce} does not type, first binds alone as STRING, and an offset {@code coalesce} cannot take is bound
+     * {@code coalesce} does not type, is first defined as STRING, and an offset {@code coalesce} cannot take is bound
      * alone to report its own error or the OFFSET error.
      */
     private BoundExpression bindSampleByOffset(ExpressionNode offset, SqlExecutionContext executionContext) throws SqlException {
@@ -386,7 +386,10 @@ final class SampleByBinder {
             return bound;
         }
         if (offset.type == ExpressionNode.BIND_VARIABLE) {
-            bindSampleByParameter(offset, ColumnType.STRING, executionContext);
+            final Function parameter = functionResolver.createBindVariable(offset.position, offset.token, executionContext);
+            if (parameter.isUndefined()) {
+                parameter.assignType(ColumnType.STRING, executionContext.getBindVariableService());
+            }
         }
         final BoundExpression bound;
         try {
