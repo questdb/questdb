@@ -83,8 +83,6 @@ final class PivotBinder implements Mutable {
     private final SqlCompilerImpl compiler;
     private final CairoConfiguration configuration;
     private final BindContext ctx;
-    private final ObjList<ExpressionNode> fillerNodes = new ObjList<>();
-    private final ObjList<BoundExpression> fillerValues = new ObjList<>();
     // the FOR columns of each PIVOT this compile binds, with their IN values; a PIVOT nested in another takes its own
     private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4);
     // the arguments of the calls the PIVOT builds over bound expressions, stacked, see bindStackedCall()
@@ -130,8 +128,6 @@ final class PivotBinder implements Mutable {
     public void clear() {
         cellFillers.clear();
         cellPresences.clear();
-        fillerNodes.clear();
-        fillerValues.clear();
         forColumnsPool.clear();
         callArguments.clear();
         inKeys.clear();
@@ -417,6 +413,8 @@ final class PivotBinder implements Mutable {
                                             SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final ExpressionNode ast = measure.getAst();
+        final ObjList<ExpressionNode> fillerNodes = columns.fillerNodes;
+        final ObjList<BoundExpression> fillerValues = columns.fillerValues;
         fillerNodes.clear();
         fillerValues.clear();
         boolean readsForKey = false;
@@ -1187,6 +1185,9 @@ final class PivotBinder implements Mutable {
         private final ObjList<CharSequence> aliases = new ObjList<>();
         // the index in values of the first IN value of each FOR column, then the count of all of them
         private final IntList bases = new IntList();
+        // the aggregate and key nodes of the measure whose filler binds, and the values they read over no rows
+        private final ObjList<ExpressionNode> fillerNodes = new ObjList<>();
+        private final ObjList<BoundExpression> fillerValues = new ObjList<>();
         // per FOR column, the type of its key, which its IN values read as once the key binds, see readValuesAs()
         private final IntList keyTypes = new IntList();
         private final ObjList<BoundExpression> values = new ObjList<>();
@@ -1202,6 +1203,8 @@ final class PivotBinder implements Mutable {
         public void clear() {
             aliases.clear();
             bases.clear();
+            fillerNodes.clear();
+            fillerValues.clear();
             keyTypes.clear();
             values.clear();
             forColumns = null;
