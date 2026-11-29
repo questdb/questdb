@@ -281,7 +281,8 @@ public class TimeZoneRulesMicrosTest {
                         switch (firstAsk) {
                             case 0 -> hasRepeatedTimes = rules.hasRepeatedTimesOfDay();
                             case 1 -> hasRepeatedTimes = rules.isRepeatedTimeOfDay(repeated);
-                            default -> hasRepeatedTimes = rules.getMinRepeatGap() == minRepeatGap && rules.hasRepeatedTimesOfDay();
+                            default ->
+                                    hasRepeatedTimes = rules.getMinRepeatGap() == minRepeatGap && rules.hasRepeatedTimesOfDay();
                         }
                         if (!hasRepeatedTimes
                                 || !rules.isRepeatedTimeOfDay(repeated)
