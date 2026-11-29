@@ -65,6 +65,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             3\t0
                             """);
             assertQuery("SELECT m.k, m.sym, l.c FROM (SELECT DISTINCT k, sym FROM t WHERE x > 1 ORDER BY k LIMIT 2) m CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.k * 100) l ORDER BY m.k")
+                    .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .returns("""
@@ -452,6 +453,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT m.x, l.c FROM long_sequence(4) m CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.x * 50) l ORDER BY m.x")
+                    .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .returns("""
@@ -529,6 +531,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     WITH s AS (SELECT generate_series g FROM generate_series(1, CASE WHEN NOT (SELECT false) THEN 3 ELSE 4 END, 1))
                     SELECT s.g, l.c FROM s CROSS JOIN LATERAL (SELECT count() c FROM s s2 WHERE s2.g < s.g) l ORDER BY 1
                     """)
+                    .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .returns("""

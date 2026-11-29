@@ -86,6 +86,7 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
                 FROM (SELECT x, x AS "a.b" FROM long_sequence(3)) t1
                 JOIN (SELECT x y, x + 1 AS "t1.x" FROM long_sequence(3)) t2 ON "a.b" = "t1.x"
                 ORDER BY t1.x""")
+                .noRandomAccess()
                 .returns("""
                         x\ty
                         2\t1
