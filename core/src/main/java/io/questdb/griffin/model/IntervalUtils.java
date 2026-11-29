@@ -3589,22 +3589,22 @@ public final class IntervalUtils {
      * Each date element can contain field expansion brackets.
      * The suffix (like T09:30;1h) is appended to each date.
      *
-     * @param timestampDriver        timestamp driver for parsing
-     * @param checks                 the checks to run, see {@link #TICK_CHECK_ALL}
-     * @param seq                    input string starting with '['
-     * @param lo                     position of the opening '['
-     * @param lim                    end of string
-     * @param errorPos               position for error reporting
-     * @param out                    output list for parsed intervals
-     * @param sink                   reusable StringSink for building expanded strings.
-     * @param outSizeBeforeExpansion size of out before expansion started
-     * @param dayFilterMask          bitmask for day-of-week filter (0 if not specified)
-     * @param nowTimestamp           timestamp to use for resolving date variables ($today, $now, etc.)
+     * @param timestampDriver         timestamp driver for parsing
+     * @param checks                  the checks to run, see {@link #TICK_CHECK_ALL}
+     * @param seq                     input string starting with '['
+     * @param lo                      position of the opening '['
+     * @param lim                     end of string
+     * @param errorPos                position for error reporting
+     * @param out                     output list for parsed intervals
+     * @param sink                    reusable StringSink for building expanded strings.
+     * @param outSizeBeforeExpansion  size of out before expansion started
+     * @param dayFilterMask           bitmask for day-of-week filter (0 if not specified)
+     * @param nowTimestamp            timestamp to use for resolving date variables ($today, $now, etc.)
      * @param isDurationAfterCalendar whether the dates keep their own extent with the duration of the
-     *                               list, see {@link PendingSteps#isDurationAfterCalendar}
-     * @param isAppendedUnion        whether each incremental merge unions only the intervals added
-     *                               since the last merge of its range into those merged, see
-     *                               {@link PendingSteps#isAppendedUnion}
+     *                                list, see {@link PendingSteps#isDurationAfterCalendar}
+     * @param isAppendedUnion         whether each incremental merge unions only the intervals added
+     *                                since the last merge of its range into those merged, see
+     *                                {@link PendingSteps#isAppendedUnion}
      */
     private static void expandDateList(
             TimestampDriver timestampDriver,
@@ -4665,20 +4665,20 @@ public final class IntervalUtils {
      * of a slot with its own timezone is the day of its date. Once converted, such a slot is a
      * point in time, so the clip compares it with the range endpoints converted to UTC.
      *
-     * @param timestampDriver        timestamp driver for parsing
-     * @param seq                    the full input string
-     * @param bracketStart           position of the opening '['
-     * @param bracketEnd             position of the closing ']'
-     * @param fullLim                end of entire string (including duration suffix)
-     * @param errorPos               position for error reporting
-     * @param out                    output list for parsed intervals
-     * @param sink                   reusable StringSink containing the prefix (e.g., "2024-01-15T")
-     * @param sinkPrefixLen          length of prefix to preserve in sink
-     * @param mergeRange             the merge range of the enclosing expansion, see {@link MergeRange}
-     * @param pendingSteps           steps of the enclosing elements, null if none
-     * @param globalTzSeq            original sequence containing timezone (for applying global TZ)
-     * @param globalTzLo             start of global timezone in globalTzSeq (-1 if none)
-     * @param globalTzHi             end of global timezone in globalTzSeq (-1 if none)
+     * @param timestampDriver timestamp driver for parsing
+     * @param seq             the full input string
+     * @param bracketStart    position of the opening '['
+     * @param bracketEnd      position of the closing ']'
+     * @param fullLim         end of entire string (including duration suffix)
+     * @param errorPos        position for error reporting
+     * @param out             output list for parsed intervals
+     * @param sink            reusable StringSink containing the prefix (e.g., "2024-01-15T")
+     * @param sinkPrefixLen   length of prefix to preserve in sink
+     * @param mergeRange      the merge range of the enclosing expansion, see {@link MergeRange}
+     * @param pendingSteps    steps of the enclosing elements, null if none
+     * @param globalTzSeq     original sequence containing timezone (for applying global TZ)
+     * @param globalTzLo      start of global timezone in globalTzSeq (-1 if none)
+     * @param globalTzHi      end of global timezone in globalTzSeq (-1 if none)
      */
     private static void expandTimeListBracket(
             TimestampDriver timestampDriver,

@@ -11465,7 +11465,8 @@ public class TickExprTest {
                     case 3 -> sink.put(pick(rnd, FUZZ_MALFORMED_ELEMENT_ZONES));
                     // a timezone that ends at a day filter of the element, which can be one that
                     // does not parse, which counts as well-formed, see DateVariableDetectionChecker
-                    case 4 -> sink.put(pick(rnd, FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER)).put(pick(rnd, FUZZ_ELEMENT_DAY_FILTERS));
+                    case 4 ->
+                            sink.put(pick(rnd, FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER)).put(pick(rnd, FUZZ_ELEMENT_DAY_FILTERS));
                     default -> {
                     }
                 }
@@ -11557,7 +11558,8 @@ public class TickExprTest {
         final int slotCount = time.length() - time.replace(",", "").length() + 1;
         final Predicate<LocalDate> isIncluded = switch (dayFilter) {
             case "#Sat" -> day -> day.getDayOfWeek() == DayOfWeek.SATURDAY;
-            case "#workday" -> day -> day.getDayOfWeek() != DayOfWeek.SATURDAY && day.getDayOfWeek() != DayOfWeek.SUNDAY;
+            case "#workday" ->
+                    day -> day.getDayOfWeek() != DayOfWeek.SATURDAY && day.getDayOfWeek() != DayOfWeek.SUNDAY;
             default -> day -> true;
         };
         boolean hasLaterElementBeforeRange = false;
@@ -13756,6 +13758,7 @@ public class TickExprTest {
      */
     private record PointInTimeRange(String expression, String intervals, boolean hasIr) {
     }
+
     // An element of a date list: a date variable, or the range from start to end when end is not null
     private record DateVariableListElement(OffsetDateVariable start, OffsetDateVariable end) {
     }

@@ -1217,8 +1217,10 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             final int staticSize = builder.staticIntervalsSize();
             final int dynamicSize = builder.dynamicRangeSize();
             switch (operation) {
-                case IntervalOperation.INTERSECT -> builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
-                case IntervalOperation.SUBTRACT -> builder.subtractIntervals(intervals, 0, intervals.length(), 0, false);
+                case IntervalOperation.INTERSECT ->
+                        builder.intersectIntervals(intervals, 0, intervals.length(), 0, false);
+                case IntervalOperation.SUBTRACT ->
+                        builder.subtractIntervals(intervals, 0, intervals.length(), 0, false);
                 default -> builder.unionIntervals(intervals, 0, intervals.length(), 0, false);
             }
             final LongList encoded = builder.staticIntervals();
