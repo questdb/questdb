@@ -792,7 +792,8 @@ final class JoinFactoryGenerator {
                             context,
                             masterSymbolKeyCols,
                             slaveSymbolKeyCols,
-                            step.getBuildSide()
+                            step.getBuildSide(),
+                            step.getBuildSideRule()
                     );
                 }
 

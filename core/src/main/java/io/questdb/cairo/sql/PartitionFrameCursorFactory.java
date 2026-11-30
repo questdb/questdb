@@ -133,6 +133,12 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
     );
 
     /**
+     * Sets the probe each cursor open reports the row count of the table to, for an operator that makes a choice from
+     * that row count again at each execution, see {@link TableRowCountProbe}; null for none.
+     */
+    void setRowCountProbe(@Nullable TableRowCountProbe rowCountProbe);
+
+    /**
      * Sets the row counts of the table outside which a choice the plan made from the table's row count no longer holds:
      * opening a cursor over a table with another row count throws {@link TableReferenceOutOfDateException}, so the
      * holder of the factory compiles the statement again, unless the execution context

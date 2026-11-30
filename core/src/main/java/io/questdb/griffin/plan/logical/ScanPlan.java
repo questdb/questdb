@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -88,6 +89,7 @@ public final class ScanPlan extends LogicalPlan {
     private int nativeTimestampType = ColumnType.UNDEFINED;
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
+    private TableRowCountProbe rowCountProbe;
     private RowOrder rowOrder = RowOrder.REQUIRED;
     private SortDirection scanDirection = SortDirection.ASCENDING;
     private TableToken tableToken;
@@ -120,6 +122,7 @@ public final class ScanPlan extends LogicalPlan {
         isSequencedUpdate = false;
         isRandomAccess = true;
         isRewound = false;
+        rowCountProbe = null;
         rowOrder = RowOrder.REQUIRED;
         scanDirection = SortDirection.ASCENDING;
         hints = 0;
@@ -404,6 +407,14 @@ public final class ScanPlan extends LogicalPlan {
     /**
      * What the consumers of the scan require of the order of its rows.
      */
+    /**
+     * The probe the scan's frames report the table's row count to at each cursor open, for an operator that makes a
+     * choice from it again at each execution, see {@link #observeRowCount}; null when none does.
+     */
+    public TableRowCountProbe getRowCountProbe() {
+        return rowCountProbe;
+    }
+
     public RowOrder getRowOrder() {
         return rowOrder;
     }
@@ -619,6 +630,17 @@ public final class ScanPlan extends LogicalPlan {
         return of(tableToken, metadataVersion, position, false);
     }
 
+    /**
+     * Asks the scan's frames to report the table's row count at each cursor open, for an operator that makes a choice
+     * from it again at each execution, see {@link BuildSideRule}, and returns the probe they report to.
+     */
+    public TableRowCountProbe observeRowCount() {
+        if (rowCountProbe == null) {
+            rowCountProbe = new TableRowCountProbe();
+        }
+        return rowCountProbe;
+    }
+
     public ScanPlan of(TableToken tableToken, long metadataVersion, int position, boolean isUpdate) {
         this.tableToken = Objects.requireNonNull(tableToken);
         this.metadataVersion = metadataVersion;
@@ -771,6 +793,7 @@ public final class ScanPlan extends LogicalPlan {
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
         visitor.fact("nativeTimestampType", nativeTimestampType);
         visitor.fact("residualAlgorithm", residualAlgorithm);
+        visitor.fact("rowCountProbe", rowCountProbe);
         visitor.fact("rowOrder", rowOrder);
         visitor.fact("scanDirection", scanDirection);
         visitor.facts("staticIntervals", staticIntervals);

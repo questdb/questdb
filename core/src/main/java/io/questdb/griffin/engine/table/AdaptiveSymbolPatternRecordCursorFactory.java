@@ -50,6 +50,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableDescriptor;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -885,6 +886,11 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
                 @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
         ) {
             delegate.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
+        }
+
+        @Override
+        public void setRowCountProbe(@Nullable TableRowCountProbe rowCountProbe) {
+            delegate.setRowCountProbe(rowCountProbe);
         }
 
         @Override
