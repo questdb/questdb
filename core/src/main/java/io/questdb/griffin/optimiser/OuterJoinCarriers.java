@@ -126,8 +126,8 @@ final class OuterJoinCarriers implements Mutable {
         }
         final AggregatePlan domain = domains.buildProducer(position);
         takeCarriers();
-        context.getCallArguments().clear();
-        final FunctionExpression marker = (FunctionExpression) context.bindCall("count", position, domain.getChild().getOutput());
+        final FunctionExpression marker = (FunctionExpression) context.bindCall("count", position, context.getCallArguments().size(),
+                domain.getChild().getOutput());
         domain.getAggregates().add(marker);
         slaveMarkerId = context.newColumnId();
         domain.getOutput().add(slaveMarkerId, markerName(domain.getOutput()), marker.getDataType(), false);

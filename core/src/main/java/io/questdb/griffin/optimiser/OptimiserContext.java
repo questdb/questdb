@@ -99,11 +99,11 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * Binds the call {@code name} over the already-bound {@link #getCallArguments}, which it clears, see
-     * {@link CallBinder#bindCall}.
+     * Binds the call {@code name} over the already-bound arguments {@link #getCallArguments} stacks from {@code base}
+     * on, which it pops, see {@link CallBinder#bindCall(CharSequence, int, int, OutputSchema, SqlExecutionContext)}.
      */
-    BoundExpression bindCall(CharSequence name, int position, OutputSchema input) throws SqlException {
-        return callBinder.bindCall(name, position, input, executionContext);
+    BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input) throws SqlException {
+        return callBinder.bindCall(name, position, base, input, executionContext);
     }
 
     /**
@@ -149,7 +149,7 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * The arguments the next {@link #bindCall(CharSequence, int, OutputSchema)} binds.
+     * The stack of the arguments of the calls being bound, see {@link #bindCall(CharSequence, int, int, OutputSchema)}.
      */
     ObjList<BoundExpression> getCallArguments() {
         return callBinder.getCallArguments();

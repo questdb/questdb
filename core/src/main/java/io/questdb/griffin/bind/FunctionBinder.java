@@ -247,31 +247,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return bindCall(name, position, args, 0, args.size(), input, executionContext);
-    }
-
-    /**
-     * Binds a call over the already-bound arguments {@code args} holds from {@code lo} up to {@code hi}, as
-     * {@link #bindCall(CharSequence, int, ObjList, OutputSchema, SqlExecutionContext)} binds one over all of them, so a
-     * caller can stack the arguments of the calls it nests in one list.
-     */
-    public BoundExpression bindCall(
-            CharSequence name,
-            int position,
-            ObjList<? extends BoundExpression> args,
-            int lo,
-            int hi,
-            OutputSchema input,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        return bindRoot(null, name, position, args, lo, hi, input, null, ColumnType.UNDEFINED, executionContext);
+        return bindRoot(null, name, position, args, 0, args.size(), input, null, ColumnType.UNDEFINED, executionContext);
     }
 
     @Override
-    public BoundExpression bindCall(CharSequence name, int position, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
-        final BoundExpression bound = bindCall(name, position, callArguments, input, executionContext);
-        callArguments.clear();
-        return bound;
+    public BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext)
+            throws SqlException {
+        try {
+            return bindRoot(null, name, position, callArguments, base, callArguments.size(), input, null, ColumnType.UNDEFINED, executionContext);
+        } finally {
+            callArguments.setPos(base);
+        }
     }
 
     @Override
@@ -283,10 +269,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        callArguments.clear();
+        final int base = callArguments.size();
         callArguments.add(left);
         callArguments.add(right);
-        return bindCall(name, position, input, executionContext);
+        return bindCall(name, position, base, input, executionContext);
     }
 
     @Override
@@ -461,6 +447,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         argumentLeafMarks.clear();
         argumentPositions.clear();
         argumentTypes.clear();
+        callArguments.clear();
         foldedReferences.clear();
         clearUnconstructed(0);
         sqlExecutionContext = null;

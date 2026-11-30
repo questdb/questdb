@@ -74,29 +74,21 @@ import static io.questdb.griffin.bind.TemporalJoinBinder.joinIndex;
 final class PivotBinder implements Mutable {
     private final AggregateBinder aggregateBinder;
     private final SqlBinder binder;
-    // per PIVOT cell, the value the cell reads when no row reaches it, or null when the merge already reads it
-    private final ObjList<BoundExpression> cellFillers = new ObjList<>();
-    // per combination of IN values, whether a row reaches the cell, or null when no measure of the cell needs it
-    private final ObjList<FunctionExpression> cellPresences = new ObjList<>();
     private final SqlCompilerImpl compiler;
     private final CairoConfiguration configuration;
     private final BindContext ctx;
     // the FOR columns of each PIVOT this compile binds, with their IN values; a PIVOT nested in another takes its own
     private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4);
-    // the arguments of the calls the PIVOT builds over bound expressions, stacked, see bindStackedCall()
-    private final ObjList<BoundExpression> callArguments = new ObjList<>();
+    // the stack of the arguments of the calls the PIVOT builds over bound expressions, see bindStackedCall()
+    private final ObjList<BoundExpression> callArguments;
     // the floating-point values of an IN sub-query that = tells apart, see addPivotSubqueryValues()
     private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
     private final JoinBinder joinBinder;
-    // per measure of each PIVOT being bound, the filler its cells copy when it reads no FOR key, see bindPivotFiller()
-    private final ObjList<BoundExpression> measureFillers = new ObjList<>();
     private final StringSink pivotValueSink;
     private final CharSequenceHashSet pivotValues;
     private final TemporalJoinBinder temporalJoinBinder;
     private final WindowBinder windowBinder;
-    private final ObjList<ColumnExpression> windowColumns = new ObjList<>();
     private final ObjectPool<WindowJoinPivotAggregate> windowJoinPivotAggregatePool;
-    private final ObjList<ExpressionNode> windowNodes = new ObjList<>();
 
     PivotBinder(
             BindContext ctx,
@@ -120,19 +112,14 @@ final class PivotBinder implements Mutable {
         this.pivotValueSink = temporaries.sink;
         this.pivotValues = temporaries.tokens;
         this.compiler = compiler;
+        this.callArguments = ctx.functionBinder.getCallArguments();
     }
 
     @Override
     public void clear() {
-        cellFillers.clear();
-        cellPresences.clear();
         forColumnsPool.clear();
-        callArguments.clear();
         inKeys.clear();
-        measureFillers.clear();
-        windowColumns.clear();
         windowJoinPivotAggregatePool.clear();
-        windowNodes.clear();
     }
 
     /**
@@ -151,6 +138,23 @@ final class PivotBinder implements Mutable {
     private static boolean isNullOverNoRows(BoundExpression filler) {
         return filler instanceof ConstantExpression constant
                 && (constant.isNull() || ColumnType.isBoolean(constant.getDataType()) && constant.getLongValue() == 0);
+    }
+
+    /**
+     * The aggregate a PIVOT over a WINDOW JOIN merges the window values of its rows by, see {@link FunctionFactory.PartialMerge},
+     * given NULL as the value of a window with no rows: it merges both the sums and the counts of an average, and the
+     * merge of first or last values skips NULLs, so a window with a row whose value is NULL reports a value that is
+     * not NULL in its place, see {@link #windowJoinPivotNullFlag}.
+     */
+    private static CharSequence mergeFunctionName(FunctionFactory.PartialMerge merge) {
+        return switch (merge) {
+            case SUM, AVERAGE -> "sum";
+            case MIN -> "min";
+            case MAX -> "max";
+            case FIRST -> "first_not_null";
+            case LAST -> "last_not_null";
+            case NONE -> throw new IllegalStateException("a PIVOT window measure that does not merge fails to bind");
+        };
     }
 
     /**
@@ -408,7 +412,7 @@ final class PivotBinder implements Mutable {
      * {@code output}, the output of the PIVOT: each aggregate reads the value its factory declares over no rows, a
      * GROUP BY key reads the column of the PIVOT, and a FOR key the IN value of the current combination. A filler that
      * reads no FOR key is the same in every combination, so it lands in slot {@code fillerSlot} of
-     * {@link #measureFillers} for the other cells of the measure to copy. The measure binds again rather than taking
+     * {@link ForColumns#measureFillers} for the other cells of the measure to copy. The measure binds again rather than taking
      * the IN values into a bound filler, as constant folding would then lose the presence test a FOR key needs.
      */
     private BoundExpression bindPivotFiller(QueryColumn measure, QueryModel input, AggregatePlan grouped, @Nullable WindowJoinPlan windowJoin,
@@ -447,7 +451,7 @@ final class PivotBinder implements Mutable {
         }
         final BoundExpression filler = ctx.functionBinder.bindValue(ast, output, null, fillerNodes, fillerValues, executionContext);
         if (!readsForKey) {
-            measureFillers.setQuick(fillerSlot, filler);
+            columns.measureFillers.setQuick(fillerSlot, filler);
         }
         return filler;
     }
@@ -487,16 +491,17 @@ final class PivotBinder implements Mutable {
 
     /**
      * Binds each window call of {@code node}, a measure of the PIVOT, into {@code window}, over the input of the PIVOT,
-     * and records the window column that stands for it where the measure's aggregate reads it, see {@link #windowNodes}.
+     * and records in {@code columns} the window column that stands for it where the measure's aggregate reads it, see
+     * {@link ForColumns#windowNodes}.
      */
     private void bindPivotWindowCalls(ExpressionNode node, LogicalPlan source, WindowPlan window, QueryModel pivot, QueryModel windowScope,
-                                      SqlExecutionContext executionContext) throws SqlException {
+                                      ForColumns columns, SqlExecutionContext executionContext) throws SqlException {
         if (node == null) {
             return;
         }
         if (node.windowExpression == null) {
             for (int i = 0, n = node.operandCount(); i < n; i++) {
-                bindPivotWindowCalls(node.operandAt(i), source, window, pivot, windowScope, executionContext);
+                bindPivotWindowCalls(node.operandAt(i), source, window, pivot, windowScope, columns, executionContext);
             }
             return;
         }
@@ -525,15 +530,16 @@ final class PivotBinder implements Mutable {
         window.getSpecs().add(spec);
         window.getFunctionColumnIds().add(columnId);
         window.getOutput().add(columnId, entry.toImmutable(), function.getDataType(), true);
-        windowNodes.add(node);
-        windowColumns.add(ctx.planNodes.columns.next().of(columnId, function.getDataType(), node.position));
+        columns.windowNodes.add(node);
+        columns.windowColumns.add(ctx.planNodes.columns.next().of(columnId, function.getDataType(), node.position));
     }
 
     /**
      * An aggregate over a window function ranks the pivot input first; the measure then
      * aggregates the window output column.
      */
-    private LogicalPlan bindPivotWindows(QueryModel pivot, QueryModel windowScope, LogicalPlan source, SqlExecutionContext executionContext) throws SqlException {
+    private LogicalPlan bindPivotWindows(QueryModel pivot, QueryModel windowScope, LogicalPlan source, ForColumns columns, SqlExecutionContext executionContext)
+            throws SqlException {
         final ObjList<QueryColumn> measures = pivot.getPivotGroupByColumns();
         WindowPlan window = null;
         for (int i = 0, n = measures.size(); i < n; i++) {
@@ -547,7 +553,7 @@ final class PivotBinder implements Mutable {
                 window = ctx.planNodes.windowPlans.next().of(source, pivot.getModelPosition());
                 window.getOutput().copyFrom(source.getOutput());
             }
-            bindPivotWindowCalls(ast, source, window, pivot, windowScope, executionContext);
+            bindPivotWindowCalls(ast, source, window, pivot, windowScope, columns, executionContext);
         }
         return window == null ? source : window;
     }
@@ -566,16 +572,12 @@ final class PivotBinder implements Mutable {
     }
 
     /**
-     * Binds call {@code name} over the arguments {@link #callArguments} stacks from {@code base} on, which it pops. A
-     * call that binds while the arguments of another stack, as an argument of it does, stacks its own above them.
+     * Binds call {@code name} over the arguments {@link #callArguments} stacks from {@code base} on, which it pops, see
+     * {@link FunctionBinder#bindCall(CharSequence, int, int, OutputSchema, SqlExecutionContext)}.
      */
     private BoundExpression bindStackedCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext)
             throws SqlException {
-        try {
-            return ctx.functionBinder.bindCall(name, position, callArguments, base, callArguments.size(), input, executionContext);
-        } finally {
-            callArguments.setPos(base);
-        }
+        return ctx.functionBinder.bindCall(name, position, base, input, executionContext);
     }
 
     private BoundExpression bindUnaryCall(CharSequence name, int position, BoundExpression argument, OutputSchema input,
@@ -652,8 +654,7 @@ final class PivotBinder implements Mutable {
     private FunctionExpression bindWindowJoinPivotMerge(ExpressionNode call, WindowJoinPivotAggregate aggregate, boolean isHidden,
                                                         OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         final int position = call.position;
-        final CharSequence merge = aggregate.merge.getMergeFunctionName();
-        assert merge != null : "a PIVOT window measure that does not merge fails to bind";
+        final CharSequence merge = mergeFunctionName(aggregate.merge);
         final BoundExpression argument = switch (aggregate.merge) {
             case AVERAGE -> copyColumn(isHidden ? aggregate.count : aggregate.value, position);
             case FIRST, LAST -> isHidden ? windowJoinPivotNullFlag(aggregate, position, input, executionContext)
@@ -800,13 +801,15 @@ final class PivotBinder implements Mutable {
      * the projection reads the merge where the test holds and the filler otherwise. The merge alone cannot tell a cell
      * no row reaches from one whose value is NULL.
      */
-    private ProjectPlan projectPivotFillers(AggregatePlan pivoted, int groupByCount, int measureCount, int fillerBase, int presenceBase,
+    private ProjectPlan projectPivotFillers(AggregatePlan pivoted, ForColumns columns, int groupByCount, int measureCount,
                                             SqlExecutionContext executionContext) throws SqlException {
+        final ObjList<BoundExpression> cellFillers = columns.cellFillers;
+        final ObjList<FunctionExpression> cellPresences = columns.cellPresences;
         final OutputSchema output = pivoted.getOutput();
         final int columnCount = output.getColumnCount();
         final int position = pivoted.getPosition();
         ctx.scope().resetAliases(output);
-        for (int i = presenceBase, n = cellPresences.size(); i < n; i++) {
+        for (int i = 0, n = cellPresences.size(); i < n; i++) {
             final FunctionExpression presence = cellPresences.getQuick(i);
             if (presence != null) {
                 pivoted.getAggregates().add(presence);
@@ -819,10 +822,10 @@ final class PivotBinder implements Mutable {
         for (int i = 0; i < columnCount; i++) {
             final ColumnExpression column = ctx.planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i), position);
             final int cell = i - groupByCount;
-            if (cell >= 0 && cell % measureCount == 0 && cellPresences.getQuick(presenceBase + cell / measureCount) != null) {
+            if (cell >= 0 && cell % measureCount == 0 && cellPresences.getQuick(cell / measureCount) != null) {
                 presenceIndex++;
             }
-            final BoundExpression filler = cell < 0 ? null : cellFillers.getQuick(fillerBase + cell);
+            final BoundExpression filler = cell < 0 ? null : cellFillers.getQuick(cell);
             if (filler == null) {
                 project.getExpressions().add(column);
                 projected.addColumnAs(output, i, ctx.planNodes.nextColumnId(), output.getColumnName(i), true);
@@ -984,7 +987,7 @@ final class PivotBinder implements Mutable {
             source = input.getLatestBy().size() > 0 ? binder.bindLatestBy(source, where, filter, input, executionContext)
                     : binder.bindWhere(where, filter, source, null, input, executionContext);
         }
-        source = bindPivotWindows(pivot, windowScope, source, executionContext);
+        source = bindPivotWindows(pivot, windowScope, source, columns, executionContext);
 
         final AggregatePlan grouped = ctx.aggregate(source, pivot.getModelPosition());
         grouped.setExplicitGrouping(true);
@@ -1026,8 +1029,8 @@ final class PivotBinder implements Mutable {
             final ExpressionNode call = scope.aggregateNodes.getQuick(i);
             final BoundExpression bound = windowJoin != null
                     ? bindWindowJoinPivotMerge(call, scope.windowJoinPivotAggregates.getQuick(i), false, source.getOutput(), executionContext)
-                    : ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), source.getOutput(), sourceAlias(input), windowNodes,
-                    windowColumns, executionContext);
+                    : ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), source.getOutput(), sourceAlias(input),
+                    columns.windowNodes, columns.windowColumns, executionContext);
             if (!(bound instanceof FunctionExpression function) || !function.isAggregate()) {
                 throw SqlException.$(call.position, "expected aggregate function [col=").put(call).put(']');
             }
@@ -1070,12 +1073,7 @@ final class PivotBinder implements Mutable {
             pivoted.getGroupingExpressions().add(ctx.planNodes.columns.next().of(measuredOutput.getColumnId(i), measuredOutput.getColumnType(i), groupBy.getQuick(i).position));
             pivoted.getOutput().add(ctx.planNodes.nextColumnId(), measuredOutput.getColumnName(i), measuredOutput.getColumnType(i), measuredOutput.getMetadata(i), true);
         }
-        final int fillerBase = cellFillers.size();
-        final int presenceBase = cellPresences.size();
-        final int measureFillerBase = measureFillers.size();
-        for (int k = 0, m = measures.size(); k < m; k++) {
-            measureFillers.add(null);
-        }
+        columns.measureFillers.setAll(measures.size(), null);
         boolean hasFiller = false;
         scope.pivotIndexes.setAll(forCount, 0);
         for (int combination = 0; combination < combinations; combination++) {
@@ -1091,10 +1089,9 @@ final class PivotBinder implements Mutable {
                         ? emptyGroupValue(grouped, aggregateIndex, windowJoin) : FunctionFactory.EmptyGroupValue.NULL;
                 BoundExpression filler = null;
                 if (aggregateIndex < 0) {
-                    final BoundExpression shared = measureFillers.getQuick(measureFillerBase + k);
+                    final BoundExpression shared = columns.measureFillers.getQuick(k);
                     filler = shared != null ? ctx.expressionRewriter.copy(shared)
-                            : bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), measureFillerBase + k,
-                            executionContext);
+                            : bindPivotFiller(measure, input, grouped, windowJoin, pivoted.getOutput(), columns, groupBy.size(), k, executionContext);
                 } else if (groupBy.size() == 0 && emptyValue != FunctionFactory.EmptyGroupValue.NULL) {
                     filler = ctx.functionBinder.bindEmptyGroupValue(emptyValue, measuredOutput.getColumnType(measureIndex), position, pivoted.getOutput(),
                             executionContext);
@@ -1102,7 +1099,7 @@ final class PivotBinder implements Mutable {
                 if (filler != null && isNullOverNoRows(filler)) {
                     filler = null;
                 }
-                cellFillers.add(filler);
+                columns.cellFillers.add(filler);
                 if (filler != null) {
                     hasFiller = true;
                     if (presence == null) {
@@ -1116,7 +1113,7 @@ final class PivotBinder implements Mutable {
                 pivoted.getAggregates().add(bindPivotMeasure(columns, measuredOutput, groupBy.size(), value,
                         filler != null ? FunctionFactory.EmptyGroupValue.NULL : emptyValue, position, executionContext));
             }
-            cellPresences.add(presence);
+            columns.cellPresences.add(presence);
             nextPivotCombination(columns);
         }
         scope.pivotIndexes.setAll(forCount, 0);
@@ -1141,23 +1138,22 @@ final class PivotBinder implements Mutable {
             }
             nextPivotCombination(columns);
         }
-        try {
-            return hasFiller ? projectPivotFillers(pivoted, groupBy.size(), measures.size(), fillerBase, presenceBase, executionContext) : pivoted;
-        } finally {
-            cellFillers.setPos(fillerBase);
-            cellPresences.setPos(presenceBase);
-            measureFillers.setPos(measureFillerBase);
-        }
+        return hasFiller ? projectPivotFillers(pivoted, columns, groupBy.size(), measures.size(), executionContext) : pivoted;
     }
 
     /**
      * The FOR columns of one PIVOT, with the IN values of each, bound once, and the aliases that name them in the
-     * columns of the PIVOT. The binders of its source place the filters of the FOR columns as conjuncts of its WHERE.
+     * columns of the PIVOT, and the state the PIVOT binds its cells in, which a PIVOT nested in it keeps apart. The
+     * binders of its source place the filters of the FOR columns as conjuncts of its WHERE.
      */
     private final class ForColumns implements WhereConjuncts, Mutable {
         private final ObjList<CharSequence> aliases = new ObjList<>();
         // the index in values of the first IN value of each FOR column, then the count of all of them
         private final IntList bases = new IntList();
+        // per cell, the value the cell reads when no row reaches it, or null when the merge already reads it
+        private final ObjList<BoundExpression> cellFillers = new ObjList<>();
+        // per combination of IN values, whether a row reaches the cell, or null when no measure of the cell needs it
+        private final ObjList<FunctionExpression> cellPresences = new ObjList<>();
         // the aggregate and key nodes of the measure whose filler binds, and the values they read over no rows
         private final ObjList<ExpressionNode> fillerNodes = new ObjList<>();
         private final ObjList<BoundExpression> fillerValues = new ObjList<>();
@@ -1165,7 +1161,13 @@ final class PivotBinder implements Mutable {
         private final IntList keyTypes = new IntList();
         // per IN value, whether a key can equal it, see readValuesAs()
         private final BoolList matchable = new BoolList();
+        // per measure, the filler its cells copy when it reads no FOR key, see bindPivotFiller()
+        private final ObjList<BoundExpression> measureFillers = new ObjList<>();
         private final ObjList<BoundExpression> values = new ObjList<>();
+        // the window columns that stand for the window calls of the measures where their aggregates read them, and the
+        // calls they stand for, see bindPivotWindowCalls()
+        private final ObjList<ColumnExpression> windowColumns = new ObjList<>();
+        private final ObjList<ExpressionNode> windowNodes = new ObjList<>();
         private ObjList<PivotForColumn> forColumns;
 
         @Override
@@ -1178,11 +1180,16 @@ final class PivotBinder implements Mutable {
         public void clear() {
             aliases.clear();
             bases.clear();
+            cellFillers.clear();
+            cellPresences.clear();
             fillerNodes.clear();
             fillerValues.clear();
             keyTypes.clear();
             matchable.clear();
+            measureFillers.clear();
             values.clear();
+            windowColumns.clear();
+            windowNodes.clear();
             forColumns = null;
         }
 

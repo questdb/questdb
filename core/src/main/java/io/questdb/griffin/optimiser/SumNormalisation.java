@@ -123,11 +123,11 @@ final class SumNormalisation implements OptimiserPass {
      */
     private FunctionExpression bindAggregate(CharSequence name, int position, ColumnExpression argument, OutputSchema input) throws SqlException {
         final ObjList<BoundExpression> arguments = context.getCallArguments();
-        arguments.clear();
+        final int base = arguments.size();
         if (argument != null) {
             arguments.add(argument);
         }
-        if (context.bindCall(name, position, input) instanceof FunctionExpression function && function.isAggregate()) {
+        if (context.bindCall(name, position, base, input) instanceof FunctionExpression function && function.isAggregate()) {
             return function;
         }
         throw new IllegalStateException("aggregate expected");

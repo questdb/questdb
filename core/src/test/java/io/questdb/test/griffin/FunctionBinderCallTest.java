@@ -210,7 +210,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                  FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
                 final OutputSchema input = input();
-                final ObjList<BoundExpression> stack = new ObjList<>();
+                final ObjList<BoundExpression> stack = binder.getCallArguments();
                 final String[] texts = {"sum(s)", "s + c * 3", "i IN (1, 2, 3)", "ts BETWEEN '2024-01-01' AND '2024-01-02'", "now()", "2 * 3"};
                 for (String text : texts) {
                     final ExpressionNode node = compiler.parseExpression(text);
@@ -335,7 +335,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
 
     /**
      * Rebuilds the bound tree bottom-up as {@link #bindViaApi} does, each call over the arguments it stacks above those
-     * of the calls around it in one list.
+     * of the calls around it in the binder's stack, which the call pops.
      */
     private static BoundExpression bindViaStack(FunctionBindingHarness binder, ExpressionNode node, OutputSchema input, ObjList<BoundExpression> stack)
             throws SqlException {
@@ -356,11 +356,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 stack.add(bindViaStack(binder, node.args.getQuick(i), input, stack));
             }
         }
-        try {
-            return binder.bindCall(node.token, node.position, stack, base, stack.size(), input, sqlExecutionContext);
-        } finally {
-            stack.setPos(base);
-        }
+        return binder.bindCall(node.token, node.position, base, input, sqlExecutionContext);
     }
 
     private static OutputSchema input() {

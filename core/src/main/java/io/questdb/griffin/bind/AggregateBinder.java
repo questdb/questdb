@@ -1827,8 +1827,8 @@ final class AggregateBinder implements Mutable {
             final ExpressionNode expression = scope.aggregateNodes.getQuick(i);
             final BoundExpression bound;
             if (isCountDistinctRewritten) {
-                ctx.functionBinder.getCallArguments().clear();
-                bound = ctx.functionBinder.bindCall("count", expression.position, aggregateScope, executionContext);
+                bound = ctx.functionBinder.bindCall("count", expression.position, ctx.functionBinder.getCallArguments().size(), aggregateScope,
+                        executionContext);
             } else {
                 final ExpressionNode call = ctx.rowCountCall(expression, executionContext);
                 bound = isGroupingCall(call)

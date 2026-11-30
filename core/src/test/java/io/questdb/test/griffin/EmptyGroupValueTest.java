@@ -238,7 +238,11 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
                     // the aggregate rejects these arguments
                     continue;
                 }
-                final String mergeName = merge.getMergeFunctionName();
+                final String mergeName = switch (merge) {
+                    case MIN -> "min";
+                    case MAX -> "max";
+                    default -> "sum";
+                };
                 switch (merge) {
                     case SUM, MIN, MAX -> assertSameRows(compiler, context, call,
                             "SELECT " + castTo(mergeName + "(v)", type) + " v FROM (" + parts + ')', aggregate);
