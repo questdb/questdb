@@ -1277,7 +1277,7 @@ final class OperatorPlanning implements Mutable {
      * Decides which operator applies the LIMIT and, over a sort, how the sort implements it, and the copy a LIMIT
      * operator that counts its rows reads them again from, see {@link #copyInput}.
      */
-    private void planLimit(LimitPlan limit, boolean isTimestampRequired) {
+    private void planLimit(LimitPlan limit, boolean isTimestampRequired) throws SqlException {
         planLimitApplication(limit, isTimestampRequired);
         copyInput(limit, 0);
     }
@@ -1288,7 +1288,7 @@ final class OperatorPlanning implements Mutable {
      * early by the proven order of its first key, pins the steps that order relies on, see {@link OrderProof#pin}; a
      * sort that sorts its input whole pins none.
      */
-    private void planLimitApplication(LimitPlan limit, boolean isTimestampRequired) {
+    private void planLimitApplication(LimitPlan limit, boolean isTimestampRequired) throws SqlException {
         final LogicalPlan limited = limit.getChild();
         if (!LogicalPlans.hasSortUnderStableProjects(limited)) {
             if (isInputLimit(limited)) {
@@ -1400,7 +1400,7 @@ final class OperatorPlanning implements Mutable {
      * the consumer of a concatenation sorts all of its rows again. A merge pins the steps the order of each branch it
      * does not sort relies on, see {@link OrderProof#pin}.
      */
-    private void planSetOperation(SetOperationPlan operation) {
+    private void planSetOperation(SetOperationPlan operation) throws SqlException {
         final int orderIndex = PhysicalProperties.mergeColumnIndex(operation);
         if (orderIndex < 0) {
             operation.setMerge(false, null);
@@ -1413,6 +1413,7 @@ final class OperatorPlanning implements Mutable {
         final boolean isRightSorted = !isRightOrdered && isRightBranchSortable(operation, orderIndex);
         final boolean isMerged = proof.pinIf((isRightOrdered || isRightSorted) && PhysicalProperties.isOrdered(operation.getLeft(), orderIndex, requested, proof));
         operation.setMerge(isMerged, isMerged && isRightSorted ? sortAlgorithm(right) : null);
+        copyInput(operation, 1);
     }
 
     /**
@@ -1468,14 +1469,16 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Decides how the generator implements a sort without a LIMIT over it; the LIMIT over a bounded sort decides again.
-     * A sort that keeps the order its input delivers pins the steps that order relies on, see {@link OrderProof#pin}.
+     * Decides how the generator implements a sort without a LIMIT over it, and the copy a light sort reads its input
+     * from by row id, see {@link #copyInput}; the LIMIT over a bounded sort decides again, over that copy. A sort that
+     * keeps the order its input delivers pins the steps that order relies on, see {@link OrderProof#pin}.
      */
-    private void planSort(SortPlan sort, boolean isTimestampRequired) {
+    private void planSort(SortPlan sort, boolean isTimestampRequired) throws SqlException {
         final OrderProof proof = this.proof.open();
         final SortPlan.Algorithm deliveredAlgorithm = deliveredSortAlgorithm(sort, isTimestampRequired, proof);
         proof.pinIf(deliveredAlgorithm != null);
         sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(sort.getChild()));
+        copyInput(sort, 0);
     }
 
     /**
@@ -1609,8 +1612,29 @@ final class OperatorPlanning implements Mutable {
         };
     }
 
-    private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) {
-        return isRandomAccess(input) ? SortPlan.Algorithm.LIGHT : SortPlan.Algorithm.MATERIALIZED;
+    /**
+     * The sort of an input that does not deliver the sort's order: the light sort, which reads the rows back by row id,
+     * over an input with random access, else the sort of copies of the rows. A column no copy holds, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}, such as the RECORD of a cursor function in the select list, leaves
+     * the light sort over a copy that gives the input random access under that column, see
+     * {@link #isRandomAccessCopyable}, which the consumer reads, see {@link #copyInput}; where no copy gives it, no
+     * sort carries the column, and the sort is rejected at the plan the column comes from.
+     */
+    private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
+        if (isRandomAccess(input)) {
+            return SortPlan.Algorithm.LIGHT;
+        }
+        final OutputSchema output = input.getOutput();
+        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(output);
+        if (rejectedIndex < 0) {
+            return SortPlan.Algorithm.MATERIALIZED;
+        }
+        if (isRandomAccessCopyable(input)) {
+            return SortPlan.Algorithm.LIGHT;
+        }
+        throw SqlException.position(LogicalPlans.columnSource(input, output.getColumnId(rejectedIndex), true).getPosition())
+                .put("cannot sort rows with a ").put(ColumnType.nameOf(output.getColumnType(rejectedIndex)))
+                .put(" column [column=").put(output.getColumnName(rejectedIndex)).put(']');
     }
 
     /**
