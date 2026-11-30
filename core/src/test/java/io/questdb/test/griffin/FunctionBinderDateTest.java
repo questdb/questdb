@@ -35,6 +35,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
@@ -180,6 +181,47 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     } catch (SqlException e) {
                         Assert.assertEquals(3, e.getPosition());
                         TestUtils.assertContains(e.getFlyweightMessage(), error[2]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConversionHasCeilingUnlessItReadsTheCeiling() throws Exception {
+        // a conversion reads text at the first value not before its instant for a CEIL reading, which is then also its
+        // ceiling, and at the last one not after it for any other, which leaves it a ceiling of its own; constant,
+        // runtime-constant and per-row text alike
+        assertMemoryLeak(() -> {
+            final String text = "2024-01-02T00:00:00.0000005Z";
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO}) {
+                for (TemporalReading reading : TemporalReading.values()) {
+                    final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(ColumnType.STRING, type, reading);
+                    for (int kind = 0; kind < 3; kind++) {
+                        final boolean isRuntimeConstant = kind == 1;
+                        final Function arg = kind == 0 ? new StrConstant(text) : new StrFunction() {
+                            @Override
+                            public CharSequence getStrA(Record rec) {
+                                return text;
+                            }
+
+                            @Override
+                            public CharSequence getStrB(Record rec) {
+                                return text;
+                            }
+
+                            @Override
+                            public boolean isRuntimeConstant() {
+                                return isRuntimeConstant;
+                            }
+                        };
+                        try (Function function = TemporalTextFunctionFactory.convert(conversion, arg, type, 0)) {
+                            function.init(null, sqlExecutionContext);
+                            final long value = type == ColumnType.DATE ? function.getDate(null) : function.getTimestamp(null);
+                            final long ceil = type == ColumnType.DATE ? function.getDateCeil(value) : function.getTimestampCeil(value);
+                            Assert.assertEquals(reading + " " + kind, reading != TemporalReading.CEIL, function.hasCeil());
+                            Assert.assertEquals(reading + " " + kind, function.hasCeil(), ceil != value);
+                        }
                     }
                 }
             }

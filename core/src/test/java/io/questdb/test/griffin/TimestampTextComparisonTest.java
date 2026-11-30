@@ -977,6 +977,30 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeConstantEqualsNoColumnTextBetweenItsValues() throws Exception {
+        // text a column holds that spells an instant between two values of the operand equals neither, compared with a
+        // runtime constant as with a column
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING, ms STRING, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.0000005Z', '2024-01-01T00:00:00.0005Z', 1),
+                        ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000Z', 2)
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01"));
+            bindVariableService.setDate(1, MillisTimestampDriver.floor("2024-01-01"));
+            final String[][] filters = {
+                    {"$1 = s", "v\n2\n"}, {"s = $1", "v\n2\n"}, {"$1 != s", "v\n1\n"},
+                    {"$2 = ms", "v\n2\n"}, {"ms = $2", "v\n2\n"}, {"ms != $2", "v\n1\n"}
+            };
+            for (String[] filter : filters) {
+                assertQuery("SELECT v FROM t WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+            }
+        });
+    }
+
+    @Test
     public void testRuntimeTextReadsAsLiteralInEveryForm() throws Exception {
         // Text a comparison compares with a DATE, TIMESTAMP or TIMESTAMP_NS reads by one rule whether it is a literal
         // or bound at runtime: bound text keeps the rows the literal keeps, and fails at the bound text where the

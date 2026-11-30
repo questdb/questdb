@@ -82,6 +82,41 @@ public class FunctionBinderTimestampRangeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBetweenReadsCeilingOnlyOfBoundThatHasOne() throws Exception {
+        // a bound is a column, a constant or a runtime constant, a column of a finer precision, or text a column holds
+        // that spells its value or an instant between its value and the next one, which BETWEEN reads inward
+        // an argument at the lower bound, or before it, which no bound admits
+        final long value = 1_000;
+        final String[] kinds = {"column", "constant", "runtime constant", "nanosecond column", "text", "text between values"};
+        for (long argValue : new long[]{value, value - 1}) {
+            for (int from = 0; from < kinds.length; from++) {
+                for (int to = 0; to < kinds.length; to++) {
+                    final CeilCountingTimestamp arg = new CeilCountingTimestamp(ColumnType.TIMESTAMP_MICRO, argValue, argValue, false, false, false);
+                    final CeilCountingTimestamp lo = bound(from, value);
+                    final CeilCountingTimestamp hi = bound(to, value + 10);
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(arg);
+                    args.add(lo);
+                    args.add(hi);
+                    final String bounds = argValue + " between " + kinds[from] + " and " + kinds[to];
+                    try (Function function = new BetweenTimestampFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext)) {
+                        function.init(null, sqlExecutionContext);
+                        final int loCalls = lo.ceilCalls;
+                        final int hiCalls = hi.ceilCalls;
+                        Assert.assertTrue(bounds, loCalls <= 1 && hiCalls <= 1);
+                        for (int i = 0; i < 1_000; i++) {
+                            Assert.assertEquals(bounds, argValue == value && from != 5, function.getBool(null));
+                        }
+                        Assert.assertEquals(bounds, 0, arg.ceilCalls);
+                        Assert.assertEquals(bounds, from >= 4 ? loCalls + 1_000 : loCalls, lo.ceilCalls);
+                        Assert.assertEquals(bounds, to >= 4 ? hiCalls + 1_000 : hiCalls, hi.ceilCalls);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testBetweenLiteralsCanonicaliseToColumnPrecision() throws Exception {
         assertMemoryLeak(() -> {
             final OutputSchema input = new OutputSchema().add(70, "ts", ColumnType.TIMESTAMP_MICRO, true);
@@ -399,6 +434,18 @@ public class FunctionBinderTimestampRangeTest extends AbstractCairoTest {
         });
     }
 
+    // a BETWEEN bound of the kind testBetweenReadsCeilingOnlyOfBoundThatHasOne() names
+    private static CeilCountingTimestamp bound(int kind, long value) {
+        return switch (kind) {
+            case 0, 1, 2 ->
+                    new CeilCountingTimestamp(ColumnType.TIMESTAMP_MICRO, value, value, false, kind == 1, kind == 2);
+            case 3 ->
+                    new CeilCountingTimestamp(ColumnType.TIMESTAMP_NANO, value * 1_000, value * 1_000, false, false, false);
+            default ->
+                    new CeilCountingTimestamp(ColumnType.TIMESTAMP_MICRO, value, kind == 4 ? value : value + 1, true, false, false);
+        };
+    }
+
     private static ExpressionNode call(String name, ExpressionNode... args) {
         final int type = "between".equals(name) || "in".equals(name) && args.length == 2
                 ? ExpressionNode.SET_OPERATION : ExpressionNode.FUNCTION;
@@ -451,5 +498,49 @@ public class FunctionBinderTimestampRangeTest extends AbstractCairoTest {
         schema.add(70, "ts", type, true);
         schema.setTimestampIndex(48);
         return schema;
+    }
+
+    private static class CeilCountingTimestamp extends TimestampFunction {
+        private final long ceil;
+        private final boolean hasCeil;
+        private final boolean isConstant;
+        private final boolean isRuntimeConstant;
+        private final long value;
+        private int ceilCalls;
+
+        private CeilCountingTimestamp(int type, long value, long ceil, boolean hasCeil, boolean isConstant, boolean isRuntimeConstant) {
+            super(type);
+            this.value = value;
+            this.ceil = ceil;
+            this.hasCeil = hasCeil;
+            this.isConstant = isConstant;
+            this.isRuntimeConstant = isRuntimeConstant;
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            return value;
+        }
+
+        @Override
+        public long getTimestampCeil(long timestamp) {
+            ceilCalls++;
+            return ceil;
+        }
+
+        @Override
+        public boolean hasCeil() {
+            return hasCeil;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return isConstant;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
+        }
     }
 }
