@@ -2346,7 +2346,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     /**
      * Raises, where the call binds, the error of TIMESTAMP text that converts neither to a timestamp nor, where
      * the call reads intervals, to an interval: a SYMBOL constant compared with a TIMESTAMP, and a text element of an
-     * IN list over a TIMESTAMP or DATE key, last to first. It parses a text element that spells intervals once and
+     * IN list over a TIMESTAMP or DATE key, first to last. It parses a text element that spells intervals once and
      * attaches the intervals to it, see {@link #attachIntervalSearch}, so the factory and interval extraction read
      * them. {@link #createFunction} parses the text of a single-interval IN once, and {@link IntervalSearch#parse}
      * raises its error.
@@ -2378,7 +2378,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(keyType));
-        for (int i = count - 1; i > 0; i--) {
+        for (int i = 1; i < count; i++) {
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;

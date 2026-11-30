@@ -58,8 +58,8 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts NOT BETWEEN '' AND '2014-01-02T12:30:00.000Z'", 37, "Invalid date");
             assertError("SELECT * FROM xn WHERE ts BETWEEN 'abc' AND '2014-01-02T12:30:00.000Z'", 34, "Invalid date");
             assertError("SELECT * FROM x WHERE ts IN ('2014-01-02T12:30:00.000Z', 'abc')", 57, "Invalid date");
-            assertError("SELECT * FROM x WHERE ts IN ('abc', 'def')", 36, "Invalid date");
-            assertError("SELECT * FROM x WHERE ts IN ('2014', 'def', 'abc')", 44, "Invalid date");
+            assertError("SELECT * FROM x WHERE ts IN ('abc', 'def')", 29, "Invalid date");
+            assertError("SELECT * FROM x WHERE ts IN ('2014', 'def', 'abc')", 37, "Invalid date");
             assertError("SELECT * FROM x WHERE ts NOT IN ('2014', 'def')", 41, "Invalid date");
             assertError("SELECT * FROM x WHERE NOT (ts IN ('2014-01-02T12:30:00.000Z', '1583077401000000'))", 62, "Invalid date");
             assertError("SELECT * FROM xn WHERE ts IN ('abc', '2014-01-02T12:30:00.000Z')", 30, "Invalid date");
@@ -251,7 +251,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts2 = 'abc'", 28, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts2 != '2014-01-02T12:00;1h'", 29, "not a timestamp, use IN keyword with intervals");
             assertQuery("SELECT * FROM x WHERE ts2 != '2014-01-02T12:30'").noLeakCheck().timestamp("ts").returns("ts\tts2\tv\n");
-            assertError("SELECT * FROM x WHERE ts2 IN ('abc', 'def')", 37, "Invalid date");
+            assertError("SELECT * FROM x WHERE ts2 IN ('abc', 'def')", 30, "Invalid date");
             assertError("SELECT * FROM x WHERE ts2 NOT IN ('2014', 'def')", 42, "Invalid date");
             assertError("SELECT * FROM x WHERE ts2 BETWEEN 'abc' AND 'def'", 34, "Invalid date");
             assertError("SELECT * FROM x WHERE ts2 = 'abc' OR ts2 = 'def'", 43, "invalid timestamp");

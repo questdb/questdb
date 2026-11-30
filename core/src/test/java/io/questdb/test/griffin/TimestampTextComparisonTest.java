@@ -97,7 +97,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 assertError(table, "ts != 'abc'", 6, "invalid timestamp");
                 assertError(table, "ts <> '1583077401000000'", 6, "invalid timestamp");
                 assertError(table, "ts IN ('2024-01;1d', 'abc')", 21, "Invalid date");
-                assertError(table, "ts IN ('abc', 'def')", 14, "Invalid date");
+                assertError(table, "ts IN ('abc', 'def')", 7, "Invalid date");
                 assertError(table, "ts IN ('$today', '2024')", 7, "Invalid date");
                 assertError(table, "ts IN ('abc'::symbol, '2024')", 12, "Invalid date [str=abc]");
             }
