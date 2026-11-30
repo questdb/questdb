@@ -75,17 +75,29 @@ public class OrFunctionFactory implements FunctionFactory {
     }
 
     private static class MyBooleanFunction extends BooleanFunction implements BinaryFunction {
-        final Function left;
-        final Function right;
+        private final int complexity;
+        private final boolean isRuntimeConstant;
+        private final Function left;
+        private final Function right;
 
         public MyBooleanFunction(Function left, Function right) {
             this.left = left;
             this.right = right;
+            // newInstance() folds constant operands before constructing this node, so neither
+            // child is constant; caching complexity and runtime-constness keeps deep OR chains
+            // O(N) during parsing and DIRECT scan-filter pruning.
+            this.complexity = Function.addComplexity(left.getComplexity(), right.getComplexity());
+            this.isRuntimeConstant = left.isRuntimeConstant() && right.isRuntimeConstant();
         }
 
         @Override
         public boolean getBool(Record rec) {
             return left.getBool(rec) || right.getBool(rec);
+        }
+
+        @Override
+        public int getComplexity() {
+            return complexity;
         }
 
         @Override
@@ -96,6 +108,16 @@ public class OrFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return right;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
         }
 
         @Override

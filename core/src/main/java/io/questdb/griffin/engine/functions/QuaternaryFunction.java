@@ -110,17 +110,27 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final boolean arc = getFunc0().isRuntimeConstant();
-        final boolean brc = getFunc1().isRuntimeConstant();
-        final boolean crc = getFunc2().isRuntimeConstant();
-        final boolean drc = getFunc3().isRuntimeConstant();
-
-        final boolean ac = getFunc0().isConstant();
-        final boolean bc = getFunc1().isConstant();
-        final boolean cc = getFunc2().isConstant();
-        final boolean dc = getFunc3().isConstant();
-
-        return (ac || arc) && (bc || brc) && (cc || crc) && (dc || drc) && (arc || brc || crc || drc);
+        final Function f3 = getFunc3();
+        final boolean drc = f3.isRuntimeConstant();
+        if (!drc && !f3.isConstant()) {
+            return false;
+        }
+        final Function f2 = getFunc2();
+        final boolean crc = f2.isRuntimeConstant();
+        if (!crc && !f2.isConstant()) {
+            return false;
+        }
+        final Function f1 = getFunc1();
+        final boolean brc = f1.isRuntimeConstant();
+        if (!brc && !f1.isConstant()) {
+            return false;
+        }
+        final Function f0 = getFunc0();
+        final boolean arc = f0.isRuntimeConstant();
+        if (arc) {
+            return true;
+        }
+        return (brc || crc || drc) && f0.isConstant();
     }
 
     @Override

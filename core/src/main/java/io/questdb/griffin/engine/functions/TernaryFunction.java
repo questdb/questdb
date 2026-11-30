@@ -111,15 +111,22 @@ public interface TernaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        boolean arc = getLeft().isRuntimeConstant();
-        boolean brc = getCenter().isRuntimeConstant();
-        boolean crc = getRight().isRuntimeConstant();
-
-        boolean ac = getLeft().isConstant();
-        boolean bc = getCenter().isConstant();
-        boolean cc = getRight().isConstant();
-
-        return (ac || arc) && (bc || brc) && (cc || crc) && (arc || brc || crc);
+        final Function r = getRight();
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function c = getCenter();
+        final boolean crc = c.isRuntimeConstant();
+        if (!crc && !c.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return (rrc || crc) && l.isConstant();
     }
 
     @Override

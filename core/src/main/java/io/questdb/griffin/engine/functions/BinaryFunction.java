@@ -118,9 +118,17 @@ public interface BinaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final Function l = getLeft();
         final Function r = getRight();
-        return (l.isConstant() && r.isRuntimeConstant()) || (r.isConstant() && l.isRuntimeConstant()) || (l.isRuntimeConstant() && r.isRuntimeConstant());
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return rrc && l.isConstant();
     }
 
     @Override

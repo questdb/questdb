@@ -77,28 +77,52 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         if (leftFunc instanceof AndBooleanFunction leftAndFunc) {
-            return new TernaryAndBooleanFunction(leftAndFunc.left, leftAndFunc.right, rightFunc);
+            return new TernaryAndBooleanFunction(
+                    leftAndFunc.left,
+                    leftAndFunc.right,
+                    rightFunc,
+                    Function.addComplexity(leftAndFunc.complexity, rightFunc.getComplexity()),
+                    leftAndFunc.isRuntimeConstant && rightFunc.isRuntimeConstant()
+            );
         }
 
         if (leftFunc instanceof TernaryAndBooleanFunction leftAndFunc) {
-            return new QuaternaryAndBooleanFunction(leftAndFunc.left, leftAndFunc.center, leftAndFunc.right, rightFunc);
+            return new QuaternaryAndBooleanFunction(
+                    leftAndFunc.left,
+                    leftAndFunc.center,
+                    leftAndFunc.right,
+                    rightFunc,
+                    Function.addComplexity(leftAndFunc.complexity, rightFunc.getComplexity()),
+                    leftAndFunc.isRuntimeConstant && rightFunc.isRuntimeConstant()
+            );
         }
 
         return new AndBooleanFunction(leftFunc, rightFunc);
     }
 
     private static class AndBooleanFunction extends BooleanFunction implements BinaryFunction {
+        final int complexity;
+        final boolean isRuntimeConstant;
         final Function left;
         final Function right;
 
         public AndBooleanFunction(Function left, Function right) {
             this.left = left;
             this.right = right;
+            // newInstance() folds constant operands before constructing this node, so neither
+            // child is constant; caching complexity and runtime-constness keeps deep AND chains O(N).
+            this.complexity = Function.addComplexity(left.getComplexity(), right.getComplexity());
+            this.isRuntimeConstant = left.isRuntimeConstant() && right.isRuntimeConstant();
         }
 
         @Override
         public boolean getBool(Record rec) {
             return left.getBool(rec) && right.getBool(rec);
+        }
+
+        @Override
+        public int getComplexity() {
+            return complexity;
         }
 
         @Override
@@ -112,6 +136,16 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val('(');
             sink.val(left);
@@ -122,21 +156,37 @@ public class AndFunctionFactory implements FunctionFactory {
     }
 
     private static class QuaternaryAndBooleanFunction extends BooleanFunction implements QuaternaryFunction {
+        final int complexity;
         final Function func0;
         final Function func1;
         final Function func2;
         final Function func3;
+        final boolean isRuntimeConstant;
 
-        public QuaternaryAndBooleanFunction(Function func0, Function func1, Function func2, Function func3) {
+        public QuaternaryAndBooleanFunction(
+                Function func0,
+                Function func1,
+                Function func2,
+                Function func3,
+                int complexity,
+                boolean isRuntimeConstant
+        ) {
             this.func0 = func0;
             this.func1 = func1;
             this.func2 = func2;
             this.func3 = func3;
+            this.complexity = complexity;
+            this.isRuntimeConstant = isRuntimeConstant;
         }
 
         @Override
         public boolean getBool(Record rec) {
             return func0.getBool(rec) && func1.getBool(rec) && func2.getBool(rec) && func3.getBool(rec);
+        }
+
+        @Override
+        public int getComplexity() {
+            return complexity;
         }
 
         @Override
@@ -160,6 +210,16 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val('(');
             sink.val(func0);
@@ -175,13 +235,23 @@ public class AndFunctionFactory implements FunctionFactory {
 
     private static class TernaryAndBooleanFunction extends BooleanFunction implements TernaryFunction {
         final Function center;
+        final int complexity;
+        final boolean isRuntimeConstant;
         final Function left;
         final Function right;
 
-        public TernaryAndBooleanFunction(Function left, Function center, Function right) {
+        public TernaryAndBooleanFunction(
+                Function left,
+                Function center,
+                Function right,
+                int complexity,
+                boolean isRuntimeConstant
+        ) {
             this.left = left;
             this.center = center;
             this.right = right;
+            this.complexity = complexity;
+            this.isRuntimeConstant = isRuntimeConstant;
         }
 
         @Override
@@ -195,6 +265,11 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return complexity;
+        }
+
+        @Override
         public Function getLeft() {
             return left;
         }
@@ -202,6 +277,16 @@ public class AndFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return right;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
         }
 
         @Override
