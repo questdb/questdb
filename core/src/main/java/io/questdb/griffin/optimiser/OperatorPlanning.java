@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -646,6 +647,17 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The sort of the buckets of a fill that sorts them, see {@link FillPlan.Algorithm#SORTED}: the sort of copies of
+     * the rows where the configured strategy asks for it, see {@link CairoConfiguration#getSampleByFillSortStrategy},
+     * unless a copy cannot hold them, see {@link #copyFallback}, else the sort of any input, see {@link #sortAlgorithm}.
+     */
+    private SortPlan.Algorithm fillSortAlgorithm(LogicalPlan input) throws SqlException {
+        final int strategy = configuration.getSampleByFillSortStrategy();
+        return strategy == SampleBySortStrategy.FULL_ENCODED || strategy == SampleBySortStrategy.FULL_RECORDCHAIN
+                ? copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort") : sortAlgorithm(input);
+    }
+
+    /**
      * How the generator applies the predicate of a filter that is not fused with its scan, over an input that offers
      * page frames when {@code isPageFrameInput}: folded or gated when it is constant, by the window's keep flag, else in
      * parallel over the page frames or serially.
@@ -1150,15 +1162,19 @@ final class OperatorPlanning implements Mutable {
      * Decides how the fill reads the buckets of its input, and the copy it reads them from, see {@link #copyInput}: in
      * the order the input delivers, see {@link #isFillInputOrdered}, when the input, or a copy of it, also gives row ids
      * to a fill that reads the rows of PREV values again by them, see {@link PlanToFactoryRules#isPrevRowRead}, pinning
-     * the steps that order relies on, see {@link OrderProof#pin}.
+     * the steps that order relies on, see {@link OrderProof#pin}; else after sorting them, see
+     * {@link #fillSortAlgorithm}.
      */
-    private void planFill(FillPlan fill) {
+    private void planFill(FillPlan fill) throws SqlException {
         if (isSampleByRowsFill(fill)) {
             fill.setAlgorithm(FillPlan.Algorithm.SAMPLE_BY_ROWS);
         } else {
             final OrderProof proof = this.proof.open();
-            final boolean isInputOrdered = proof.pinIf(isFillInputOrdered(fill, proof));
-            fill.setAlgorithm(isInputOrdered ? FillPlan.Algorithm.INPUT_ORDER : FillPlan.Algorithm.SORTED);
+            if (proof.pinIf(isFillInputOrdered(fill, proof))) {
+                fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
+            } else {
+                fill.setAlgorithm(FillPlan.Algorithm.SORTED, fillSortAlgorithm(fill.getChild()));
+            }
         }
         copyInput(fill, 0);
     }

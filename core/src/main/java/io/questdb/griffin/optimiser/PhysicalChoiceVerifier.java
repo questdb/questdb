@@ -628,13 +628,22 @@ final class PhysicalChoiceVerifier {
         return isValid ? null : PlanVerifier.DOMAIN_READ_ALGORITHM;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a fill: it reads the rows of a SAMPLE BY cursor exactly where
+     * its input is one that fills no bucket, reads the buckets in the order its input delivers only where the plan
+     * proves that order, and records how it sorts them, by row id of its input or by copies of its rows, exactly where
+     * it sorts them; {@link #inputReads} checks what each read needs of the input.
+     */
     static String fill(FillPlan fill, boolean isPlanned) {
         final FillPlan.Algorithm algorithm = fill.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final int inputTimestampIndex = PhysicalProperties.timestampIndex(fill.getChild());
-        if ((algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS) != OperatorPlanning.isSampleByRowsFill(fill)) {
+        final SortPlan.Algorithm sortAlgorithm = fill.getSortAlgorithm();
+        if ((algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS) != OperatorPlanning.isSampleByRowsFill(fill)
+                || (algorithm == FillPlan.Algorithm.SORTED) != (sortAlgorithm != null)
+                || sortAlgorithm != null && sortAlgorithm != SortPlan.Algorithm.LIGHT && sortAlgorithm != SortPlan.Algorithm.MATERIALIZED) {
             return PlanVerifier.FILL_ALGORITHM;
         }
         if (inputTimestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {

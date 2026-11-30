@@ -669,11 +669,19 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testFillInputOrderWithoutProvenBucketOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (s STRING, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            assertAlgorithmContradicts("SELECT g1.ts, g1.sym, first(g1.x) f FROM grouped g1 ASOF JOIN grouped g2 SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR",
-                    FillPlan.class, fill -> {
-                        Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
-                        fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
-                    }, PlanVerifier.FILL_ALGORITHM);
+            final String sorted = "SELECT g1.ts, g1.sym, first(g1.x) f FROM grouped g1 ASOF JOIN grouped g2 SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR";
+            assertAlgorithmContradicts(sorted, FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
+            }, PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts("SELECT ts, sym, first(x) f FROM grouped SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR", FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm());
+                Assert.assertNull(fill.getSortAlgorithm());
+                fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER, SortPlan.Algorithm.LIGHT);
+            }, PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts(sorted, FillPlan.class, fill -> fill.setAlgorithm(FillPlan.Algorithm.SORTED, null), PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts(sorted, FillPlan.class,
+                    fill -> fill.setAlgorithm(FillPlan.Algorithm.SORTED, SortPlan.Algorithm.LIMITED), PlanVerifier.FILL_ALGORITHM);
         });
     }
 

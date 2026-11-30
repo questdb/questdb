@@ -294,7 +294,8 @@ public final class PlanToFactoryRules {
      * reads its input by row id, as a UNION ALL reads its right input when it sorts that branch so; a light cached
      * window and a time-series DISTINCT read their input by row id. A serial HORIZON JOIN, or the aggregate that builds
      * one, see {@link #horizonRead}, reads the master by row id; a fill reads its input by row id for PREV values, see
-     * {@link #isPrevRowRead}, and the base of a SAMPLE BY with keys once more; a LATEST BY that does not scan a table
+     * {@link #isPrevRowRead}, or for the light sort of its buckets, see {@link FillPlan#getSortAlgorithm}, and the base
+     * of a SAMPLE BY with keys once more; a LATEST BY that does not scan a table
      * reads its base once more or by row id; a LIMIT operator that may count from the last row reads its input once
      * more. The other consumers read as far as operator planning decided them. Before operator planning decides, a
      * join step that may read by row id, as above, a HORIZON JOIN, the aggregate that builds one and a fill that reads
@@ -328,7 +329,7 @@ public final class PlanToFactoryRules {
             case FillPlan fill -> switch (fill.isPhysicalFactReadable() ? fill.getAlgorithm() : null) {
                 case SAMPLE_BY_ROWS ->
                         isKeyedSampleBy((SampleByPlan) fill.getChild()) ? InputAccess.REREAD : InputAccess.ONCE;
-                case SORTED -> InputAccess.ONCE;
+                case SORTED -> isInputReadByRowId(fill.getSortAlgorithm()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
                 case INPUT_ORDER -> isPrevRowRead(fill) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
                 case null -> isPrevRowRead(fill) ? InputAccess.MAYBE_BY_ROW_ID : InputAccess.ONCE;
             };
@@ -387,14 +388,15 @@ public final class PlanToFactoryRules {
      * True when the factory of the plan, by the algorithm operator planning records, keeps copies of the rows of its
      * input {@code index}, see {@link #accessedInput}, which hold only the columns a copy holds, see
      * {@link #copyRejectedColumn}: a sort whose algorithm copies the rows, see {@link SortPlan.Algorithm#isRowCopied},
-     * as does a UNION ALL that sorts its right branch so; the cached window, see {@link WindowPlan.Algorithm#CACHED};
-     * and a join that keeps the rows of a slave, the full-fat hash join of a slave it does not empty, see
-     * {@link #isSlaveEmptied}, and the full-fat ASOF or LT join.
+     * as does a UNION ALL that sorts its right branch so and a fill that sorts its buckets so; the cached window, see
+     * {@link WindowPlan.Algorithm#CACHED}; and a join that keeps the rows of a slave, the full-fat hash join of a slave
+     * it does not empty, see {@link #isSlaveEmptied}, and the full-fat ASOF or LT join.
      */
     public static boolean isInputRowCopied(LogicalPlan plan, int index) {
         return switch (plan) {
             case SortPlan sort -> isRowCopied(sort.getAlgorithm());
             case SetOperationPlan operation -> index == 1 && isRowCopied(operation.getRightBranchSort());
+            case FillPlan fill -> fill.isPhysicalFactReadable() && isRowCopied(fill.getSortAlgorithm());
             case WindowPlan window -> window.getAlgorithm() == WindowPlan.Algorithm.CACHED;
             case JoinPlan join -> index > 0 && isSlaveRowCopied(join.getOrderedInputs().getQuick(index));
             default -> false;

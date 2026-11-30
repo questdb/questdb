@@ -76,6 +76,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -183,6 +184,7 @@ final class SampleByFactoryGenerator {
     private RecordCursorFactory generateFillFactory(
             GenerationFrame frame,
             FillPlan.Algorithm algorithm,
+            SortPlan.Algorithm sortAlgorithm,
             RecordCursorFactory groupByFactory,
             int timestampIndex,
             int timestampType,
@@ -336,10 +338,10 @@ final class SampleByFactoryGenerator {
             }
 
             // The fill cursor requires input sorted by timestamp, and a hash group-by
-            // factory emits buckets in hash order, so sort here. A SAMPLE BY cursor and
-            // a stream group-by already emit buckets in timestamp order.
-            // Strategy comes from cairo.sql.sampleby.fill.sort.strategy; startup
-            // validation makes the switch exhaustive.
+            // factory emits buckets in hash order, so sort here, by row id or by copies
+            // of the rows as the plan records. The key encoding comes from
+            // cairo.sql.sampleby.fill.sort.strategy; startup validation makes the switch
+            // exhaustive.
             if (algorithm == FillPlan.Algorithm.SORTED) {
                 final RecordMetadata sortMetadata = groupByFactory.getMetadata();
                 final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
@@ -352,9 +354,8 @@ final class SampleByFactoryGenerator {
                     default -> throw new IllegalStateException("unknown sample-by fill sort strategy: "
                             + SampleBySortStrategy.toString(sortStrategy));
                 };
-                final boolean isMaterialized = sortStrategy == SampleBySortStrategy.FULL_ENCODED
-                        || sortStrategy == SampleBySortStrategy.FULL_RECORDCHAIN
-                        || !groupByFactory.recordCursorSupportsRandomAccess();
+                final boolean isMaterialized = sortAlgorithm == SortPlan.Algorithm.MATERIALIZED;
+                assert isMaterialized || sortAlgorithm == SortPlan.Algorithm.LIGHT : "fill sort is not planned";
                 assert !isEncoded || SortKeyEncoder.isSupported(sortMetadata, listColumnFilterA);
                 final RecordCursorFactory base = groupByFactory;
                 groupByFactory = null;
@@ -748,7 +749,7 @@ final class SampleByFactoryGenerator {
                 }
             }
             isTransferred = true;
-            return generateFillFactory(frame, plan.getAlgorithm(), groupByFactory, timestampIndex, timestampType, plan.getStride(), plan.getPeriodUnit(), sampler,
+            return generateFillFactory(frame, plan.getAlgorithm(), plan.getSortAlgorithm(), groupByFactory, timestampIndex, timestampType, plan.getStride(), plan.getPeriodUnit(), sampler,
                     modes, constants, values, from, to, plan.getToPosition(), offset, plan.getOffsetPosition(),
                     timezone, plan.getTimezonePosition());
         } catch (Throwable th) {

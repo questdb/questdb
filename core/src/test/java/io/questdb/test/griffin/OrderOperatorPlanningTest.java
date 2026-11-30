@@ -357,9 +357,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             final String streamed = "SELECT ts, sym, first(i) f FROM a SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR";
             final String sorted = "SELECT a1.ts, a1.sym, first(a1.i) f FROM a a1 ASOF JOIN a a2 SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR";
             final String indexed = "SELECT ts, sym, first(i) f FROM a WHERE sym = 'S' SAMPLE BY 1h FILL(NULL) ALIGN TO FIRST OBSERVATION";
-            assertPlanned(engine, sqlExecutionContext, sampleByRows, FillPlan.class, fill -> Assert.assertEquals(FillPlan.Algorithm.SAMPLE_BY_ROWS, fill.getAlgorithm()));
-            assertPlanned(engine, sqlExecutionContext, streamed, FillPlan.class, fill -> Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm()));
-            assertPlanned(engine, sqlExecutionContext, sorted, FillPlan.class, fill -> Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm()));
+            assertPlanned(engine, sqlExecutionContext, sampleByRows, FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.SAMPLE_BY_ROWS, fill.getAlgorithm());
+                Assert.assertNull(fill.getSortAlgorithm());
+            });
+            assertPlanned(engine, sqlExecutionContext, streamed, FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm());
+                Assert.assertNull(fill.getSortAlgorithm());
+            });
+            assertPlanned(engine, sqlExecutionContext, sorted, FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                Assert.assertEquals(SortPlan.Algorithm.LIGHT, fill.getSortAlgorithm());
+            });
             assertPlanned(engine, sqlExecutionContext, indexed, FillPlan.class, fill -> Assert.assertEquals(FillPlan.Algorithm.SAMPLE_BY_ROWS, fill.getAlgorithm()));
             final String prevRows = """
                     ts\tsym\tf
@@ -463,6 +472,38 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     Assert.assertEquals(sql.indexOf("pg_catalog"), e.getPosition());
                     TestUtils.assertContains(e.getFlyweightMessage(), "cannot join rows with a RECORD column [column=r]");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testFillSortStrategy() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampledTable();
+            final String sorted = "SELECT a1.ts, a1.sym, first(a1.i) f FROM a a1 ASOF JOIN a a2 SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR";
+            final String[] strategies = {"light_encoded", "full_encoded", "light_recordchain", "full_recordchain"};
+            final SortPlan.Algorithm[] algorithms = {SortPlan.Algorithm.LIGHT, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, SortPlan.Algorithm.MATERIALIZED};
+            final String[] sorts = {"Encode sort light\n", "Encode sort\n", "Sort light\n", "Sort\n"};
+            for (int i = 0; i < strategies.length; i++) {
+                setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_FILL_SORT_STRATEGY, strategies[i]);
+                final SortPlan.Algorithm algorithm = algorithms[i];
+                assertPlanned(engine, sqlExecutionContext, sorted, FillPlan.class, fill -> {
+                    Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                    Assert.assertEquals(algorithm, fill.getSortAlgorithm());
+                });
+                assertQuery(sorted).noLeakCheck().assertsPlanContaining(sorts[i]);
+                assertQuery("SELECT * FROM (" + sorted + ") ORDER BY ts, sym")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tsym\tf
+                                2024-01-01T00:00:00.000000Z\tS\t1
+                                2024-01-01T00:00:00.000000Z\tT\t2
+                                2024-01-01T01:00:00.000000Z\tS\t1
+                                2024-01-01T01:00:00.000000Z\tT\t2
+                                2024-01-01T02:00:00.000000Z\tS\t3
+                                2024-01-01T02:00:00.000000Z\tT\t2
+                                """);
             }
         });
     }
