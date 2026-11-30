@@ -179,9 +179,9 @@ public final class ParquetPushdownExtractor {
         return index < 0 || sourceIndexes == null ? index : sourceIndexes.getQuick(index);
     }
 
-    private PushdownFilterCondition add(RecordMetadata source, int index, int operation, BoundExpression value) {
+    private PushdownFilterCondition add(RecordMetadata source, int index, int operation, BoundExpression value, TemporalReading reading) {
         final PushdownFilterCondition condition = new PushdownFilterCondition(source.getColumnName(index), source.getWriterIndex(index),
-                source.getColumnType(index), operation);
+                source.getColumnType(index), operation, reading);
         conditions.add(condition);
         valueCounts.add(value == null ? 0 : 1);
         if (value != null) {
@@ -213,7 +213,7 @@ public final class ParquetPushdownExtractor {
             final int index = sourceIndex(call.argumentAt(0), input, sourceIndexes);
             if (index >= 0) {
                 conditions.add(new PushdownFilterCondition(source.getColumnName(index), source.getWriterIndex(index),
-                        source.getColumnType(index), PushdownFilterExtractor.OP_BETWEEN));
+                        source.getColumnType(index), PushdownFilterExtractor.OP_BETWEEN, call.getOverload().getFactory().getTemporalReading(1)));
                 valueCounts.add(2);
                 conditionValues.add(call.argumentAt(1));
                 conditionValues.add(call.argumentAt(2));
@@ -236,34 +236,37 @@ public final class ParquetPushdownExtractor {
             return;
         }
         int index = sourceIndex(call.argumentAt(0), input, sourceIndexes);
-        BoundExpression value = call.argumentAt(1);
+        int valueIndex = 1;
         int effective = operation;
-        if (index < 0 || value instanceof ColumnExpression) {
+        if (index < 0 || call.argumentAt(1) instanceof ColumnExpression) {
             if (call.argumentAt(0) instanceof ColumnExpression) {
                 return;
             }
             index = sourceIndex(call.argumentAt(1), input, sourceIndexes);
-            value = call.argumentAt(0);
+            valueIndex = 0;
             effective = flip(operation);
         }
         if (index < 0) {
             return;
         }
+        final BoundExpression value = call.argumentAt(valueIndex);
+        // a negated comparison reads its value as the comparison does: NOT (ts < x) is ts >= x
+        final TemporalReading reading = call.getOverload().getFactory().getTemporalReading(valueIndex);
         final int type = source.getColumnType(index);
         if (negated) {
             if (!isNull(value)) {
-                add(source, index, complement(effective), value).setNullMatching();
+                add(source, index, complement(effective), value, reading).setNullMatching();
             }
         } else if (operation == PushdownFilterExtractor.OP_IS_NOT_NULL) {
             if (isNull(value) && PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NOT_NULL)) {
-                add(source, index, PushdownFilterExtractor.OP_IS_NOT_NULL, null);
+                add(source, index, PushdownFilterExtractor.OP_IS_NOT_NULL, null, reading);
             }
         } else if (operation == PushdownFilterExtractor.OP_EQ && isNull(value)) {
             if (PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NULL)) {
-                add(source, index, PushdownFilterExtractor.OP_IS_NULL, null);
+                add(source, index, PushdownFilterExtractor.OP_IS_NULL, null, reading);
             }
         } else {
-            add(source, index, effective, value);
+            add(source, index, effective, value, reading);
         }
     }
 

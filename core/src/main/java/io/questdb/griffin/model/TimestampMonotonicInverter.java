@@ -61,6 +61,8 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     private final short loBoundAdjustment;
     private final long loConst;
     private final TimestampDriver timestampDriver;
+    // the first value not before the bound resolveBound() read last
+    private long resolvedCeil;
 
     public TimestampMonotonicInverter(
             Function head,
@@ -106,17 +108,23 @@ public class TimestampMonotonicInverter extends UntypedFunction {
      * when the predicate matches no rows (a NULL bound, or an empty preimage). The
      * empty case relies on the enclosing {@code INTERSECT_INTERVALS} to reduce the
      * result to the empty set. A NULL bound of a negated comparison matches every
-     * row instead.
+     * row instead. A bound reads from its ceiling to its value at the output's
+     * precision, see {@link Function#getTimestampCeil}: an inclusive lower bound from
+     * the first value not before it, a strict one past the last value not after it,
+     * and an upper bound the other way round, so text the comparison reads exactly
+     * bounds no value it does not spell.
      */
     public void evaluate(LongList out) {
-        long lo;
+        long loCeil = loConst;
+        long loFloor = loConst;
         if (loBound != null) {
-            lo = resolveBound(loBound);
-            if (lo == Numbers.LONG_NULL) {
+            loFloor = resolveBound(loBound);
+            if (loFloor == Numbers.LONG_NULL) {
                 addNullBoundIntervals(out);
                 return;
             }
-            if (loBoundAdjustment > 0 && lo == Long.MAX_VALUE) {
+            loCeil = resolvedCeil;
+            if (loBoundAdjustment > 0 && loFloor == Long.MAX_VALUE) {
                 // a strict '>' bound at the output-domain ceiling matches nothing (no value exceeds
                 // Long.MAX_VALUE), so the predicate is unsatisfiable regardless of the chain. Without
                 // this guard the +1 that turns '>' into a closed '>= lo+1' wraps to Numbers.LONG_NULL
@@ -128,28 +136,29 @@ public class TimestampMonotonicInverter extends UntypedFunction {
                 // chain inversion, which declines (NONE) and leaves it to the residual filter.
                 return;
             }
-            lo += loBoundAdjustment;
-        } else {
-            lo = loConst;
         }
 
-        long hi;
+        long hiCeil = hiConst;
+        long hiFloor = hiConst;
         if (hiBound != null) {
-            hi = resolveBound(hiBound);
-            if (hi == Numbers.LONG_NULL) {
+            hiFloor = resolveBound(hiBound);
+            if (hiFloor == Numbers.LONG_NULL) {
                 addNullBoundIntervals(out);
                 return;
             }
-            hi += hiBoundAdjustment;
-        } else {
-            hi = hiConst;
+            hiCeil = resolvedCeil;
         }
 
-        // BETWEEN tolerates reversed bounds; every bound here is a point, so normalizing is exact
-        if (isBetween && lo > hi) {
-            final long t = lo;
-            lo = hi;
-            hi = t;
+        final long lo;
+        final long hi;
+        if (isBetween) {
+            // BETWEEN takes its bounds in either order: from the first value not before the lower one to the last
+            // value not after the upper one
+            lo = Math.min(loCeil, hiCeil);
+            hi = Math.max(loFloor, hiFloor);
+        } else {
+            lo = loBound == null ? loConst : (loBoundAdjustment > 0 ? loFloor : loCeil) + loBoundAdjustment;
+            hi = hiBound == null ? hiConst : (hiBoundAdjustment < 0 ? hiCeil : hiFloor) + hiBoundAdjustment;
         }
 
         io.of(lo, hi);
@@ -209,14 +218,22 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
     }
 
+    // The last value at the output's precision not after the bound, and into resolvedCeil the first one not before it.
     private long resolveBound(Function f) {
         final int type = f.getType();
         if (ColumnType.isTimestamp(type)) {
             final long v = f.getTimestamp(null);
-            return v == Numbers.LONG_NULL ? Numbers.LONG_NULL : timestampDriver.from(v, ColumnType.getTimestampType(type));
+            if (v == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+            final int timestampType = ColumnType.getTimestampType(type);
+            resolvedCeil = timestampDriver.ceilFrom(f.getTimestampCeil(v), timestampType);
+            return timestampDriver.floorFrom(v, timestampType);
         }
         // int and long bounds both read as long: IntFunction.getLong() widens and
         // maps INT_NULL to LONG_NULL, the no-rows sentinel checked by the caller.
-        return f.getLong(null);
+        final long value = f.getLong(null);
+        resolvedCeil = value;
+        return value;
     }
 }

@@ -405,10 +405,8 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             for (String column : TEMPORAL_COLUMNS) {
                 for (String textType : TEXT_TYPES) {
                     for (String predicate : TEXT_PREDICATES) {
-                        // text compared with a TIMESTAMP column converts at the column's precision and fails at the text
-                        final boolean isDate = column.equals("d");
-                        final String targetType = isDate ? (predicate.contains("BETWEEN") ? "TIMESTAMP_NS" : "DATE")
-                                : column.equals("t2") ? "TIMESTAMP" : "TIMESTAMP_NS";
+                        // text compared with a TIMESTAMP or DATE column converts at the column's type and fails at the text
+                        final String targetType = column.equals("d") ? "DATE" : column.equals("t2") ? "TIMESTAMP" : "TIMESTAMP_NS";
                         final String query = "SELECT v FROM t WHERE " + predicate.replace("?", column);
                         final ObjList<BindVarTuple> cases = new ObjList<>();
                         cases.add(BindVarTuple.ok("valid text", "v\n", texts(textType, "2024-01-02", null)));
@@ -541,6 +539,159 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeConstantSubMillisecondTextMatchesConstantTextOverDate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, d DATE, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01', '2024-01-02T00:00:00.000Z', 1),
+                        ('2024-01-02', '2024-01-02T00:00:00.001Z', 2),
+                        ('2024-01-03', NULL, 3)
+                    """);
+            final String betweenRows = """
+                    v	lt	le	gt	ge	eq	ne	rlt	rge	bt
+                    1	true	true	false	false	false	true	false	true	false
+                    2	false	false	true	true	false	true	true	false	true
+                    3	false	false	false	false	false	true	false	false	false
+                    """;
+            final String atSecondRow = """
+                    v	lt	le	gt	ge	eq	ne	rlt	rge	bt
+                    1	true	true	false	false	false	true	false	true	false
+                    2	false	true	false	true	true	false	false	true	true
+                    3	false	false	false	false	false	true	false	false	false
+                    """;
+            final String query = TEXT_COMPARISONS.replace("?", "d");
+            final String filtered = "SELECT v FROM t WHERE #";
+            // half a millisecond after the first row and before the second, at each precision text spells
+            final String[][] texts = {
+                    {"2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00.0015Z"},
+                    {"2024-01-02T00:00:00.000500Z", "2024-01-02T00:00:00.001500Z"},
+                    {"2024-01-02T00:00:00.000500001Z", "2024-01-02T00:00:00.001499999Z"}
+            };
+            final String[][] filters = {
+                    {"d < :s", "v\n1\n"}, {"d <= :s", "v\n1\n"}, {"d > :s", "v\n2\n"}, {"d >= :s", "v\n2\n"},
+                    {"d = :s", "v\n"}, {"d != :s", "v\n1\n2\n3\n"}, {":s < d", "v\n2\n"}, {"NOT (d < :s)", "v\n2\n3\n"},
+                    {"d BETWEEN :s AND :e", "v\n2\n"}, {"d BETWEEN :e AND :s", "v\n2\n"}, {"d NOT BETWEEN :s AND :e", "v\n1\n3\n"},
+                    {"d IN (:s, :e)", "v\n"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int partitions = 0; partitions < 2; partitions++) {
+                    if (partitions == 1) {
+                        execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                    }
+                    for (String[] text : texts) {
+                        assertQuery(query.replace(":s", "'" + text[0] + "'").replace(":e", "'" + text[1] + "'"))
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns(betweenRows);
+                        for (String[] filter : filters) {
+                            assertQuery(filtered.replace("#", filter[0]).replace(":s", "'" + text[0] + "'").replace(":e", "'" + text[1] + "'"))
+                                    .noLeakCheck()
+                                    .sizeMayVary()
+                                    .returns(filter[1]);
+                        }
+                        for (String textType : TEXT_TYPES) {
+                            final ObjList<BindVarTuple> cases = new ObjList<>();
+                            cases.add(BindVarTuple.ok("text between rows", betweenRows, texts(textType, text[0], text[1])));
+                            cases.add(BindVarTuple.ok("text rebound at a row", atSecondRow, texts(textType, "2024-01-02T00:00:00.001Z", "2024-01-03")));
+                            cases.add(BindVarTuple.ok("text rebound between rows", betweenRows, texts(textType, text[0], text[1])));
+                            assertQuery(query).noLeakCheck().expectSize().assertBinds(cases);
+                            for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                                sqlExecutionContext.setJitMode(jit);
+                                for (String[] filter : filters) {
+                                    final ObjList<BindVarTuple> filterCases = new ObjList<>();
+                                    filterCases.add(BindVarTuple.ok("text between rows", filter[1], texts(textType, text[0], text[1])));
+                                    assertQuery(filtered.replace("#", filter[0])).noLeakCheck().sizeMayVary().assertBinds(filterCases);
+                                }
+                            }
+                            sqlExecutionContext.setJitMode(jitMode);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantSubMillisecondTextOverDateLiftedIntoJoinCondition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, v INT)");
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00.000Z', 1), ('2024-01-02T00:00:00.001Z', 2), (NULL, 3)");
+            final String[][] conditions = {
+                    {"t.d < y.s", "v\tc\n1\t1\n2\tnull\n3\tnull\n"},
+                    {"t.d >= y.s", "v\tc\n1\tnull\n2\t1\n3\tnull\n"},
+                    {"t.d != y.s", "v\tc\n1\t1\n2\t1\n3\t1\n"}
+            };
+            for (String[] condition : conditions) {
+                final String query = "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, count() c FROM t t2 WHERE t2.v = t.v) y ON "
+                        + condition[0] + " ORDER BY t.v";
+                for (String textType : TEXT_TYPES) {
+                    final ObjList<BindVarTuple> cases = new ObjList<>();
+                    cases.add(BindVarTuple.ok("half a millisecond", condition[1],
+                            bindVariableService -> bindText(bindVariableService, textType, "s", "2024-01-02T00:00:00.0005Z")));
+                    cases.add(BindVarTuple.ok("half a millisecond in microseconds", condition[1],
+                            bindVariableService -> bindText(bindVariableService, textType, "s", "2024-01-02T00:00:00.000500Z")));
+                    assertQuery(query).noLeakCheck().assertBinds(cases);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextBoundsMatchLiteralsOverDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // point unions, IN lists, BETWEEN in either order, and monotonic calls of the timestamp, which interval
+            // extraction reads the converted text of
+            final String[] predicates = {
+                    "ts = :s OR ts = :e", "ts = :s OR ts = :e OR ts = '2024-02-09'", "NOT (ts = :s OR ts = :e)",
+                    "ts IN (:s, :e)", "ts NOT IN (:s, :e)", "ts > :s AND ts < :e", "ts >= :s AND ts <= :e",
+                    "ts BETWEEN :s AND :e", "ts BETWEEN :e AND :s", "ts NOT BETWEEN :s AND :e",
+                    "dateadd('d', 1, ts) > :s", "dateadd('d', 1, ts) >= :s", "dateadd('d', 1, ts) < :e",
+                    "dateadd('d', 1, ts) <= :e", "dateadd('d', 1, ts) = :s", ":s < dateadd('d', 1, ts)",
+                    "dateadd('d', 1, ts) BETWEEN :s AND :e", "dateadd('d', 1, ts) BETWEEN :e AND :s"
+            };
+            // rows spelled in full and short, the rows a day later, text finer than the timestamp, bounds in reverse
+            // order and NULL text
+            final String[][] texts = {
+                    {"2024-01-31T23:00:00.000000Z", "2024-03-01T00:00:00.000000Z"},
+                    {"2024-01-31T23", "2024-03-01"},
+                    {"2024-02-01T23", "2024-03-02"},
+                    {"2024-01-31T23:00:00.0000005Z", "2024-03-01T00:00:00.000000001Z"},
+                    {"2024-02-01T23:00:00.000000001Z", "2024-03-01T23:59:59.9999999Z"},
+                    {"2024-03-01", "2024-01-31T23"},
+                    {null, "2024-03-01"}
+            };
+            for (String table : TABLES) {
+                for (String predicate : predicates) {
+                    for (String[] text : texts) {
+                        assertRuntimeTextMatchesLiteral(table, predicate, text[0], text[1]);
+                    }
+                    if (!predicate.contains(" IN ")) {
+                        final String sql = "SELECT v FROM " + table + " WHERE " + predicate;
+                        final String targetType = table.equals("x") ? "TIMESTAMP" : "TIMESTAMP_NS";
+                        printSql(sql.replace(":s", "'2024-02-09'").replace(":e", "'2024-03-10'"));
+                        final String valid = sink.toString();
+                        for (String textType : TEXT_TYPES) {
+                            final ObjList<BindVarTuple> cases = new ObjList<>();
+                            cases.add(BindVarTuple.ok("valid text", valid, texts(textType, "2024-02-09", "2024-03-10")));
+                            final boolean isStartRead = sql.contains(":s");
+                            cases.add(BindVarTuple.fails("invalid text", sql.indexOf(isStartRead ? ":s" : ":e"),
+                                    "inconvertible value: `abc` [" + textType + " -> " + targetType + "]",
+                                    texts(textType, isStartRead ? "abc" : "2024-03-01", isStartRead ? "2024-03-01" : "abc")));
+                            cases.add(BindVarTuple.ok("valid text rebound", valid, texts(textType, "2024-02-09", "2024-03-10")));
+                            assertQuery(sql).noLeakCheck().sizeMayVary().assertBinds(cases);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRuntimeConstantTextCaseKeyComparedWithTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -591,13 +742,13 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 Hash Join Light
                                   condition: x2.t2=x.t2
                                     Async Filter workers: 1
-                                      filter: t2=:s::#
+                                      filter: :s::#=t2
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
                                     Hash
                                         Async Filter workers: 1
-                                          filter: t2=:s::#
+                                          filter: :s::#=t2
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: x
@@ -681,16 +832,17 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                       intervals: [("2024-01-31T23:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
                                 """))
                         .returns("v\n2\n3\n4\n");
+                // text converted at the timestamp's precision is a point the scan unions, which it reads exactly
                 assertQuery("SELECT v FROM x WHERE ts = :s OR ts = :e")
                         .noLeakCheck()
                         .withPlan(selected("""
-                                Async Filter workers: 1
-                                  filter: (ts=:s::# or ts=:e::#)
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: x
-                                """.replace("#", type)))
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: x
+                                      intervals: [("2024-01-31T23:00:00.000000Z","2024-01-31T23:00:00.000000Z"),("2024-03-01T00:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
+                                """))
                         .returns("v\n2\n4\n");
+                // the converted text bounds the day the call adds, which the scan inverts onto the timestamp
                 assertQuery("SELECT v FROM x WHERE dateadd('d', 1, ts) > :s")
                         .noLeakCheck()
                         .withPlan(selected("""
@@ -698,7 +850,8 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                   filter: :s::#<dateadd('d',1,ts)
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: x
+                                        Interval forward scan on: x
+                                          intervals: [("2024-01-30T23:00:00.000001Z","294247-01-09T04:00:54.775807Z")]
                                 """.replace("#", type)))
                         .returns("v\n2\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts > :s AND t2 < :e")
@@ -811,6 +964,25 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                     bindVariableService -> bindText(bindVariableService, textType, 0, "abc")));
             cases.add(BindVarTuple.ok("month rebound", inJanuary, bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01")));
             assertQuery(bound).noLeakCheck().assertBinds(cases);
+        }
+    }
+
+    /**
+     * The predicate over text bound to {@code :s} and {@code :e}, as STRING and as VARCHAR, keeps the rows the same
+     * predicate keeps over the text written as literals, or over NULL for NULL text, whether interval extraction or a
+     * filter above a LIMIT reads the text.
+     */
+    private void assertRuntimeTextMatchesLiteral(String table, String predicate, String start, String end) throws Exception {
+        final String sql = "SELECT v FROM " + table + " WHERE " + predicate;
+        final String literal = sql.replace(":s", start == null ? "NULL" : "'" + start + "'").replace(":e", "'" + end + "'");
+        printSql(literal);
+        final String expected = sink.toString();
+        final String limited = "SELECT v FROM (SELECT * FROM " + table + " LIMIT 100) WHERE " + predicate;
+        for (String textType : TEXT_TYPES) {
+            bindVariableService.clear();
+            texts(textType, start, end).assignBindVariables(bindVariableService);
+            assertQuery(sql).noLeakCheck().sizeMayVary().returns(expected);
+            assertQuery(limited).noLeakCheck().sizeMayVary().returns(expected);
         }
     }
 

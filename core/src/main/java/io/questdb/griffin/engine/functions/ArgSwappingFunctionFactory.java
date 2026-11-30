@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -81,6 +82,14 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return signature;
     }
 
+    /**
+     * The reading of the delegate's argument, swapped as the arguments are.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return delegate.getTemporalReading(1 - index);
+    }
+
     @Override
     public boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
         swapArgs(args, argPositions);
@@ -103,10 +112,6 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 
-    @Override
-    public boolean isTimestampRoundedUp(int index) {
-        return delegate.isTimestampRoundedUp(1 - index);
-    }
 
     @Override
     public boolean supportImplicitCastCharToStr() {

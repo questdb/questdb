@@ -27,8 +27,11 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -43,6 +46,14 @@ public class EqDateFunctionFactory implements FunctionFactory {
         return "=(MM)";
     }
 
+    /**
+     * An operand equals the other only when the other spells its value.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return TemporalReading.EXACT;
+    }
+
     @Override
     public boolean isBoolean() {
         return true;
@@ -50,7 +61,40 @@ public class EqDateFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return new EqDateFunction(args.getQuick(0), args.getQuick(1));
+        final Function left = args.getQuick(0);
+        final Function right = args.getQuick(1);
+        if (left.isRuntimeConstant() && right.isRuntimeConstant()) {
+            return new BothRuntimeConstFunction(left, right);
+        }
+        if (left.isRuntimeConstant() || right.isRuntimeConstant()) {
+            return new RuntimeConstSideFunction(left, right);
+        }
+        return new EqDateFunction(left, right);
+    }
+
+    /**
+     * Compares two runtime constants once per cursor, each read as the dates from its ceiling to its value, see
+     * {@link Function#getDateCeil}.
+     */
+    private static class BothRuntimeConstFunction extends AbstractEqBinaryFunction {
+        private boolean isEqual;
+
+        public BothRuntimeConstFunction(Function left, Function right) {
+            super(left, right);
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return negated != isEqual;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            super.init(symbolTableSource, executionContext);
+            final long leftValue = left.getDate(null);
+            final long rightValue = right.getDate(null);
+            isEqual = Math.max(left.getDateCeil(leftValue), right.getDateCeil(rightValue)) <= Math.min(leftValue, rightValue);
+        }
     }
 
     private static class EqDateFunction extends AbstractEqBinaryFunction {
@@ -61,6 +105,37 @@ public class EqDateFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (left.getDate(rec) == right.getDate(rec));
+        }
+    }
+
+    /**
+     * Compares an operand with a runtime constant, read once per cursor as the dates from its ceiling to its value, see
+     * {@link Function#getDateCeil}: runtime-constant text the operand cannot hold equals none of them.
+     */
+    private static class RuntimeConstSideFunction extends AbstractEqBinaryFunction {
+        private final Function constant;
+        private final Function operand;
+        private long ceil;
+        private long value;
+
+        public RuntimeConstSideFunction(Function left, Function right) {
+            super(left, right);
+            final boolean isLeftConstant = left.isRuntimeConstant();
+            this.constant = isLeftConstant ? left : right;
+            this.operand = isLeftConstant ? right : left;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long date = operand.getDate(rec);
+            return negated != (ceil <= date && date <= value);
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            super.init(symbolTableSource, executionContext);
+            value = constant.getDate(null);
+            ceil = constant.getDateCeil(value);
         }
     }
 }

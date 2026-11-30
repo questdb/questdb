@@ -35,6 +35,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -43,6 +44,8 @@ public class FunctionFactoryCache {
     static final IntHashSet invalidFunctionNameChars = new IntHashSet();
     static final CharSequenceHashSet invalidFunctionNames = new CharSequenceHashSet();
     private static final Log LOG = LogFactory.getLog(FunctionFactoryCache.class);
+    // the cast overload of each cast factory class, see getCastOverload()
+    private final ObjObjHashMap<Class<? extends FunctionFactory>, FunctionFactoryDescriptor> castOverloads = new ObjObjHashMap<>();
     private final LowerCaseCharSequenceHashSet cursorFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = new LowerCaseCharSequenceObjHashMap<>();
     private final LowerCaseCharSequenceHashSet groupByFunctionNames = new LowerCaseCharSequenceHashSet();
@@ -122,6 +125,18 @@ public class FunctionFactoryCache {
                 }
             }
         }
+        final ObjList<FunctionFactoryDescriptor> casts = factories.get("cast");
+        for (int i = 0, n = casts == null ? 0 : casts.size(); i < n; i++) {
+            final FunctionFactoryDescriptor cast = casts.getQuick(i);
+            castOverloads.putIfAbsent(cast.getFactory().getClass(), cast);
+        }
+    }
+
+    /**
+     * The cast overload whose factory is of {@code factoryClass}, the first one the cache registered, or null.
+     */
+    public FunctionFactoryDescriptor getCastOverload(Class<? extends FunctionFactory> factoryClass) {
+        return castOverloads.get(factoryClass);
     }
 
     @TestOnly

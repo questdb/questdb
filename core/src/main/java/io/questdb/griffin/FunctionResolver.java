@@ -347,40 +347,44 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * The type the factory of the overload receives argument {@code index} as, the one decision of the conversion of
-     * runtime-constant text, see {@link #convertTemporalText}: text passed to a TIMESTAMP parameter arrives at the type
-     * of the TIMESTAMP operand a comparison compares it with, see {@link FunctionFactory#getComparedTimestampIndex}, and
-     * otherwise as a TIMESTAMP or a DATE, as its parameter says. An overload that takes a cursor, and any other argument, receives the argument as it is, see
-     * {@link #coerceArguments}.
+     * The conversion of argument {@code index} of a call of the overload, the one decision of the conversion of
+     * runtime-constant text, see {@link #convertTemporalText}: runtime-constant STRING or VARCHAR text that a TIMESTAMP
+     * or DATE parameter receives converts, unless the overload takes a cursor, which receives its arguments as they are,
+     * see {@link #coerceArguments}. Text a comparison compares with a TIMESTAMP or DATE operand, see
+     * {@link FunctionFactory#getComparedTimestampIndex}, converts to the operand's type and reads as the comparison
+     * declares, see {@link FunctionFactory#getTemporalReading}; any other text converts to a TIMESTAMP or a DATE, as its
+     * parameter says.
      *
      * @param argumentType      the type of the argument
      * @param isRuntimeConstant whether the argument is runtime constant
      * @param comparedType      the type of the argument the comparison compares it with, or
      *                          {@link ColumnType#UNDEFINED} when it compares none
+     * @return the descriptor of the conversion, see {@link TemporalTextFunctionFactory#of}, or null when the factory
+     * receives the argument as it is
      */
-    public static int receivedArgumentType(FunctionFactoryDescriptor overload, int index, int argumentType, boolean isRuntimeConstant, int comparedType) {
+    public static @Nullable FunctionFactoryDescriptor conversionOf(FunctionFactoryDescriptor overload, int index, int argumentType,
+                                                                   boolean isRuntimeConstant, int comparedType) {
         if (!isRuntimeConstant || !ColumnType.isVarcharOrString(argumentType) || index >= overload.getSigArgCount() || hasCursorParameter(overload)) {
-            return argumentType;
+            return null;
         }
         final short parameterTypeTag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(index));
-        if (parameterTypeTag == ColumnType.DATE) {
-            return ColumnType.DATE;
+        if (parameterTypeTag != ColumnType.DATE && parameterTypeTag != ColumnType.TIMESTAMP) {
+            return null;
         }
-        if (parameterTypeTag != ColumnType.TIMESTAMP) {
-            return argumentType;
+        if (ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP || comparedType == ColumnType.DATE) {
+            return TemporalTextFunctionFactory.of(argumentType, comparedType, overload.getFactory().getTemporalReading(index));
         }
-        return ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP ? comparedType : ColumnType.getTimestampType(argumentType);
+        return TemporalTextFunctionFactory.of(argumentType, parameterTypeTag, null);
     }
 
     /**
      * Whether the arguments of a call of the overload need no conversion of runtime-constant text, see
-     * {@link #convertTemporalText}: a bound call records each conversion, so the call built from it receives converted
-     * text.
+     * {@link #conversionOf}: a bound call records each conversion, so the call built from it receives converted text.
      */
     public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, ObjList<Function> args) {
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != arg.getType()) {
+            if (conversionOf(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != null) {
                 return false;
             }
         }
@@ -785,7 +789,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             final int type = policyTextType(overload, i, arg);
             if (type != ColumnType.UNDEFINED) {
                 args.setQuick(i, PolicyTextFunctionFactory.convert(arg, type));
-                implicitConversions.setQuick(i, PolicyTextFunctionFactory.POLICY_TEXT);
+                implicitConversions.setQuick(i, PolicyTextFunctionFactory.of(arg.getType()));
             }
         }
     }
@@ -794,10 +798,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * Converts each runtime-constant STRING or VARCHAR argument that the overload's TIMESTAMP or DATE parameter
      * receives, so the factory reads the value the text spells, parsed once per cursor rather than on every row, and
      * records each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast.
-     * Text that a comparison compares with a TIMESTAMP operand converts at that operand's precision, rounded as the
-     * comparison declares, see {@link FunctionFactory#getComparedTimestampIndex}; the binder converts it after it has
-     * brought the comparison's constants to the precision of its operand. The conversion takes ownership of the
-     * argument it replaces.
+     * {@link #conversionOf} decides each conversion: text that a comparison compares with a TIMESTAMP or DATE operand
+     * converts at that operand's type, read as the comparison declares. The binder converts it after it has brought the
+     * comparison's constants to the precision of its operand. The conversion takes ownership of the argument it
+     * replaces.
      */
     public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
         convertTemporalText(overload, args, argPositions, false);
@@ -1843,10 +1847,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         for (int i = 0; i < count; i++) {
             final Function arg = args.getQuick(i);
             final int comparedType = comparedType(factory, args, i);
-            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
-            if (type != arg.getType()) {
-                final FunctionFactoryDescriptor temporal = TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i));
+            final FunctionFactoryDescriptor temporal = conversionOf(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
+            if (temporal != null) {
                 final FunctionFactoryDescriptor conversion = isPolicy ? temporal.getPolicyVariant() : temporal;
+                final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);
                 args.setQuick(i, TemporalTextFunctionFactory.convert(conversion, arg, type, argPositions.getQuick(i)));
                 implicitConversions.setQuick(i, conversion);
             }
@@ -1854,14 +1858,11 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     private FunctionFactoryDescriptor castConversion(Class<? extends FunctionFactory> factoryClass) {
-        final ObjList<FunctionFactoryDescriptor> casts = functionFactoryCache.getOverloadList("cast");
-        for (int i = 0, n = casts.size(); i < n; i++) {
-            final FunctionFactoryDescriptor overload = casts.getQuick(i);
-            if (overload.getFactory().getClass() == factoryClass) {
-                return overload;
-            }
+        final FunctionFactoryDescriptor cast = functionFactoryCache.getCastOverload(factoryClass);
+        if (cast == null) {
+            throw new IllegalStateException("implicit conversion factory is not registered as a cast");
         }
-        throw new IllegalStateException("implicit conversion factory is not registered as a cast");
+        return cast;
     }
 
     @Nullable

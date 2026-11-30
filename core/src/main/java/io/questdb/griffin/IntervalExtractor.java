@@ -33,7 +33,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
-import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
@@ -194,16 +193,6 @@ public final class IntervalExtractor implements Mutable {
         isIntrinsicFalse |= intervals.isEmptySet();
     }
 
-    /**
-     * The type of the value a bound reads: the text a conversion converts, see {@link TemporalTextFunctionFactory},
-     * otherwise its own type. Converted text bounds a comparison of the timestamp itself, see
-     * {@link #isRuntimeConvertedBound}; neither a monotonic operand nor a union of points reads it.
-     */
-    private static int boundType(BoundExpression bound) {
-        final BoundExpression text = TemporalTextFunctionFactory.textOf(bound);
-        return (text != null ? text : bound).getDataType();
-    }
-
     private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) throws NumericException {
         final int type = constant.getDataType();
         if (ColumnType.isTimestamp(type)) {
@@ -277,12 +266,12 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * A runtime DATE or text bound of a comparison, which the runtime interval model converts at execution: text at
-     * the precision it spells, as interval extraction parses a literal.
+     * A runtime DATE bound of a comparison, which the runtime interval model reads at the timestamp's precision at
+     * execution. Runtime text a comparison of the timestamp reads arrives converted to the timestamp's type, see
+     * {@link TemporalTextFunctionFactory}, so it is a runtime point, see {@link #isRuntimePoint}.
      */
-    private static boolean isRuntimeConvertedBound(BoundExpression bound) {
-        final int type = boundType(bound);
-        return (ColumnType.isVarcharOrString(type) || type == ColumnType.DATE) && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
+    private static boolean isRuntimeDateBound(BoundExpression bound) {
+        return bound.getDataType() == ColumnType.DATE && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
 
     /**
@@ -290,7 +279,7 @@ public final class IntervalExtractor implements Mutable {
      * implement.
      */
     private static boolean isRuntimePoint(BoundExpression bound) {
-        final int type = boundType(bound);
+        final int type = bound.getDataType();
         return (ColumnType.isTimestamp(type) || type == ColumnType.INT || type == ColumnType.LONG)
                 && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
@@ -554,7 +543,7 @@ public final class IntervalExtractor implements Mutable {
         final boolean isCursorBound = bound instanceof CursorExpression cursor && isTimestampCursor(cursor)
                 && column.getDataType() == timestampType;
         final boolean isRuntimeTimestampBound = isCursorBound || !(bound instanceof ConstantExpression) && column.isDirectReference()
-                && column.getDataType() == timestampType && (isRuntimePoint(bound) || isRuntimeConvertedBound(bound));
+                && column.getDataType() == timestampType && (isRuntimePoint(bound) || isRuntimeDateBound(bound));
         final long convertedBound = bound instanceof ConstantExpression constantBound && isLosslessPrecisionBound(column, constantBound, timestampType)
                 ? ColumnType.getTimestampDriver(timestampType).from(constantBound.getLongValue(), ColumnType.getTimestampType(bound.getDataType()))
                 : Numbers.LONG_NULL;
@@ -1075,7 +1064,7 @@ public final class IntervalExtractor implements Mutable {
         if (expression instanceof CursorExpression cursor) {
             return isBoundSpeculationAllowed && isTimestampCursor(cursor);
         }
-        final int type = ColumnType.tagOf(boundType(expression));
+        final int type = ColumnType.tagOf(expression.getDataType());
         return (expression instanceof ConstantExpression || (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0)
                 && (type == ColumnType.TIMESTAMP || type == ColumnType.INT || type == ColumnType.LONG
                 || type == ColumnType.SHORT || type == ColumnType.BYTE || type == ColumnType.NULL);
@@ -1134,7 +1123,7 @@ public final class IntervalExtractor implements Mutable {
     }
 
     private boolean isUnusableTimestampBound(BoundExpression expression) {
-        final int type = ColumnType.tagOf(boundType(expression));
+        final int type = ColumnType.tagOf(expression.getDataType());
         return !isScalarBound(expression) && (!(expression instanceof ConstantExpression)
                 && (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) == 0
                 || type != ColumnType.STRING && type != ColumnType.VARCHAR && type != ColumnType.SYMBOL && type != ColumnType.DATE);
@@ -1160,8 +1149,9 @@ public final class IntervalExtractor implements Mutable {
 
     /**
      * The function of a runtime bound. The bound tree records the conversion of the text a comparison of the timestamp
-     * reads, see {@link TemporalTextFunctionFactory}, so text arrives as the {@link TimestampTextRuntimeConstFunction}
-     * of the comparison, whose value at the precision the text spells the runtime interval model reads.
+     * reads, see {@link TemporalTextFunctionFactory}, so text arrives converted at the precision of the timestamp, read
+     * as the comparison declares, which the runtime interval model reads from its ceiling to its value, see
+     * {@link Function#getTimestampCeil}.
      */
     private Function runtimeBound(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         final Function function = bounds.instantiate(bound, input, executionContext);

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.legacy.griffin.FunctionParser;
 import io.questdb.legacy.griffin.SqlKeywords;
@@ -599,7 +600,8 @@ public class PushdownFilterExtractor implements Mutable {
         }
 
         public PushdownFilterCondition(CharSequence columnName, int columnWriterIndex, int columnType, int operationType) {
-            super(columnName, columnWriterIndex, columnType, operationType);
+            super(columnName, columnWriterIndex, columnType, operationType,
+                    operationType == OP_LT || operationType == OP_GE ? TemporalReading.CEIL : TemporalReading.FLOOR);
         }
 
         public void addValue(ExpressionNode valueNode) {

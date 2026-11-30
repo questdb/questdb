@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -178,6 +179,7 @@ public final class PushdownFilterExtractor {
         // would otherwise resolve to the wrong column (or a name collision) and skip rows.
         private final int columnWriterIndex;
         private final int operationType;
+        private final TemporalReading temporalReading;
         private final ObjList<Function> valueFunctions = new ObjList<>();
         // Set when the condition stands for a negated range comparison: NULL rows satisfy it as well, so it prunes
         // only row groups without NULLs.
@@ -196,10 +198,19 @@ public final class PushdownFilterExtractor {
         }
 
         public PushdownFilterCondition(CharSequence columnName, int columnWriterIndex, int columnType, int operationType) {
+            this(columnName, columnWriterIndex, columnType, operationType, TemporalReading.EXACT);
+        }
+
+        /**
+         * @param temporalReading how the comparison reads a value finer than a TIMESTAMP or DATE column, which the
+         *                        pruner rounds to the column's precision so, see {@link #getTemporalReading}
+         */
+        public PushdownFilterCondition(CharSequence columnName, int columnWriterIndex, int columnType, int operationType, TemporalReading temporalReading) {
             this.columnName = Chars.toString(columnName);
             this.columnWriterIndex = columnWriterIndex;
             this.columnType = columnType;
             this.operationType = operationType;
+            this.temporalReading = temporalReading;
         }
 
         public void addValueFunction(Function valueFunction) {
@@ -225,6 +236,16 @@ public final class PushdownFilterExtractor {
 
         public int getOperationType() {
             return operationType;
+        }
+
+        /**
+         * How the comparison reads a value that spells an instant finer than the TIMESTAMP or DATE column, as its
+         * factory declares it for the value, see {@link io.questdb.griffin.FunctionFactory#getTemporalReading}: the
+         * pruner rounds such a value to the column's precision as the reading says, so it keeps every row group with a
+         * row the comparison keeps.
+         */
+        public TemporalReading getTemporalReading() {
+            return temporalReading;
         }
 
         public ObjList<Function> getValueFunctions() {

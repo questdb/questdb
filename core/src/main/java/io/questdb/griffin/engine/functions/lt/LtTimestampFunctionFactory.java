@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.cast.CastDateToTimestampFunctionFactory;
@@ -51,6 +52,15 @@ public class LtTimestampFunctionFactory implements FunctionFactory {
         return "<(NN)";
     }
 
+    /**
+     * {@code ts < x} reads a finer {@code x} as the first value of {@code ts} not before it, {@code x < ts} as the last
+     * value not after it.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return index == 1 ? TemporalReading.CEIL : TemporalReading.FLOOR;
+    }
+
     @Override
     public boolean isBoolean() {
         return true;
@@ -61,14 +71,6 @@ public class LtTimestampFunctionFactory implements FunctionFactory {
         return true;
     }
 
-    /**
-     * {@code ts < x} reads a finer {@code x} as the first value of {@code ts} not before it, {@code x < ts} as the last
-     * value not after it.
-     */
-    @Override
-    public boolean isTimestampRoundedUp(int index) {
-        return index == 1;
-    }
 
     @Override
     public Function newInstance(

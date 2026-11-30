@@ -33,7 +33,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.cast.CastDateToTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
@@ -50,6 +50,14 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "=(NN)";
+    }
+
+    /**
+     * An operand equals the other only when the other spells its value.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return TemporalReading.EXACT;
     }
 
     @Override
@@ -72,12 +80,6 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
     ) {
         Function left = args.getQuick(0);
         Function right = args.getQuick(1);
-        if (right instanceof TimestampTextRuntimeConstFunction text) {
-            return new TextFunc(left, text);
-        }
-        if (left instanceof TimestampTextRuntimeConstFunction text) {
-            return new TextFunc(right, text);
-        }
         final int timestampType = ColumnType.getHigherPrecisionTimestampType(
                 ColumnType.getTimestampType(left.getType()),
                 ColumnType.getTimestampType(right.getType())
@@ -118,7 +120,9 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         if (leftType == rightType) {
             // No precision conversion needed. Normalize so the cached side is on the
             // left, then cache const and runtime-const sides to avoid repeating any
-            // implicit STRING / SYMBOL to TIMESTAMP cast on every row.
+            // implicit STRING / SYMBOL to TIMESTAMP cast on every row. A runtime-constant
+            // side reads as the values from its ceiling to its value, see Function.getTimestampCeil:
+            // runtime-constant text an operand cannot hold equals none of them.
             if (!left.isConstant() && right.isConstant()) {
                 Function tmpFn = left;
                 left = right;
@@ -199,7 +203,7 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
     private static class LeftConstRightRunTimeConstFunc extends AbstractEqBinaryFunction {
         private final long leftValue;
-        private long rightValue;
+        private boolean isEqual;
 
         public LeftConstRightRunTimeConstFunc(Function left, Function right, long leftValue) {
             super(left, right);
@@ -208,13 +212,14 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (leftValue == rightValue);
+            return negated != isEqual;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
-            rightValue = right.getTimestamp(null);
+            final long rightValue = right.getTimestamp(null);
+            isEqual = right.getTimestampCeil(rightValue) <= leftValue && leftValue <= rightValue;
         }
     }
 
@@ -349,8 +354,7 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
     }
 
     private static class MatchedBothRunTimeConstFunc extends AbstractEqBinaryFunction {
-        private long leftValue;
-        private long rightValue;
+        private boolean isEqual;
 
         public MatchedBothRunTimeConstFunc(Function left, Function right) {
             super(left, right);
@@ -358,18 +362,20 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (leftValue == rightValue);
+            return negated != isEqual;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
-            leftValue = left.getTimestamp(null);
-            rightValue = right.getTimestamp(null);
+            final long leftValue = left.getTimestamp(null);
+            final long rightValue = right.getTimestamp(null);
+            isEqual = Math.max(left.getTimestampCeil(leftValue), right.getTimestampCeil(rightValue)) <= Math.min(leftValue, rightValue);
         }
     }
 
     private static class MatchedLeftRunTimeConstFunc extends AbstractEqBinaryFunction {
+        private long ceil;
         private long value;
 
         public MatchedLeftRunTimeConstFunc(Function left, Function right) {
@@ -378,32 +384,15 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (value == right.getTimestamp(rec));
+            final long operand = right.getTimestamp(rec);
+            return negated != (ceil <= operand && operand <= value);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             value = left.getTimestamp(null);
-        }
-    }
-
-    /**
-     * Compares the operand with text at the operand's precision: equal only when the text spells a value of the
-     * operand's type, so text finer than the operand equals no value.
-     */
-    private static class TextFunc extends AbstractEqBinaryFunction {
-        private final TimestampTextRuntimeConstFunction text;
-
-        public TextFunc(Function operand, TimestampTextRuntimeConstFunction text) {
-            super(operand, text);
-            this.text = text;
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
-            final long value = left.getTimestamp(rec);
-            return negated != (text.getCeil() <= value && value <= text.getFloor());
+            ceil = left.getTimestampCeil(value);
         }
     }
 }
