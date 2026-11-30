@@ -95,9 +95,6 @@ public class TableReader implements Closeable, SymbolTableSource {
     private final int maxOpenPartitions;
     private final MessageBus messageBus;
     private final TableReaderMetadata metadata;
-    // the indexed columns that a metadata transition moves to another slot or replaces with a new instance, see
-    // reshuffleClosedPartitionIndexReaders()
-    private final IntList movedIndexedColumns = new IntList();
     private final ParquetMetaFileReader parquetMetaReader = new ParquetMetaFileReader();
     private final int partitionBy;
     private final PartitionOverwriteControl partitionOverwriteControl;
@@ -1249,6 +1246,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         partitionCount--;
     }
 
+    // Closes the index readers of an open partition's column without vacating their slots so reloadColumnFiles()
+    // can reopen the same instances on in-place appends. Closing a partition or dropping a column uses
+    // freeIndexReaders() instead so closed partitions hold no index readers across schema changes.
     private void closeIndexReader(int base, int columnIndex) {
         int index = getPrimaryColumnIndex(base, columnIndex);
         Misc.free(indexes.getQuick(index));
@@ -1262,7 +1262,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         Misc.free(parquetPartitions.getQuick(partitionIndex));
         int columnBase = getColumnBase(partitionIndex);
         for (int i = 0; i < columnCount; i++) {
-            closeIndexReader(columnBase, i);
+            freeIndexReaders(columnBase, i);
         }
     }
 
@@ -1293,7 +1293,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         Misc.free(columns.get(index));
         Misc.free(columns.get(index + 1));
-        closeIndexReader(base, columnIndex);
+        freeIndexReaders(base, columnIndex);
     }
 
     private void closePartitionColumns(int columnBase) {
@@ -1586,13 +1586,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
-     * Frees the index readers of a column and empties their slots, so that the next index lookup creates them
-     * afresh for the column's current index type.
+     * Frees the index readers of a column and empties their slots, so closed partitions retain no index readers
+     * across schema changes and the next index lookup creates them afresh for the column's current index type.
      */
     private void freeIndexReaders(int base, int columnIndex) {
         final int index = getPrimaryColumnIndex(base, columnIndex);
-        Misc.free(indexes.getAndSetQuick(index, null));
-        Misc.free(indexes.getAndSetQuick(index + 1, null));
+        if (indexes.getQuick(index) != null) {
+            Misc.free(indexes.getAndSetQuick(index, null));
+        }
+        if (indexes.getQuick(index + 1) != null) {
+            Misc.free(indexes.getAndSetQuick(index + 1, null));
+        }
     }
 
     private void freeParquetPartitions() {
@@ -2737,33 +2741,6 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
     }
 
-    /**
-     * Moves the index readers of a partition that is closed, or that reshuffleColumns() just closed because the
-     * transaction rewrote it, along with their columns, without opening any file. The partition reuses its closed
-     * objects when it opens again, and only the index readers depend on the slot they sit in: reloadColumnAt() and
-     * getIndexReader() reopen whatever reader sits in a column's slot for that column, and of() cannot turn a
-     * reader into another index type. The column memory and column tops stay where they are: reloadColumnAt()
-     * points whatever memory object sits in a slot at the file of the column that opens it, and recomputes the
-     * column's top, as it does for an open partition's new column instance.
-     */
-    private void reshuffleClosedPartitionIndexReaders(int base, TableReaderMetadataTransitionIndex transitionIndex) {
-        // ascending, like the open partition's loop: a column only moves left, from a slot not yet filled
-        for (int k = 0, n = movedIndexedColumns.size(); k < n; k++) {
-            final int columnIndex = movedIndexedColumns.getQuick(k);
-            final int copyFrom = transitionIndex.getCopyFromIndex(columnIndex);
-            if (copyFrom > -1) {
-                // the same column instance from another slot, its readers with it
-                final int fromIndex = getPrimaryColumnIndex(base, copyFrom);
-                final int toIndex = getPrimaryColumnIndex(base, columnIndex);
-                indexes.setQuick(toIndex, indexes.getAndSetQuick(fromIndex, null));
-                indexes.setQuick(toIndex + 1, indexes.getAndSetQuick(fromIndex + 1, null));
-            } else {
-                // a new column instance: the slot's readers belong to the column that held it before
-                freeIndexReaders(base, columnIndex);
-            }
-        }
-    }
-
     private void reshuffleColumns(TableReaderMetadataTransitionIndex transitionIndex) {
         final int columnCount = metadata.getColumnCount();
 
@@ -2786,25 +2763,12 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void reshuffleColumns(int columnCount, TableReaderMetadataTransitionIndex transitionIndex) {
         LOG.debug().$("reshuffling columns file list [table=").$(tableToken).I$();
         int iterateCount = Math.max(columnCount, this.columnCount);
-        // A closed partition has no files to reopen, and only its index readers must follow their columns, so it
-        // visits only the indexed columns the transition moves or replaces, and nothing when there are none
-        movedIndexedColumns.clear();
-        for (int i = 0; i < columnCount; i++) {
-            if (transitionIndex.getCopyFromIndex(i) != i && metadata.isColumnIndexed(i)) {
-                movedIndexedColumns.add(i);
-            }
-        }
-        final boolean hasMovedIndexedColumns = movedIndexedColumns.size() > 0;
 
         for (int partitionIndex = 0; partitionIndex < partitionCount; partitionIndex++) {
             int base = getColumnBase(partitionIndex);
             try {
                 long partitionRowCount = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE);
-                if (partitionRowCount < 0 || (partitionRowCount = closeRewrittenPartitionFiles(partitionIndex, base)) < 0) {
-                    if (hasMovedIndexedColumns) {
-                        reshuffleClosedPartitionIndexReaders(base, transitionIndex);
-                    }
-                } else {
+                if (partitionRowCount > -1 && (partitionRowCount = closeRewrittenPartitionFiles(partitionIndex, base)) > -1) {
                     for (int i = 0; i < iterateCount; i++) {
                         final int copyFrom = transitionIndex.getCopyFromIndex(i);
 

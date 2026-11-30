@@ -34,10 +34,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 
 /**
- * A pooled reader keeps the index readers of a partition it has closed, to reuse them when the partition opens
- * again. A schema change that moves or replaces an indexed column must hand each of them to the column it was made
- * for, or the column that takes its place reuses a reader of the wrong index type and the index scan fails. The
- * first partition is closed, or rewritten, before the reader sees the schema change; the second stays open.
+ * Closing (or rewriting) a partition clears its cached index readers, so a schema change that moves or replaces
+ * an indexed column cannot leave a reader of the wrong index type in the column's new slot. The first partition
+ * is closed, or rewritten, before the reader sees the schema change; the second stays open.
  */
 @RunWith(Parameterized.class)
 public class TableReaderSchemaChangeIndexTest extends AbstractCairoTest {

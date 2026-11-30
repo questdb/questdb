@@ -61,6 +61,46 @@ import static io.questdb.test.cairo.TableReaderTest.assertOpenPartitionCount;
 public class TableReaderReloadTest extends AbstractCairoTest {
 
     @Test
+    public void testCloseParquetPartitionClearsIndexReaders() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, c INT, a SYMBOL INDEX TYPE POSTING, b SYMBOL INDEX TYPE BITMAP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 1, 'x', 'x'), ('2024-01-02T12:00:00', 2, 'x', 'x')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int a = reader.getMetadata().getColumnIndex("a");
+                final int b = reader.getMetadata().getColumnIndex("b");
+                reader.openPartition(0);
+                final IndexReader aBwd = reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD);
+                final IndexReader aFwd = reader.getIndexReader(0, a, IndexReader.DIR_FORWARD);
+                final IndexReader bBwd = reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD);
+                final IndexReader bFwd = reader.getIndexReader(0, b, IndexReader.DIR_FORWARD);
+                reader.closePartitionByIndex(0);
+
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_FORWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_FORWARD));
+
+                execute("ALTER TABLE t DROP COLUMN c");
+                Assert.assertTrue(reader.reload());
+
+                reader.openPartition(0);
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(aBwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(aFwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNotSame(bBwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(bFwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, a - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, a - 1, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, b - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, b - 1, IndexReader.DIR_FORWARD));
+            }
+        });
+    }
+
+    @Test
     public void testReloadAcrossColumnVersionRolledBackOnWriterOpen() throws Exception {
         // Commit F published _cv and stopped before its _txn commit, as a crash or a writer that failed between the
         // two leaves it. The next writer rolls _cv back to the version _txn names when it opens, and its commit G
@@ -181,8 +221,51 @@ public class TableReaderReloadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReloadClearsIndexReadersInClosedPartition() throws Exception {
+        // closePartitionByIndex() frees and clears the partition's index reader slots so reload skips closed partitions
+        testReloadClearsIndexReaders(false);
+    }
+
+    @Test
+    public void testReloadClearsIndexReadersInRewrittenPartition() throws Exception {
+        // the reload that sees the column move also finds the partition rewritten, closes it, and clears its slots
+        testReloadClearsIndexReaders(true);
+    }
+
+    @Test
+    public void testReloadClearsIndexReadersOfDroppedTailColumnInOpenPartition() throws Exception {
+        // Dropping the last column of an open partition frees and nulls its index reader slots so a later ADD COLUMN
+        // of another index type cannot inherit them.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, c INT, a SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 1, 'x'), ('2024-01-02T12:00:00', 2, 'x')");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int a = reader.getMetadata().getColumnIndex("a");
+                reader.openPartition(0);
+                final IndexReader aBwd = reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD);
+                final IndexReader aFwd = reader.getIndexReader(0, a, IndexReader.DIR_FORWARD);
+
+                execute("ALTER TABLE t DROP COLUMN a");
+                Assert.assertTrue(reader.reload());
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_FORWARD));
+
+                execute("ALTER TABLE t ADD COLUMN b SYMBOL INDEX TYPE BITMAP");
+                execute("INSERT INTO t VALUES ('2024-01-01T06:00:00', 3, 'x')");
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals(a, reader.getMetadata().getColumnIndex("b"));
+                reader.openPartition(0);
+                Assert.assertNotSame(aBwd, reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(aFwd, reader.getIndexReader(0, a, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, a, IndexReader.DIR_FORWARD));
+            }
+        });
+    }
+
+    @Test
     public void testReloadFreesIndexReadersOfReplacedColumnInClosedPartition() throws Exception {
-        // A new index type makes the column a new instance in the same slot: the old readers can't serve it.
+        // Closing the partition already clears its index reader slots, so changing the index type leaves no stale readers.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 'x'), ('2024-01-02T12:00:00', 'x')");
@@ -192,6 +275,8 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 final IndexReader bwd = reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD);
                 final IndexReader fwd = reader.getIndexReader(0, a, IndexReader.DIR_FORWARD);
                 reader.closePartitionByIndex(0);
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_FORWARD));
 
                 // ADD INDEX compiles against a pooled reader, which shares the scoreboard id of this off-pool
                 // reader: release the txn as the pool does when a query returns its reader
@@ -215,8 +300,9 @@ public class TableReaderReloadTest extends AbstractCairoTest {
 
     @Test
     public void testReloadLeavesColumnMemoryOfClosedPartitionInPlace() throws Exception {
-        // Dropping c moves every column after it one slot left. In the partition the reader has closed, only the
-        // index readers follow their column: each column reopens in the memory left in the slot it took.
+        // Dropping c moves every column after it one slot left. Closing the partition cleared its index readers,
+        // so the reload does not touch the closed partition at all; each column reopens in the memory left in its
+        // new slot and creates its index readers lazily on lookup.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, c INT, a INT, v VARCHAR, s SYMBOL INDEX TYPE POSTING) " +
                     "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -235,24 +321,28 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 final IndexReader sBwd = reader.getIndexReader(0, s, IndexReader.DIR_BACKWARD);
                 final IndexReader sFwd = reader.getIndexReader(0, s, IndexReader.DIR_FORWARD);
                 reader.closePartitionByIndex(0);
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s, IndexReader.DIR_FORWARD));
 
                 execute("ALTER TABLE t DROP COLUMN c");
                 Assert.assertTrue(reader.reload());
 
-                // the reload moves none of the closed partition's column memory...
+                // the reload moves none of the closed partition's column memory and leaves index slots empty
                 Assert.assertSame(cData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, c)));
                 Assert.assertSame(aData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, a)));
                 Assert.assertSame(vData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v)));
                 Assert.assertSame(vAux, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v) + 1));
-                // ...and moves its index readers with their column
-                Assert.assertSame(sBwd, reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(sFwd, reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_FORWARD));
 
-                // a maps its file into c's memory, v its data vector into a's, and s into v's data vector
+                // a maps its file into c's memory, v its data vector into a's, and s into v's data vector;
+                // reopening the partition does not eagerly open index readers
                 reader.openPartition(0);
                 Assert.assertSame(cData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, a - 1)));
                 Assert.assertSame(aData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v - 1)));
                 Assert.assertSame(vData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, s - 1)));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, s - 1, IndexReader.DIR_FORWARD));
                 TestUtils.assertReader(
                         """
                                 ts\ta\tv\ts
@@ -262,24 +352,12 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                         reader,
                         sink
                 );
-                Assert.assertSame(sBwd, reader.getIndexReader(0, s - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(sFwd, reader.getIndexReader(0, s - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNotSame(sBwd, reader.getIndexReader(0, s - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(sFwd, reader.getIndexReader(0, s - 1, IndexReader.DIR_FORWARD));
                 Assert.assertEquals("0", indexRowIds(reader, 0, s - 1, IndexReader.DIR_BACKWARD));
                 Assert.assertEquals("0", indexRowIds(reader, 0, s - 1, IndexReader.DIR_FORWARD));
             }
         });
-    }
-
-    @Test
-    public void testReloadMovesIndexReadersWithTheirColumnsInClosedPartition() throws Exception {
-        // closePartitionByIndex() leaves the partition's index readers in their slots for reuse
-        testReloadMovesIndexReadersWithTheirColumns(false);
-    }
-
-    @Test
-    public void testReloadMovesIndexReadersWithTheirColumnsInRewrittenPartition() throws Exception {
-        // the reload that sees the column move also finds the partition rewritten, and closes it
-        testReloadMovesIndexReadersWithTheirColumns(true);
     }
 
     @Test
@@ -311,6 +389,42 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 Assert.assertEquals("0", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD));
                 Assert.assertEquals("1", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD, null));
                 Assert.assertEquals("1", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD, null));
+            }
+        });
+    }
+
+    @Test
+    public void testReloadReusesIndexReadersOfOpenPartitionOnAppend() throws Exception {
+        // Growing the active open partition in-place (reloadColumnFiles) keeps and reuses its index readers.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a SYMBOL INDEX TYPE POSTING, b SYMBOL INDEX TYPE BITMAP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 'x', 'x')");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int a = reader.getMetadata().getColumnIndex("a");
+                final int b = reader.getMetadata().getColumnIndex("b");
+                reader.openPartition(0);
+                final IndexReader aBwd = reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD);
+                final IndexReader aFwd = reader.getIndexReader(0, a, IndexReader.DIR_FORWARD);
+                final IndexReader bBwd = reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD);
+                final IndexReader bFwd = reader.getIndexReader(0, b, IndexReader.DIR_FORWARD);
+
+                execute("INSERT INTO t VALUES ('2024-01-01T13:00:00', 'x', 'x')");
+                Assert.assertTrue(reader.reload());
+
+                Assert.assertSame(aBwd, reader.getIndexReaderIfExists(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(aFwd, reader.getIndexReaderIfExists(0, a, IndexReader.DIR_FORWARD));
+                Assert.assertSame(bBwd, reader.getIndexReaderIfExists(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(bFwd, reader.getIndexReaderIfExists(0, b, IndexReader.DIR_FORWARD));
+
+                Assert.assertSame(aBwd, reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(aFwd, reader.getIndexReader(0, a, IndexReader.DIR_FORWARD));
+                Assert.assertSame(bBwd, reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(bFwd, reader.getIndexReader(0, b, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("1 0", indexRowIds(reader, 0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0 1", indexRowIds(reader, 0, a, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("1 0", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0 1", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD));
             }
         });
     }
@@ -539,9 +653,9 @@ public class TableReaderReloadTest extends AbstractCairoTest {
         }
     }
 
-    private void testReloadMovesIndexReadersWithTheirColumns(boolean isRewritten) throws Exception {
-        // Dropping c moves a and b one slot left, b into a's slot, and both stay the same column instances: their
-        // readers in the partition the reader has closed follow them and serve them again once it reopens.
+    private void testReloadClearsIndexReaders(boolean isRewritten) throws Exception {
+        // Dropping c moves a and b one slot left, b into a's slot. Closing (or rewriting) partition 0 clears its
+        // index reader slots, so reload skips the closed partition and reopen creates fresh readers of each type.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, c INT, a SYMBOL INDEX TYPE POSTING, b SYMBOL INDEX TYPE BITMAP) " +
                     "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -561,6 +675,10 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                     expectedRowIds = "1";
                 } else {
                     reader.closePartitionByIndex(0);
+                    Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_BACKWARD));
+                    Assert.assertNull(reader.getIndexReaderIfExists(0, a, IndexReader.DIR_FORWARD));
+                    Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_BACKWARD));
+                    Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_FORWARD));
                     expectedRowIds = "0";
                 }
 
@@ -569,16 +687,18 @@ public class TableReaderReloadTest extends AbstractCairoTest {
 
                 Assert.assertEquals(a - 1, reader.getMetadata().getColumnIndex("a"));
                 Assert.assertEquals(b - 1, reader.getMetadata().getColumnIndex("b"));
-                Assert.assertSame(aBwd, reader.getIndexReaderIfExists(0, a - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(aFwd, reader.getIndexReaderIfExists(0, a - 1, IndexReader.DIR_FORWARD));
-                Assert.assertSame(bBwd, reader.getIndexReaderIfExists(0, b - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(bFwd, reader.getIndexReaderIfExists(0, b - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, a - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertNull(reader.getIndexReaderIfExists(0, b, IndexReader.DIR_FORWARD));
 
                 reader.openPartition(0);
-                Assert.assertSame(aBwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(aFwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_FORWARD));
-                Assert.assertSame(bBwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_BACKWARD));
-                Assert.assertSame(bFwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNotSame(aBwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(aFwd, reader.getIndexReader(0, a - 1, IndexReader.DIR_FORWARD));
+                Assert.assertNotSame(bBwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(bFwd, reader.getIndexReader(0, b - 1, IndexReader.DIR_FORWARD));
                 Assert.assertEquals(expectedRowIds, indexRowIds(reader, 0, a - 1, IndexReader.DIR_BACKWARD));
                 Assert.assertEquals(expectedRowIds, indexRowIds(reader, 0, a - 1, IndexReader.DIR_FORWARD));
                 Assert.assertEquals(expectedRowIds, indexRowIds(reader, 0, b - 1, IndexReader.DIR_BACKWARD));
