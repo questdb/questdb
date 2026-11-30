@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory implements RecordFanOut {
@@ -122,6 +123,16 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
     @Override
     public int getScanDirection() {
         return baseFactory.getScanDirection();
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return isFanOutStable() ? baseFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
     }
 
     /**

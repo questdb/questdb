@@ -566,6 +566,11 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         return base.supportsTimeFrameCursor();
     }

@@ -111,9 +111,21 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             boolean swapped = false;
             if (masterFactory.recordCursorSupportsRandomAccess() && !masterDetermined) {
                 long masterSize = masterCursor.size();
+                boolean isTailWindowMaster = false;
+                if (masterSize < 0) {
+                    masterSize = masterCursor.getTailWindowOriginalSize();
+                    isTailWindowMaster = masterSize > 0;
+                }
                 long slaveSize = slaveCursor.size();
 
                 if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
+                    if (isTailWindowMaster) {
+                        // A smaller master becomes the hash build side, which must be read
+                        // in full; cancel tail-windowing and open master normally.
+                        masterCursor.cancelTailWindow();
+                        masterCursor = Misc.free(masterCursor);
+                        masterCursor = masterFactory.getCursor(executionContext);
+                    }
                     RecordCursor temp = masterCursor;
                     masterCursor = slaveCursor;
                     slaveCursor = temp;
@@ -139,6 +151,16 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         int scanDirection = masterFactory.getScanDirection();
         masterDetermined |= scanDirection != RecordCursorFactory.SCAN_DIRECTION_OTHER;
         return scanDirection;
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return slaveFilter == null || slaveFilter.isStableWithinExecution() ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
     }
 
     @Override

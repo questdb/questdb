@@ -143,6 +143,16 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void cancelTailWindow() {
+        baseCursor.cancelTailWindow();
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor.getTailWindowOriginalSize();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
     }

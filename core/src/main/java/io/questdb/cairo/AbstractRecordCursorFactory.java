@@ -85,6 +85,16 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
     }
 
     /**
+     * Returns {@code true} while a {@link SharedPrimary} owns this factory because
+     * multiple places in the query plan share its materialized output.
+     *
+     * @return {@code true} if owned by a shared primary
+     */
+    public final boolean isSharedPrimary() {
+        return sharedPrimary != null;
+    }
+
+    /**
      * Hands the factory to the {@link SharedPrimary} that owns it while several places of a factory tree share it,
      * or, with null, back to the place that holds it. While a SharedPrimary owns the factory, {@link #close()} does
      * not close it.

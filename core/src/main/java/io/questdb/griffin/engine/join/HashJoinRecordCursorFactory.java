@@ -135,6 +135,16 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return masterFactory;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

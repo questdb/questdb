@@ -92,8 +92,10 @@ public class RightFullJoinLimitBenchmark {
             "inner_join_limit_range", "filter_first_rows_limit", "filter_no_match_limit", "filter_no_match_limit_range",
             "filter_sparse_deep_limit_range", "filter_offset_only", "inner_join_no_match_limit_range",
             "horizon_first_rows_limit_range", "horizon_no_match_limit", "inner_join_limit", "inner_join_negative_limit",
-            "inner_join_no_match_limit", "inner_join_desc_limit", "left_join_where_right_limit", "left_join_negative_limit",
-            "asof_join_where_right_negative_limit"
+            "inner_join_no_match_limit", "inner_join_no_match_negative_limit", "inner_join_unfiltered_negative_limit",
+            "inner_join_desc_limit", "left_join_where_right_limit", "left_join_where_right_negative_limit",
+            "left_join_negative_limit", "asof_join_where_right_negative_limit",
+            "asof_join_where_right_unfiltered_negative_limit"
     })
     public String shape;
     @Param({"1000"})
@@ -200,15 +202,23 @@ public class RightFullJoinLimitBenchmark {
                     "SELECT t.sym, t.qty, i.lot FROM trades t JOIN inst i ON t.sym = i.sym WHERE t.qty > 1000 LIMIT -10";
             case "inner_join_no_match_limit" ->
                     "SELECT t.sym, t.qty, i.lot FROM trades t JOIN inst i ON t.sym = i.sym WHERE t.qty > 2000 LIMIT 10";
+            case "inner_join_no_match_negative_limit" ->
+                    "SELECT t.sym, t.qty, i.lot FROM trades t JOIN inst i ON t.sym = i.sym WHERE t.qty > 2000 LIMIT -10";
+            case "inner_join_unfiltered_negative_limit" ->
+                    "SELECT t.sym, t.qty, i.lot FROM trades t JOIN inst i ON t.sym = i.sym LIMIT -10";
             // the last rows of inner_join_negative_limit, newest first
             case "inner_join_desc_limit" ->
                     "SELECT t.sym, t.qty, i.lot FROM trades t JOIN inst i ON t.sym = i.sym WHERE t.qty > 1000 ORDER BY t.ts DESC LIMIT 10";
             case "left_join_where_right_limit" ->
                     "SELECT t.sym, t.qty, i.lot FROM trades t LEFT JOIN inst i ON t.sym = i.sym WHERE t.qty > 1000 AND i.lot > 0 LIMIT 10";
+            case "left_join_where_right_negative_limit" ->
+                    "SELECT t.sym, t.qty, i.lot FROM trades t LEFT JOIN inst i ON t.sym = i.sym WHERE t.qty > 1000 AND i.lot > 0 LIMIT -10";
             case "left_join_negative_limit" ->
                     "SELECT t.sym, t.qty, i.lot FROM trades t LEFT JOIN inst i ON t.sym = i.sym WHERE t.qty > 1000 LIMIT -10";
             case "asof_join_where_right_negative_limit" ->
                     "SELECT t.sym, t.qty, q.px FROM trades t ASOF JOIN quotes q WHERE t.qty > 1000 AND q.px > 0 LIMIT -10";
+            case "asof_join_where_right_unfiltered_negative_limit" ->
+                    "SELECT t.sym, t.qty, q.px FROM trades t ASOF JOIN quotes q WHERE q.px > 0 LIMIT -10";
             default -> throw new IllegalArgumentException(shape);
         };
         factory = engine.select(sql, context);

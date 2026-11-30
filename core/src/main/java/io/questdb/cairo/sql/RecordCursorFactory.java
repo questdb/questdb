@@ -171,6 +171,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         return null;
     }
 
+    /**
+     * Returns the single master child factory along which a {@code LimitRecordCursorFactory}
+     * may walk to locate an underlying {@link TailWindowSource} for a negative {@code LIMIT},
+     * or {@code null} if this factory cannot participate in two-phase tail-windowing.
+     * <p>
+     * Fail-safe: unknown factories return {@code null} and fall back to the standard
+     * full-scan negative {@code LIMIT} path. Only pull-based operators that emit all output
+     * rows for each master row consecutively, remain deterministic across phase 1 and phase 2
+     * within one execution, and preserve master row order may override this.
+     *
+     * @return the master child factory, or {@code null}
+     */
+    default @Nullable RecordCursorFactory getTailWindowBase() {
+        return null;
+    }
+
     // to be used in combination with compiled filter
     @Nullable
     default ObjList<Function> getBindVarFunctions() {
@@ -385,6 +401,18 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns {@code true} if this factory blocks direct scan-limit pushdown or
+     * O(1) size/skip negative-limit evaluation (for example, an INNER hash join,
+     * a LEFT hash/nested-loop join, an UNNEST, or a post-join filter), making
+     * two-phase tail-windowing worthwhile when combined with a join.
+     *
+     * @return {@code true} if this operator benefits from tail-windowing
+     */
+    default boolean isTailWindowBlocking() {
+        return false;
+    }
+
+    /**
      * Returns true if this factory reads data from outside the database, i.e. from a source whose
      * contents QuestDB neither owns nor tracks transactionally (currently {@code read_parquet()}).
      * <p>
@@ -522,6 +550,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * @return true if page frame cursor is supported
      */
     default boolean supportsPageFrameCursor() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@link #getPageFrameCursor(SqlExecutionContext, int)}
+     * supports reversing this factory's natural scan order (for example,
+     * {@code ORDER_DESC} for a forward scan or {@code ORDER_ASC} for a backward
+     * scan) without assertions or silent forward fallback.
+     * <p>
+     * Fail-safe: defaults to {@code false} so factories that only support forward
+     * page frames (such as {@code read_parquet()}, deferred single-symbol filters,
+     * or multi-key covering index merges) are excluded from tail-windowing.
+     *
+     * @return {@code true} if reverse-order page frames are supported
+     */
+    default boolean supportsReversePageFrameCursor() {
         return false;
     }
 

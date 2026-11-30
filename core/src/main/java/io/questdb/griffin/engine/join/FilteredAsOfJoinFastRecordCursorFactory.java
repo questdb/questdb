@@ -195,6 +195,11 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     }
 
     @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return slaveRecordFilter.isStableWithinExecution() ? masterFactory : null;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

@@ -68,6 +68,7 @@ import io.questdb.cairo.sql.SingleSymbolFilter;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
@@ -241,6 +242,7 @@ import io.questdb.griffin.engine.groupby.vect.SumLongVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.SumShortVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
+import io.questdb.griffin.engine.join.AbstractJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsOfJoinDenseRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinDenseSingleSymbolRecordCursorFactory;
@@ -2177,6 +2179,35 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // - an ASOF, LT or WINDOW join returns one row for each row;
     // - a CROSS join returns each row with every row of its table, or no row at all when its table is empty.
     // An INNER join drops the rows that match nothing, as UNNEST drops the rows of an empty or NULL array.
+    private static @Nullable TailWindowSource findTailWindowSource(RecordCursorFactory root) {
+        RecordCursorFactory current = root;
+        boolean seenJoin = false;
+        boolean seenBlockingOp = false;
+        boolean belowFilterOrJoin = false;
+        while (current != null) {
+            if (current instanceof AbstractRecordCursorFactory arf && arf.isSharedPrimary()) {
+                return null;
+            }
+            if (current instanceof TailWindowSource source) {
+                return seenJoin && seenBlockingOp && source.supportsTailWindow() ? source : null;
+            }
+            if (current instanceof VirtualRecordCursorFactory vf && belowFilterOrJoin && !vf.areFunctionsStableWithinExecution()) {
+                return null;
+            }
+            if (current instanceof AbstractJoinRecordCursorFactory || current instanceof UnnestRecordCursorFactory) {
+                seenJoin = true;
+                belowFilterOrJoin = true;
+            } else if (current instanceof FilteredRecordCursorFactory) {
+                belowFilterOrJoin = true;
+            }
+            if (current.isTailWindowBlocking()) {
+                seenBlockingOp = true;
+            }
+            current = current.getTailWindowBase();
+        }
+        return null;
+    }
+
     // RIGHT and FULL joins return their unmatched rows after reading every row of the scan, and a SPLICE join
     // returns rows of its own table, with NULL in the columns of the scan. A filter after a join drops rows.
     private static boolean hasLimitBlockingJoin(IQueryModel model) {
@@ -10703,19 +10734,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         try {
             loFunc = getLoFunction(model, executionContext);
             hiFunc = getHiFunction(model, executionContext);
+            final boolean mayBeNegativeLo = mayBeNegativeLimit(loFunc, executionContext);
             // A negative bound makes the limit count the base rows and then rewind the base, which reruns
             // a stream GROUP BY.
             if (factory.isRewindRecomputing() && !isOverLaxCopy(factory)
-                    && (mayBeNegativeLimit(loFunc, executionContext) || (hiFunc != null && mayBeNegativeLimit(hiFunc, executionContext)))) {
+                    && (mayBeNegativeLo || (hiFunc != null && mayBeNegativeLimit(hiFunc, executionContext)))) {
                 final RecordCursorFactory base = factory;
                 factory = null;
                 factory = materialize(base, false);
             }
+            final TailWindowSource tailWindowSource = mayBeNegativeLo ? findTailWindowSource(factory) : null;
             final Function adoptedLoFunc = loFunc;
             final Function adoptedHiFunc = hiFunc;
             loFunc = null;
             hiFunc = null;
-            return new LimitRecordCursorFactory(factory, adoptedLoFunc, adoptedHiFunc, getLimitPosition(model));
+            return new LimitRecordCursorFactory(
+                    factory,
+                    adoptedLoFunc,
+                    adoptedHiFunc,
+                    getLimitPosition(model),
+                    tailWindowSource,
+                    configuration.getSqlMaxNegativeLimit()
+            );
         } catch (Throwable e) {
             Misc.free(loFunc, e);
             Misc.free(hiFunc, e);

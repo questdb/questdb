@@ -193,6 +193,18 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void cancelTailWindow() {
+        if (baseCursor != null) {
+            baseCursor.cancelTailWindow();
+        }
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor != null ? baseCursor.getTailWindowOriginalSize() : -1;
+    }
+
+    @Override
     public long size() {
         assert baseCursor != null;
         return baseCursor.size();

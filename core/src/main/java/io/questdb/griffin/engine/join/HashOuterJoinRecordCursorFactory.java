@@ -170,6 +170,16 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
     }
 
     @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return joinType == IQueryModel.JOIN_LEFT_OUTER;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

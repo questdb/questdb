@@ -36,6 +36,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 // This exec plan is filter-less Nested Loop
 public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
@@ -75,6 +76,16 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
     @Override
     public int getScanDirection() {
         return masterFactory.getScanDirection();
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return !slaveFactory.isRewindRecomputing() && slaveFactory.isStableWithinExecution() ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return cursor.keyFilterGate.hasFilter();
     }
 
     @Override

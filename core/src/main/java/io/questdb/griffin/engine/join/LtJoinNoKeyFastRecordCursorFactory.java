@@ -91,6 +91,11 @@ public class LtJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCursor
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return masterFactory;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

@@ -598,6 +598,11 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         return backup == null && (singleKeyPageFrameCursor != null || multiKeyPageFrameCursor != null);
     }
 
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return supportsNegativeLimitPageFrame();
+    }
+
     /**
      * Only the multi-key (IN-list) merge materializes covered columns eagerly into the
      * frame buffers, so its raw page addresses are directly readable. Single-key

@@ -118,6 +118,11 @@ public final class AsOfJoinIndexedRecordCursorFactory extends AbstractJoinRecord
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return masterFactory;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

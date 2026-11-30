@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Nested Loop with filter join.
@@ -85,6 +86,20 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
     @Override
     public int getScanDirection() {
         return masterFactory.getScanDirection();
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return filter.isStableWithinExecution()
+                && cursor.outerJoinCheck == null
+                && !slaveFactory.isRewindRecomputing()
+                && slaveFactory.isStableWithinExecution()
+                ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
     }
 
     @Override

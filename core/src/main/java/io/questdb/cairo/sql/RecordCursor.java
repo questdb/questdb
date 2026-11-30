@@ -400,6 +400,28 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     long size();
 
     /**
+     * Cancels an active tail-window mode on the underlying scan source when a
+     * parent operator (such as {@code HashJoinLight} swapping a smaller master
+     * to become the hash build side) must read the cursor in full instead of
+     * stepping backwards by frame. No-op when not tail-windowed.
+     */
+    default void cancelTailWindow() {
+    }
+
+    /**
+     * Returns the underlying table row count of a tail-windowed cursor whose
+     * {@link #size()} reports {@code -1} while tail-windowing is active, or
+     * {@code -1} when the underlying size is unknown or the cursor is not
+     * tail-windowed. Used by {@code HashJoinLight} to preserve its runtime
+     * build/probe side swap decision.
+     *
+     * @return the underlying row count, or {@code -1}
+     */
+    default long getTailWindowOriginalSize() {
+        return -1;
+    }
+
+    /**
      * Attempts to efficiently skip the specified number of rows from the current cursor position.
      * <p>
      * This method tries to position the cursor at a location that is the specified number

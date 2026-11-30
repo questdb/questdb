@@ -232,6 +232,11 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return base.hasTableScanTimestamp();
     }
@@ -284,6 +289,11 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
     }
 
     @Override
