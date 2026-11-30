@@ -30,6 +30,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableWriter;
@@ -37,6 +39,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
@@ -10726,6 +10729,9 @@ public class JoinTest extends AbstractCairoTest {
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.s WHERE l.vk = 's2' ORDER BY lid", "3\t3\n", "filter: s='s2'", 1);
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ '5$' ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ 5$", 1);
+            // TIMESTAMP and TIMESTAMP_NS: an in-range microsecond timestamp literal means the same instant in both units
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=tn", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=t\n", 1);
             // keys of one type: the filter runs on both sides
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.id = r.id WHERE l.id = 2 ORDER BY lid", "2\t2\n", "filter: id=2", 2);
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "filter: 1000000=t\n", 2);
@@ -10997,6 +11003,277 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTransitiveFilterMixedTimestampIntervalScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_micro (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_nano (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_micro VALUES
+                        ('1970-01-01T00:00:01.000000Z', 1),
+                        ('2024-01-01T00:00:00.000000Z', 2),
+                        ('2024-01-02T00:00:00.000000Z', 3),
+                        ('2024-01-02T00:00:00.123456Z', 4),
+                        ('2024-01-02T12:00:00.000000Z', 5),
+                        ('2024-01-03T00:00:00.000000Z', 6),
+                        ('2261-12-31T23:59:59.999999Z', 7)""");
+            execute("""
+                    INSERT INTO ts_nano VALUES
+                        ('1970-01-01T00:00:01.000000000Z', 1),
+                        ('2024-01-01T00:00:00.000000000Z', 2),
+                        ('2024-01-02T00:00:00.000000000Z', 3),
+                        ('2024-01-02T00:00:00.000000500Z', 30),
+                        ('2024-01-02T00:00:00.123456000Z', 4),
+                        ('2024-01-02T00:00:00.123456789Z', 40),
+                        ('2024-01-02T12:00:00.000000000Z', 5),
+                        ('2024-01-03T00:00:00.000000000Z', 6),
+                        ('2261-12-31T23:59:59.999999000Z', 7)""");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            final String[][] literalCases = {
+                    // full microsecond precision with Z
+                    {"'2024-01-02T00:00:00.123456Z'", "4\t4\n"},
+                    // seconds with and without Z
+                    {"'2024-01-02T00:00:00Z'", "3\t3\n"},
+                    {"'2024-01-02T00:00:00'", "3\t3\n"},
+                    // milliseconds and space separator
+                    {"'2024-01-02T00:00:00.000Z'", "3\t3\n"},
+                    {"'2024-01-02 00:00:00.123456'", "4\t4\n"},
+                    // partial / date-only literals (parsed via parseFloor -> exact midnight/hour/minute)
+                    {"'2024-01-02T12:00'", "5\t5\n"},
+                    {"'2024-01-02'", "3\t3\n"},
+                    {"'2024-01'", "2\t2\n"},
+                    {"'2024'", "2\t2\n"},
+                    // ISO week literal (2024-W01-1 is 2024-01-01)
+                    {"'2024-W01-1'", "2\t2\n"},
+                    // UTC offsets
+                    {"'2024-01-02T02:00:00.123456+02:00'", "4\t4\n"},
+                    {"'2024-01-01T19:00:00.123456-0500'", "4\t4\n"},
+                    // upper boundary of designated TIMESTAMP_NS
+                    {"'2261-12-31T23:59:59.999999Z'", "7\t7\n"},
+                    // compile-time constant TIMESTAMP casts
+                    {"'2024-01-02T00:00:00.123456Z'::TIMESTAMP", "4\t4\n"},
+                    {"cast('2024-01-02' as timestamp)", "3\t3\n"},
+                    {"1_000_000::TIMESTAMP", "1\t1\n"},
+            };
+
+            bindVariableService.clear();
+            for (String[] tc : literalCases) {
+                final String lit = tc[0];
+                final String expected = tc[1];
+                // TIMESTAMP -> TIMESTAMP_NS
+                assertTransitiveFilter(
+                        select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = " + lit + " ORDER BY lid",
+                        expected,
+                        "Interval forward scan",
+                        2
+                );
+                // TIMESTAMP_NS -> TIMESTAMP
+                assertTransitiveFilter(
+                        select + "ts_nano l JOIN ts_micro r ON l.ts = r.ts WHERE l.ts = " + lit + " ORDER BY lid",
+                        expected,
+                        "Interval forward scan",
+                        2
+                );
+            }
+
+            // Reversed operand order, LEFT/RIGHT/FULL joins, and enclosing query pushdown
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE '2024-01-02T00:00:00.123456Z' = l.ts ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l LEFT JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l RIGHT JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan on: ts_nano",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l FULL JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan on: ts_nano",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT lid, rid FROM (SELECT l.ts, l.id lid, r.id rid FROM ts_micro l JOIN ts_nano r ON l.ts = r.ts) WHERE ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+
+            // Trailing zeros (9 fractional digits ending in 000) and exact-micros TIMESTAMP_NS cast
+            // are safely pushed onto a TIMESTAMP_NS target (both sides compare natively without
+            // per-row microsToNanos conversion on the target).
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456000Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456000Z'::TIMESTAMP_NS ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTimestampSkipsUnsafeValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_m (t TIMESTAMP, id INT)");
+            execute("CREATE TABLE ts_n (tn TIMESTAMP_NS, id INT)");
+            execute("CREATE TABLE ts_vk (vk VARCHAR, id INT)");
+            execute("""
+                    INSERT INTO ts_m VALUES
+                        ('1600-01-01T00:00:00.000000Z', 1),
+                        ('1677-09-21T00:12:43.145224Z', 2),
+                        ('1677-09-22T00:00:00.000000Z', 3),
+                        ('1678-01-01T00:00:00.000000Z', 4),
+                        ('1969-12-31T23:59:59.999999Z', 5),
+                        ('1970-01-01T00:00:00.000000Z', 6),
+                        ('1970-01-01T00:00:01.000000Z', 7),
+                        ('2024-01-01T00:00:00.000000Z', 14),
+                        ('2024-01-02T00:00:00.123456Z', 8),
+                        ('2262-04-11T23:47:16.854775Z', 9),
+                        ('2262-04-11T23:47:16.854776Z', 10),
+                        ('2300-01-01T00:00:00.000000Z', 11),
+                        ('9999-12-31T00:00:00.000000Z', 12),
+                        (NULL, 13)""");
+            execute("""
+                    INSERT INTO ts_n VALUES
+                        ('1678-01-01T00:00:00.000000000Z', 4),
+                        ('1969-12-31T23:59:59.999999000Z', 5),
+                        ('1970-01-01T00:00:00.000000000Z', 6),
+                        ('1970-01-01T00:00:01.000000000Z', 7),
+                        ('2024-01-01T00:00:00.000000000Z', 14),
+                        ('2024-01-02T00:00:00.123456000Z', 8),
+                        ('2024-01-02T00:00:00.123456789Z', 80),
+                        ('2024-01-02T00:00:00.000000500Z', 81),
+                        ('2262-04-11T23:47:16.854775000Z', 9),
+                        (NULL, 13)""");
+            execute("INSERT INTO ts_vk VALUES ('not-a-date', 1)");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            final int prevJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+
+                    // Boundary in-range dates (pre-epoch negative, 1678, exact max TIMESTAMP_NS microsecond) ARE pushed
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1678-01-01T00:00:00.000000Z' ORDER BY lid", "4\t4\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1969-12-31T23:59:59.999999Z' ORDER BY lid", "5\t5\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854775Z' ORDER BY lid", "9\t9\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2262-04-11T23:47:16.854775Z' ORDER BY lid", "9\t9\n", "=t\n", 1);
+
+                    // Compile-time constant TIMESTAMP casts ARE pushed in both directions on the non-designated filter path
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z'::TIMESTAMP ORDER BY lid", "8\t8\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z'::TIMESTAMP ORDER BY lid", "8\t8\n", "=t\n", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 1_000_000::TIMESTAMP ORDER BY lid", "7\t7\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = 1_000_000::TIMESTAMP ORDER BY lid", "7\t7\n", "=t\n", 1);
+
+                    // Numeric constants (including 0) must still be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 0 ORDER BY lid", "6\t6\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 1_000_000 ORDER BY lid", "7\t7\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = 1_000_000_000 ORDER BY lid", "7\t7\n", "=t\n", 0);
+
+                    // Out-of-range dates and late-1677 (NanosTimestampDriver.parseFloor saturation bug) must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-21T00:12:43.145224Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-21T00:12:43.145225Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-22T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854776Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854775-01:00' ORDER BY lid", "", "=tn", 0);
+
+                    // Out-of-range / NULL casts must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = NULL::TIMESTAMP ORDER BY lid", "13\t13\n", "=tn", 0);
+
+                    // Sub-microsecond literals must be skipped in both directions
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456789Z' ORDER BY lid", "", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.000000500Z' ORDER BY lid", "", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456001Z' ORDER BY lid", "", "=t\n", 0);
+                    // Sub-microsecond with UTC offset: FunctionParser truncates to micros while JIT keeps nanos
+                    assertTransitiveFilter(
+                            select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T02:00:00.123456789+02:00' ORDER BY lid",
+                            JitUtil.isJitSupported() && jitMode == SqlJitMode.JIT_MODE_ENABLED ? "" : "8\t8\n",
+                            "=t\n",
+                            0
+                    );
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2024-01-02T02:00:00.123456789+02:00' ORDER BY lid", "8\t8\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456789Z'::TIMESTAMP_NS ORDER BY lid", "", "=t\n", 0);
+
+                    // >6 digits after '.' or ':' (e.g. .123456000Z or 2024-W01-1T00:00:0012345) or ::TIMESTAMP_NS
+                    // must NOT be copied onto a TIMESTAMP target: in the Java filter, FunctionParser
+                    // promotes the literal to TIMESTAMP_NS and EqTimestampFunctionFactory runs
+                    // microsToNanos() on every row of ts_m, failing on 2300-01-01 / 9999-12-31.
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456000Z' ORDER BY lid", "8\t8\n", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456000Z'::TIMESTAMP_NS ORDER BY lid", "8\t8\n", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-W01-1T00:00:0012345' ORDER BY lid", "14\t14\n", "=t\n", 0);
+
+                    // Runtime constants and bind variables must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = now() ORDER BY lid", "", "=tn", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-02T00:00:00.123456Z"));
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid", "8\t8\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1::TIMESTAMP ORDER BY lid", "8\t8\n", "=tn", 0);
+
+                    // Re-executing a compiled query with a TIMESTAMP bind variable set to an out-of-range
+                    // date (2300-01-01) must succeed without failing on ts_n
+                    try (RecordCursorFactory factory = select(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid")) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursor("lid\trid\n8\t8\n", cursor, factory.getMetadata(), true);
+                        }
+                        bindVariableService.setTimestamp(0, MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2300-01-01T00:00:00.000000Z"));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursor("lid\trid\n", cursor, factory.getMetadata(), true);
+                        }
+                    }
+
+                    bindVariableService.clear();
+                    bindVariableService.setTimestampNano(0, NanosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-02T00:00:00.123456000Z"));
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = $1 ORDER BY lid", "8\t8\n", "=t\n", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-02T00:00:00.123456Z");
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = $1 ORDER BY lid", "8\t8\n", "=t\n", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, 1_000_000L);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid", "7\t7\n", "=tn", 0);
+                }
+
+                // Invalid / non-timestamp quoted literals fail cleanly with Invalid date (no crash in optimiser)
+                bindVariableService.clear();
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = ''", "Invalid date", 76);
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 'null'", "Invalid date", 76);
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 'not-a-timestamp'", "Invalid date", 76);
+
+                // Cross-family VARCHAR = TIMESTAMP joins must not copy filters across families, so they
+                // report join column type mismatch rather than failing on a copied filter (e.g. Invalid date)
+                assertFailure(select + "ts_vk l JOIN ts_m r ON l.vk = r.t WHERE l.vk = 'not-a-date'", "join column type mismatch", 61);
+                assertFailure(select + "ts_vk l JOIN ts_n r ON l.vk = r.tn WHERE l.vk = 'not-a-date'", "join column type mismatch", 61);
+                assertFailure(select + "ts_m l JOIN ts_vk r ON l.t = r.vk WHERE l.t = '2024-01-02'::TIMESTAMP", "join column type mismatch", 60);
+                assertFailure(select + "ts_n l JOIN ts_vk r ON l.tn = r.vk WHERE l.tn = '2024-01-02'::TIMESTAMP", "join column type mismatch", 61);
+            } finally {
+                sqlExecutionContext.setJitMode(prevJitMode);
+            }
+        });
+    }
+
+    @Test
     public void testTransitiveFilterSkipsKeysOfDifferentTypes() throws Exception {
         // The join compares SYMBOL, STRING and VARCHAR keys, and TIMESTAMP keys of either precision,
         // by value. "column = 5" follows the column's type instead: a STRING or VARCHAR column casts
@@ -11024,8 +11301,6 @@ public class JoinTest extends AbstractCairoTest {
             // a date that TIMESTAMP holds and TIMESTAMP_NS does not: the copy failed the query
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
-            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=tn", 0);
-            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=t\n", 0);
             // a join inside the sub-query: its key column has the name of a column of another type
             assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ki a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);
             assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ks a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);

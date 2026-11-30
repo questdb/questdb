@@ -33,6 +33,8 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -103,6 +105,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -835,6 +838,11 @@ public class SqlOptimiser implements Mutable {
                 || joinType == IQueryModel.JOIN_CROSS_FULL;
     }
 
+    private static boolean isMicrosInNanosRange(long micros) {
+        final long maxNanosInMicros = Long.MAX_VALUE / Nanos.MICRO_NANOS;
+        return micros >= -maxNanosInMicros && micros <= maxNanosInMicros;
+    }
+
     /**
      * Returns true for a join key column that can join with a key of another type: SYMBOL, STRING
      * and VARCHAR join with each other, as do TIMESTAMP columns of either precision. A key of
@@ -885,6 +893,27 @@ public class SqlOptimiser implements Mutable {
     ) throws SqlException {
         final ExpressionNode viewNameExpr = model.getViewNameExpr();
         return viewNameExpr != null && TableUtils.getTableFunctionView(viewNameExpr, executionContext).isDependency(tableToken);
+    }
+
+    private static boolean isSameInstantTimestampLiteral(CharSequence quotedToken, int targetType) {
+        final long micros;
+        final long nanos;
+        try {
+            micros = MicrosTimestampDriver.INSTANCE.parseQuotedLiteral(quotedToken);
+            nanos = NanosTimestampDriver.INSTANCE.parseQuotedLiteral(quotedToken);
+        } catch (NumericException e) {
+            return false;
+        }
+        if (!isMicrosInNanosRange(micros) || micros * Nanos.MICRO_NANOS != nanos) {
+            return false;
+        }
+        // A literal that FunctionParser.getAdaptiveTimestampType promotes to TIMESTAMP_NS
+        // (more than 6 digits after '.' or ':', e.g. .000000000Z or 2024-W01-1T00:00:0012345)
+        // causes EqTimestampFunctionFactory against a TIMESTAMP target in the Java filter to
+        // convert every row via CommonUtils.microsToNanos, which throws ImplicitCastException on
+        // rows outside the TIMESTAMP_NS range (e.g. 2300-01-01 or 9999-12-31). Against a
+        // TIMESTAMP_NS target, both operands are already TIMESTAMP_NS and no per-row conversion occurs.
+        return targetType == ColumnType.TIMESTAMP_NANO || !triggersAdaptiveNanoTimestamp(quotedToken);
     }
 
     /**
@@ -1286,6 +1315,34 @@ public class SqlOptimiser implements Mutable {
                 || hasFillFastPathTz)
                 && sampleByOffset != null
                 && sampleByOffset != SqlParser.ZERO_OFFSET;
+    }
+
+    /**
+     * Conservatively checks whether {@code FunctionParser.getAdaptiveTimestampType} can promote
+     * the quoted timestamp literal to {@code TIMESTAMP_NS} (a {@code '.'} or {@code ':'} followed
+     * by more than 6 consecutive ASCII digits, such as {@code .123456000Z} or
+     * {@code 2024-W01-1T00:00:0012345}).
+     */
+    private static boolean triggersAdaptiveNanoTimestamp(CharSequence quotedToken) {
+        final int hi = quotedToken.length() - 1;
+        for (int i = 1; i < hi; i++) {
+            final char sep = quotedToken.charAt(i);
+            if (sep == '.' || sep == ':') {
+                int digits = 0;
+                int j = i + 1;
+                for (; j < hi; j++) {
+                    final char c = quotedToken.charAt(j);
+                    if (c < '0' || c > '9') {
+                        break;
+                    }
+                    if (++digits > 6) {
+                        return true;
+                    }
+                }
+                i = j - 1;
+            }
+        }
+        return false;
     }
 
     // If every window column shares one identical OVER (ORDER BY <col> <dir>), returns the first such
@@ -2065,23 +2122,9 @@ public class SqlOptimiser implements Mutable {
                         if (!isTransitiveFilterSafe) {
                             continue;
                         }
-                        // The join compares keys of mixed types (SYMBOL, STRING and VARCHAR; TIMESTAMP
-                        // of either precision) by value, but "column op constant" follows the column's
-                        // type: a STRING column casts to the number it is compared with, a SYMBOL column
-                        // compares the number's text, and a TIMESTAMP column reads a number in its own
-                        // unit, and fails when a far date does not fit TIMESTAMP_NS. The derived filter
-                        // means the same as the source filter only when both key columns have the same
-                        // type, or when the keys are text and the constant is a text value (SYMBOL,
-                        // STRING, VARCHAR, or a compile-time constant non-zero CHAR). A key of any other
-                        // type joins only with its own type, so one such key proves the first. The
-                        // optimiser does not know the type of a computed key (-1).
                         final int sourceType = getJoinColumnType(joinModels, sourceIndex, name);
                         final int targetType = getJoinColumnType(joinModels, jc.aIndexes.getQuick(k), jc.aNames.getQuick(k));
-                        if ((sourceType != targetType || sourceType < 0)
-                                && isMixedTypeJoinKey(sourceType)
-                                && isMixedTypeJoinKey(targetType)
-                                && !((ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType))
-                                && isTextJoinFilterValue(constNode, sqlExecutionContext))) {
+                        if (!canCopyTransitiveFilter(sourceType, targetType, token, constNode, sqlExecutionContext)) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -2618,6 +2661,47 @@ public class SqlOptimiser implements Mutable {
             } while (true);
         }
         return model;
+    }
+
+    /**
+     * Checks whether copying a {@code column op constant} filter across a join equality from
+     * {@code sourceType} to {@code targetType} preserves query semantics.
+     * <p>
+     * Joins compare keys of mixed types ({@code SYMBOL}/{@code STRING}/{@code VARCHAR};
+     * {@code TIMESTAMP}/{@code TIMESTAMP_NS}) by value, whereas {@code column op constant} follows
+     * the column's own type: a {@code STRING} column casts to the number it is compared with, a
+     * {@code SYMBOL} column compares the number's text, and a {@code TIMESTAMP} column interprets
+     * a number in its own unit and fails when a far date does not fit {@code TIMESTAMP_NS}.
+     * Copying is safe when both keys share a known type, when either key is a non-mixed type
+     * (which joins only with its own type), or within a single mixed-type family when the constant
+     * has identical semantics on both sides. Cross-family pairs (e.g. text vs timestamp) return
+     * {@code false} so invalid joins are rejected with a type mismatch rather than failing on a
+     * copied filter. The optimiser does not know the type of a computed key ({@code -1}).
+     */
+    private boolean canCopyTransitiveFilter(
+            int sourceType,
+            int targetType,
+            CharSequence token,
+            ExpressionNode constNode,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if ((sourceType == targetType && sourceType >= 0)
+                || !isMixedTypeJoinKey(sourceType)
+                || !isMixedTypeJoinKey(targetType)) {
+            return true;
+        }
+        final boolean hasText = ColumnType.isSymbolOrStringOrVarchar(sourceType)
+                || ColumnType.isSymbolOrStringOrVarchar(targetType);
+        final boolean hasTimestamp = ColumnType.isTimestamp(sourceType)
+                || ColumnType.isTimestamp(targetType);
+        if (hasText && !hasTimestamp) {
+            return isTextJoinFilterValue(constNode, sqlExecutionContext);
+        }
+        if (hasTimestamp && !hasText) {
+            return joinOps.get(token) == JOIN_OP_EQUAL
+                    && isTimestampJoinFilterValue(constNode, targetType, sqlExecutionContext);
+        }
+        return false;
     }
 
     // pushing predicates to sample by model is only allowed for sample by fill none align to calendar and expressions on non-timestamp columns
@@ -7054,6 +7138,48 @@ public class SqlOptimiser implements Mutable {
             // Only allow compile-time constant non-zero CHAR; runtime-constant CHAR (e.g. $1::CHAR)
             // can evaluate to (char) 0 at runtime with divergent NULL/"\u0000" semantics across text types.
             return type == ColumnType.CHAR && function.isConstant() && function.getChar(null) != 0;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
+    }
+
+    private boolean isTimestampJoinFilterValue(
+            ExpressionNode node,
+            int targetType,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null || node.type == BIND_VARIABLE) {
+            return false;
+        }
+        if (node.type == CONSTANT) {
+            return Chars.isQuoted(node.token) && isSameInstantTimestampLiteral(node.token, targetType);
+        }
+        // Reject expressions with undefined bind variables, columns or subqueries before calling
+        // functionParser so probing never mutates bindVariableService or compiles a subquery.
+        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService())) {
+            return false;
+        }
+        Function function = null;
+        try {
+            function = functionParser.parseFunction(
+                    ExpressionNode.deepClone(expressionNodePool, node),
+                    EmptyRecordMetadata.INSTANCE,
+                    sqlExecutionContext
+            );
+            if (function == null || !function.isConstant()) {
+                return false;
+            }
+            final int type = function.getType();
+            if (type == ColumnType.TIMESTAMP_MICRO) {
+                return isMicrosInNanosRange(function.getTimestamp(null));
+            }
+            if (type == ColumnType.TIMESTAMP_NANO && targetType == ColumnType.TIMESTAMP_NANO) {
+                final long nanos = function.getTimestamp(null);
+                return nanos != Numbers.LONG_NULL && nanos % Nanos.MICRO_NANOS == 0;
+            }
+            return false;
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
             return false;
         } finally {
