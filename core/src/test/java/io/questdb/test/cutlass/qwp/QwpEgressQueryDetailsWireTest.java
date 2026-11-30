@@ -65,22 +65,25 @@ import java.util.Arrays;
 /**
  * End-to-end coverage of the query-details flags of {@code QUERY_REQUEST}:
  * {@code QUERY_FLAG_ERROR_POSITION}, {@code QUERY_FLAG_STATS},
- * {@code QUERY_FLAG_COUNT_ROWS}, {@code QUERY_FLAG_SKIP_ROWS} and
- * {@code QUERY_FLAG_MAX_ROWS}, which give a QWP client what /exec reports: the
- * error position, the timings and JIT use, and the size of a result it pages
- * through.
+ * {@code QUERY_FLAG_COUNT_ROWS}, {@code QUERY_FLAG_SKIP_ROWS},
+ * {@code QUERY_FLAG_MAX_ROWS} and {@code QUERY_FLAG_DESIGNATED_TIMESTAMP},
+ * which give a QWP client what /exec reports: the error position, the timings
+ * and JIT use, the size of a result it pages through, and the result's
+ * designated timestamp.
  * <p>
  * The tests drive the raw wire and decode the server's frames here, so they pin
  * the bytes of each trailer and also send requests a correct client never
  * sends, such as one cut short; {@link QwpEgressQueryDetailsClientTest} sends
  * the same flags through the pinned {@code java-questdb-client}. What they
  * assert is the server's output, checked against independent oracles: /exec on
- * the same server for positions, row counts and JIT use, and SQL {@code LIMIT}
- * and {@code count(*)} through the pinned client for row windows. The servers
- * run with the randomised send and receive fragmentation of
- * {@link AbstractQwpBootstrapTest}, so the trailers also cross parked sends.
+ * the same server for positions, row counts, JIT use and designated
+ * timestamps, and SQL {@code LIMIT} and {@code count(*)} through the pinned
+ * client for row windows. The servers run with the randomised send and receive
+ * fragmentation of {@link AbstractQwpBootstrapTest}, so the trailers also cross
+ * parked sends.
  */
 public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
+    private static final int DESIGNATED_TIMESTAMP = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
     private static final int DETAILS = QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS;
     private static final int WINDOW = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
@@ -170,6 +173,238 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                     Assert.assertEquals(n, end.readRowCount());
                     end.assertEnd();
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testDesignatedTimestampDoesNotLeakToNextQuery() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                createWindowTable(serverMain, 3);
+                ResultEnd designated = conn.query(1, "SELECT x, ts FROM qd_window", DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+                Assert.assertEquals(1, designated.readDesignatedTimestamp());
+                designated.assertEnd();
+
+                // the next result has no designated timestamp
+                ResultEnd none = conn.query(2, "SELECT x FROM long_sequence(3)", DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, none.readDesignatedTimestamp());
+                none.assertEnd();
+
+                // a statement and an error in between report none
+                conn.query(3, "CREATE TABLE qd_other (x LONG)", DESIGNATED_TIMESTAMP, 0, 0).execDone().assertEnd();
+                conn.query(4, "SELECT x FROM qd_missing", DESIGNATED_TIMESTAMP, 0, 0).queryError().assertEnd();
+
+                // and the next query reports the index of its own result
+                ResultEnd moved = conn.query(5, "SELECT ts, x FROM qd_window", DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+                Assert.assertEquals(0, moved.readDesignatedTimestamp());
+                moved.assertEnd();
+
+                // the same SQL without the flag: a baseline RESULT_END
+                Response plain = conn.query(6, "SELECT ts, x FROM qd_window", 0, 0, 0);
+                Assert.assertEquals(1, plain.batches);
+                ResultEnd plainEnd = plain.resultEnd();
+                Assert.assertEquals(3, plainEnd.totalRows);
+                plainEnd.assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testDesignatedTimestampFollowsAlteredTable() throws Exception {
+        // A cached SELECT * goes stale when a column ahead of the designated
+        // timestamp is dropped. The recompiled query reports where the
+        // designated timestamp sits now.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                serverMain.execute("CREATE TABLE qd_alter (a LONG, b LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_alter VALUES (1, 2, 3::TIMESTAMP)");
+                serverMain.awaitTable("qd_alter");
+                final String sql = "SELECT * FROM qd_alter";
+                long requestId = 1;
+                Assert.assertEquals(2, designatedTimestamp(conn, requestId++, sql));
+                // from the select cache
+                Assert.assertEquals(2, designatedTimestamp(conn, requestId++, sql));
+
+                serverMain.execute("ALTER TABLE qd_alter DROP COLUMN a");
+                serverMain.awaitTable("qd_alter");
+                Assert.assertEquals(execDesignatedTimestamp(sql), designatedTimestamp(conn, requestId++, sql));
+                Assert.assertEquals(1, designatedTimestamp(conn, requestId++, sql));
+
+                // a column added behind it leaves it in place
+                serverMain.execute("ALTER TABLE qd_alter ADD COLUMN c LONG");
+                serverMain.awaitTable("qd_alter");
+                Assert.assertEquals(1, designatedTimestamp(conn, requestId, sql));
+            }
+        });
+    }
+
+    @Test
+    public void testDesignatedTimestampIgnoredByStatementsAndErrors() throws Exception {
+        // Only RESULT_END carries the designated timestamp: EXEC_DONE and
+        // QUERY_ERROR keep the trailers of their own flags.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startFragmented(PropertyKey.HTTP_FROZEN_CLOCK.getEnvVarName(), "true");
+                 WireConnection conn = new WireConnection(maxBatchRows(7))) {
+                ExecDone created = conn.query(1, "CREATE TABLE qd_stmt (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        DESIGNATED_TIMESTAMP, 0, 0).execDone();
+                Assert.assertEquals(CompiledQuery.CREATE_TABLE, created.opType);
+                created.assertEnd();
+
+                ExecDone inserted = conn.query(2, "INSERT INTO qd_stmt VALUES (1, 1::TIMESTAMP)",
+                        DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_STATS, 0, 0).execDone();
+                Assert.assertEquals(1, inserted.rowsAffected);
+                inserted.readStats().assertFrozen(false);
+                inserted.assertEnd();
+
+                ExecDone empty = conn.query(3, "-- only a comment", DESIGNATED_TIMESTAMP, 0, 0).execDone();
+                Assert.assertEquals(CompiledQuery.EMPTY, empty.opType);
+                empty.assertEnd();
+
+                // an error before the first batch
+                QueryError baseline = conn.query(4, "SELECT x FROM qd_missing", DESIGNATED_TIMESTAMP, 0, 0).queryError();
+                Assert.assertEquals("[14] table does not exist [table=qd_missing]", baseline.message);
+                baseline.assertEnd();
+                QueryError positioned = conn.query(5, "SELECT x FROM qd_missing",
+                        DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION, 0, 0).queryError();
+                Assert.assertEquals(14, positioned.readPosition());
+                positioned.assertEnd();
+
+                // an error after the first batch, whose schema had gone out; the
+                // filter fails at x = 10, whose 10 * 1_000 does not fit DECIMAL(4,0)
+                Response failed = conn.query(6, "SELECT * FROM (SELECT x, x::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) "
+                        + "WHERE (x * 1_000)::DECIMAL(4,0) > 0::DECIMAL(4,0)", DESIGNATED_TIMESTAMP, 0, 0);
+                Assert.assertEquals(1, failed.batches);
+                QueryError midStream = failed.queryError();
+                Assert.assertEquals("inconvertible value: 10000 [LONG -> DECIMAL(4,0)]", midStream.message);
+                midStream.assertEnd();
+
+                // the connection stays usable
+                ResultEnd end = conn.query(7, "SELECT * FROM qd_stmt", DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+                Assert.assertEquals(1, end.readDesignatedTimestamp());
+                end.assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testDesignatedTimestampMatchesExec() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection(maxBatchRows(4))) {
+                createWindowTable(serverMain, 10);
+                // the designated timestamp between other columns, at nanosecond precision
+                serverMain.execute("CREATE TABLE qd_ns (s SYMBOL, ts TIMESTAMP_NS, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_ns SELECT (x % 3)::SYMBOL, (x * 1_000)::TIMESTAMP_NS, x * 1.5 FROM long_sequence(10)");
+                serverMain.awaitTable("qd_ns");
+                // a non-partitioned table, which is not a WAL table
+                serverMain.execute("CREATE TABLE qd_plain (ts TIMESTAMP, x LONG) TIMESTAMP(ts)");
+                serverMain.execute("INSERT INTO qd_plain SELECT x::TIMESTAMP, x FROM long_sequence(10)");
+                // documented semantics first, then shapes whose index only /exec knows
+                final Object[][] knownQueries = {
+                        {"SELECT * FROM qd_window", 1},
+                        {"SELECT ts, x FROM qd_window", 0},
+                        {"SELECT x FROM qd_window", QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP},
+                        {"SELECT x FROM long_sequence(3)", QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP},
+                        {"SELECT * FROM qd_ns", 1},
+                        {"SELECT * FROM qd_plain", 0},
+                        // an empty result still describes its columns
+                        {"SELECT * FROM qd_window WHERE x < 0", 1},
+                        {"SELECT * FROM (SELECT x, x::TIMESTAMP t FROM long_sequence(3)) TIMESTAMP(t)", 1},
+                };
+                final String[] otherQueries = {
+                        "SELECT x, ts t FROM qd_window",
+                        "SELECT * FROM qd_window WHERE x > 5",
+                        "SELECT * FROM qd_window ORDER BY ts DESC",
+                        "SELECT * FROM qd_window ORDER BY x DESC",
+                        "SELECT * FROM qd_window LIMIT 3",
+                        "SELECT * FROM qd_window LIMIT -3",
+                        "SELECT ts, count() FROM qd_window SAMPLE BY 1s",
+                        "SELECT x % 3 k, count() FROM qd_window GROUP BY k",
+                        "SELECT * FROM qd_ns LATEST ON ts PARTITION BY s",
+                        "SELECT * FROM qd_ns WHERE s = '1'",
+                        "SELECT * FROM (SELECT ts, x FROM qd_window WHERE x > 2)",
+                        "WITH t AS (SELECT x, ts FROM qd_window) SELECT * FROM t",
+                        "SELECT * FROM qd_window a ASOF JOIN qd_plain b",
+                        "SELECT * FROM qd_window a JOIN qd_plain b ON a.x = b.x",
+                        "SELECT * FROM qd_window UNION ALL SELECT * FROM qd_window",
+                        "SELECT x, ts, row_number() OVER (ORDER BY ts DESC) FROM qd_window",
+                        "EXPLAIN SELECT * FROM qd_window",
+                };
+                final ObjList<String> queries = new ObjList<>();
+                for (Object[] q : knownQueries) {
+                    final String sql = (String) q[0];
+                    Assert.assertEquals(sql, q[1], execDesignatedTimestamp(sql));
+                    queries.add(sql);
+                }
+                for (String sql : otherQueries) {
+                    queries.add(sql);
+                }
+                // alone, then behind the row count and the statistics, through the
+                // page-frame path and through a row window; each SQL twice, the
+                // second time from the select cache
+                final long[] flagSets = {
+                        DESIGNATED_TIMESTAMP,
+                        DESIGNATED_TIMESTAMP | DETAILS | WINDOW,
+                };
+                long requestId = 1;
+                for (int i = 0, n = queries.size(); i < n; i++) {
+                    final String sql = queries.getQuick(i);
+                    final int expected = execDesignatedTimestamp(sql);
+                    for (long flags : flagSets) {
+                        for (int run = 0; run < 2; run++) {
+                            final ResultEnd end = conn.query(requestId++, sql, flags, 1, 5).resultEnd();
+                            if ((flags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0) {
+                                Assert.assertEquals(sql, execCount(sql), end.readRowCount());
+                                end.readStats();
+                            }
+                            Assert.assertEquals(sql + " [flags=" + flags + ']', expected, end.readDesignatedTimestamp());
+                            end.assertEnd();
+                        }
+                    }
+                }
+
+                // a bind variable
+                conn.send(QwpWireTestFixtures.buildQueryRequest(requestId, "SELECT * FROM qd_window WHERE x > $1", 0,
+                        DESIGNATED_TIMESTAMP, 0, 0, 5));
+                final Response bound = conn.readResponse(requestId);
+                Assert.assertEquals("x > 5 leaves 6, 7, 8 and 9", 4, bound.longs.size());
+                final ResultEnd boundEnd = bound.resultEnd();
+                Assert.assertEquals(1, boundEnd.readDesignatedTimestamp());
+                boundEnd.assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testDesignatedTimestampOfStreamingQuerySurvivesRejectedRequest() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection(maxBatchRows(7))) {
+                createWindowTable(serverMain, 100);
+                // the first query streams one batch, then waits for credit
+                conn.send(QwpWireTestFixtures.buildQueryRequest(1, "SELECT x, ts FROM qd_window", 1, DESIGNATED_TIMESTAMP, 0, 0));
+                Response r = new Response();
+                conn.readBatch(r, 1);
+                Assert.assertEquals(7, r.longs.size());
+
+                // a second request while it waits, for a result without a
+                // designated timestamp, is rejected before it runs
+                conn.send(QwpWireTestFixtures.buildQueryRequest(2, "SELECT x FROM long_sequence(3)", 0, DESIGNATED_TIMESTAMP, 0, 0));
+                QueryError rejected = conn.readResponse(2).queryError();
+                Assert.assertEquals("Phase 1 egress supports a single in-flight query per connection", rejected.message);
+                rejected.assertEnd();
+
+                // the first query ends with its own designated timestamp
+                conn.send(QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
+                conn.readResponse(1, r);
+                Assert.assertEquals(100, r.longs.size());
+                ResultEnd end = r.resultEnd();
+                Assert.assertEquals(100, end.totalRows);
+                Assert.assertEquals(1, end.readDesignatedTimestamp());
+                end.assertEnd();
             }
         });
     }
@@ -1039,7 +1274,8 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 QwpEgressMsgKind.QUERY_FLAG_STATS,
                 QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS,
-                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
+                QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
         );
     }
 
@@ -1186,9 +1422,11 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
             long requestId = 2;
             for (int withTrailers = 0; withTrailers < 2; withTrailers++) {
                 final long flags = withTrailers == 1
-                        ? QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS
+                        ? QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS | DESIGNATED_TIMESTAMP
                         : 0;
-                final int resultEndMaxBytes = QwpEgressUpgradeProcessor.resultEndWorstCase(withTrailers == 1, withTrailers == 1);
+                final int resultEndMaxBytes = QwpEgressUpgradeProcessor.resultEndWorstCase(
+                        withTrailers == 1, withTrailers == 1, withTrailers == 1
+                );
                 // the batch frame takes a 10-byte WebSocket header and its QWP bytes
                 for (int frameSize = sendBufferSize - resultEndMaxBytes - 4; frameSize <= sendBufferSize - resultEndMaxBytes + 4; frameSize++) {
                     final int length = frameSize - 10 - overhead;
@@ -1201,6 +1439,7 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                     if (withTrailers == 1) {
                         Assert.assertEquals(msg, 1, end.readRowCount());
                         end.readStats().assertFrozen(false);
+                        Assert.assertEquals(msg, QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, end.readDesignatedTimestamp());
                     }
                     end.assertEnd();
                 }
@@ -1213,6 +1452,17 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         for (int i = 0; i < count; i++) {
             Assert.assertEquals(first + i, actual.getQuick(i));
         }
+    }
+
+    /**
+     * Runs {@code sql} with {@code QUERY_FLAG_DESIGNATED_TIMESTAMP} alone and
+     * returns the designated timestamp its RESULT_END reports.
+     */
+    private static int designatedTimestamp(WireConnection conn, long requestId, String sql) throws Exception {
+        final ResultEnd end = conn.query(requestId, sql, DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+        final int index = end.readDesignatedTimestamp();
+        end.assertEnd();
+        return index;
     }
 
     private static byte[] cancelFrame(long requestId) {
@@ -1330,6 +1580,11 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
             super(rd);
             finalSeq = rd.varint();
             totalRows = rd.varint();
+        }
+
+        int readDesignatedTimestamp() {
+            Assert.assertEquals("designated_timestamp is an i32", Integer.BYTES, rd.remaining());
+            return rd.i32();
         }
 
         long readRowCount() {

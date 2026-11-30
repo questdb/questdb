@@ -216,15 +216,18 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     private int pendingHandshakeBytes;
     // Per-query details: the query_flags of the request being served, the row
-    // window, and what QUERY_FLAG_STATS and QUERY_FLAG_COUNT_ROWS report. Reset
-    // by beginQuery() when a QUERY_REQUEST is accepted, and kept past
-    // endStreaming(), because the terminator frames are written after the
-    // cursor is released. Cleared with the connection.
+    // window, and what QUERY_FLAG_STATS, QUERY_FLAG_COUNT_ROWS and
+    // QUERY_FLAG_DESIGNATED_TIMESTAMP report. Reset by beginQuery() when a
+    // QUERY_REQUEST is accepted, and kept past endStreaming(), because the
+    // terminator frames are written after the cursor is released. Cleared with
+    // the connection.
     private long queryClientWaitNanos;
     // Start of the open client-wait interval, -1 when the query is not parked.
     private long queryClientWaitStartNanos = -1;
     private long queryCompileNanos;
     private long queryCountNanos;
+    // Index of the result's designated timestamp column.
+    private int queryDesignatedTimestamp = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
     private long queryFlags;
     // Rows in the whole result set, -1 until counted.
     private long queryRowCount = -1;
@@ -1004,6 +1007,16 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * Index of the designated timestamp column of the current query's result,
+     * set by {@link #setQueryDesignatedTimestamp};
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} until then, and for a
+     * result without one.
+     */
+    public int getQueryDesignatedTimestamp() {
+        return queryDesignatedTimestamp;
+    }
+
+    /**
      * Time since {@link #beginQuery()} accepted the current request.
      */
     public long getQueryElapsedNanos() {
@@ -1108,6 +1121,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     public SymbolTableSource getStreamingSymbolTableSource() {
         return streamingPageFrameCursor != null ? streamingPageFrameCursor : streamingCursor;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}.
+     */
+    public boolean isDesignatedTimestampRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0;
     }
 
     /**
@@ -1373,6 +1393,15 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * Takes the index of the designated timestamp column of the result the
+     * current query streams, as its {@code RecordMetadata.getTimestampIndex()}
+     * reports it.
+     */
+    public void setQueryDesignatedTimestamp(int columnIndex) {
+        this.queryDesignatedTimestamp = columnIndex;
+    }
+
+    /**
      * Takes the {@code query_flags} and the row-window limit of the decoded
      * request. Until this runs, {@link #beginQuery()} leaves the flags at 0, so
      * a request that fails to decode is answered with the baseline frames.
@@ -1460,6 +1489,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         queryStartNanos = 0;
         queryCompileNanos = 0;
         queryCountNanos = 0;
+        queryDesignatedTimestamp = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         queryClientWaitNanos = 0;
         queryClientWaitStartNanos = -1;
         isQueryJitCompiled = false;

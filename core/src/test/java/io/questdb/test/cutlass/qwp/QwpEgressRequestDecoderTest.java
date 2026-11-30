@@ -750,10 +750,10 @@ public class QwpEgressRequestDecoderTest {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int len = writeBindScaffold(buf, 0);
             long p = buf + len;
-            // bit0 (RESET_DICT) + bit7 (unknown) = 0x81
-            p = QwpVarint.encode(p, 0x81L);
+            // bit0 (RESET_DICT) + bit8 (unknown) = 0x101
+            p = QwpVarint.encode(p, 0x101L);
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x81L, decoder.queryFlags);
+            Assert.assertEquals(0x101L, decoder.queryFlags);
             Assert.assertTrue("RESET_DICT bit must be detectable alongside unknown bits",
                     (decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0);
         });

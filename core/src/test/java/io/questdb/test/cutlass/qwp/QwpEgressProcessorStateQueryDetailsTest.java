@@ -44,7 +44,8 @@ import org.junit.Test;
  * Unit coverage of the per-query details {@link QwpEgressProcessorState} keeps
  * for the {@code QUERY_REQUEST} query-details flags: the durations
  * {@code QUERY_FLAG_STATS} reports, measured against a clock the test sets by
- * hand, and the result-set size {@code QUERY_FLAG_COUNT_ROWS} reports. The
+ * hand, the result-set size {@code QUERY_FLAG_COUNT_ROWS} reports, and the
+ * designated timestamp {@code QUERY_FLAG_DESIGNATED_TIMESTAMP} reports. The
  * wire behaviour is covered by {@link QwpEgressQueryDetailsWireTest}.
  */
 public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
@@ -59,6 +60,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             state.setQueryDetails(allDetailFlags(), 10);
             state.addQueryCompileNanos(7);
             state.setQueryJitCompiled(true);
+            state.setQueryDesignatedTimestamp(2);
             state.onRowWindowRowsSkipped(3);
             state.onRowWindowRowsAppended(4);
             state.parkSqlExecutionOwner();
@@ -67,6 +69,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             state.computeQueryRowCount(true, null);
             Assert.assertEquals(7, state.getQueryRowCount());
             Assert.assertEquals(100, state.getQueryClientWaitNanos());
+            Assert.assertTrue(state.isDesignatedTimestampRequested());
+            Assert.assertEquals(2, state.getQueryDesignatedTimestamp());
 
             clock.ticks = 5_000;
             state.beginQuery();
@@ -101,6 +105,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             state.setQueryDetails(allDetailFlags(), 10);
             state.addQueryCompileNanos(7);
             state.setQueryJitCompiled(true);
+            state.setQueryDesignatedTimestamp(0);
             state.onRowWindowRowsSkipped(3);
             state.onRowWindowRowsAppended(4);
             state.computeQueryRowCount(true, null);
@@ -163,7 +168,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             final int[] flags = {
                     QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION,
                     QwpEgressMsgKind.QUERY_FLAG_STATS,
-                    QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+                    QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
+                    QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
             };
             for (int set : flags) {
                 state.setQueryDetails(set | QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, Long.MAX_VALUE);
@@ -171,14 +177,16 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_STATS, state.isStatsRequested());
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, state.isRowCountRequested());
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, state.isRowCountPending());
+                Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, state.isDesignatedTimestampRequested());
             }
             // the row-window bits, the reserved timeout bit and unknown bits
             // request none of the details
             state.setQueryDetails(QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
-                    | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | 0x80, 5);
+                    | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | 0x100, 5);
             Assert.assertFalse(state.isErrorPositionRequested());
             Assert.assertFalse(state.isStatsRequested());
             Assert.assertFalse(state.isRowCountRequested());
+            Assert.assertFalse(state.isDesignatedTimestampRequested());
             Assert.assertEquals(5, state.getRowWindowRemaining());
         }
     }
@@ -200,21 +208,27 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             // The space streamResults keeps for RESULT_END behind the last batch, from
             // the spec: WebSocket header (at most 10) + QWP header (12) + msg_kind (1)
             // + request_id (8) + final_seq and total_rows varints (at most 10 each),
-            // plus a row_count varint (10) and the statistics block of four varints
-            // and a flags byte (41) when the request asks for them.
-            Assert.assertEquals(51, QwpEgressUpgradeProcessor.resultEndWorstCase(false, false));
-            Assert.assertEquals(61, QwpEgressUpgradeProcessor.resultEndWorstCase(true, false));
-            Assert.assertEquals(92, QwpEgressUpgradeProcessor.resultEndWorstCase(false, true));
-            Assert.assertEquals(102, QwpEgressUpgradeProcessor.resultEndWorstCase(true, true));
+            // plus a row_count varint (10), the statistics block of four varints
+            // and a flags byte (41) and the designated_timestamp i32 (4) when the
+            // request asks for them.
+            Assert.assertEquals(51, QwpEgressUpgradeProcessor.resultEndWorstCase(false, false, false));
+            Assert.assertEquals(61, QwpEgressUpgradeProcessor.resultEndWorstCase(true, false, false));
+            Assert.assertEquals(92, QwpEgressUpgradeProcessor.resultEndWorstCase(false, true, false));
+            Assert.assertEquals(102, QwpEgressUpgradeProcessor.resultEndWorstCase(true, true, false));
+            Assert.assertEquals(55, QwpEgressUpgradeProcessor.resultEndWorstCase(false, false, true));
+            Assert.assertEquals(65, QwpEgressUpgradeProcessor.resultEndWorstCase(true, false, true));
+            Assert.assertEquals(96, QwpEgressUpgradeProcessor.resultEndWorstCase(false, true, true));
+            Assert.assertEquals(106, QwpEgressUpgradeProcessor.resultEndWorstCase(true, true, true));
 
             // The longest RESULT_END the writer composes, every value at the widest a
             // long takes (9 varint bytes), fits the reservation.
             final int bufSize = 256;
             final long buf = Unsafe.malloc(bufSize, MemoryTag.NATIVE_DEFAULT);
             try {
-                for (int details = 0; details < 4; details++) {
+                for (int details = 0; details < 8; details++) {
                     final boolean isRowCountRequested = (details & 1) != 0;
                     final boolean isStatsRequested = (details & 2) != 0;
+                    final boolean isDesignatedTimestampRequested = (details & 4) != 0;
                     try (QwpEgressProcessorState state = new QwpEgressProcessorState(configuration, clock)) {
                         clock.ticks = 0;
                         clock.step = 0;
@@ -222,9 +236,12 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                         state.setQueryDetails(
                                 (isRowCountRequested ? QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS : 0)
                                         | (isStatsRequested ? QwpEgressMsgKind.QUERY_FLAG_STATS : 0)
+                                        | (isDesignatedTimestampRequested ? QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP : 0)
                                         | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
                                 1
                         );
+                        // the widest index a result has: its last column
+                        state.setQueryDesignatedTimestamp(QwpConstants.MAX_COLUMNS_PER_TABLE - 1);
                         state.addQueryCompileNanos(Long.MAX_VALUE);
                         state.parkSqlExecutionOwner();
                         clock.ticks = Long.MAX_VALUE;
@@ -247,17 +264,25 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                         final long bodyEnd = QwpEgressUpgradeProcessor.writeResultEndBody(
                                 bodyStart, state, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE
                         );
-                        final String msg = "rowCount=" + isRowCountRequested + ", stats=" + isStatsRequested;
+                        final String msg = "rowCount=" + isRowCountRequested + ", stats=" + isStatsRequested
+                                + ", designatedTimestamp=" + isDesignatedTimestampRequested;
                         Assert.assertEquals(
                                 msg,
                                 QwpEgressFrameWriter.WS_HEADER_RESERVATION + QwpConstants.HEADER_SIZE + 1 + 8 + 9 + 9
-                                        + (isRowCountRequested ? 9 : 0) + (isStatsRequested ? 4 * 9 + 1 : 0),
+                                        + (isRowCountRequested ? 9 : 0) + (isStatsRequested ? 4 * 9 + 1 : 0)
+                                        + (isDesignatedTimestampRequested ? 4 : 0),
                                 bodyEnd - buf
                         );
                         Assert.assertTrue(
                                 msg,
-                                bodyEnd - buf <= QwpEgressUpgradeProcessor.resultEndWorstCase(isRowCountRequested, isStatsRequested)
+                                bodyEnd - buf <= QwpEgressUpgradeProcessor.resultEndWorstCase(
+                                        isRowCountRequested, isStatsRequested, isDesignatedTimestampRequested
+                                )
                         );
+                        if (isDesignatedTimestampRequested) {
+                            // the last trailer, as a little-endian i32
+                            Assert.assertEquals(msg, QwpConstants.MAX_COLUMNS_PER_TABLE - 1, Unsafe.getInt(bodyEnd - Integer.BYTES));
+                        }
                     }
                 }
             } finally {
@@ -357,7 +382,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
 
     private static int allDetailFlags() {
         return QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION | QwpEgressMsgKind.QUERY_FLAG_STATS
-                | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+                | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+                | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
     }
 
     private static void assertNoDetails(QwpEgressProcessorState state) {
@@ -365,6 +391,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
         Assert.assertFalse(state.isStatsRequested());
         Assert.assertFalse(state.isRowCountRequested());
         Assert.assertFalse(state.isRowCountPending());
+        Assert.assertFalse(state.isDesignatedTimestampRequested());
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, state.getQueryDesignatedTimestamp());
         Assert.assertFalse(state.isQueryJitCompiled());
         Assert.assertEquals(0, state.getQueryCompileNanos());
         Assert.assertEquals(0, state.getQueryCountNanos());
