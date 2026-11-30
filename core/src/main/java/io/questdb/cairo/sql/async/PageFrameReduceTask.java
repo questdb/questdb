@@ -501,10 +501,12 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
 
     void collected(boolean forceCollect) {
         final long taskCount = frameSequence.getTaskCount();
+        final boolean isReadyToDispatch = frameSequence.isReadyToDispatch();
 
         // tasks are published in ascending order, so when we see the last task index
-        // we free up the remaining resources
-        if (taskIndex + 1 == taskCount) {
+        // we free up the remaining resources. Before prepareForDispatch() has listed
+        // every frame (lazy local prefix), taskCount only counts frames pulled so far.
+        if (isReadyToDispatch && taskIndex + 1 == taskCount) {
             frameSequence.markAsDone();
         }
 
@@ -515,7 +517,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         // What we are avoiding here is resetting capacity on 1000 tasks given our queue size
         // is 32 items. If our particular producer resizes queue items to 10x of the initial size
         // we let these sizes stick until produce starts to wind down.
-        if (forceCollect || taskIndex >= taskCount - frameQueueCapacity) {
+        if (forceCollect || (isReadyToDispatch && taskIndex >= taskCount - frameQueueCapacity)) {
             clear();
         } else {
             // Never keep parquet buffers around to avoid OOM even if there is an ongoing query.
