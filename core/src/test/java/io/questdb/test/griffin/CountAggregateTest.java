@@ -276,7 +276,7 @@ public class CountAggregateTest extends AbstractCairoTest {
     public void testCountOfNullConstantCountsNoRows() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
-            for (String count : new String[]{"count(NaN)", "count(nan)", "count(NULL)", "count(NaN::double)", "count(NaN::float)", "count('NaN'::double)"}) {
+            for (String count : new String[]{"count(NaN)", "count(nan)", "count(NULL)", "count(NaN::double)", "count(NaN::float)", "count('NaN'::double)", "count(NULL::char)"}) {
                 assertAggregate("SELECT " + count + " FROM lp_count", "count\n0\n", 0);
                 assertAggregate("SELECT " + count + " FROM lp_count WHERE id > 1", "count\n0\n", 0);
                 assertAggregate("SELECT * FROM (SELECT " + count + " c FROM lp_count)", "c\n0\n", 0);

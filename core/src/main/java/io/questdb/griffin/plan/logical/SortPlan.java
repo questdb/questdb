@@ -242,6 +242,14 @@ public final class SortPlan extends ForwardingPlan {
         PARALLEL_TOP_K;
 
         /**
+         * Whether the algorithm sorts only under the LIMIT over the sort, keeping the rows it selects: the limited
+         * sorts, which keep row ids or copies of the rows, see {@link #isRowCopied}, and the top-K, see {@link #isTopK}.
+         */
+        public boolean isBounded() {
+            return this == LIMITED || this == PRESORTED_LIMITED || this == COPIED_LIMITED || this == PRESORTED_COPIED_LIMITED || isTopK();
+        }
+
+        /**
          * Whether the algorithm builds no sort, as the input delivers the order.
          */
         public boolean isInputOrder() {
@@ -262,6 +270,14 @@ public final class SortPlan extends ForwardingPlan {
          */
         public boolean isRowCopied() {
             return this == MATERIALIZED || this == COPIED_LIMITED || this == PRESORTED_COPIED_LIMITED;
+        }
+
+        /**
+         * Whether the algorithm keeps the top rows of the LIMIT over the sort, which a count bounds, see
+         * {@link #isBounded}: the long top-K and the parallel ones.
+         */
+        public boolean isTopK() {
+            return this == LONG_TOP_K || this == PARALLEL_TOP_K || this == PARALLEL_FILTERED_TOP_K;
         }
     }
 }

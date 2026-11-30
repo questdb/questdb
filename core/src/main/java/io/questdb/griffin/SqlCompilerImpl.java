@@ -320,7 +320,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.expressionRewriter = newExpressionRewriter(functionParser);
             this.functionInstantiator = newFunctionInstantiator(functionParser);
             this.joinGraphBuilder = new JoinGraphBuilder(planNodePools, temporaries);
-            this.codeGenerator = new SqlCodeGenerator(configuration, functionResolver, characterStore, asm,
+            this.codeGenerator = new SqlCodeGenerator(configuration, characterStore, asm,
                     entityColumnFilter, emptySchema, planTables, expressionRewriter, functionInstantiator, functionSources, temporaries);
             this.vacuumColumnVersions = new VacuumColumnVersions(engine);
 

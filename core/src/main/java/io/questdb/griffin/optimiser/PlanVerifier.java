@@ -119,6 +119,7 @@ public final class PlanVerifier {
     public static final String HORIZON_CONSUMER = "horizon join consumer contradicts whether an aggregate reads it directly";
     public static final String HORIZON_JOIN_SHAPE = "horizon join output does not start with the master columns";
     public static final String HORIZON_SLAVE_TIME_FRAME = "horizon join slave serves no time-frame cursors";
+    public static final String INPUT_COPY = "physical choice keeps copies of the rows of an input with a column no copy holds";
     public static final String INPUT_NULL = "input is null";
     public static final String INPUT_RANDOM_ACCESS = "physical choice reads an input by row id that lacks random access";
     public static final String INPUT_RECOMPUTED = "physical choice reads an input again that computes its rows again although a copy could hold them";
