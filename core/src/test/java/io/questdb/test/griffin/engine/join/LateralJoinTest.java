@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
@@ -104,6 +105,64 @@ public class LateralJoinTest extends AbstractCairoTest {
                             3\tnull
                             """);
         });
+    }
+
+    @Test
+    public void testConstantSubstitutedIntoCallThatComparesNothing() throws Exception {
+        // Decorrelation substitutes the value a LEFT LATERAL subquery selects into a call of the ON condition that
+        // compares no text, which then reads only constants, or a bind variable: the call is constant, or runtime
+        // constant, as the function built from it reports under plan paranoia, and keeps the rows the same call over
+        // the value written in place keeps.
+        final boolean isParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (t2 TIMESTAMP, s STRING, v INT)");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000001Z', 1),
+                            ('2024-01-02T00:00:00.000002Z', 'x', 2),
+                            (NULL, NULL, 3)
+                        """);
+                final String[] conditions = {
+                        "t.t2 < dateadd('s', 0, #)", "t.t2 < #::TIMESTAMP", "t.v < length(#) - 26", "t.s = concat(#, '')",
+                        "t.t2 < dateadd('s', 0, #) AND t.v < length(#)", "length(#) > 26", "# IN ('x', 'y')"
+                };
+                final String lateral = "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT ~ x, count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v";
+                final String inPlace = "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v";
+                bindVariableService.clear();
+                bindVariableService.setStr("b", "2024-01-02T00:00:00.000001Z");
+                for (String value : new String[]{"'2024-01-02T00:00:00.000001Z'", ":b"}) {
+                    for (String condition : conditions) {
+                        printSql(inPlace.replace("#", condition.replace("#", value)));
+                        assertQuery(lateral.replace("~", value).replace("#", condition.replace("#", "y.x")))
+                                .noLeakCheck()
+                                .returns(sink.toString());
+                    }
+                }
+                assertQuery(lateral.replace("~", "'2024-01-02T00:00:00.000001Z'").replace("#", "t.t2 < dateadd('s', 0, y.x)"))
+                        .noLeakCheck()
+                        .returns("""
+                                v\tc
+                                1\t1
+                                2\tnull
+                                3\tnull
+                                """);
+                // a SYMBOL IN holds its bind variables outside its arguments
+                bindVariableService.setStr("p", "x");
+                bindVariableService.setStr("q", "y");
+                for (String key : new String[]{"'x'::SYMBOL", ":p::SYMBOL", ":q::SYMBOL"}) {
+                    printSql("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT count() c FROM t t2 WHERE t2.v = t.v) y ON " + key
+                            + " IN ('z', :p) AND t.v < 3 ORDER BY t.v");
+                    assertQuery("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT " + key + " x, count() c FROM t t2 WHERE t2.v = t.v) y "
+                            + "ON y.x IN ('z', :p) AND t.v < 3 ORDER BY t.v")
+                            .noLeakCheck()
+                            .returns(sink.toString());
+                }
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = isParanoia;
+        }
     }
 
     @Test

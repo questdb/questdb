@@ -49,8 +49,10 @@ public class InSymbolTest extends AbstractCairoTest {
                     .returns("s\n");
             bindVariableService.clear();
             bindVariableService.setStr("b0", "A");
+            // the IN of a constant key over a bind variable is runtime constant, so the filter it keeps knows its size
             assertQuery("SELECT s FROM t WHERE 'A'::SYMBOL IN ((:b0)::VARCHAR) ORDER BY 1")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("s\nA\nB\nC\n");
         });
     }

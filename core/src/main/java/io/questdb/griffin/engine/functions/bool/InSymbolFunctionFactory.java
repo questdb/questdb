@@ -283,6 +283,16 @@ public class InSymbolFunctionFactory implements FunctionFactory {
             return true;
         }
 
+        /**
+         * The deferred values are runtime constants the argument tree does not hold, so a constant key over them is
+         * runtime constant, as a call over a runtime-constant argument is. A constant key always has deferred values:
+         * the factory folds a constant key over constant values.
+         */
+        @Override
+        public boolean isRuntimeConstant() {
+            return arg.isConstant() || arg.isRuntimeConstant();
+        }
+
         @Override
         public void offerStateTo(Function that) {
             UnaryFunction.super.offerStateTo(that);

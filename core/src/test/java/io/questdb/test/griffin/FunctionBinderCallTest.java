@@ -27,16 +27,19 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -44,6 +47,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class FunctionBinderCallTest extends AbstractCairoTest {
+    private static final int CONSTNESS = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
 
     @Test
     public void testAggregateCallsMatchSqlText() throws Exception {
@@ -70,6 +74,51 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 "d + 2",
                 "2 * 3"
         );
+    }
+
+    @Test
+    public void testSubstitutionDerivesConstnessFromArguments() throws Exception {
+        // A substitution of a constant for the column a scalar call reads makes the call constant, and of a bind
+        // variable runtime constant, as the function built from it reports; a call that still reads a column, or is
+        // random in itself, stays what it was.
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema().add(20, "s", ColumnType.STRING, true).add(21, "i", ColumnType.INT, true);
+            bindVariableService.clear();
+            bindVariableService.setStr("b", "2024-01-02T00:00:00.000001Z");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                final BoundExpression text = bindViaApi(binder, compiler.parseExpression("'2024-01-02T00:00:00.000001Z'"), input);
+                final BoundExpression shift = bindViaApi(binder, compiler.parseExpression("dateadd('s', 0, s)"), input);
+                Assert.assertEquals(0, shift.getFunctionFlags() & CONSTNESS);
+                assertConstness(binder, rewriter.substituteColumn(shift, 20, text), input, BoundExpression.CONSTANT);
+                assertConstness(binder, rewriter.substituteColumn(shift, 20, bindViaApi(binder, compiler.parseExpression(":b"), input)), input,
+                        BoundExpression.RUNTIME_CONSTANT);
+                final BoundExpression sum = bindViaApi(binder, compiler.parseExpression("i + length(s)"), input);
+                assertConstness(binder, rewriter.substituteColumn(sum, 20, text), input, 0);
+
+                FunctionFactoryDescriptor random = null;
+                final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList("rnd_int");
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    if ("rnd_int(iii)".equals(overloads.getQuick(i).getFactory().getSignature())) {
+                        random = overloads.getQuick(i);
+                    }
+                }
+                Assert.assertNotNull(random);
+                final ObjList<BoundExpression> arguments = new ObjList<>();
+                arguments.add(bindViaApi(binder, compiler.parseExpression("i"), input));
+                arguments.add(bindViaApi(binder, compiler.parseExpression("10"), input));
+                arguments.add(bindViaApi(binder, compiler.parseExpression("0"), input));
+                final IntList positions = new IntList();
+                positions.add(0);
+                positions.add(0);
+                positions.add(0);
+                final int randomFlags = BoundExpression.RANDOM | BoundExpression.NON_DETERMINISTIC;
+                final FunctionExpression call = new FunctionExpression().of(random, arguments, positions, ColumnType.INT, randomFlags, 0);
+                final BoundExpression substituted = rewriter.substituteColumn(call, 21, bindViaApi(binder, compiler.parseExpression("1"), input));
+                Assert.assertEquals(randomFlags, substituted.getFunctionFlags() & (CONSTNESS | randomFlags));
+            }
+        });
     }
 
     @Test
@@ -291,6 +340,13 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             }
             default -> {
             }
+        }
+    }
+
+    private static void assertConstness(FunctionBindingHarness binder, BoundExpression expression, OutputSchema input, int constness) throws SqlException {
+        Assert.assertEquals(constness, expression.getFunctionFlags() & CONSTNESS);
+        try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
+            Assert.assertEquals(constness, BoundExpression.functionFlags(function) & CONSTNESS);
         }
     }
 
