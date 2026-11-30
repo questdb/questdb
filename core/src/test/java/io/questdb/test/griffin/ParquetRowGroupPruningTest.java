@@ -167,7 +167,18 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     {"? IN ('2024-03-[04..06]', 0)", march4To6, 0},
                     // the IN reads text it parses when it runs, which the pruner does not read
                     {"? IN $1", year, 0},
-                    {"? IN ($2, $1)", (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day), 0}
+                    {"? IN ($2, $1)", (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day), 0},
+                    // a parameter beside text that spells intervals reads as an instant when the query runs, and the
+                    // list is not pruned by
+                    {"? IN ('2024-03-[04..06]', $1)", march4To6, 0},
+                    {"? IN ('2024-03#Mon', $2)", (Predicate<LocalDate>) day -> march.test(day) && day.getDayOfWeek() == DayOfWeek.MONDAY
+                            || LocalDate.of(2024, 3, 5).equals(day), 0},
+                    {"? IN ('2024-02-[01..03]', '2024-06-[17..23]', $4)",
+                            (Predicate<LocalDate>) day -> year.test(day) && day.getMonthValue() == 2 && day.getDayOfMonth() <= 3 || june17To23.test(day)
+                                    || LocalDate.of(2024, 3, 5).equals(day), 0},
+                    {"? IN ('2024-03-[04..06]', $3)", march4To6, 0},
+                    {"? IN ('2024-03-[04..06]', $5)", (Predicate<LocalDate>) day -> day == null || march4To6.test(day), 0},
+                    {"? NOT IN ('2024-03-[04..06]', $2)", march4To6.negate(), 0}
             };
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
@@ -180,13 +191,13 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                         }
                         // a date variable spells intervals that depend on when the query runs
                         assertIntervalInMatchesNative(column + " IN '$today'", null, 0);
-                        // an IN list with a parameter reads its text elements as instants when it runs, so it rejects
-                        // text that spells intervals, on parquet partitions as on native ones
+                        // a parameter that spells no timestamp fails at the parameter, on parquet partitions as on
+                        // native ones
                         for (String table : new String[]{"tn", "tp"}) {
                             bindVariableService.clear();
-                            bindVariableService.setTimestamp(0, 1_709_640_000_000_000L);
+                            bindVariableService.setStr(0, "abc");
                             final String sql = "SELECT id FROM " + table + " WHERE " + column + " IN ('2024-03-[04..06]', $1)";
-                            assertExceptionNoLeakCheck(sql, sql.indexOf("'2024-03"), "inconvertible value: `2024-03-[04..06]` [STRING -> "
+                            assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `abc` [STRING -> "
                                     + (column.equals("n") ? "TIMESTAMP_NS]" : "TIMESTAMP]"));
                         }
                         final String empty = "SELECT id FROM tp WHERE " + column + " IN () ORDER BY id";
@@ -7045,14 +7056,17 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     }
 
     /**
-     * The rows of the predicate over tp, with $1 bound to '2024' and $2 to the noon of 2024-03-05, match the same
-     * rows of the native tn, and the expected ids when given, and one pass over tp prunes the given number of row
-     * groups.
+     * The rows of the predicate over tp, with $1 bound to '2024', $2, $3 and $4 to the noon of 2024-03-05 as STRING, as
+     * TIMESTAMP and as VARCHAR, and $5 to NULL STRING, match the same rows of the native tn, and the expected ids when
+     * given, and one pass over tp prunes the given number of row groups.
      */
     private void assertIntervalInMatchesNative(String predicate, String expected, int rowGroupsSkipped) throws Exception {
         bindVariableService.clear();
         bindVariableService.setStr(0, "2024");
         bindVariableService.setStr(1, "2024-03-05T12:00:00.000Z");
+        bindVariableService.setTimestamp(2, 1_709_640_000_000_000L);
+        bindVariableService.setVarchar(3, new Utf8String("2024-03-05T12:00:00.000Z"));
+        bindVariableService.setStr(4, null);
         final String nativeSql = "SELECT id FROM tn WHERE " + predicate + " ORDER BY id";
         final String parquetSql = "SELECT id FROM tp WHERE " + predicate + " ORDER BY id";
         printSql(nativeSql);

@@ -491,6 +491,105 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeListSearchesTheIntervalsOfItsTextElements() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, d DATE, t TIMESTAMP, n TIMESTAMP_NS, u TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-03-04T10:00:00.000Z', '2024-03-04T10:00:00.000Z', '2024-03-04T10:00:00.000Z', NULL, '2024-03-04T10:00:00.000Z'),
+                        (2, '2024-03-05T10:00:00.000Z', '2024-03-05T10:00:00.000Z', '2024-03-05T10:00:00.000Z', NULL, '2024-03-05T10:00:00.000Z'),
+                        (3, '2024-03-09T10:00:00.000Z', '2024-03-09T10:00:00.000Z', '2024-03-09T10:00:00.000Z', '2024-03-09T10:00:00.000Z', '2024-03-09T10:00:00.000Z'),
+                        (4, '2024-03-11T10:00:00.000Z', '2024-03-11T10:00:00.000Z', '2024-03-11T10:00:00.000Z', NULL, '2024-03-11T10:00:00.000Z'),
+                        (5, '2024-04-02T10:00:00.000Z', '2024-04-02T10:00:00.000Z', '2024-04-02T10:00:00.000Z', NULL, '2024-04-02T10:00:00.000Z'),
+                        (6, NULL, NULL, NULL, NULL, '2024-05-01T00:00:00.000Z')
+                    """);
+            // constant elements beside a parameter, and the ids they keep: in a list, a year, a month and a week are
+            // the instants they start at, while brackets, a day filter and a duration spell intervals
+            final String[] lists = {
+                    "'2024', '2024-03', '2024-W10'",
+                    "'2024-03-[04..05]'",
+                    "'2024-03#Mon'",
+                    "'2024-03-09;1d'",
+                    "'2024-03-[04..05]', '2024-03#Mon'::VARCHAR, '2024-03-09;1d'::SYMBOL"
+            };
+            final String[] listIds = {"", "1,2", "1,4", "3", "1,2,3,4"};
+            final String[] parameterTypes = {"STRING", "VARCHAR", "NULL"};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"d", "t", "n", "ts"}) {
+                        for (int i = 0; i < lists.length; i++) {
+                            for (String parameterType : parameterTypes) {
+                                // the parameter, the literal it stands for, and the id it keeps
+                                bindVariableService.clear();
+                                final String literal;
+                                final String parameterId;
+                                switch (parameterType) {
+                                    case "STRING" -> {
+                                        bindVariableService.setStr(0, "2024-04-02T10:00:00.000Z");
+                                        literal = "'2024-04-02T10:00:00.000Z'";
+                                        parameterId = "5";
+                                    }
+                                    case "VARCHAR" -> {
+                                        bindVariableService.setVarchar(0, new Utf8String("2024-04-02T10:00:00.000Z"));
+                                        literal = "'2024-04-02T10:00:00.000Z'::VARCHAR";
+                                        parameterId = "5";
+                                    }
+                                    default -> {
+                                        // only the designated timestamp holds no NULL
+                                        bindVariableService.setStr(0, null);
+                                        literal = "NULL";
+                                        parameterId = column.equals("ts") ? "" : "6";
+                                    }
+                                }
+                                final String in = "SELECT id FROM x WHERE " + column + " IN (" + lists[i] + ", $1) ORDER BY id";
+                                assertQuery(in).noLeakCheck().sizeMayVary().returns(ids(listIds[i], parameterId, false));
+                                assertSqlCursors(in.replace("$1", literal), in);
+                                final String notIn = "SELECT id FROM x WHERE " + column + " NOT IN (" + lists[i] + ", $1) ORDER BY id";
+                                assertQuery(notIn).noLeakCheck().sizeMayVary().returns(ids(listIds[i], parameterId, true));
+                                assertSqlCursors(notIn.replace("$1", literal), notIn);
+                                // interval extraction leaves a union with a list that holds a parameter to the filter, over
+                                // the designated timestamp too
+                                final String union = "SELECT id FROM x WHERE " + column + " IN (" + lists[i] + ", $1) OR " + column
+                                        + " IN '2024-03-11' ORDER BY id";
+                                assertQuery(union).noLeakCheck().sizeMayVary()
+                                        .withPlanContaining("Frame forward scan on: x")
+                                        .returns(ids(listIds[i] + ",4", parameterId, false));
+                                assertSqlCursors(union.replace("$1", literal), union);
+                            }
+                            // text that spells no timestamp fails at the parameter, naming the precision the key reads at
+                            for (String textType : new String[]{"STRING", "VARCHAR"}) {
+                                bindVariableService.clear();
+                                if (textType.equals("STRING")) {
+                                    bindVariableService.setStr(0, "abc");
+                                } else {
+                                    bindVariableService.setVarchar(0, new Utf8String("abc"));
+                                }
+                                final String sql = "SELECT id FROM x WHERE " + column + " IN (" + lists[i] + ", $1)";
+                                assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `abc` [" + textType + " -> "
+                                        + (column.equals("n") ? "TIMESTAMP_NS]" : "TIMESTAMP]"));
+                            }
+                        }
+                        // an element that varies by row reads as an instant beside the intervals of the text
+                        if (!column.equals("ts")) {
+                            final String in = column + " IN ('2024-03-[04..05]', u)";
+                            assertQuery("SELECT id FROM x WHERE " + in + " ORDER BY id").noLeakCheck().returns("id\n1\n2\n3\n6\n");
+                            assertSqlCursors("SELECT id FROM x WHERE " + column + " IN '2024-03-[04..05]' OR " + column + " = u ORDER BY id",
+                                    "SELECT id FROM x WHERE " + in + " ORDER BY id");
+                            assertQuery("SELECT id FROM x WHERE NOT " + in + " ORDER BY id").noLeakCheck().returns("id\n4\n5\n");
+                            assertQuery("SELECT id FROM x WHERE " + column + " NOT IN ('2024-03-[04..05]', u) ORDER BY id").noLeakCheck()
+                                    .returns("id\n4\n5\n");
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
     public void testRuntimeTextElementFailsLikeComparison() throws Exception {
         assertQuery("SELECT * FROM test WHERE ts = $1")
                 .ddl("CREATE TABLE test AS (SELECT timestamp_sequence(0, 1000) ts FROM long_sequence(3))")
@@ -583,6 +682,20 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    // The ids of the six rows the list keeps, or, when negated, those it does not keep, see
+    // testRuntimeListSearchesTheIntervalsOfItsTextElements.
+    private static String ids(String listIds, String parameterId, boolean isNegated) {
+        final StringBuilder ids = new StringBuilder("id\n");
+        for (int id = 1; id <= 6; id++) {
+            final String text = Integer.toString(id);
+            final boolean isKept = parameterId.equals(text) || (',' + listIds + ',').contains(',' + text + ',');
+            if (isKept != isNegated) {
+                ids.append(id).append('\n');
+            }
+        }
+        return ids.toString();
     }
 
     private static ObjList<BindVarTuple> timestampTextCases(int errorPosition, boolean isVarchar) {
