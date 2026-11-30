@@ -37,7 +37,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
     private RequirementFact administrativeFact;
     private boolean hasExternalDataSource;
     private boolean isDeterministic;
-    private boolean isLongSequence;
     private boolean isPageFrameSupported;
     private boolean isProjectable;
     private boolean isRandomAccess;
@@ -54,7 +53,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
         administrativeFact = null;
         hasExternalDataSource = false;
         isDeterministic = false;
-        isLongSequence = false;
         isPageFrameSupported = false;
         isProjectable = false;
         isRandomAccess = false;
@@ -68,7 +66,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
      * Copies the physical properties of the source factory, which the table function builds once it is bound.
      */
     public void copyPhysicalProperties(FunctionSourcePlan source) {
-        isLongSequence = source.isLongSequence;
         isPageFrameSupported = source.isPageFrameSupported;
         isRandomAccess = source.isRandomAccess;
         orderedColumnIndex = source.orderedColumnIndex;
@@ -149,13 +146,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
     }
 
     /**
-     * True when the source factory reads long_sequence().
-     */
-    public boolean isLongSequence() {
-        return isLongSequence;
-    }
-
-    /**
      * True when the source factory supports page-frame cursors.
      */
     public boolean isPageFrameSupported() {
@@ -206,12 +196,11 @@ public final class FunctionSourcePlan extends LogicalPlan {
      * Records the physical properties of the source factory.
      */
     public void setPhysicalProperties(boolean isRandomAccess, boolean isPageFrameSupported, PhysicalProperties.ScanDirection scanDirection,
-                                      int orderedColumnIndex, boolean isLongSequence) {
+                                      int orderedColumnIndex) {
         this.isRandomAccess = isRandomAccess;
         this.isPageFrameSupported = isPageFrameSupported;
         this.scanDirection = scanDirection;
         this.orderedColumnIndex = orderedColumnIndex;
-        this.isLongSequence = isLongSequence;
     }
 
     public void setProjectable(boolean isProjectable) {
@@ -230,7 +219,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
         visitor.fact("administrativeFact", administrativeFact);
         visitor.fact("hasExternalDataSource", hasExternalDataSource);
         visitor.fact("isDeterministic", isDeterministic);
-        visitor.fact("isLongSequence", isLongSequence);
         visitor.fact("isPageFrameSupported", isPageFrameSupported);
         visitor.fact("isProjectable", isProjectable);
         visitor.fact("isRandomAccess", isRandomAccess);

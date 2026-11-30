@@ -35,10 +35,11 @@ import io.questdb.std.ObjList;
  * {@link #open}, reads its facts into it and ends it: it pins the steps when it acts on the facts, see {@link #pin},
  * and drops them otherwise, see {@link #drop}. Opening the next proof fails, under assertions, while the last one is
  * still open, so a decision cannot leave its steps to the next. {@link #NONE} records nothing, for a reader that acts
- * on no fact.
+ * on no fact, and opens no proof: it is shared, so opening, ending or clearing it fails under assertions.
  */
 public final class OrderProof implements Mutable {
     public static final OrderProof NONE = new OrderProof(false);
+    private static final String NONE_DECISION = "OrderProof.NONE records no decision";
     private final boolean isRecording;
     private final ObjList<JoinInput> steps = new ObjList<>();
     private boolean isOpen;
@@ -53,6 +54,7 @@ public final class OrderProof implements Mutable {
 
     @Override
     public void clear() {
+        assert isRecording : NONE_DECISION;
         steps.clear();
         isOpen = false;
     }
@@ -69,6 +71,7 @@ public final class OrderProof implements Mutable {
      * Starts the proof of the next decision, which must find the last one ended.
      */
     public OrderProof open() {
+        assert isRecording : NONE_DECISION;
         assert !isOpen : "order proof of an earlier decision was neither pinned nor dropped";
         steps.clear();
         isOpen = true;

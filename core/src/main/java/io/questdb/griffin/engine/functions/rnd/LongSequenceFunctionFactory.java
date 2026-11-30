@@ -125,11 +125,6 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             return 0;
         }
 
-        @Override
-        public boolean isLongSequence() {
-            return true;
-        }
-
         // The produced relation is always 1..N; deterministic by construction.
         @Override
         public boolean isNonDeterministic() {

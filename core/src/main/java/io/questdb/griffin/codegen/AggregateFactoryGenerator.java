@@ -915,7 +915,7 @@ public final class AggregateFactoryGenerator {
         final boolean isTimeSeries = distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
         if (isTimeSeries && (!base.recordCursorSupportsRandomAccess() || base.getMetadata().getTimestampIndex() < 0)) {
             Misc.free(base);
-            throw new AssertionError("time-series DISTINCT input lacks random access or a designated timestamp");
+            throw new IllegalStateException("time-series DISTINCT input lacks random access or a designated timestamp");
         }
         if (limitAdvice == null || isTimeSeries) {
             return generateDistinct(base, null, isTimeSeries);

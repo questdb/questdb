@@ -39,23 +39,46 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Derives, on demand and from the plan alone, the physical properties of the factory codegen builds for a plan node:
  * whether its cursor supports random access, page frames, time frames, shared cursors and long top-K, whether it
- * applies a LIMIT itself, follows the order advice of its scans or reads long_sequence(), and the order it emits its
- * rows in, and the table it reports. It reads the access paths and the operator decisions operator planning records on
- * the plan. A property is {@link Capability#UNKNOWN} where codegen decides it from facts the plan does not carry. A node
- * whose consumer reads a copy of its rows, see {@link LogicalPlan#getOutputCopy()}, has the properties of the copy. It
- * also finds the table and the LIMITs that bound the rows the factory returns, see {@link #rowBoundScan}.
+ * applies a LIMIT itself or follows the order advice of its scans, and the order it emits its rows in, and the table it
+ * reports. It reads the access paths and the operator decisions operator planning records on the plan. A property is
+ * {@link Capability#UNKNOWN} where codegen decides it from facts the plan does not carry. A node whose consumer reads a
+ * copy of its rows, see {@link LogicalPlan#getOutputCopy()}, has the properties of the copy. It also finds the table
+ * and the LIMITs that bound the rows the factory returns, see {@link #rowBoundScan}.
  */
 public final class PhysicalProperties {
     public static final int UNKNOWN_TIMESTAMP = -2;
     private static final int DIRECTION = 8;
     private static final int LIMIT = 4;
-    private static final int LONG_SEQUENCE = 10;
     private static final int ORDER_ADVICE = 6;
     private static final int PAGE_FRAMES = 2;
     private static final int RANDOM_ACCESS = 0;
-    private static final int EMPTY = properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.FORWARD, Capability.NO);
+    private static final int EMPTY = properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.FORWARD);
 
     private PhysicalProperties() {
+    }
+
+    /**
+     * The algorithm of a sort whose input already delivers the sort's order, null when it does not: the input delivers
+     * the order advice the sort gave its scans, see {@link #isOrderAdviceDelivered}, the markout join the sort's hint
+     * asks for runs, see {@link #isMarkoutHorizonDelivered}, or the input emits its rows in the order of the sort's
+     * only key, see {@link #isKeyOrdered}. The sort keeps the input's order, see {@link SortPlan.Algorithm#INPUT_ORDER},
+     * under the advice and where it designates no other timestamp than the input, and declares its own designated
+     * timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}, unless the markout join
+     * delivers the order to a consumer that does not require the timestamp, {@code isTimestampRequired}. Adds to
+     * {@code proof}, when it returns an algorithm, the steps the answer relies on.
+     */
+    public static @Nullable SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, OrderProof proof) {
+        final LogicalPlan input = sort.getChild();
+        if (isOrderAdviceDelivered(input, proof)) {
+            return SortPlan.Algorithm.INPUT_ORDER;
+        }
+        final boolean isMarkout = isMarkoutHorizonDelivered(sort, proof);
+        if (!isMarkout && (sort.getColumnIds().size() != 1 || !isKeyOrdered(sort, proof))) {
+            return null;
+        }
+        final int sortedIndex = sort.getOutput().getTimestampIndex();
+        return sortedIndex < 0 || sortedIndex == timestampIndex(input) || isMarkout && !isTimestampRequired
+                ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION;
     }
 
     /**
@@ -161,10 +184,24 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the factory, or a factory along its base chain, reads long_sequence().
+     * True when the relational join step at {@code inputIndex} may run the markout join, see
+     * {@link JoinInput.Algorithm#MARKOUT}: the master column its {@code markout_horizon} hint names, see
+     * {@link JoinInput#getMarkoutTimestampColumnId}, is the designated timestamp of its master, the first
+     * {@code inputIndex} ordered inputs, which emits it ascending, see {@link #masterScanDirection}, and its slave emits
+     * the offsets ascending, see {@link #isMarkoutOffsetOrdered}. Adds to {@code proof}, when true, the steps the answer
+     * relies on.
      */
-    public static Capability isLongSequence(LogicalPlan plan) {
-        return capability(derive(plan, null), LONG_SEQUENCE);
+    public static boolean isMarkoutEligible(JoinPlan join, int inputIndex, JoinInput step, OrderProof proof) {
+        if (!step.getJoinType().isRelational() || step.getMarkoutTimestampColumnId() < 0) {
+            return false;
+        }
+        final int markoutIndex = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput().getColumnIndexById(step.getMarkoutTimestampColumnId());
+        if (markoutIndex < 0 || markoutIndex != masterTimestampIndex(join, inputIndex)) {
+            return false;
+        }
+        final int mark = proof.mark();
+        return proof.holds(isMarkoutOffsetOrdered(step, proof)
+                && masterScanDirection(join, inputIndex, proof) == ScanDirection.FORWARD, mark);
     }
 
     /**
@@ -214,17 +251,6 @@ public final class PhysicalProperties {
     public static boolean isScanAgainstOrder(SortPlan sort) {
         final ScanDirection keyOrder = timestampKeyOrder(sort, OrderProof.NONE);
         return keyOrder != ScanDirection.OTHER && keyOrder != ScanDirection.of(sort.getDirections().getQuick(0));
-    }
-
-    /**
-     * Whether the factory of the plan, which passes on the rows of its ordered input, see {@link #isRowPassedThrough},
-     * has random access wherever that input has: any such plan but a computed projection with a function without
-     * random access, see {@link #projectionRandomAccess}.
-     */
-    public static boolean isRandomAccessPassedThrough(LogicalPlan plan) {
-        return isRowPassedThrough(plan) && !(plan instanceof ProjectPlan project
-                && PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
-                && projectionRandomAccess(project) != Capability.YES);
     }
 
     /**
@@ -386,7 +412,7 @@ public final class PhysicalProperties {
      * The order the factory emits the values of the column at {@code columnIndex} in, as the plan proves it, see
      * {@link #orderOf(LogicalPlan, int)}, adding to {@code proof}, when it proves one, the steps the proof relies on: those
      * of each join it passes through, which keeps its master's order only while its master drives it, see
-     * {@link #addPins}. A consumer that acts on the proof fixes their master side.
+     * {@link OrderProof#addSteps}. A consumer that acts on the proof fixes their master side.
      */
     public static ScanDirection orderOf(LogicalPlan plan, int columnIndex, OrderProof proof) {
         final int mark = proof.mark();
@@ -419,6 +445,25 @@ public final class PhysicalProperties {
                     masterOrder(join, join.getOrderedInputs().size()) == Capability.YES ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
             default -> null;
+        };
+    }
+
+    /**
+     * The input whose random access the factory of the plan's own operator has, null when it has random access of its
+     * own or none: the input of the operators that pass its rows on with its random access, see
+     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
+     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
+     * input of a single-input join.
+     */
+    public static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
+        return switch (plan) {
+            case LatestByPlan latest ->
+                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
+                            ? PlanToFactoryRules.latestByBase(latest) : null;
+            case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
+            case JoinPlan join ->
+                    join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
+            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
         };
     }
 
@@ -746,28 +791,19 @@ public final class PhysicalProperties {
         final Capability isKeyed = Capability.of(aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets());
         final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
         if (horizon != null) {
-            return computed(isKeyed, ScanDirection.FORWARD, capability(derive(horizon.getMaster(), null), LONG_SEQUENCE));
+            return computed(isKeyed, ScanDirection.FORWARD);
         }
         final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
-        if (factory == PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT) {
-            return computed(Capability.NO, ScanDirection.FORWARD, Capability.NO);
-        }
-        final int input = derive(aggregate.getChild(), null);
-        final Capability isLongSequence = switch (aggregate.getSharedRead()) {
-            case SOURCE -> Capability.NO;
-            case SET_OPERATION_HEAD, NONE -> capability(input, LONG_SEQUENCE);
-            case null ->
-                    aggregate.getSharedSource() == null ? capability(input, LONG_SEQUENCE) : and(Capability.UNKNOWN, capability(input, LONG_SEQUENCE));
-        };
-        if (factory == PlanToFactoryRules.AggregateFactory.COUNT) {
-            return computed(Capability.NO, ScanDirection.FORWARD, isLongSequence);
+        if (factory == PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT || factory == PlanToFactoryRules.AggregateFactory.COUNT) {
+            return computed(Capability.NO, ScanDirection.FORWARD);
         }
         if (factory == PlanToFactoryRules.AggregateFactory.TIMESTAMP_ENDPOINT) {
-            return computed(Capability.YES, ScanDirection.FORWARD, isLongSequence);
+            return computed(Capability.YES, ScanDirection.FORWARD);
         }
         if (isStream(aggregate)) {
-            return computed(Capability.NO, aggregate.isStreamBackward() ? ScanDirection.BACKWARD : ScanDirection.FORWARD, isLongSequence);
+            return computed(Capability.NO, aggregate.isStreamBackward() ? ScanDirection.BACKWARD : ScanDirection.FORWARD);
         }
+        final int input = derive(aggregate.getChild(), null);
         final ScanDirection direction = switch (aggregate.getAlgorithm()) {
             case PARALLEL -> direction(input);
             case PARALLEL_STOLEN_FILTER -> stolenFilterDirection(aggregate.getChild(), input);
@@ -775,7 +811,7 @@ public final class PhysicalProperties {
             case VECTORISED, SERIAL -> ScanDirection.FORWARD;
             case null -> ScanDirection.UNKNOWN;
         };
-        return computed(isKeyed, direction, isLongSequence);
+        return computed(isKeyed, direction);
     }
 
     /**
@@ -883,8 +919,8 @@ public final class PhysicalProperties {
     /**
      * A factory that computes its rows, the way aggregates and LATEST BY do: no page frames, LIMIT or order advice.
      */
-    private static int computed(Capability isRandomAccess, ScanDirection direction, Capability isLongSequence) {
-        return properties(isRandomAccess, Capability.NO, Capability.NO, Capability.NO, direction, isLongSequence);
+    private static int computed(Capability isRandomAccess, ScanDirection direction) {
+        return properties(isRandomAccess, Capability.NO, Capability.NO, Capability.NO, direction);
     }
 
     /**
@@ -892,7 +928,7 @@ public final class PhysicalProperties {
      * designated timestamp of its input, and nothing else a factory may offer.
      */
     private static int copied(RowCopy copy, int input) {
-        return computed(Capability.of(copy.isRandomAccess()), direction(input), capability(input, LONG_SEQUENCE));
+        return computed(Capability.of(copy.isRandomAccess()), direction(input));
     }
 
     /**
@@ -903,11 +939,11 @@ public final class PhysicalProperties {
         final ScanDirection direction = hasBackup && backupDirection != ScanDirection.FORWARD ? ScanDirection.OTHER : ScanDirection.FORWARD;
         final BoundExpression residual = scan.getResidual();
         if (residual == null) {
-            return properties(Capability.NO, Capability.of(!hasBackup), Capability.NO, Capability.NO, direction, Capability.NO);
+            return properties(Capability.NO, Capability.of(!hasBackup), Capability.NO, Capability.NO, direction);
         }
         final Capability isParallel = residualParallel(scan);
         return properties(isParallel, Capability.NO, and(isParallel, Capability.of(scan.getCoveredFilterLimit() != null)),
-                Capability.NO, direction, Capability.NO);
+                Capability.NO, direction);
     }
 
     private static int derive(LogicalPlan plan, @Nullable LimitPlan sortedLimit) {
@@ -930,9 +966,9 @@ public final class PhysicalProperties {
      */
     private static int distinct(DistinctPlan distinct, int input) {
         return switch (distinct.getAlgorithm()) {
-            case TIME_SERIES -> computed(Capability.YES, direction(input), capability(input, LONG_SEQUENCE));
-            case HASH -> computed(Capability.NO, direction(input), capability(input, LONG_SEQUENCE));
-            case null -> unknown(ScanDirection.UNKNOWN, capability(input, LONG_SEQUENCE));
+            case TIME_SERIES -> computed(Capability.YES, direction(input));
+            case HASH -> computed(Capability.NO, direction(input));
+            case null -> unknown(ScanDirection.UNKNOWN);
         };
     }
 
@@ -943,9 +979,9 @@ public final class PhysicalProperties {
      */
     private static int domainRead(DomainReadPlan read) {
         return switch (read.getAlgorithm()) {
-            case SHARED -> computed(Capability.YES, ScanDirection.FORWARD, Capability.NO);
+            case SHARED -> computed(Capability.YES, ScanDirection.FORWARD);
             case REGENERATED -> derive(read.getProducer(), null);
-            case null -> unknown(ScanDirection.UNKNOWN, Capability.UNKNOWN);
+            case null -> unknown(ScanDirection.UNKNOWN);
         };
     }
 
@@ -968,12 +1004,10 @@ public final class PhysicalProperties {
             case FOLDED_FALSE -> EMPTY;
             case GATE -> with(input, ORDER_ADVICE, Capability.NO);
             case PARALLEL ->
-                    properties(Capability.YES, Capability.NO, Capability.of(hasLimit), Capability.NO, direction(input),
-                            capability(input, LONG_SEQUENCE));
+                    properties(Capability.YES, Capability.NO, Capability.of(hasLimit), Capability.NO, direction(input));
             case SERIAL, WINDOW_KEEP_FLAG ->
-                    properties(capability(input, RANDOM_ACCESS), Capability.NO, Capability.NO, Capability.NO,
-                            direction(input), capability(input, LONG_SEQUENCE));
-            case null -> unknown(ScanDirection.UNKNOWN, Capability.UNKNOWN);
+                    properties(capability(input, RANDOM_ACCESS), Capability.NO, Capability.NO, Capability.NO, direction(input));
+            case null -> unknown(ScanDirection.UNKNOWN);
         };
     }
 
@@ -1023,6 +1057,35 @@ public final class PhysicalProperties {
     private static Capability isLimitPassedThrough(LimitPlan limit) {
         final LimitPlan.Application application = limit.getApplication();
         return application == null ? Capability.UNKNOWN : Capability.of(application == LimitPlan.Application.INPUT);
+    }
+
+    /**
+     * True when the input of a markout horizon sort, see {@link SortPlan#isMarkoutHorizon}, delivers the horizon order:
+     * the step of the join under the projections that compute the sort's key, which the {@code markout_horizon} hint
+     * names, runs the markout join, see {@link JoinInput.Algorithm#MARKOUT}. Any other algorithm emits the rows in no
+     * more than the order of the master. Adds to {@code proof}, when true, the steps of the join.
+     */
+    private static boolean isMarkoutHorizonDelivered(SortPlan sort, OrderProof proof) {
+        if (!sort.isMarkoutHorizon() || !(LogicalPlans.skipProjects(sort.getChild()) instanceof JoinPlan join)) {
+            return false;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        if (ordered.getQuick(ordered.size() - 1).getAlgorithm() != JoinInput.Algorithm.MARKOUT) {
+            return false;
+        }
+        proof.addSteps(join, ordered.size());
+        return true;
+    }
+
+    /**
+     * Whether the factory of the plan, which passes on the rows of its ordered input, see {@link #isRowPassedThrough},
+     * has random access wherever that input has: any such plan but a computed projection with a function without
+     * random access, see {@link #projectionRandomAccess}.
+     */
+    private static boolean isRandomAccessPassedThrough(LogicalPlan plan) {
+        return isRowPassedThrough(plan) && !(plan instanceof ProjectPlan project
+                && PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
+                && projectionRandomAccess(project) != Capability.YES);
     }
 
     private static boolean isRuntimeLimit(LimitPlan limit) {
@@ -1078,7 +1141,7 @@ public final class PhysicalProperties {
                 properties = joined(isFollowingAdvice, direction);
             }
             if (step.getAlgorithm() == null) {
-                return unknown(ScanDirection.UNKNOWN, Capability.NO);
+                return unknown(ScanDirection.UNKNOWN);
             }
             if (step.getFilterAlgorithm() != null) {
                 properties = filtered(step.getFilterAlgorithm(), properties, false);
@@ -1109,7 +1172,7 @@ public final class PhysicalProperties {
      * A join step, which emits in the order of its master and supports neither random access nor page frames.
      */
     private static int joined(Capability isFollowingAdvice, ScanDirection direction) {
-        return properties(Capability.NO, Capability.NO, Capability.NO, isFollowingAdvice, direction, Capability.NO);
+        return properties(Capability.NO, Capability.NO, Capability.NO, isFollowingAdvice, direction);
     }
 
     /**
@@ -1129,17 +1192,16 @@ public final class PhysicalProperties {
         final int properties = derive(PlanToFactoryRules.latestByBase(latest), null);
         if (latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED) {
             // reads its input again for the latest rows, in the input's order
-            return computed(capability(properties, RANDOM_ACCESS), direction(properties), capability(properties, LONG_SEQUENCE));
+            return computed(capability(properties, RANDOM_ACCESS), direction(properties));
         }
-        return computed(isLightLatestBy(latest), ScanDirection.FORWARD, capability(properties, LONG_SEQUENCE));
+        return computed(isLightLatestBy(latest), ScanDirection.FORWARD);
     }
 
     /**
      * A LIMIT over a factory with the given properties.
      */
     private static int limited(int input) {
-        return properties(capability(input, RANDOM_ACCESS), Capability.NO, Capability.YES, Capability.NO, direction(input),
-                capability(input, LONG_SEQUENCE));
+        return properties(capability(input, RANDOM_ACCESS), Capability.NO, Capability.YES, Capability.NO, direction(input));
     }
 
     /**
@@ -1203,21 +1265,10 @@ public final class PhysicalProperties {
         return Capability.of(step.getAlgorithm() != JoinInput.Algorithm.MARKOUT && !step.getJoinType().isMasterNulling() && !step.isSmallerDriven());
     }
 
-    private static int merge(int left, int right) {
-        int properties = left;
-        for (int shift = RANDOM_ACCESS; shift <= LONG_SEQUENCE; shift += 2) {
-            if (((left ^ right) >>> shift & 3) != 0) {
-                final int unknown = shift == DIRECTION ? ScanDirection.UNKNOWN.ordinal() : Capability.UNKNOWN.ordinal();
-                properties = properties & ~(3 << shift) | unknown << shift;
-            }
-        }
-        return properties;
-    }
-
     private static int pageFrames(ScanPlan scan) {
         final ScanDirection direction = ScanDirection.of(scan.getScanDirection());
         return properties(Capability.of(scan.isRandomAccess()), Capability.YES, Capability.NO,
-                Capability.of(PlanToFactoryRules.isPageFrameAdviceFollowed(scan)), direction, Capability.NO);
+                Capability.of(PlanToFactoryRules.isPageFrameAdviceFollowed(scan)), direction);
     }
 
     /**
@@ -1359,12 +1410,11 @@ public final class PhysicalProperties {
             Capability isPageFrameSupported,
             Capability isLimitImplemented,
             Capability isFollowingAdvice,
-            ScanDirection direction,
-            Capability isLongSequence
+            ScanDirection direction
     ) {
         return isRandomAccess.ordinal() << RANDOM_ACCESS | isPageFrameSupported.ordinal() << PAGE_FRAMES
                 | isLimitImplemented.ordinal() << LIMIT | isFollowingAdvice.ordinal() << ORDER_ADVICE
-                | direction.ordinal() << DIRECTION | isLongSequence.ordinal() << LONG_SEQUENCE;
+                | direction.ordinal() << DIRECTION;
     }
 
     private static Capability residualParallel(ScanPlan scan) {
@@ -1382,9 +1432,9 @@ public final class PhysicalProperties {
         return switch (plan) {
             case ScanPlan scan -> scan(scan);
             case FunctionSourcePlan source -> source.getRecordName() != null
-                    ? computed(Capability.of(source.isRandomAccess()), ScanDirection.FORWARD, Capability.NO)
+                    ? computed(Capability.of(source.isRandomAccess()), ScanDirection.FORWARD)
                     : properties(Capability.of(source.isRandomAccess()), Capability.of(source.isPageFrameSupported()), Capability.NO,
-                    Capability.NO, source.getScanDirection(), Capability.of(source.isLongSequence()));
+                    Capability.NO, source.getScanDirection());
             case FilterPlan filter -> filter(filter);
             case ProjectPlan project -> project(project, sortedLimit);
             case SortPlan sort -> sortedLimit == null ? sort(sort) : sortedLimit(sort, sortedLimit);
@@ -1393,16 +1443,14 @@ public final class PhysicalProperties {
             case DistinctPlan distinct -> distinct(distinct, derive(distinct.getChild(), null));
             case AggregatePlan aggregate -> aggregate(aggregate);
             case DomainReadPlan read -> domainRead(read);
-            case SampleByPlan sample -> computed(sampleByRandomAccess(sample), ScanDirection.FORWARD,
-                    capability(derive(sample.getChild(), null), LONG_SEQUENCE));
-            case FillPlan fill ->
-                    computed(Capability.NO, ScanDirection.FORWARD, capability(derive(fill.getChild(), null), LONG_SEQUENCE));
+            case SampleByPlan sample -> computed(sampleByRandomAccess(sample), ScanDirection.FORWARD);
+            case FillPlan _ -> computed(Capability.NO, ScanDirection.FORWARD);
             case LatestByPlan latest -> latestBy(latest);
             case WindowPlan window -> window(window);
             case JoinPlan join -> join(join, join.getOrderedInputs().size());
             case WindowJoinPlan windowJoin -> windowJoin(windowJoin);
             case SetOperationPlan operation -> setOperation(operation);
-            case HorizonJoinPlan horizon -> computed(Capability.NO, scanDirection(horizon.getMaster()), Capability.NO);
+            case HorizonJoinPlan horizon -> computed(Capability.NO, scanDirection(horizon.getMaster()));
         };
     }
 
@@ -1433,7 +1481,7 @@ public final class PhysicalProperties {
     private static int scan(ScanPlan scan) {
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();
         if (accessPath == null) {
-            return unknown(ScanDirection.of(scan.getScanDirection()), Capability.NO);
+            return unknown(ScanDirection.of(scan.getScanDirection()));
         }
         final BoundExpression residual = scan.getResidual();
         final boolean isLiveView = scan.getTableToken().isLiveView();
@@ -1442,22 +1490,20 @@ public final class PhysicalProperties {
             case PAGE_FRAMES -> residual == null || isLiveView ? pageFrames(scan)
                     : filtered(scan.getResidualAlgorithm(), pageFrames(scan), scan.getFilterLimit() != null);
             case SORTED_SYMBOL_INDEX ->
-                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.YES, ScanDirection.FORWARD, Capability.NO);
+                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.YES, ScanDirection.FORWARD);
             case SYMBOL_INDEX -> symbolIndex(scan);
             case EXCLUDED_SYMBOL_INDEX ->
                     properties(Capability.YES, Capability.NO, Capability.NO, Capability.of(scan.isRequestedOrderDelivered()),
-                            keyListDirection(scan), Capability.NO);
-            // The sub-query is the base of its factory.
+                            keyListDirection(scan));
             case SYMBOL_SUBQUERY ->
-                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.FORWARD,
-                            capability(derive(scan.getKeySubquery().getSubquery().getRoot(), null), LONG_SEQUENCE));
+                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.of(scan.getScanDirection()));
             case SYMBOL_PATTERN -> symbolPattern(scan);
-            case POSTING_DISTINCT -> computed(Capability.NO, ScanDirection.FORWARD, Capability.NO);
+            case POSTING_DISTINCT -> computed(Capability.NO, ScanDirection.FORWARD);
             case LATEST_BY_VALUE, LATEST_BY_VALUES -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING
-                    ? computed(Capability.NO, accessPath == ScanPlan.AccessPath.LATEST_BY_VALUE ? ScanDirection.FORWARD : ScanDirection.OTHER, Capability.NO)
-                    : computed(Capability.YES, ScanDirection.FORWARD, Capability.NO);
+                    ? computed(Capability.NO, accessPath == ScanPlan.AccessPath.LATEST_BY_VALUE ? ScanDirection.FORWARD : ScanDirection.OTHER)
+                    : computed(Capability.YES, ScanDirection.FORWARD);
             case LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
-                    computed(Capability.YES, ScanDirection.FORWARD, Capability.NO);
+                    computed(Capability.YES, ScanDirection.FORWARD);
         };
         return isLiveView && residual != null ? filtered(scan.getResidualAlgorithm(), properties, scan.getFilterLimit() != null) : properties;
     }
@@ -1511,27 +1557,26 @@ public final class PhysicalProperties {
 
     private static int setOperation(SetOperationPlan operation) {
         final int left = derive(operation.getLeft(), null);
-        final int union = computed(Capability.NO, ScanDirection.FORWARD, Capability.NO);
+        final int union = computed(Capability.NO, ScanDirection.FORWARD);
         return switch (operation.getOperation()) {
             case UNION_ALL ->
                     operation.isMerged() ? properties(Capability.NO, Capability.NO, Capability.NO, Capability.YES,
-                            ScanDirection.of(operation.getRequestedOrderDirection()), Capability.NO) : union;
+                            ScanDirection.of(operation.getRequestedOrderDirection())) : union;
             case UNION -> union;
-            default -> computed(capability(left, RANDOM_ACCESS), direction(left), Capability.NO);
+            default -> computed(capability(left, RANDOM_ACCESS), direction(left));
         };
     }
 
     private static int sort(SortPlan sort) {
-        final int input = derive(sort.getChild(), null);
         return switch (sort.getAlgorithm()) {
-            case INPUT_ORDER, TIMESTAMP_DECLARATION -> input;
-            case null -> unknown(ScanDirection.UNKNOWN, capability(input, LONG_SEQUENCE));
-            default -> sorted(sort, input, Capability.NO);
+            case INPUT_ORDER, TIMESTAMP_DECLARATION -> derive(sort.getChild(), null);
+            case null -> unknown(ScanDirection.UNKNOWN);
+            default -> sorted(sort, Capability.NO);
         };
     }
 
-    private static int sorted(SortPlan sort, int input, Capability isLimitImplemented) {
-        return properties(Capability.YES, Capability.NO, isLimitImplemented, Capability.NO, ScanDirection.of(sort.getDirections().getQuick(0)), capability(input, LONG_SEQUENCE));
+    private static int sorted(SortPlan sort, Capability isLimitImplemented) {
+        return properties(Capability.YES, Capability.NO, isLimitImplemented, Capability.NO, ScanDirection.of(sort.getDirections().getQuick(0)));
     }
 
     /**
@@ -1542,10 +1587,10 @@ public final class PhysicalProperties {
         final int input = derive(sort.getChild(), null);
         final boolean isInputOrder = sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder();
         return switch (limit.getApplication()) {
-            case INPUT -> isInputOrder ? input : sorted(sort, input, Capability.NO);
-            case OPERATOR, MASTER_SUFFIX -> isInputOrder ? limited(input) : sorted(sort, input, Capability.YES);
-            case SORT -> sorted(sort, input, Capability.YES);
-            case null -> unknown(ScanDirection.UNKNOWN, capability(input, LONG_SEQUENCE));
+            case INPUT -> isInputOrder ? input : sorted(sort, Capability.NO);
+            case OPERATOR, MASTER_SUFFIX -> isInputOrder ? limited(input) : sorted(sort, Capability.YES);
+            case SORT -> sorted(sort, Capability.YES);
+            case null -> unknown(ScanDirection.UNKNOWN);
         };
     }
 
@@ -1614,25 +1659,6 @@ public final class PhysicalProperties {
             return scanTableToken(scan);
         }
         return scan.getTableToken().isLiveView() && !scan.isUpdate() ? null : scan.getTableToken();
-    }
-
-    /**
-     * The input whose random access the factory of the plan's own operator has, null when it has random access of its
-     * own or none: the input of the operators that pass its rows on with its random access, see
-     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
-     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
-     * input of a single-input join.
-     */
-    private static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
-        return switch (plan) {
-            case LatestByPlan latest ->
-                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
-                            ? PlanToFactoryRules.latestByBase(latest) : null;
-            case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
-            case JoinPlan join ->
-                    join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
-            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
-        };
     }
 
     /**
@@ -1835,7 +1861,7 @@ public final class PhysicalProperties {
         if (scan.getIndexRead() == ScanPlan.IndexRead.COVERING) {
             return covering(scan, direction);
         }
-        return properties(Capability.of(!isSingleKey || scan.isRandomAccess()), Capability.NO, Capability.NO, Capability.of(scan.isRequestedOrderDelivered()), direction, Capability.NO);
+        return properties(Capability.of(!isSingleKey || scan.isRandomAccess()), Capability.NO, Capability.NO, Capability.of(scan.isRequestedOrderDelivered()), direction);
     }
 
     /**
@@ -1848,7 +1874,7 @@ public final class PhysicalProperties {
         final boolean isCovering = scan.getIndexRead() == ScanPlan.IndexRead.COVERING;
         final Capability isParallel = residualParallel(scan);
         return properties(choose(isParallel, Capability.YES, Capability.of(!isCovering)), Capability.NO,
-                and(isParallel, Capability.of(isCovering && scan.getCoveredFilterLimit() != null)), Capability.NO, direction, Capability.NO);
+                and(isParallel, Capability.of(isCovering && scan.getCoveredFilterLimit() != null)), Capability.NO, direction);
     }
 
     /**
@@ -1900,14 +1926,13 @@ public final class PhysicalProperties {
         };
     }
 
-    private static int unknown(ScanDirection direction, Capability isLongSequence) {
-        return properties(Capability.UNKNOWN, Capability.UNKNOWN, Capability.UNKNOWN, Capability.UNKNOWN, direction, isLongSequence);
+    private static int unknown(ScanDirection direction) {
+        return properties(Capability.UNKNOWN, Capability.UNKNOWN, Capability.UNKNOWN, Capability.UNKNOWN, direction);
     }
 
     private static int window(WindowPlan window) {
         final int input = derive(window.getChild(), null);
-        return properties(windowRandomAccess(window), Capability.NO, Capability.NO, capability(input, ORDER_ADVICE),
-                direction(input), capability(input, LONG_SEQUENCE));
+        return properties(windowRandomAccess(window), Capability.NO, Capability.NO, capability(input, ORDER_ADVICE), direction(input));
     }
 
     /**
@@ -1930,8 +1955,7 @@ public final class PhysicalProperties {
                 final Capability isSerial = algorithm == null ? Capability.UNKNOWN : Capability.of(algorithm == WindowJoinStep.Algorithm.SERIAL);
                 final ScanDirection direction = algorithm == WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER
                         ? stolenFilterDirection(windowJoin.getMaster(), master) : direction(properties);
-                properties = properties(Capability.NO, Capability.NO, Capability.NO, and(isSerial, capability(properties, ORDER_ADVICE)),
-                        direction, and(isSerial, capability(properties, LONG_SEQUENCE)));
+                properties = properties(Capability.NO, Capability.NO, Capability.NO, and(isSerial, capability(properties, ORDER_ADVICE)), direction);
             }
         }
         return windowJoin.getNullExtension() == WindowJoinStep.NullExtension.NULL_PADDING ? properties : with(properties, PAGE_FRAMES, Capability.NO);

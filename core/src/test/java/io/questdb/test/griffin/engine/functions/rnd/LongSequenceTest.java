@@ -24,14 +24,12 @@
 
 package io.questdb.test.griffin.engine.functions.rnd;
 
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.engine.AbstractFunctionFactoryTest;
 import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -99,28 +97,6 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                         2
                         3
                         """);
-    }
-
-    @Test
-    public void testFactoriesDeclareLongSequenceSource() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (k INT)");
-            for (String sql : new String[]{
-                    "long_sequence(3)",
-                    "long_sequence(3, 1, 2)",
-                    "SELECT x FROM long_sequence(3) WHERE x > 1",
-                    "SELECT x + 1 y FROM long_sequence(3)",
-            }) {
-                try (RecordCursorFactory factory = select(sql)) {
-                    Assert.assertTrue(sql, factory.isLongSequence());
-                }
-            }
-            for (String sql : new String[]{"t", "SELECT k FROM t WHERE k > 1", "SELECT count() FROM t"}) {
-                try (RecordCursorFactory factory = select(sql)) {
-                    Assert.assertFalse(sql, factory.isLongSequence());
-                }
-            }
-        });
     }
 
     @Test

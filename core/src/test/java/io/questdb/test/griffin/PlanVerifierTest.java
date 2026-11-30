@@ -890,6 +890,35 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMarkoutOverOtherMasterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP, other_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            assertAlgorithmContradicts("""
+                    SELECT /*+ markout_horizon(orders offsets) */ id, other_ts, order_ts + usec_offs AS ts
+                    FROM orders CROSS JOIN (SELECT 1_000_000 * (x-1) AS usec_offs FROM long_sequence(2)) offsets
+                    ORDER BY order_ts + usec_offs
+                    """, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.MARKOUT, step.getAlgorithm());
+                final OutputSchema master = join.getOrderedInputs().getQuick(0).getOutput();
+                step.setMarkout(master.getColumnId(master.getColumnIndexQuiet("other_ts")), step.getMarkoutSequenceColumnId());
+            }, PlanVerifier.JOIN_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testJoinMarkoutOverTemporalStep() throws Exception {
+        assertMemoryLeak(() -> {
+            createTemporalTables();
+            assertAlgorithmContradicts("SELECT a.ts, b.v FROM a ASOF JOIN b", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.TEMPORAL_TIME_FRAME, step.getAlgorithm());
+                step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
+            }, PlanVerifier.JOIN_ALGORITHM);
+        });
+    }
+
+    @Test
     public void testJoinMaterializedNestedLoopFullOuter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m (ts TIMESTAMP) TIMESTAMP(ts)");
@@ -1601,6 +1630,28 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getMessage(), " at AggregatePlan position ");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testSortInputOrderOverNestedMarkoutHorizon() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            execute("CREATE TABLE offs (usec_offs LONG)");
+            assertAlgorithmContradicts("""
+                    WITH h AS (
+                        SELECT /*+ markout_horizon(orders offsets) */ id, order_ts + usec_offs AS ts
+                        FROM orders CROSS JOIN (SELECT 1_000_000 * x AS usec_offs FROM long_sequence(3)) offsets
+                        ORDER BY order_ts + usec_offs
+                    )
+                    SELECT /*+ markout_horizon(h offs) */ ts + usec_offs AS ts2
+                    FROM h CROSS JOIN offs
+                    ORDER BY ts + usec_offs
+                    """, SortPlan.class, sort -> {
+                Assert.assertTrue(sort.isMarkoutHorizon());
+                Assert.assertFalse(sort.getAlgorithm().isInputOrder());
+                sort.setAlgorithm(SortPlan.Algorithm.INPUT_ORDER);
+            }, PlanVerifier.SORT_ALGORITHM);
         });
     }
 

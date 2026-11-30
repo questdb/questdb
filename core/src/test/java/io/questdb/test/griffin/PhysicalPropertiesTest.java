@@ -41,7 +41,9 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PhysicalProperties.Capability;
 import io.questdb.griffin.plan.logical.PhysicalProperties.ScanDirection;
@@ -50,9 +52,12 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -310,6 +315,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 Assert.assertEquals(Capability.YES, PhysicalProperties.supportsRandomAccess(plan));
                 Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
                 Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                Assert.assertSame(((SetOperationPlan) plan).getLeft(), PhysicalProperties.randomAccessInput(plan));
             }
         });
     }
@@ -382,7 +388,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMarkoutMasterRandomAccessAndLongSequenceSlave() throws Exception {
+    public void testMarkoutMasterRandomAccessAndOrderedSlave() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
             execute("INSERT INTO orders VALUES (1, 0::TIMESTAMP), (2, 1::TIMESTAMP)");
@@ -399,8 +405,8 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 final JoinInput master = join.getOrderedInputs().getQuick(0);
                 final JoinInput slave = join.getOrderedInputs().getQuick(1);
                 Assert.assertEquals(Capability.YES, PhysicalProperties.supportsRandomAccess(master.getInput()));
-                Assert.assertEquals(Capability.YES, PhysicalProperties.isLongSequence(slave.getInput()));
-                Assert.assertEquals(Capability.NO, PhysicalProperties.isLongSequence(master.getInput()));
+                Assert.assertEquals(JoinInput.Algorithm.MARKOUT, slave.getAlgorithm());
+                Assert.assertTrue(PhysicalProperties.isMarkoutOffsetOrdered(slave, OrderProof.NONE));
                 Assert.assertEquals(Capability.YES, PhysicalProperties.followsOrderAdvice(join));
                 Assert.assertEquals(-1, PhysicalProperties.timestampIndex(join));
             }
@@ -479,6 +485,14 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             Assert.assertTrue(padded.recordCursorSupportsLongTopK(1));
             Assert.assertFalse(padded.recordCursorSupportsLongTopK(2));
         }
+    }
+
+    @Test
+    public void testOrderProofNoneOpensNoProof() {
+        assertNoProof(OrderProof.NONE::open, "OrderProof.NONE records no decision");
+        assertNoProof(OrderProof.NONE::clear, "OrderProof.NONE records no decision");
+        assertNoProof(OrderProof.NONE::pin, "order proof is not open");
+        assertNoProof(OrderProof.NONE::drop, "order proof is not open");
     }
 
     @Test
@@ -658,6 +672,41 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             3\t1970-01-01T00:00:00.000002Z
                             2\t1970-01-01T00:00:00.000001Z
                             """);
+        });
+    }
+
+    @Test
+    public void testRandomAccessInputFollowsOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            execute("CREATE TABLE u (ts TIMESTAMP, k INT, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, x FROM t WHERE x > 1", FilterPlan.class,
+                    filter -> Assert.assertSame(filter.getChild(), PhysicalProperties.randomAccessInput(filter)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT x, x + 1 y FROM t", ProjectPlan.class,
+                    project -> Assert.assertSame(project.getChild(), PhysicalProperties.randomAccessInput(project)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT x, rnd_long() r FROM t", ProjectPlan.class,
+                    project -> Assert.assertNull(PhysicalProperties.randomAccessInput(project)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t ORDER BY x", SortPlan.class,
+                    sort -> Assert.assertNull(PhysicalProperties.randomAccessInput(sort)));
+            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) EXCEPT (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                    operation -> Assert.assertSame(operation.getLeft(), PhysicalProperties.randomAccessInput(operation)));
+            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) UNION (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                    operation -> Assert.assertNull(PhysicalProperties.randomAccessInput(operation)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT a.ts, b.x FROM t a CROSS JOIN t b", JoinPlan.class,
+                    join -> Assert.assertNull(PhysicalProperties.randomAccessInput(join)));
+            final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
+            assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
+                Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+            });
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                    latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM (SELECT * FROM u LIMIT 10) LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                    latestBy -> {
+                        Assert.assertNull(PlanToFactoryRules.latestByScan(latestBy));
+                        Assert.assertNotEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                        Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                    });
         });
     }
 
@@ -866,6 +915,35 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             k\tc
                             0x01\t2
                             0x02\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSymbolSubqueryScanReadsForward() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (ts TIMESTAMP, sym SYMBOL INDEX, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 1),
+                        ('2024-01-01T01:00:00.000000Z', 'b', 2),
+                        ('2024-01-02T00:00:00.000000Z', 'a', 3)
+                    """);
+            execute("CREATE TABLE k (sym SYMBOL)");
+            execute("INSERT INTO k VALUES ('a')");
+            final String sql = "SELECT * FROM s WHERE sym IN (SELECT sym FROM k)";
+            assertPlanned(engine, sqlExecutionContext, sql + " ORDER BY ts DESC", ScanPlan.class, scan -> {
+                Assert.assertEquals(ScanPlan.AccessPath.SYMBOL_SUBQUERY, scan.getAccessPath());
+                Assert.assertEquals(SortDirection.ASCENDING, scan.getScanDirection());
+                Assert.assertEquals(ScanDirection.FORWARD, PhysicalProperties.scanDirection(scan));
+            });
+            assertDirection(ScanDirection.FORWARD, sql);
+            assertQuery(sql + " ORDER BY ts DESC")
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tsym\tx
+                            2024-01-02T00:00:00.000000Z\ta\t3
+                            2024-01-01T00:00:00.000000Z\ta\t1
                             """);
         });
     }
@@ -1084,6 +1162,17 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
         Assert.assertEquals(sql, expectedRowCount, rowCount);
     }
 
+    private static void assertNoProof(Runnable call, String message) {
+        AssertionError error = null;
+        try {
+            call.run();
+        } catch (AssertionError e) {
+            error = e;
+        }
+        Assert.assertNotNull(message, error);
+        TestUtils.assertContains(error.getMessage(), message);
+    }
+
     private static void assertRandomAccess(Capability expected, String sql) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -1159,7 +1248,6 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final WindowJoinPlan windowJoin = find(plan, WindowJoinPlan.class);
             Assert.assertEquals(expected, windowJoin.getSteps().getQuick(0).getAlgorithm());
             Assert.assertEquals(Capability.NO, PhysicalProperties.followsOrderAdvice(plan));
-            Assert.assertEquals(Capability.NO, PhysicalProperties.isLongSequence(plan));
             Assert.assertFalse(factory.followedOrderByAdvice());
         }
     }

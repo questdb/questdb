@@ -322,24 +322,6 @@ final class PhysicalChoiceVerifier {
         return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, OrderProof.NONE);
     }
 
-    /**
-     * Whether the input of the markout horizon sort follows the order advice it gave its scans, which deliver the
-     * horizon's order.
-     */
-    private static boolean isMarkoutHorizonDelivered(SortPlan sort) {
-        return sort.isMarkoutHorizon() && PhysicalProperties.followsOrderAdvice(sort.getChild()) == PhysicalProperties.Capability.YES;
-    }
-
-    /**
-     * Whether the input of the sort delivers its order: the input delivers the order advice the sort gave its scans, see
-     * {@link PhysicalProperties#isOrderAdviceDelivered}, or emits its rows in the order of the sort's only key, see
-     * {@link PhysicalProperties#isKeyOrdered}.
-     */
-    private static boolean isOrderDelivered(SortPlan sort) {
-        return PhysicalProperties.isOrderAdviceDelivered(sort.getChild(), OrderProof.NONE)
-                || sort.getColumnIds().size() == 1 && PhysicalProperties.isKeyOrdered(sort, OrderProof.NONE);
-    }
-
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
         final ScanPlan scan = (ScanPlan) LogicalPlans.skipProjects(plan).inputAt(0);
         return scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi();
@@ -743,9 +725,7 @@ final class PhysicalChoiceVerifier {
             case TEMPORAL_STOLEN_FILTER ->
                     joinType == JoinKind.ASOF && !isLinear(step) && isTimeFrameFilterStolen(step, isPlanned);
             case SPLICE -> joinType == JoinKind.SPLICE;
-            case MARKOUT -> joinType.isRelational() && step.getMarkoutTimestampColumnId() >= 0 && position > 0
-                    && PhysicalProperties.masterScanDirection(join, position) == PhysicalProperties.ScanDirection.FORWARD
-                    && PhysicalProperties.isMarkoutOffsetOrdered(step, OrderProof.NONE);
+            case MARKOUT -> position > 0 && PhysicalProperties.isMarkoutEligible(join, position, step, OrderProof.NONE);
             case NESTED_LOOP -> step.isNestedLoop();
             case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
@@ -931,12 +911,18 @@ final class PhysicalChoiceVerifier {
                 ? null : PlanVerifier.SET_OPERATION_MERGE_ORDER;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a sort: one that builds no sort is the one the input delivers,
+     * see {@link PhysicalProperties#deliveredSortAlgorithm}, which declares the sort's designated timestamp only for a
+     * consumer that requires it; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
+     */
     static String sort(SortPlan sort, boolean isPlanned) {
         final SortPlan.Algorithm algorithm = sort.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
-        return algorithm.isInputOrder() && !isMarkoutHorizonDelivered(sort) && !isOrderDelivered(sort)
+        return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
+                algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
                 || isBounded(algorithm) && !sort.isLimited()
                 || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;
