@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.ColumnVersionWriter;
@@ -33,8 +34,15 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.BitmapIndexBwdReader;
+import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.idx.PostingIndexBwdReader;
+import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -166,13 +174,53 @@ public class TableReaderReloadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReloadAfterAddColumnOntoSlotOfColumnDroppedWhileClosed() throws Exception {
+        testReloadAfterAddColumnOntoSlotOfDroppedColumn(false);
+    }
+
+    @Test
+    public void testReloadAfterAddColumnOntoSlotOfColumnDroppedWhileOpen() throws Exception {
+        testReloadAfterAddColumnOntoSlotOfDroppedColumn(true);
+    }
+
+    @Test
     public void testReloadAfterDropBitmapIndexedColumnBeforePostingIndexedColumn() throws Exception {
         testReloadAfterDropIndexedColumnBeforeIndexedColumn("BITMAP", "POSTING");
     }
 
     @Test
+    public void testReloadAfterDropBitmapIndexedColumnBeforePostingIndexedColumnOfClosedPartition() throws Exception {
+        testReloadAfterDropIndexedColumnBeforeIndexedColumnOfClosedPartition("BITMAP", "POSTING");
+    }
+
+    @Test
     public void testReloadAfterDropPostingIndexedColumnBeforeBitmapIndexedColumn() throws Exception {
         testReloadAfterDropIndexedColumnBeforeIndexedColumn("POSTING", "BITMAP");
+    }
+
+    @Test
+    public void testReloadAfterDropPostingIndexedColumnBeforeBitmapIndexedColumnOfClosedPartition() throws Exception {
+        testReloadAfterDropIndexedColumnBeforeIndexedColumnOfClosedPartition("POSTING", "BITMAP");
+    }
+
+    @Test
+    public void testReloadAfterIndexTypeChangeBitmapToPostingOnClosedParquetPartition() throws Exception {
+        testReloadAfterIndexTypeChangeOnClosedPartition("BITMAP", "POSTING", true);
+    }
+
+    @Test
+    public void testReloadAfterIndexTypeChangeBitmapToPostingOnClosedPartition() throws Exception {
+        testReloadAfterIndexTypeChangeOnClosedPartition("BITMAP", "POSTING", false);
+    }
+
+    @Test
+    public void testReloadAfterIndexTypeChangePostingToBitmapOnClosedParquetPartition() throws Exception {
+        testReloadAfterIndexTypeChangeOnClosedPartition("POSTING", "BITMAP", true);
+    }
+
+    @Test
+    public void testReloadAfterIndexTypeChangePostingToBitmapOnClosedPartition() throws Exception {
+        testReloadAfterIndexTypeChangeOnClosedPartition("POSTING", "BITMAP", false);
     }
 
     @Test
@@ -233,6 +281,46 @@ public class TableReaderReloadTest extends AbstractCairoTest {
     @Test
     public void testTruncateInsertReloadYear() {
         testTruncateInsertReload(PartitionBy.YEAR, 365 * 50000000000L, false);
+    }
+
+    private static void assertIndexReader(
+            TableReader reader,
+            int columnIndex,
+            int direction,
+            Class<?> expectedClass,
+            int key,
+            LongList expectedRows
+    ) {
+        final IndexReader indexReader = reader.getIndexReader(0, columnIndex, direction);
+        Assert.assertSame(expectedClass, indexReader.getClass());
+        final LongList rows = new LongList();
+        try (RowCursor cursor = indexReader.getCursor(key, 0, reader.getPartitionRowCount(0) - 1)) {
+            while (cursor.hasNext()) {
+                rows.add(cursor.next());
+            }
+        }
+        Assert.assertEquals(expectedRows, rows);
+    }
+
+    /**
+     * Opens the first partition and checks both index readers of the column: their type and the partition rows they
+     * list for the symbol.
+     */
+    private static void assertIndexReaders(TableReader reader, String column, String indexType, String symbol, long... expectedRowsAsc) {
+        Assert.assertTrue(reader.openPartition(0) > 0);
+        final int columnIndex = reader.getMetadata().getColumnIndex(column);
+        final int key = TableUtils.toIndexKey(reader.getSymbolMapReader(columnIndex).keyOf(symbol));
+        final boolean isBitmap = "BITMAP".equals(indexType);
+        final LongList asc = new LongList();
+        final LongList desc = new LongList();
+        for (int i = 0, n = expectedRowsAsc.length; i < n; i++) {
+            asc.add(expectedRowsAsc[i]);
+            desc.add(expectedRowsAsc[n - 1 - i]);
+        }
+        assertIndexReader(reader, columnIndex, IndexReader.DIR_FORWARD,
+                isBitmap ? BitmapIndexFwdReader.class : PostingIndexFwdReader.class, key, asc);
+        assertIndexReader(reader, columnIndex, IndexReader.DIR_BACKWARD,
+                isBitmap ? BitmapIndexBwdReader.class : PostingIndexBwdReader.class, key, desc);
     }
 
     private static void awaitLatch(CountDownLatch latch) {
@@ -311,6 +399,95 @@ public class TableReaderReloadTest extends AbstractCairoTest {
         writer.commit();
     }
 
+    /**
+     * Writes a row out of order into the first partition, which rewrites it under a new name txn, and runs the
+     * statements: the reader sees the partition closed when it applies their metadata transition, either from an
+     * earlier reload or from the same one.
+     */
+    private void rewritePartitionThenAlter(
+            TableReader reader,
+            boolean isClosedBeforeTransition,
+            String o3Insert,
+            String... statements
+    ) throws Exception {
+        execute(o3Insert);
+        drainWalQueue();
+        if (isClosedBeforeTransition) {
+            reader.reload();
+            Assert.assertEquals(-1, reader.getPartitionRowCount(0));
+        } else {
+            Assert.assertTrue(reader.getPartitionRowCount(0) > -1);
+        }
+        for (String statement : statements) {
+            execute(statement);
+        }
+        drainWalQueue();
+        reader.reload();
+        Assert.assertEquals(-1, reader.getPartitionRowCount(0));
+    }
+
+    private void testReloadAfterAddColumnOntoSlotOfDroppedColumn(boolean isDroppedWhileOpen) throws Exception {
+        // the added column takes the slot of the dropped last column, without a reader column list resize
+        testReloadOnClosedPartition((table, isWal, isClosedBeforeTransition) -> {
+            execute("CREATE TABLE " + table + " (v INT, ts TIMESTAMP, w INT, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY "
+                    + (isWal ? "WAL" : "BYPASS WAL"));
+            execute("INSERT INTO " + table + """
+                     VALUES
+                        (1, '2024-01-01T00:00:00.000000Z', 10, 'a'),
+                        (2, '2024-01-01T02:00:00.000000Z', 20, 'b'),
+                        (3, '2024-01-02T00:00:00.000000Z', 30, 'a')
+                    """);
+            drainWalQueue();
+            try (TableReader reader = getReader(table)) {
+                assertIndexReaders(reader, "s", "POSTING", "a", 0);
+                if (isDroppedWhileOpen) {
+                    execute("ALTER TABLE " + table + " DROP COLUMN s");
+                    drainWalQueue();
+                    reader.reload();
+                    Assert.assertTrue(reader.getPartitionRowCount(0) > -1);
+                    rewritePartitionThenAlter(
+                            reader,
+                            isClosedBeforeTransition,
+                            "INSERT INTO " + table + " VALUES (4, '2024-01-01T01:00:00.000000Z', 40)",
+                            "ALTER TABLE " + table + " ADD COLUMN s2 SYMBOL INDEX TYPE BITMAP"
+                    );
+                } else {
+                    rewritePartitionThenAlter(
+                            reader,
+                            isClosedBeforeTransition,
+                            "INSERT INTO " + table + " VALUES (4, '2024-01-01T01:00:00.000000Z', 40, NULL)",
+                            "ALTER TABLE " + table + " DROP COLUMN s",
+                            "ALTER TABLE " + table + " ADD COLUMN s2 SYMBOL INDEX TYPE BITMAP"
+                    );
+                }
+                execute("INSERT INTO " + table + " VALUES (5, '2024-01-01T01:30:00.000000Z', 50, 'a')");
+                drainWalQueue();
+                reader.reload();
+                Assert.assertEquals(-1, reader.getPartitionRowCount(0));
+                assertIndexReaders(reader, "s2", "BITMAP", "a", 2);
+            }
+            assertQuery("SELECT * FROM " + table)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v\tts\tw\ts2
+                            1\t2024-01-01T00:00:00.000000Z\t10\t
+                            4\t2024-01-01T01:00:00.000000Z\t40\t
+                            5\t2024-01-01T01:30:00.000000Z\t50\ta
+                            2\t2024-01-01T02:00:00.000000Z\t20\t
+                            3\t2024-01-02T00:00:00.000000Z\t30\t
+                            """);
+            assertQuery("SELECT v, ts FROM " + table + " WHERE s2 = 'a'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            5\t2024-01-01T01:30:00.000000Z
+                            """);
+        });
+    }
+
     private void testReloadAfterDropIndexedColumnBeforeIndexedColumn(String droppedIndexType, String keptIndexType) throws Exception {
         // Dropping the first column moves the second one into its slot of the pooled reader.
         assertMemoryLeak(() -> {
@@ -321,6 +498,99 @@ public class TableReaderReloadTest extends AbstractCairoTest {
             assertIndexScans("b");
             execute("ALTER TABLE t DROP COLUMN a");
             assertIndexScans("b");
+        });
+    }
+
+    private void testReloadAfterDropIndexedColumnBeforeIndexedColumnOfClosedPartition(String droppedIndexType, String keptIndexType) throws Exception {
+        testReloadOnClosedPartition((table, isWal, isClosedBeforeTransition) -> {
+            execute("CREATE TABLE " + table + " (v INT, a SYMBOL INDEX TYPE " + droppedIndexType + ", b SYMBOL INDEX TYPE "
+                    + keptIndexType + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + (isWal ? "WAL" : "BYPASS WAL"));
+            execute("INSERT INTO " + table + """
+                     VALUES
+                        (1, 'a', 'b', '2024-01-01T00:00:00.000000Z'),
+                        (2, 'a2', 'b2', '2024-01-01T02:00:00.000000Z'),
+                        (3, 'a', 'b', '2024-01-02T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            try (TableReader reader = getReader(table)) {
+                assertIndexReaders(reader, "a", droppedIndexType, "a", 0);
+                rewritePartitionThenAlter(
+                        reader,
+                        isClosedBeforeTransition,
+                        "INSERT INTO " + table + " VALUES (4, 'a', 'b', '2024-01-01T01:00:00.000000Z')",
+                        "ALTER TABLE " + table + " DROP COLUMN a"
+                );
+                Assert.assertEquals(1, reader.getMetadata().getColumnIndex("b"));
+                assertIndexReaders(reader, "b", keptIndexType, "b", 0, 1);
+            }
+            assertQuery("SELECT * FROM " + table)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v\tb\tts
+                            1\tb\t2024-01-01T00:00:00.000000Z
+                            4\tb\t2024-01-01T01:00:00.000000Z
+                            2\tb2\t2024-01-01T02:00:00.000000Z
+                            3\tb\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT v, ts FROM " + table + " WHERE b = 'b'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            4\t2024-01-01T01:00:00.000000Z
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    private void testReloadAfterIndexTypeChangeOnClosedPartition(String fromIndexType, String toIndexType, boolean isParquet) throws Exception {
+        testReloadOnClosedPartition((table, isWal, isClosedBeforeTransition) -> {
+            execute("CREATE TABLE " + table + " (s SYMBOL INDEX TYPE " + fromIndexType + ", v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY "
+                    + (isWal ? "WAL" : "BYPASS WAL"));
+            execute("INSERT INTO " + table + """
+                     VALUES
+                        ('a', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('b', 2, '2024-01-01T02:00:00.000000Z'),
+                        ('a', 3, '2024-01-02T00:00:00.000000Z')
+                    """);
+            if (isParquet) {
+                execute("ALTER TABLE " + table + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            }
+            drainWalQueue();
+            try (TableReader reader = getReader(table)) {
+                assertIndexReaders(reader, "s", fromIndexType, "a", 0);
+                rewritePartitionThenAlter(
+                        reader,
+                        isClosedBeforeTransition,
+                        "INSERT INTO " + table + " VALUES ('a', 4, '2024-01-01T01:00:00.000000Z')",
+                        "ALTER TABLE " + table + " ALTER COLUMN s DROP INDEX",
+                        "ALTER TABLE " + table + " ALTER COLUMN s ADD INDEX TYPE " + toIndexType
+                );
+                assertIndexReaders(reader, "s", toIndexType, "a", 0, 1);
+            }
+            assertQuery("SELECT * FROM " + table)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            s\tv\tts
+                            a\t1\t2024-01-01T00:00:00.000000Z
+                            a\t4\t2024-01-01T01:00:00.000000Z
+                            b\t2\t2024-01-01T02:00:00.000000Z
+                            a\t3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT v, ts FROM " + table + " WHERE s = 'a'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            4\t2024-01-01T01:00:00.000000Z
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -375,6 +645,28 @@ public class TableReaderReloadTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Runs the scenario on WAL and non-WAL tables, with the first partition closed in the reader before the metadata
+     * transition and by the reload that applies it.
+     */
+    private void testReloadOnClosedPartition(ClosedPartitionScenario scenario) throws Exception {
+        // the production default: an O3 write rewrites the partition under a new name txn, which closes it in the
+        // reader, instead of appending a piece to it
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            for (int mode = 0; mode < 4; mode++) {
+                final boolean isWal = mode < 2;
+                final boolean isClosedBeforeTransition = (mode & 1) == 0;
+                final String table = (isWal ? "wal" : "non_wal") + (isClosedBeforeTransition ? "_closed_before_reload" : "_closed_by_reload");
+                try {
+                    scenario.run(table, isWal, isClosedBeforeTransition);
+                } catch (Throwable th) {
+                    throw new AssertionError("table " + table, th);
+                }
+            }
+        });
+    }
+
     private void testTruncateInsertReload(int partitionBy, long increment, boolean keepSymbolTables) {
         if (Os.isWindows()) {
             return;
@@ -426,5 +718,10 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 assertOpenPartitionCount(reader);
             }
         }
+    }
+
+    @FunctionalInterface
+    private interface ClosedPartitionScenario {
+        void run(String table, boolean isWal, boolean isClosedBeforeTransition) throws Exception;
     }
 }
