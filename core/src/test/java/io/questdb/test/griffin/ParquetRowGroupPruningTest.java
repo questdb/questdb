@@ -203,6 +203,16 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                         final String empty = "SELECT id FROM tp WHERE " + column + " IN () ORDER BY id";
                         assertExceptionNoLeakCheck(empty, empty.indexOf("IN ()"), "too few arguments for 'in'");
                     }
+                    // a DATE column reads an epoch number in milliseconds, also where a day filter or a date list
+                    // rebuilds the text: 1709640000000 is the noon of 2024-03-05, a Tuesday, and 1688212800000 the
+                    // noon of 2023-07-01
+                    final Predicate<LocalDate> march5 = day -> LocalDate.of(2024, 3, 5).equals(day);
+                    assertIntervalInMatchesNative("d IN '1709640000000'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Tue'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Wed'", "id\n", 0);
+                    assertIntervalInMatchesNative("d IN '[1709640000000,1688212800000]'",
+                            intervalInIds(day -> march5.test(day) || LocalDate.of(2023, 7, 1).equals(day)), 1);
+                    assertIntervalInMatchesNative("d NOT IN '1709640000000#Tue'", intervalInIds(march5.negate()), 0);
                     // an IN over a column of another type prunes by its values
                     assertIntervalInMatchesNative("id IN (5, 395)", "id\n5\n395\n", 2);
                 }

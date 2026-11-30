@@ -122,6 +122,51 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateKeyReadsEpochMillisInEveryIntervalForm() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-01-09T00:00:00.000Z', '2024-01-09'),
+                        (2, '2024-01-10T00:00:00.000Z', '2024-01-10'),
+                        (3, '2024-01-10T00:00:00.001Z', '2024-01-10'),
+                        (4, '2024-01-11T00:00:00.000Z', '2024-01-11'),
+                        (5, NULL, '2024-01-12')
+                    """);
+            // 1704844800000 is 2024-01-10T00:00:00.000Z, a Wednesday, and 1704931200000 the next midnight
+            final String[][] cases = {
+                    {"1704844800000", "2024-01-10T00:00:00.000Z", "2"},
+                    {"1704844800000#Wed", "2024-01-10T00:00:00.000Z#Wed", "2"},
+                    {"1704844800000#Thu", "2024-01-10T00:00:00.000Z#Thu", ""},
+                    {"1704844800000#workday", "2024-01-10T00:00:00.000Z#workday", "2"},
+                    {"[1704844800000,1704931200000]", "[2024-01-10T00:00:00.000Z,2024-01-11T00:00:00.000Z]", "2,4"},
+                    {"[1704844800000,1704931200000]#Thu", "[2024-01-10T00:00:00.000Z,2024-01-11T00:00:00.000Z]#Thu", "4"},
+                    {"[$today,1704931200000]", "[$today,2024-01-11T00:00:00.000Z]", "4"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] c : cases) {
+                        for (String textType : new String[]{"", "::VARCHAR"}) {
+                            final String in = "SELECT id FROM x WHERE d IN '" + c[0] + "'" + textType + " ORDER BY id";
+                            assertQuery(in).noLeakCheck().sizeMayVary().returns(ids(c[2], "", false));
+                            assertSqlCursors("SELECT id FROM x WHERE d IN '" + c[1] + "' ORDER BY id", in);
+                            final String notIn = "SELECT id FROM x WHERE d NOT IN '" + c[0] + "'" + textType + " ORDER BY id";
+                            assertQuery(notIn).noLeakCheck().sizeMayVary().returns(ids(c[2], "", true).replace("6\n", ""));
+                        }
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, c[0]);
+                        assertQuery("SELECT id FROM x WHERE d IN $1 ORDER BY id").noLeakCheck().sizeMayVary().returns(ids(c[2], "", false));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
     public void testInStrColumnParsesEachRow() throws Exception {
         // The tick string of each row gives the intervals that t must fall in. 2024-01-15 is a
         // Monday, so the day filter of row 5 drops the only day. A malformed string (row 6), a NULL

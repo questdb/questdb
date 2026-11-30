@@ -462,7 +462,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             return false;
         }
         try {
-            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), 0, out, sink, true);
+            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), 0, out, sink, true, driver.getTimestampType());
             return true;
         } catch (SqlException e) {
             out.clear();

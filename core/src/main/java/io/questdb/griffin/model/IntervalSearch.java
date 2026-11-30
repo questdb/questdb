@@ -29,8 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
-import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -86,7 +84,7 @@ public final class IntervalSearch {
         final int timestampType = ColumnType.getTimestampType(keyType);
         if (text != null && DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
             final CompiledTickExpression compiledExpr = IntervalUtils.compileTickExpr(ColumnType.getTimestampDriver(timestampType),
-                    configuration, text, 0, text.length(), position);
+                    configuration, text, 0, text.length(), position, epochType(keyType));
             return new IntervalSearch(timestampType, null, compiledExpr);
         }
         final LongList intervals = new LongList();
@@ -136,26 +134,13 @@ public final class IntervalSearch {
             IntervalUtils.parseTickExprAndIntersect(driver, configuration, null, out, position, sink);
             return;
         }
-        final boolean isEpochAllowed = isEpochAllowed(keyType, isStringLiteral);
-        if (keyType != ColumnType.DATE || !isEpochAllowed) {
-            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), position, out, sink, isEpochAllowed);
-            return;
-        }
-        // a DATE key reads a number that spells no date or interval as epoch milliseconds
-        final int size = out.size();
-        try {
-            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), position, out, sink, false);
-        } catch (SqlException e) {
-            final long millis;
-            try {
-                millis = Numbers.parseLong(text);
-            } catch (NumericException ignore) {
-                throw e;
-            }
-            final long timestamp = driver.fromDate(millis);
-            out.setPos(size);
-            out.add(timestamp, timestamp);
-        }
+        IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), position, out, sink,
+                isEpochAllowed(keyType, isStringLiteral), epochType(keyType));
+    }
+
+    // The type whose unit an epoch number over a key of keyType spells: DATE, in milliseconds, for a DATE key.
+    private static int epochType(int keyType) {
+        return keyType == ColumnType.DATE ? ColumnType.DATE : ColumnType.getTimestampType(keyType);
     }
 
     /**
