@@ -47,6 +47,11 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
     private static final int MAX_DIM_LEN = 16;
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "rnd_double_array(lv)";
     }

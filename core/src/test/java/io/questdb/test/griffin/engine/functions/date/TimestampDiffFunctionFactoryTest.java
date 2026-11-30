@@ -816,6 +816,7 @@ public class TimestampDiffFunctionFactoryTest extends AbstractFunctionFactoryTes
         argPositions.add(9);
         argPositions.add(14);
         argPositions.add(18);
+        parser.getFunctionResolver().convertTemporalText(descriptor, args, argPositions);
         try (Function function = parser.getFunctionResolver().createFunction(descriptor, 0, "datediff", args, argPositions, sqlExecutionContext)) {
             function.init(null, sqlExecutionContext);
             for (int i = 0; i < 1_000; i++) {

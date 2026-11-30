@@ -54,6 +54,11 @@ public class IntervalFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return "interval(NN)";
     }

@@ -978,23 +978,23 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM v_sym").timestamp("ts").noLeakCheck().returns(expected);
                 assertQuery("SELECT * FROM v_str").timestamp("ts").noLeakCheck().returns(expected);
                 // the plan shows the policy as a query states it, the conversion of its text being transparent, and
-                // the bound tree records the conversion
+                // the bound tree records the conversion of the text the comparison reads, at the column's type
                 assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s\n");
                 assertQuery("SELECT * FROM v_str").noLeakCheck().assertsLogicalPlan("""
                         Project
                           columns: [ts, sym, s]
                           Filter
-                            predicate: ts != policy_text(s, TIMESTAMP_NS)
+                            predicate: ts != timestamp_text_exact(s, #)
                             Scan
                               table: v_str
                               columns: [ts, sym, s]
-                        """);
+                        """.replace("#", timestampType));
                 assertQuery("SELECT ts FROM base").timestamp("ts").expectSize().noLeakCheck().returns(
                         "ts\n2024-01-01T08:00:00." + fraction + "Z\n2024-01-03T10:00:00." + fraction + "Z\n");
                 // outside a policy the same predicates still fail on the value
                 final String inSymbol = "SELECT * FROM base WHERE ts IN sym";
                 assertExceptionNoLeakCheck(inSymbol, inSymbol.indexOf("sym"), "inconvertible value: `not a timestamp` [SYMBOL -> " + timestampType + "]");
-                assertExceptionNoLeakCheck("SELECT * FROM base WHERE ts = s", 0, "inconvertible value: `not a timestamp` [STRING -> TIMESTAMP_NS]");
+                assertExceptionNoLeakCheck("SELECT * FROM base WHERE ts = s", 30, "inconvertible value: `not a timestamp` [STRING -> " + timestampType + "]");
                 execute("DROP MATERIALIZED VIEW v_sym");
                 execute("DROP MATERIALIZED VIEW v_str");
                 execute("DROP TABLE base");
@@ -1231,17 +1231,22 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testInconvertibleTextInPolicyIsSweptAsReadsHideIt() throws Exception {
         // The cleanup sweep reads the view through its policy, as every read does, so it deletes exactly the rows a
         // read hides. A value that does not convert reads as NULL in both: "=" keeps its row, so the sweep compacts
-        // its partition around it, and "!=" hides it, as it hides a NULL value's row, so the sweep deletes it. A value
-        // a query reads in another form than a timestamp literal converts as the query converts it: E holds the epoch
-        // number of its timestamp, in nanoseconds as text compares, and in the column's microseconds as a symbol
-        // compares, and F a PostgreSQL date form, so "=" expires both and "!=" never deletes them. G spells a timestamp
-        // beyond TIMESTAMP_NS, which text compares at and a symbol compared with a TIMESTAMP does not, but which
-        // equals the timestamp of G in neither. Neither sweep fails on a value.
+        // its partition around it, and "!=" hides it, as it hides a NULL value's row, so the sweep deletes it. E holds
+        // the epoch number of its timestamp, in nanoseconds in the text columns and in the column's microseconds in the
+        // symbol, and F a PostgreSQL date form. STRING and VARCHAR text compares as a timestamp literal does, which
+        // spells neither, so E and F do not convert there; the equality of a SYMBOL with a TIMESTAMP reads the symbol
+        // by the implicit cast, which reads both, so "=" expires them and "!=" never deletes them. G spells a timestamp
+        // beyond TIMESTAMP_NS, which converts as text and as a symbol, but equals the timestamp of G in neither. Neither
+        // sweep fails on a value.
         assertMemoryLeak(() -> {
             for (String text : new String[]{"s", "vc", "sym"}) {
+                final boolean isSymbol = text.equals("sym");
                 for (String[] policy : new String[][]{
-                        {"ts = " + text, "B\nG\nD\n", "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n"},
-                        {"ts != " + text, "A\nE\nF\nC\n", "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"}
+                        {"ts = " + text, isSymbol ? "B\nG\nD\n" : "B\nE\nF\nG\nD\n",
+                                isSymbol ? "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n" : "name\tnumRows\n2024-01-01\t4\n2024-01-03\t1\n"},
+                        {"ts != " + text, isSymbol ? "A\nE\nF\nC\n" : "A\nC\n",
+                                isSymbol ? "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"
+                                        : "name\tnumRows\n2024-01-01\t1\n2024-01-02\t1\n2024-01-03\t1\n"}
                 }) {
                     execute("CREATE TABLE base (k SYMBOL, ts TIMESTAMP, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     execute("""
@@ -1260,8 +1265,10 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     final String expected = "k\n" + policy[1];
                     assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
                     // a query over the rows whose values convert reads them as the policy does
-                    assertQuery("SELECT k FROM base WHERE k NOT IN ('B', 'G') AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
-                            .returns(expected.replace("B\n", "").replace("G\n", ""));
+                    final String converting = isSymbol ? "k NOT IN ('B', 'G')" : "k NOT IN ('B', 'E', 'F')";
+                    assertQuery("SELECT k FROM base WHERE " + converting + " AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
+                            .returns(isSymbol ? expected.replace("B\n", "").replace("G\n", "")
+                                    : expected.replace("B\n", "").replace("E\n", "").replace("F\n", ""));
                     final LogCapture capture = new LogCapture();
                     capture.start();
                     try {

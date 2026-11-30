@@ -40,7 +40,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TernaryFunction;
-import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -210,6 +210,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
      * {@link Numbers#LONG_NULL}, which makes the predicate false.
      */
     private static class CursorBound {
+        private final ComparedInstant instant = new ComparedInstant();
         private long ceil = Numbers.LONG_NULL;
         private long floor = Numbers.LONG_NULL;
 
@@ -235,29 +236,23 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
                     case ColumnType.STRING -> {
                         final CharSequence str = record.getStrA(0);
                         try {
-                            ceil = IntervalUtils.parseCeilLiteral(driver, str);
-                            floor = IntervalUtils.parseFloorLiteral(driver, str);
+                            instant.ofText(driver, str);
                         } catch (NumericException e) {
                             throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
                         }
                     }
                     case ColumnType.VARCHAR -> {
                         final Utf8Sequence str = record.getVarcharA(0);
-                        final CharSequence text = str == null ? null : str.asAsciiCharSequence();
                         try {
-                            ceil = IntervalUtils.parseCeilLiteral(driver, text);
-                            floor = IntervalUtils.parseFloorLiteral(driver, text);
+                            instant.ofText(driver, str);
                         } catch (NumericException e) {
                             throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
                         }
                     }
-                    default -> {
-                        final long value = record.getTimestamp(0);
-                        final int valueType = ColumnType.getTimestampType(columnType);
-                        ceil = driver.ceilFrom(value, valueType);
-                        floor = driver.floorFrom(value, valueType);
-                    }
+                    default -> instant.of(record.getTimestamp(0), ColumnType.getTimestampType(columnType));
                 }
+                ceil = instant.getCeil(driver);
+                floor = instant.getFloor(driver);
                 ScalarSubQueryUtils.assertNoMoreRows(cursor, position);
             }
         }

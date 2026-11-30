@@ -47,6 +47,11 @@ public class RndLongFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }

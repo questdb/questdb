@@ -24,15 +24,23 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.time.Instant;
@@ -101,6 +109,237 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 assertError(table, "ts IN ('$today', '2024')", 7, "Invalid date");
                 assertError(table, "ts IN ('abc'::symbol, '2024')", 12, "Invalid date [str=abc]");
             }
+        });
+    }
+
+    @Test
+    public void testColumnTextFailsAtTheColumn() throws Exception {
+        // text a column holds that spells no instant the operand holds fails where the comparison reads the row, at the
+        // column, naming the operand's type; a DATE reads epoch and zone forms that a TIMESTAMP rejects
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING, vc VARCHAR, k SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('2024-01-02', '2024-01-02', '2024-01-02', 'abc', 'äbc', 'abc', 1)");
+            final String[][] columns = {{"d", "DATE"}, {"t2", "TIMESTAMP"}, {"tn", "TIMESTAMP_NS"}};
+            final String[][] texts = {{"s", "STRING", "abc"}, {"vc", "VARCHAR", "äbc"}, {"k", "SYMBOL", "abc"}};
+            for (String[] column : columns) {
+                for (String[] text : texts) {
+                    for (String predicate : new String[]{"# < $", "$ >= #", "# BETWEEN $ AND '2030'"}) {
+                        final String sql = "SELECT v FROM t WHERE " + predicate.replace("#", column[0]).replace("$", text[0]);
+                        assertQuery(sql).noLeakCheck().fails(sql.indexOf(text[0] + (predicate.startsWith("$") ? " " : "")),
+                                "inconvertible value: `" + text[2] + "` [" + text[1] + " -> " + column[1] + "]");
+                    }
+                }
+            }
+            // {text, the DATE, TIMESTAMP and TIMESTAMP_NS it equals, or the type it fails at}
+            final String[][] cases = {
+                    {"1704844800000", "2024-01-10", "TIMESTAMP"}, {"2024-01-02 UTC", "2024-01-02", "TIMESTAMP"},
+                    {"1677-01-01", "1677-01-01", "TIMESTAMP_NS"}
+            };
+            for (String[] c : cases) {
+                execute("CREATE TABLE e (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING)");
+                execute("INSERT INTO e VALUES ('" + c[1] + "', '" + c[1] + "', NULL, '" + c[0] + "')");
+                assertQuery("SELECT d FROM e WHERE d = s").noLeakCheck().returns("d\n" + c[1] + "T00:00:00.000Z\n");
+                final String column = c[2].equals("TIMESTAMP") ? "t2" : "tn";
+                final String sql = "SELECT d FROM e WHERE " + column + " = s";
+                assertQuery(sql).noLeakCheck().fails(sql.length() - 1, "inconvertible value: `" + c[0] + "` [STRING -> " + c[2] + "]");
+                execute("DROP TABLE e");
+            }
+        });
+    }
+
+    @Test
+    public void testColumnTextReadsAsLiteralInEveryForm() throws Exception {
+        // Text a STRING, VARCHAR or SYMBOL column holds, compared with a DATE, TIMESTAMP or TIMESTAMP_NS, reads on every
+        // row by the rule the same text written as a literal reads by: a row keeps what the comparison with the literal
+        // of its own text keeps, text finer than the column included, whether the filter runs over native or parquet
+        // partitions, with the JIT or without. The equality of a SYMBOL with a TIMESTAMP reads the symbol by the
+        // implicit cast, so only its other comparisons are here.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING, vc VARCHAR, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[][] rows = {
+                    {"2024-01-02T00:00:00.000000000Z", "2024-01-02T00:00:00.0005Z"},
+                    {"2024-01-02T00:00:00.001001001Z", "2024-01-02T00:00:00.0000005Z"},
+                    {"2024-01-02T00:00:00.000000000Z", "2024-01-02T00:00:00.000000001Z"},
+                    {"2024-01-01T00:00:00.000000000Z", "2024"},
+                    {"2024-01-02T00:00:00.000000000Z", "2024-W01-2"},
+                    {"2024-01-02T00:00:00.000000000Z", null},
+                    {null, "2024-01-02"},
+                    {"2024-01-02T00:00:00.001000000Z", "2024-01-02T01:00:00.001+01:00"},
+                    {"2024-01-02T00:00:00.000001000Z", "2024-01-02 00:00:00.000001"},
+                    {"2262-04-11T23:47:16.854775000Z", "2262-04-11T23:47:16.854775807Z"}
+            };
+            final StringBuilder insert = new StringBuilder("INSERT INTO t VALUES ");
+            for (int i = 0; i < rows.length; i++) {
+                final String instant = rows[i][0] == null ? "NULL" : "'" + rows[i][0] + "'";
+                final String nanos = rows[i][0] == null ? "NULL" : instant + "::TIMESTAMP_NS";
+                final String text = rows[i][1] == null ? "NULL" : "'" + rows[i][1] + "'";
+                insert.append(i == 0 ? "" : ", ").append("('2024-01-0").append(i % 3 + 1).append("T00:00:0").append(i).append("', ")
+                        .append(instant).append("::TIMESTAMP::DATE, ").append(instant).append("::TIMESTAMP, ").append(nanos).append(", ")
+                        .append(text).append(", ").append(text).append(", ").append(text).append(", ").append(i).append(')');
+            }
+            execute(insert.toString());
+            final String[] predicates = {
+                    "# < $", "# <= $", "# > $", "# >= $", "# = $", "# != $", "$ < #", "$ >= #", "# BETWEEN $ AND '2030'",
+                    "# BETWEEN '2030' AND $", "# BETWEEN '1960' AND $", "# NOT BETWEEN $ AND '2030'", "# BETWEEN $ AND $"
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int partitions = 0; partitions < 2; partitions++) {
+                    if (partitions == 1) {
+                        execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                    }
+                    for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        sqlExecutionContext.setJitMode(jit);
+                        for (String column : TEMPORAL_COLUMNS) {
+                            for (String predicate : predicates) {
+                                final String comparison = predicate.replace("#", column);
+                                final StringBuilder expected = new StringBuilder("v\n");
+                                for (int i = 0; i < rows.length; i++) {
+                                    printSql("SELECT v FROM t WHERE v = " + i + " AND "
+                                            + comparison.replace("$", rows[i][1] == null ? "NULL" : "'" + rows[i][1] + "'"));
+                                    expected.append(sink, 2, sink.length());
+                                }
+                                for (String text : new String[]{"s", "vc", "k"}) {
+                                    if (text.equals("k") && predicate.contains("=") && !predicate.contains("<") && !predicate.contains(">")) {
+                                        continue;
+                                    }
+                                    assertQuery("SELECT v FROM t WHERE " + comparison.replace("$", text) + " ORDER BY v")
+                                            .noLeakCheck()
+                                            .returns(expected.toString());
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testColumnTextReadsDateForms() throws Exception {
+        // A DATE reads the epoch milliseconds and zone names that text a column holds spells, as the literal does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, s STRING, vc VARCHAR, k SYMBOL, v INT)");
+            final String[] texts = {"1704844800000", "2024-01-02 UTC", "2024-01-02 Europe/Berlin", "0", "-1", "2024-01-02T00:00:00.0005Z", null};
+            final String[] dates = {"2024-01-10", "2024-01-02", "2024-01-01T23:00", "1970-01-01", "1969-12-31T23:59:59.999", "2024-01-02", "2024-01-02"};
+            final StringBuilder insert = new StringBuilder("INSERT INTO t VALUES ");
+            for (int i = 0; i < texts.length; i++) {
+                final String text = texts[i] == null ? "NULL" : "'" + texts[i] + "'";
+                insert.append(i == 0 ? "" : ", ").append("('").append(dates[i]).append("', ").append(text).append(", ").append(text)
+                        .append(", ").append(text).append(", ").append(i).append(')');
+            }
+            execute(insert.toString());
+            for (String predicate : new String[]{"d = $", "d != $", "d < $", "d <= $", "d > $", "$ >= d", "d BETWEEN $ AND '2030'", "d BETWEEN '2030' AND $"}) {
+                final StringBuilder expected = new StringBuilder("v\n");
+                for (int i = 0; i < texts.length; i++) {
+                    printSql("SELECT v FROM t WHERE v = " + i + " AND " + predicate.replace("$", texts[i] == null ? "NULL" : "'" + texts[i] + "'"));
+                    expected.append(sink, 2, sink.length());
+                }
+                for (String text : new String[]{"s", "vc", "k"}) {
+                    if (text.equals("k") && predicate.contains("=") && !predicate.contains("<") && !predicate.contains(">")) {
+                        continue;
+                    }
+                    assertQuery("SELECT v FROM t WHERE " + predicate.replace("$", text)).noLeakCheck().returns(expected.toString());
+                }
+            }
+            // the rows of the equality, from the text written in place: each DATE spells the instant of its text but the last
+            assertQuery("SELECT v FROM t WHERE d = s").noLeakCheck().returns("v\n0\n1\n2\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testComparedInstantReadsVarcharAsString() {
+        final String[] texts = {
+                "2024", "2024-01-02", "2024-01-02T10:11:12.123Z", "2024-01-02T10:11:12.123456Z", "2024-01-02T10:11:12.1234567Z",
+                "2024-01-02T10:11:12.123456789+01:00", "1677-09-21T00:12:43.145224191Z", "1677-09-21T00:12:43.145224193Z",
+                "2262-04-11T23:47:16.854775807Z", "2262-04-11T23:47:16.854775808Z", "1677-01-01", "9999-12-31T23:59:59.999999Z",
+                "2024-W01-2", "1704844800000", "2024-01-02 UTC", "2024-01-02 Europe/Berlin", "", "abc", "äö", "2024-01-02Tä",
+                "2024-01-02T10:11:12.1234567ä", "ä2024-01-02", "٢٠٢٤-01-02", "2024-01-02T10:11:12.123456789123Z"
+        };
+        final TimestampDriver[] drivers = {MillisTimestampDriver.INSTANCE, MicrosTimestampDriver.INSTANCE, NanosTimestampDriver.INSTANCE};
+        final ComparedInstant string = new ComparedInstant();
+        final ComparedInstant varchar = new ComparedInstant();
+        for (TimestampDriver driver : drivers) {
+            for (String text : texts) {
+                boolean isStringRead;
+                try {
+                    string.ofText(driver, text);
+                    isStringRead = true;
+                } catch (NumericException e) {
+                    isStringRead = false;
+                }
+                try {
+                    varchar.ofText(driver, new Utf8String(text));
+                    Assert.assertTrue(text, isStringRead);
+                    Assert.assertEquals(text, string.getType(), varchar.getType());
+                    Assert.assertEquals(text, string.getValue(), varchar.getValue());
+                } catch (NumericException e) {
+                    Assert.assertFalse(text, isStringRead);
+                }
+            }
+            Assert.assertEquals(Numbers.LONG_NULL, string.ofText(driver, (CharSequence) null).getValue());
+            Assert.assertEquals(driver.getTimestampType(), string.getType());
+            Assert.assertEquals(Numbers.LONG_NULL, varchar.ofText(driver, (Utf8String) null).getValue());
+            Assert.assertEquals(driver.getTimestampType(), varchar.getType());
+        }
+        final long nanos = Instant.parse("2024-01-02T10:11:12.123456789Z").getEpochSecond() * 1_000_000_000L + 123_456_789L;
+        Assert.assertEquals(nanos, varchar.ofText(MicrosTimestampDriver.INSTANCE, new Utf8String("2024-01-02T10:11:12.123456789Z")).getValue());
+        Assert.assertEquals(ColumnType.TIMESTAMP_NANO, varchar.getType());
+        Assert.assertEquals(nanos / 1_000 + 1, varchar.getCeil(MicrosTimestampDriver.INSTANCE));
+        Assert.assertEquals(nanos / 1_000_000, varchar.getFloor(MillisTimestampDriver.INSTANCE));
+        // the nanosecond range ends at 2262-04-11T23:47:16.854775807Z, so a later instant of 2262 reads in microseconds
+        Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, varchar.ofText(NanosTimestampDriver.INSTANCE, new Utf8String("2262-04-11T23:47:16.854775808Z")).getType());
+        Assert.assertEquals(1_704_844_800_000L, varchar.ofText(MillisTimestampDriver.INSTANCE, new Utf8String("1704844800000")).getValue());
+        Assert.assertEquals(ColumnType.DATE, varchar.getType());
+        // a TIMESTAMP literal types at nanoseconds only for a fraction finer than microseconds the nanosecond range holds
+        final String[][] literals = {
+                {"2024-01-02T10:11:12.123456789Z", "TIMESTAMP_NS"}, {"2024-01-02T10:11:12.123456Z", "TIMESTAMP"},
+                {"2262-04-11T23:47:16.854775807Z", "TIMESTAMP_NS"}, {"2262-04-11T23:47:16.854775808Z", "TIMESTAMP"},
+                {"1677-09-21T00:12:43.145224193Z", "TIMESTAMP_NS"}, {"1677-09-21T00:12:43.145224192Z", "TIMESTAMP"},
+                {"1600-01-01T00:00:00.000000001Z", "TIMESTAMP"}, {"2024-01-02 10:11:12.1234567 UTC", "TIMESTAMP"}, {"", "TIMESTAMP"}
+        };
+        for (String[] literal : literals) {
+            Assert.assertEquals(literal[0], ColumnType.typeOf(literal[1]), ComparedInstant.getAdaptiveTimestampType(literal[0], ColumnType.TIMESTAMP_MICRO));
+        }
+        Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, ComparedInstant.getAdaptiveTimestampType(null, ColumnType.TIMESTAMP_MICRO));
+        Assert.assertTrue(ComparedInstant.isBeyondNanoRange(1677));
+        Assert.assertTrue(ComparedInstant.isBeyondNanoRange(2262));
+        Assert.assertFalse(ComparedInstant.isBeyondNanoRange(1678));
+        Assert.assertFalse(ComparedInstant.isBeyondNanoRange(2261));
+    }
+
+    @Test
+    public void testProjectedConstantTextReadsAsLiteral() throws Exception {
+        // a constant column a sub-query projects reads, compared with a TIMESTAMP or DATE above it, as the same text
+        // written there as a literal, whether or not the optimiser puts the constant in place of the column
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.001Z', '2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000000001Z', 2),
+                        (NULL, NULL, NULL, 3)
+                    """);
+            final String[][] texts = {
+                    {"d", "2024-01-02T00:00:00.0005Z"}, {"t2", "2024-01-02T00:00:00.0000005Z"}, {"tn", "2024-01-02T00:00:00.000000001Z"},
+                    {"d", "1704153600001"}, {"d", "2024-01-02 UTC"}
+            };
+            for (String[] text : texts) {
+                for (String predicate : new String[]{"# < s", "# <= s", "# > s", "# >= s", "# = s", "# != s", "s < #", "# BETWEEN s AND '2030'"}) {
+                    final String comparison = predicate.replace("#", text[0]);
+                    printSql("SELECT v FROM t WHERE " + comparison.replace("s", "'" + text[1] + "'"));
+                    final String expected = sink.toString();
+                    for (String cast : new String[]{"", "::VARCHAR"}) {
+                        assertQuery("SELECT v FROM (SELECT d, t2, tn, v, '" + text[1] + "'" + cast + " s FROM t) WHERE " + comparison)
+                                .noLeakCheck()
+                                .returns(expected);
+                    }
+                }
+            }
+            // half a millisecond after the first row: the text is no millisecond the first row holds
+            assertQuery("SELECT v FROM (SELECT d, v, '2024-01-02T00:00:00.0005Z' s FROM t) WHERE d < s").noLeakCheck().returns("v\n1\n");
         });
     }
 

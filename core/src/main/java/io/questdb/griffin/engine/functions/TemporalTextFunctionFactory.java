@@ -28,13 +28,13 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
-import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
@@ -49,34 +49,40 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Locale;
 
 /**
- * The conversion of runtime-constant text that a TIMESTAMP or DATE parameter receives, so the text parses once per
- * cursor rather than on every row, and of constant text a rewrite substitutes into a comparison with a TIMESTAMP or
- * DATE operand, which the binder did not bring to the operand's precision as it brings a literal.
- * {@link io.questdb.griffin.FunctionResolver#conversionOf} decides it, and the bound tree records it as a call of one of
- * the descriptors {@link #of} gives over the text and the type the parameter receives the text as, see
+ * The conversion of text that a TIMESTAMP or DATE parameter receives, which
+ * {@link io.questdb.griffin.FunctionResolver#conversionOf} decides and the bound tree records as a call of one of the
+ * descriptors {@link #of} gives over the text and the type the parameter receives the text as, see
  * {@link io.questdb.griffin.plan.logical.FunctionExpression#ofConversion}. The cache does not register the factory, so
- * SQL cannot call it. Each descriptor declares the type of the text it converts, STRING or VARCHAR, and whether it
- * converts to DATE or to a TIMESTAMP.
+ * SQL cannot call it. Each descriptor declares the type of the text it converts, STRING, VARCHAR or SYMBOL, whether it
+ * converts to DATE or to a TIMESTAMP, and how a comparison reads it, if one does.
  * <p>
  * Text that a comparison compares with a TIMESTAMP or DATE operand converts at the operand's type and reads as the
- * comparison declares, see {@link TemporalReading}: it parses by the rule a text literal in the comparison parses by, at
- * the precision it spells, which may be finer than the operand's, see {@link ComparedInstant#ofText}. A
- * {@link TemporalReading#CEIL} conversion reads the
- * first operand value not before it, any other the last one not after it, and an {@link TemporalReading#EXACT} or
- * {@link TemporalReading#SYMMETRIC} conversion reads the first one as its ceiling, see
- * {@link Function#getTimestampCeil}. A value of the operand's type therefore never fails
- * for lying outside another precision's range. Any other text converts to the type its parameter says. The function of
- * a conversion is neither the text itself nor keeps its order, so its call declares no order facts.
+ * comparison declares, see {@link TemporalReading}, by the one rule a comparison reads text by, see
+ * {@link ComparedInstant#ofText}, at the precision the text spells, which may be finer than the operand's: a literal, a
+ * bind variable, a constant a rewrite substitutes, a projected constant and the text of a column read alike. The
+ * conversion reads constant text once, when it is built, runtime-constant text once per cursor, and any other text on
+ * every row, allocating nothing; that is the only difference between them. A {@link TemporalReading#CEIL} conversion
+ * reads the first operand value not before the instant, any other the last one not after it, and every conversion reads
+ * the first one as its ceiling, see {@link Function#getTimestampCeil}. A value of the operand's type therefore never
+ * fails for lying outside another precision's range. NULL text reads as NULL, which the comparison then compares as it
+ * compares NULL. Text that spells no instant the operand can hold fails at the text's position: constant text where the
+ * conversion is built, as {@code Invalid date}, and any other text where it is read, as {@code inconvertible value}
+ * naming the operand's type.
  * <p>
- * Each conversion has a policy variant, see {@link FunctionFactory#getPolicyVariant}, which an EXPIRE ROWS policy
- * records in its place, see {@link io.questdb.griffin.FunctionResolver#convertPolicyText}: it reads the text as the
- * conversion does, and text the conversion rejects as NULL text. The variant of a conversion that no comparison reads
- * converts through {@link PolicyTextFunctionFactory}, whose parse is the one the text's getter runs, as the
- * conversion's own is.
+ * Runtime-constant STRING or VARCHAR text that a parameter no comparison reads receives converts to the type its
+ * parameter says, once per cursor; constant text there converts where the call resolves, and other text through the
+ * getter of the text function on every row.
+ * <p>
+ * The function of a conversion is neither the text itself nor keeps its order, so its call declares no order facts, and
+ * it is transparent in plans. Each conversion has a policy variant, see {@link FunctionFactory#getPolicyVariant}, which
+ * an EXPIRE ROWS policy records in its place, see {@link io.questdb.griffin.FunctionResolver#convertPolicyText}: it
+ * reads the text as the conversion does, and text the conversion rejects as NULL text. The variant of a conversion that
+ * no comparison reads converts through {@link PolicyTextFunctionFactory}, whose parse is the one the text's getter
+ * runs, as the conversion's own is.
  */
 public final class TemporalTextFunctionFactory implements FunctionFactory {
-    // [text: STRING, VARCHAR][target: DATE, TIMESTAMP][reading: none, then by ordinal]
-    private static final FunctionFactoryDescriptor[][][] CONVERSIONS = new FunctionFactoryDescriptor[2][2][TemporalReading.values().length + 1];
+    // [text: STRING, VARCHAR, SYMBOL][target: DATE, TIMESTAMP][reading: none, then by ordinal]
+    private static final FunctionFactoryDescriptor[][][] CONVERSIONS = new FunctionFactoryDescriptor[3][2][TemporalReading.values().length + 1];
     private final boolean isDate;
     private final boolean isLenient;
     private final @Nullable TemporalReading reading;
@@ -93,18 +99,22 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
      * Builds the function of the conversion over the text: it reads the text as a value of {@code type}, the type its
      * descriptor converts to, and fails at {@code position} for text that spells none, or, as a policy variant, reads
      * such text as NULL text.
+     *
+     * @throws SqlException for constant text that spells no value, unless the conversion is a policy variant
      */
-    public static Function convert(FunctionFactoryDescriptor conversion, Function text, int type, int position) {
+    public static Function convert(FunctionFactoryDescriptor conversion, Function text, int type, int position) throws SqlException {
         return ((TemporalTextFunctionFactory) conversion.getFactory()).convert(text, type, position);
     }
 
     /**
-     * The conversion of text of {@code textType}, STRING or VARCHAR, that a parameter receives as {@code type}, DATE or
-     * a TIMESTAMP, and a comparison reads as {@code reading} says, or null when no comparison reads it.
+     * The conversion of text of {@code textType}, STRING, VARCHAR or SYMBOL, that a parameter receives as
+     * {@code type}, DATE or a TIMESTAMP, and a comparison reads as {@code reading} says, or null when no comparison
+     * reads it, which only STRING or VARCHAR text is.
      */
     public static FunctionFactoryDescriptor of(int textType, int type, @Nullable TemporalReading reading) {
-        assert ColumnType.isVarcharOrString(textType) && (type == ColumnType.DATE || ColumnType.isTimestamp(type)) : "temporal text expected";
-        return CONVERSIONS[textType == ColumnType.STRING ? 0 : 1][type == ColumnType.DATE ? 0 : 1][reading == null ? 0 : reading.ordinal() + 1];
+        assert (ColumnType.isVarcharOrString(textType) || ColumnType.isSymbol(textType) && reading != null)
+                && (type == ColumnType.DATE || ColumnType.isTimestamp(type)) : "temporal text expected";
+        return CONVERSIONS[textIndex(textType)][type == ColumnType.DATE ? 0 : 1][reading == null ? 0 : reading.ordinal() + 1];
     }
 
     /**
@@ -134,14 +144,6 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         return signature;
     }
 
-    /**
-     * The conversion of runtime-constant text is itself runtime constant.
-     */
-    @Override
-    public boolean isRuntimeConstant() {
-        return true;
-    }
-
     @Override
     public Function newInstance(
             int position,
@@ -149,7 +151,7 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
             @Transient IntList argPositions,
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
-    ) {
+    ) throws SqlException {
         return convert(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
     }
 
@@ -161,27 +163,40 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         }
     }
 
-    private Function convert(Function text, int type, int position) {
-        assert ColumnType.isVarcharOrString(text.getType()) && (text.isRuntimeConstant() || reading != null && text.isConstant())
-                : "runtime-constant text, or constant text a comparison reads, expected";
+    private static int textIndex(int textType) {
+        return switch (ColumnType.tagOf(textType)) {
+            case ColumnType.STRING -> 0;
+            case ColumnType.VARCHAR -> 1;
+            default -> 2;
+        };
+    }
+
+    private Function convert(Function text, int type, int position) throws SqlException {
         assert (type == ColumnType.DATE) == isDate : "conversion to another type";
         if (reading == null) {
+            assert ColumnType.isVarcharOrString(text.getType()) && text.isRuntimeConstant() : "runtime-constant text expected";
             return isLenient ? PolicyTextFunctionFactory.convert(text, type) : RuntimeConstFunction.wrapTemporalText(text, type, position);
         }
-        return type == ColumnType.DATE ? new DateTextFunction(text, position, reading, isLenient)
-                : new TimestampTextFunction(text, type, position, reading, isLenient);
+        final TextInstant instant = new TextInstant(text, ComparedInstant.getDriver(type), type, position, reading, isLenient);
+        if (text.isConstant()) {
+            instant.readConstant();
+        }
+        if (text.isConstant() || text.isRuntimeConstant()) {
+            return type == ColumnType.DATE ? new DateTextFunction(text, instant) : new TimestampTextFunction(text, type, instant);
+        }
+        return type == ColumnType.DATE ? new DateRowTextFunction(text, instant) : new TimestampRowTextFunction(text, type, instant);
     }
 
     /**
-     * Text a comparison reads as a DATE, see {@link TextInstant}.
+     * Constant or runtime-constant text a comparison reads as a DATE, read once, see {@link TextInstant}.
      */
     private static final class DateTextFunction extends DateFunction implements RuntimeConstFunction {
         private final Function arg;
         private final TextInstant instant;
 
-        private DateTextFunction(Function arg, int position, TemporalReading reading, boolean isLenient) {
+        private DateTextFunction(Function arg, TextInstant instant) {
             this.arg = arg;
-            this.instant = new TextInstant(MillisTimestampDriver.INSTANCE, ColumnType.DATE, position, reading, isLenient);
+            this.instant = instant;
         }
 
         @Override
@@ -207,32 +222,91 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
-            instant.read(arg);
+            if (arg.isRuntimeConstant()) {
+                instant.read(null);
+            }
+        }
+
+        @Override
+        public boolean isConstant() {
+            return arg.isConstant();
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return arg.isRuntimeConstant();
         }
     }
 
     /**
-     * The instant runtime-constant text a comparison compares with a TIMESTAMP or DATE operand spells, at the
-     * operand's precision, read once per cursor by the rule a text literal in the comparison reads by, see
-     * {@link ComparedInstant}. Text that spells no instant the operand can hold fails with {@code inconvertible value} at
-     * the text's position, naming the operand's type, or, as a policy variant reads it, reads as NULL text.
+     * The text of a column a comparison reads as a DATE, read on every row, see {@link TextInstant}.
+     */
+    private static final class DateRowTextFunction extends DateFunction implements UnaryFunction {
+        private final Function arg;
+        private final TextInstant instant;
+
+        private DateRowTextFunction(Function arg, TextInstant instant) {
+            this.arg = arg;
+            this.instant = instant;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public long getDate(Record rec) {
+            instant.read(rec);
+            return instant.getValue();
+        }
+
+        @Override
+        public long getDateCeil(long date) {
+            return instant.ceil;
+        }
+
+        @Override
+        public long getTimestampCeil(long timestamp) {
+            return MicrosTimestampDriver.INSTANCE.fromDate(instant.ceil);
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(arg);
+        }
+    }
+
+    /**
+     * The instant text a comparison compares with a TIMESTAMP or DATE operand spells, at the operand's precision, read
+     * by the rule a comparison reads text by, see {@link ComparedInstant}. Text that spells no instant the operand can
+     * hold fails at the text's position, or, as a policy variant reads it, reads as NULL text.
      */
     private static final class TextInstant {
         private final ComparedInstant instant = new ComparedInstant();
         private final boolean isCeil;
         private final boolean isLenient;
+        private final boolean isVarchar;
         private final TimestampDriver operandDriver;
         private final int operandType;
         private final int position;
+        private final Function text;
         private long ceil;
         private long floor;
 
-        private TextInstant(TimestampDriver operandDriver, int operandType, int position, TemporalReading reading, boolean isLenient) {
+        private TextInstant(Function text, TimestampDriver operandDriver, int operandType, int position, TemporalReading reading, boolean isLenient) {
+            this.text = text;
             this.operandDriver = operandDriver;
             this.operandType = operandType;
             this.position = position;
             this.isCeil = reading == TemporalReading.CEIL;
             this.isLenient = isLenient;
+            this.isVarchar = ColumnType.isVarchar(text.getType());
         }
 
         /**
@@ -243,32 +317,65 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
             return isCeil ? ceil : floor;
         }
 
-        private void read(Function text) {
-            final CharSequence value = text.getStrA(null);
+        /**
+         * Reads the text of the record, failing with {@code inconvertible value} for text that spells no instant the
+         * operand can hold.
+         */
+        private void read(Record rec) {
             try {
-                instant.ofText(operandDriver, value);
-                ceil = instant.getCeil(operandDriver);
-                floor = instant.getFloor(operandDriver);
+                readInstant(rec);
             } catch (NumericException | ImplicitCastException e) {
                 if (!isLenient) {
-                    throw ImplicitCastException.inconvertibleValue(value, text.getType(), operandType).position(position);
+                    throw isVarchar ? ImplicitCastException.inconvertibleValue(text.getVarcharA(rec), ColumnType.VARCHAR, operandType).position(position)
+                            : ImplicitCastException.inconvertibleValue(text.getStrA(rec), text.getType(), operandType).position(position);
                 }
                 ceil = floor = Numbers.LONG_NULL;
             }
         }
+
+        /**
+         * Reads constant text, failing with {@code Invalid date} for text that spells no instant, and with the error of
+         * the operand's range for an instant outside it.
+         */
+        private void readConstant() throws SqlException {
+            try {
+                readInstant(null);
+            } catch (NumericException e) {
+                if (!isLenient) {
+                    throw SqlException.invalidDate(text.getStrA(null), position);
+                }
+                ceil = floor = Numbers.LONG_NULL;
+            } catch (ImplicitCastException e) {
+                if (!isLenient) {
+                    throw SqlException.$(position, e.getFlyweightMessage());
+                }
+                ceil = floor = Numbers.LONG_NULL;
+            }
+        }
+
+        private void readInstant(Record rec) throws NumericException {
+            if (isVarchar) {
+                instant.ofText(operandDriver, text.getVarcharA(rec));
+            } else {
+                instant.ofText(operandDriver, text.getStrA(rec));
+            }
+            ceil = instant.getCeil(operandDriver);
+            floor = instant.getFloor(operandDriver);
+        }
     }
 
     /**
-     * Text a comparison reads as a TIMESTAMP of its operand's type, see {@link TextInstant}.
+     * Constant or runtime-constant text a comparison reads as a TIMESTAMP of its operand's type, read once, see
+     * {@link TextInstant}.
      */
     private static final class TimestampTextFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
         private final TextInstant instant;
 
-        private TimestampTextFunction(Function arg, int type, int position, TemporalReading reading, boolean isLenient) {
+        private TimestampTextFunction(Function arg, int type, TextInstant instant) {
             super(type);
             this.arg = arg;
-            this.instant = new TextInstant(timestampDriver, type, position, reading, isLenient);
+            this.instant = instant;
         }
 
         @Override
@@ -289,19 +396,74 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
-            instant.read(arg);
+            if (arg.isRuntimeConstant()) {
+                instant.read(null);
+            }
+        }
+
+        @Override
+        public boolean isConstant() {
+            return arg.isConstant();
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return arg.isRuntimeConstant();
+        }
+    }
+
+    /**
+     * The text of a column a comparison reads as a TIMESTAMP of its operand's type, read on every row, see
+     * {@link TextInstant}.
+     */
+    private static final class TimestampRowTextFunction extends TimestampFunction implements UnaryFunction {
+        private final Function arg;
+        private final TextInstant instant;
+
+        private TimestampRowTextFunction(Function arg, int type, TextInstant instant) {
+            super(type);
+            this.arg = arg;
+            this.instant = instant;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            instant.read(rec);
+            return instant.getValue();
+        }
+
+        @Override
+        public long getTimestampCeil(long timestamp) {
+            return instant.ceil;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(arg);
         }
     }
 
     static {
-        final String[] texts = {"S", "Ø"};
+        final String[] texts = {"S", "Ø", "K"};
         final String[] targets = {"date_text", "timestamp_text"};
         final String[] typeLetters = {"m", "n"};
         final TemporalReading[] readings = TemporalReading.values();
-        for (int text = 0; text < 2; text++) {
+        for (int text = 0; text < texts.length; text++) {
             for (int target = 0; target < 2; target++) {
                 final String arguments = '(' + texts[text] + typeLetters[target] + ')';
-                CONVERSIONS[text][target][0] = descriptor(targets[target] + arguments, target == 0, null);
+                if (text < 2) {
+                    CONVERSIONS[text][target][0] = descriptor(targets[target] + arguments, target == 0, null);
+                }
                 for (TemporalReading reading : readings) {
                     CONVERSIONS[text][target][reading.ordinal() + 1] = descriptor(targets[target] + '_' + reading.name().toLowerCase(Locale.ROOT) + arguments, target == 0, reading);
                 }

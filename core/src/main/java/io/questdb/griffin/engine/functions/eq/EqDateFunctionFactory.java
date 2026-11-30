@@ -97,6 +97,10 @@ public class EqDateFunctionFactory implements FunctionFactory {
         }
     }
 
+    /**
+     * Compares two dates it reads on every row, each as the dates from its ceiling to its value, see
+     * {@link Function#getDateCeil}: text, which a column may hold, that spells an instant no DATE holds equals none.
+     */
     private static class EqDateFunction extends AbstractEqBinaryFunction {
         public EqDateFunction(Function left, Function right) {
             super(left, right);
@@ -104,7 +108,9 @@ public class EqDateFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (left.getDate(rec) == right.getDate(rec));
+            final long leftValue = left.getDate(rec);
+            final long rightValue = right.getDate(rec);
+            return negated != (Math.max(left.getDateCeil(leftValue), right.getDateCeil(rightValue)) <= Math.min(leftValue, rightValue));
         }
     }
 

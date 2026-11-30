@@ -31,7 +31,6 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TimestampDriver;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
@@ -648,37 +647,6 @@ public final class IntervalUtils {
     // Checks if the timestamp is in the intervals, both sides inclusive.
     public static boolean isInIntervals(LongList intervals, long timestamp) {
         return findInterval(intervals, timestamp) != -1;
-    }
-
-    /**
-     * Whether text compared with values of the driver's precision spells a timestamp, at the precision
-     * {@link #timestampTextType} gives it, rather than intervals.
-     */
-    public static boolean isTimestampText(TimestampDriver timestampDriver, CharSequence text) {
-        try {
-            parseTimestampText(timestampTextType(timestampDriver, text), text);
-            return true;
-        } catch (NumericException e) {
-            return false;
-        }
-    }
-
-    /**
-     * The first value at the driver's precision that is not before a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseCeilLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.ceilFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
-    }
-
-    /**
-     * The last value at the driver's precision that is not after a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseFloorLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.floorFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
     }
 
     /**
@@ -1404,7 +1372,7 @@ public final class IntervalUtils {
     public static int timestampTextType(TimestampDriver timestampDriver, @Nullable CharSequence text) {
         return text == null || ColumnType.isTimestampNano(timestampDriver.getTimestampType())
                 ? timestampDriver.getTimestampType()
-                : FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
+                : ComparedInstant.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
     }
 
     /**
@@ -4410,7 +4378,7 @@ public final class IntervalUtils {
             return false;
         }
         try {
-            return FunctionResolver.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
+            return ComparedInstant.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
         } catch (NumericException e) {
             return true;
         }
