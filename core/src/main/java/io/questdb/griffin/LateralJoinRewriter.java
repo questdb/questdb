@@ -3875,10 +3875,10 @@ class LateralJoinRewriter implements Mutable {
     // by the rules of SqlOptimiser.isNullRejectingColumnPredicate(), on a column of a table of those models, see
     // getTableColumnType(): < and > with the bare column on one side, whatever the other side reads, as they are
     // false for a NULL operand, and BETWEEN with the bare column as its value, when the column type has NULL;
-    // and a conjunct that reads only columns of tables of those models, folds otherwise, and is false on the
-    // NULL record of the column types, see SqlOptimiser.isFalseOnNullRow(), or that is < > or BETWEEN with an
-    // operand of such columns that is NULL there, see SqlOptimiser.hasNullOnNullRowOperand(). = <= and >= hold
-    // when both operands are NULL, so they qualify only through the NULL record, with a constant other side.
+    // otherwise delegates to SqlOptimiser.isNullRejectingPredicate(), which evaluates the conjunct on the NULL
+    // record of the column types and falls back to < > / BETWEEN operand probing only when the whole conjunct
+    // could not be evaluated. = <= and >= hold when both operands are NULL, so they qualify only through the
+    // NULL record, with a constant other side.
     private boolean isNullRejectingConjunct(
             IQueryModel layer,
             ExpressionNode node,
@@ -3898,8 +3898,7 @@ class LateralJoinRewriter implements Mutable {
                 return true;
             }
         }
-        return optimiser.isFalseOnNullRow(node, layerNullRowColumnTypes.of(layer, lo, hi), sqlExecutionContext)
-                || optimiser.hasNullOnNullRowOperand(node, layerNullRowColumnTypes.of(layer, lo, hi), sqlExecutionContext);
+        return optimiser.isNullRejectingPredicate(node, layerNullRowColumnTypes.of(layer, lo, hi), sqlExecutionContext);
     }
 
     private boolean isOuterRefCopyWrapper(IQueryModel joinModel) {

@@ -196,10 +196,26 @@ public class SqlOptimiser implements Mutable {
             return null;
         }
     };
-    // states of the conjuncts in nullRejectionConjunctNodes, see isNullRejectedAfter()
+    // Column count threshold above which clearNullProbeMetadata() replaces nullProbeMetadata instead of clearing it
+    private static final int NULL_PROBE_METADATA_CAPACITY = 16;
+    // States of the conjuncts in nullRejectionConjunctNodes and nullRejectionStateByNode, see isNullRejectedAfter()
     private static final int NULL_REJECTION_NOT_REJECTING = 1;
-    private static final int NULL_REJECTION_REJECTING = 2;
+    private static final int NULL_REJECTION_REJECTING_CHEAP = 2;
+    private static final int NULL_REJECTION_REJECTING_EXPENSIVE = 3;
+    // Capacity of nullRejectionStateByNode, see clearNullRejectionStateByNode()
+    private static final int NULL_REJECTION_STATE_MAP_CAPACITY = 16;
     private static final int NULL_REJECTION_UNCHECKED = 0;
+    // 3-state outcome of evaluateOnNullRecord() / evaluateOnNullRow(): FALSE rejects the NULL row,
+    // TRUE keeps it (so hasNullOnNullRowOperand() cannot overturn it), UNKNOWN could not evaluate.
+    private static final int NULL_ROW_FALSE = 2;
+    private static final int NULL_ROW_TRUE = 1;
+    private static final int NULL_ROW_UNKNOWN = 0;
+    // Bottom-up AST classification tags for walkPredicateAst()
+    private static final int PROBE_BIND_VAR = 2;
+    private static final int PROBE_FAILED = 0;
+    private static final int PROBE_HAS_LITERAL = 4;
+    private static final int PROBE_NONTRIVIAL_CONST = 3;
+    private static final int PROBE_TRIVIAL_CONST = 1;
     // these are bit flags
     private static final int SAMPLE_BY_REWRITE_NO_WRAP = 0;
     private static final int SAMPLE_BY_REWRITE_WRAP_ADD_TIMESTAMP_COPIES = 2;
@@ -395,6 +411,8 @@ public class SqlOptimiser implements Mutable {
     private final LowerCaseCharSequenceIntHashMap pivotAliasSequenceMap = new LowerCaseCharSequenceIntHashMap();
     private final IntHashSet postFilterRemoved = new IntHashSet();
     private final ObjList<IntHashSet> postFilterTableRefs = new ObjList<>();
+    // Scratch stack holding non-trivial literal-free arguments of multi-arg nodes during bottom-up AST walks
+    private final ObjList<ExpressionNode> probeConstNodes = new ObjList<>();
     private final ObjectPool<QueryColumn> queryColumnPool;
     private final ObjectPool<QueryModel> queryModelPool;
     // Reusable hash set for collecting referenced column aliases during pass-through optimization
@@ -511,12 +529,27 @@ public class SqlOptimiser implements Mutable {
     // indexed ones of tempIntList, see keyMoveEdgeHeads, and the ones of outerJoinOrderingEdges; the index
     // and keyMoveAnswers bound it. clear() keeps it, so tests read the delta around a compile.
     private long keyMoveEdgeReads;
+    // Number of AST nodes visited by walkPredicateAst() over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long nullProbeAstVisits;
+    // True while the fused stability/probe walk in walkPredicateAst() has resolved every literal
+    // and folded every maximal literal-free subtree to a compile-time constant.
+    private boolean nullProbeCollectable;
+    // Number of functionParser.parseFunction() calls made by null-rejection and stability probes over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long nullProbeFunctionParses;
+    // Reusable metadata scratch for evaluateOnNullRecord(), see clearNullProbeMetadata().
+    private GenericRecordMetadata nullProbeMetadata = new GenericRecordMetadata();
     // The number of NULL checks, function parses, that collectNullRejectedJoins() and isNullRejectedAfter()
     // have run over the life of the optimiser. clear() keeps it, so tests read the delta around a compile.
     private long nullRejectionChecks;
     // The execution context of the level whose join conditions optimiseJoins processes, for the NULL
     // checks of isNullRejectedAfter().
     private SqlExecutionContext nullRejectionContext;
+    // Per-level memo of WHERE conjunct null-rejection states computed by isNullRejectedAfter() and reused
+    // by addScanFilterCopyCandidate() in assignFilters(). Keyed by ExpressionNode identity and cleared at
+    // the end of assignFilters() before any pass mutates AST tokens in-place.
+    private ObjIntHashMap<ExpressionNode> nullRejectionStateByNode = new ObjIntHashMap<>(NULL_REJECTION_STATE_MAP_CAPACITY, 0.5, NULL_REJECTION_UNCHECKED);
     private OperatorExpression opAnd;
     private OperatorExpression opGeq;
     private OperatorExpression opLt;
@@ -687,6 +720,8 @@ public class SqlOptimiser implements Mutable {
         nullingPrefixBoundaries.clear();
         nullProbeColumnTokens.clear();
         nullProbeColumnTypes.clear();
+        clearNullProbeMetadata();
+        probeConstNodes.clear();
         nullRejectedKeyedOuterJoins.clear();
         nullRejectionCandidateModels.clear();
         nullRejectionCandidateStates.clear();
@@ -694,6 +729,7 @@ public class SqlOptimiser implements Mutable {
         nullRejectionConjunctNodes.clear();
         nullRejectionConjunctPositions.clear();
         nullRejectionConjunctStates.clear();
+        clearNullRejectionStateByNode();
         expressionNodePool.clear();
         characterStore.clear();
         tablesSoFar.clear();
@@ -767,6 +803,16 @@ public class SqlOptimiser implements Mutable {
     @TestOnly
     public long getKeyMoveEdgeReadsForTesting() {
         return keyMoveEdgeReads;
+    }
+
+    @TestOnly
+    public long getNullProbeAstVisitsForTesting() {
+        return nullProbeAstVisits;
+    }
+
+    @TestOnly
+    public long getNullProbeFunctionParsesForTesting() {
+        return nullProbeFunctionParses;
     }
 
     @TestOnly
@@ -2788,6 +2834,19 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private boolean addNullProbeColumn(ExpressionNode node, NullRowColumnTypes columnTypes) {
+        if (nullProbeColumnIndex(node.token) > -1) {
+            return true;
+        }
+        final int columnType = columnTypes.getColumnType(node);
+        if (columnType < 0) {
+            return false;
+        }
+        nullProbeColumnTokens.add(node.token);
+        nullProbeColumnTypes.add(columnType);
+        return true;
+    }
+
     private void addPostJoinWhereClause(IQueryModel model, ExpressionNode node) {
         model.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getPostJoinWhereClause(), node));
     }
@@ -2807,22 +2866,46 @@ public class SqlOptimiser implements Mutable {
             ExpressionNode node,
             SqlExecutionContext sqlExecutionContext
     ) {
-        if (hasSpliceJoin(parent.getJoinModels()) || !isStableColumnPredicate(node, sqlExecutionContext)) {
+        if (hasSpliceJoin(parent.getJoinModels())) {
+            return;
+        }
+        if (!scanFilterCheapNullRejectors.excludes(tableIndex)) {
+            if (isStableColumnPredicate(node, null, sqlExecutionContext)) {
+                scanFilterCopyCandidates.add(index);
+            }
+            return;
+        }
+        final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
+        int cachedState = NULL_REJECTION_UNCHECKED;
+        if (nullRejectionStateByNode.size() > 0) {
+            cachedState = nullRejectionStateByNode.get(node);
+        }
+        if (cachedState == NULL_REJECTION_UNCHECKED && hasNullRejectingOperand(tableModel, node)) {
+            cachedState = NULL_REJECTION_REJECTING_CHEAP;
+        }
+        if (cachedState != NULL_REJECTION_UNCHECKED) {
+            if (!isStableColumnPredicate(node, null, sqlExecutionContext)) {
+                return;
+            }
+            scanFilterCopyCandidates.add(index);
+            if (cachedState >= NULL_REJECTION_REJECTING_CHEAP) {
+                recordScanFilterNullRejector(tableIndex, index, cachedState == NULL_REJECTION_REJECTING_CHEAP);
+            }
+            return;
+        }
+        final NullRowColumnTypes columnTypes = tableNullRowColumnTypes.of(tableModel);
+        if (!isStableColumnPredicate(node, columnTypes, sqlExecutionContext)) {
             return;
         }
         scanFilterCopyCandidates.add(index);
-        if (scanFilterCheapNullRejectors.excludes(tableIndex)) {
-            final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
-            lastNullProbeComplexity = 0;
-            if (isNullRejectingColumnPredicate(tableModel, node, sqlExecutionContext)) {
-                final boolean isCheap = lastNullProbeComplexity < Function.COMPLEXITY_GEO;
-                if (isCheap) {
-                    scanFilterCheapNullRejectors.add(tableIndex);
-                }
-                if (scanFilteredTables.add(tableIndex) || isCheap) {
-                    scanFilterNullRejectorByTable.put(tableIndex, index);
-                }
-            }
+        lastNullProbeComplexity = 0;
+        final int eval = nullProbeCollectable
+                ? evaluateCollectedNullRow(node, sqlExecutionContext)
+                : NULL_ROW_UNKNOWN;
+        final boolean isRejecting = eval == NULL_ROW_FALSE
+                || (eval == NULL_ROW_UNKNOWN && hasNullOnNullRowOperand(node, columnTypes, sqlExecutionContext));
+        if (isRejecting) {
+            recordScanFilterNullRejector(tableIndex, index, lastNullProbeComplexity < Function.COMPLEXITY_GEO);
         }
     }
 
@@ -3481,6 +3564,7 @@ public class SqlOptimiser implements Mutable {
                 addScanFilterCopyCandidate(parent, i, indexes.get(0), filterNode, sqlExecutionContext);
             }
         }
+        clearNullRejectionStateByNode();
 
         IntList ordered = parent.getOrderedJoinModels();
         // match table references to a set of table in join order
@@ -3956,6 +4040,27 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // Empties nullProbeMetadata and replaces it when a wide predicate grew it past the initial capacity,
+    // so pooled compilers do not keep oversized maps across queries.
+    private void clearNullProbeMetadata() {
+        if (nullProbeMetadata.getColumnCount() >= NULL_PROBE_METADATA_CAPACITY) {
+            nullProbeMetadata = new GenericRecordMetadata();
+        } else {
+            nullProbeMetadata.clear();
+        }
+    }
+
+    // Empties the per-level null-rejection memo and replaces it when it grew past the initial capacity,
+    // matching clearSetOperationColumnTypes().
+    private void clearNullRejectionStateByNode() {
+        final int size = nullRejectionStateByNode.size();
+        if (size >= NULL_REJECTION_STATE_MAP_CAPACITY) {
+            nullRejectionStateByNode = new ObjIntHashMap<>(NULL_REJECTION_STATE_MAP_CAPACITY, 0.5, NULL_REJECTION_UNCHECKED);
+        } else if (size > 0) {
+            nullRejectionStateByNode.clear();
+        }
+    }
+
     // Empties the memo of getSetOperationColumnType() at the end of a type query. clear() fills the whole key
     // array, and rehash() never shrinks it, so the maps that a type query may have grown are replaced: every type
     // query starts with the initial arrays, and empties them at a cost that its own pairs bound, not those of the
@@ -4339,42 +4444,17 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    // Gives each distinct literal of the node a probe column of isFalseOnNullRow(), of the type of the
-    // column that the literal names. Returns false when a literal names no column that columnTypes knows,
-    // or when a largest part of the node that reads no column does not fold to a constant.
+    // Gives each distinct literal of the node a probe column of evaluateOnNullRow(), of the type of the
+    // column that the literal names, in a single bottom-up O(AST) pass. Returns true when the node reads
+    // at least one column, every literal names a column that columnTypes knows, and every maximal part of
+    // the node that reads no column folds to a constant.
     private boolean collectNullProbeColumns(
             ExpressionNode node,
             NullRowColumnTypes columnTypes,
             SqlExecutionContext sqlExecutionContext
     ) {
-        if (node == null || node.type == CONSTANT) {
-            return true;
-        }
-        if (node.type == LITERAL) {
-            if (nullProbeColumnIndex(node.token) > -1) {
-                return true;
-            }
-            final int columnType = columnTypes.getColumnType(node);
-            if (columnType < 0) {
-                return false;
-            }
-            nullProbeColumnTokens.add(node.token);
-            nullProbeColumnTypes.add(columnType);
-            return true;
-        }
-        if (!hasNodeOfType(node, LITERAL)) {
-            return isFoldableConstantExpression(node, sqlExecutionContext);
-        }
-        if (!collectNullProbeColumns(node.lhs, columnTypes, sqlExecutionContext)
-                || !collectNullProbeColumns(node.rhs, columnTypes, sqlExecutionContext)) {
-            return false;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (!collectNullProbeColumns(node.args.getQuick(i), columnTypes, sqlExecutionContext)) {
-                return false;
-            }
-        }
-        return true;
+        probeConstNodes.clear();
+        return walkPredicateAst(node, columnTypes, false, sqlExecutionContext) == PROBE_HAS_LITERAL;
     }
 
     // Collects the ASOF and LT joins whose unmatched master rows a top-level WHERE conjunct drops: the
@@ -4403,11 +4483,11 @@ public class SqlOptimiser implements Mutable {
         while (!nullRejectedJoinStack.isEmpty()) {
             final ExpressionNode node = nullRejectedJoinStack.pop();
             if (node.token != null && joinOps.get(node.token) == JOIN_OP_AND) {
-                if (node.lhs != null) {
-                    nullRejectedJoinStack.push(node.lhs);
-                }
                 if (node.rhs != null) {
                     nullRejectedJoinStack.push(node.rhs);
+                }
+                if (node.lhs != null) {
+                    nullRejectedJoinStack.push(node.lhs);
                 }
                 continue;
             }
@@ -4416,6 +4496,9 @@ public class SqlOptimiser implements Mutable {
                 final int modelIndex = nullRejectionCandidateModels.getQuick(i);
                 final int joinType = joinModels.getQuick(modelIndex).getJoinType();
                 if (joinType != IQueryModel.JOIN_ASOF && joinType != IQueryModel.JOIN_LT) {
+                    continue;
+                }
+                if (nullRejectedJoinIndexes.contains(modelIndex)) {
                     continue;
                 }
                 if (nullRejectionCandidateStates.getQuick(i) == NULL_REJECTION_UNCHECKED) {
@@ -4445,19 +4528,19 @@ public class SqlOptimiser implements Mutable {
         );
         if (isNullableColumn(parent.getJoinModels().getQuick(modelIndex), operand)) {
             nullRejectionCandidateModels.add(modelIndex);
-            nullRejectionCandidateStates.add(NULL_REJECTION_REJECTING);
+            nullRejectionCandidateStates.add(NULL_REJECTION_REJECTING_CHEAP);
         }
     }
 
     // Collects into nullRejectionCandidateModels the models whose NULL row the conjunct may reject. A
     // conjunct that reads the columns of one model is a candidate of that model: in the
-    // NULL_REJECTION_REJECTING state when hasNullRejectingOperand() decides it, which needs no function
+    // NULL_REJECTION_REJECTING_CHEAP state when hasNullRejectingOperand() decides it, which needs no function
     // parse, and in the NULL_REJECTION_UNCHECKED state otherwise, in which isNullRejectingColumnPredicate()
     // decides it, only when a caller asks. A conjunct that reads several models is false on the NULL row of
     // one of them only through an operand that a NULL makes false whatever the other operands read, by the
     // rules of isNullRejectingColumnPredicate(): a bare column on either side of < or >, and the bare value
     // of BETWEEN. When the column type has NULL, such an operand rejects the NULL row of its model, and the
-    // model is a candidate in the NULL_REJECTION_REJECTING state. Each operand is checked against its own
+    // model is a candidate in the NULL_REJECTION_REJECTING_CHEAP state. Each operand is checked against its own
     // model: isNullRejectingColumnPredicate() reads every operand as a column of the one model that it is
     // given. A conjunct that names an invalid column has no candidate, and processJoinConditions() reports
     // the column.
@@ -4473,7 +4556,7 @@ public class SqlOptimiser implements Mutable {
                 final int modelIndex = tempIntHashSet.get(0);
                 nullRejectionCandidateModels.add(modelIndex);
                 nullRejectionCandidateStates.add(hasNullRejectingOperand(parent.getJoinModels().getQuick(modelIndex), node)
-                        ? NULL_REJECTION_REJECTING
+                        ? NULL_REJECTION_REJECTING_CHEAP
                         : NULL_REJECTION_UNCHECKED);
             } else if (tempIntHashSet.size() > 1) {
                 if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
@@ -4502,6 +4585,7 @@ public class SqlOptimiser implements Mutable {
         nullRejectionConjunctModels.clear();
         nullRejectionConjunctPositions.clear();
         nullRejectionConjunctStates.clear();
+        clearNullRejectionStateByNode();
         nullRejectedKeyedOuterJoins.clear();
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         boolean hasOuterJoin = false;
@@ -4568,11 +4652,11 @@ public class SqlOptimiser implements Mutable {
         while (!nullRejectedJoinStack.isEmpty()) {
             final ExpressionNode node = nullRejectedJoinStack.pop();
             if (node.token != null && joinOps.get(node.token) == JOIN_OP_AND) {
-                if (node.lhs != null) {
-                    nullRejectedJoinStack.push(node.lhs);
-                }
                 if (node.rhs != null) {
                     nullRejectedJoinStack.push(node.rhs);
+                }
+                if (node.lhs != null) {
+                    nullRejectedJoinStack.push(node.lhs);
                 }
                 continue;
             }
@@ -8180,7 +8264,7 @@ public class SqlOptimiser implements Mutable {
     // operands hold, bind variables included. It extends the rule of hasNullRejectingOperand() from a bare
     // column to an expression of the columns of the NULL row, such as a.x + a.y > $1, at the cost of a
     // function parse.
-    boolean hasNullOnNullRowOperand(
+    private boolean hasNullOnNullRowOperand(
             ExpressionNode node,
             NullRowColumnTypes columnTypes,
             SqlExecutionContext sqlExecutionContext
@@ -8663,28 +8747,38 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
-    // Returns true when the conjunct reads a column, every literal of it names a column that the NULL row
-    // holds NULL in, of a type that columnTypes knows, every largest part of the conjunct that reads no
-    // column folds to a constant, and the conjunct is false on the NULL row: on the NULL record of the
-    // types of the columns that it reads, see isFalseOnNullRecord(). Every column of the NULL row reads
-    // NULL, so a conjunct of several columns, such as a.x + a.y > 5, qualifies as one of a single column
-    // does. Each distinct literal reads a probe column of its own type, so the probe parses to the
-    // functions that the conjunct does. A bind variable or a function that varies between executions does
-    // not fold, so the answer holds for every execution of the plan. LateralJoinRewriter asks it about the
-    // columns of the tables of a LATERAL body.
-    boolean isFalseOnNullRow(
+    // Evaluates conjunct against the NULL row using the probe columns already collected into
+    // nullProbeColumnTokens and nullProbeColumnTypes, see evaluateOnNullRecord(). Returns NULL_ROW_FALSE
+    // when the conjunct rejects the NULL row, NULL_ROW_TRUE when it keeps it, or NULL_ROW_UNKNOWN when
+    // parsing or evaluation fails.
+    private int evaluateCollectedNullRow(
+            ExpressionNode conjunct,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        assert nullProbeColumnTypes.size() > 0;
+        final ExpressionNode probe = ExpressionNode.deepClone(expressionNodePool, conjunct);
+        renameNullProbeLiterals(probe);
+        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext);
+    }
+
+    // Evaluates conjunct on the NULL row when it reads at least one column of columnTypes and every
+    // maximal part that reads no column folds to a constant: returns NULL_ROW_FALSE when the conjunct is
+    // false on the NULL record of the column types, NULL_ROW_TRUE when it is true there, or
+    // NULL_ROW_UNKNOWN when collection, folding, parsing, or evaluation cannot decide. Each distinct
+    // literal reads a probe column of its own type, so multi-column conjuncts such as a.x + a.y > 5
+    // parse to the same functions as the original conjunct; bind variables and execution-varying
+    // functions do not fold, so the answer holds for every execution of the plan.
+    private int evaluateOnNullRow(
             ExpressionNode conjunct,
             NullRowColumnTypes columnTypes,
             SqlExecutionContext sqlExecutionContext
     ) {
         nullProbeColumnTokens.clear();
         nullProbeColumnTypes.clear();
-        if (!collectNullProbeColumns(conjunct, columnTypes, sqlExecutionContext) || nullProbeColumnTypes.size() == 0) {
-            return false;
+        if (!collectNullProbeColumns(conjunct, columnTypes, sqlExecutionContext)) {
+            return NULL_ROW_UNKNOWN;
         }
-        final ExpressionNode probe = ExpressionNode.deepClone(expressionNodePool, conjunct);
-        renameNullProbeLiterals(probe);
-        return isFalseOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext);
+        return evaluateCollectedNullRow(conjunct, sqlExecutionContext);
     }
 
     // Returns true when the filter a = b on two columns of the model keeps exactly the rows whose a and b
@@ -8710,11 +8804,12 @@ public class SqlOptimiser implements Mutable {
     }
 
     private boolean isFoldableConstantExpression(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
-        if (!isEffectivelyConstantExpression(node)) {
+        if (node.type == BIND_VARIABLE || !isEffectivelyConstantExpression(node)) {
             return false;
         }
         Function function = null;
         try {
+            nullProbeFunctionParses++;
             function = functionParser.parseFunction(
                     ExpressionNode.deepClone(expressionNodePool, node),
                     EmptyRecordMetadata.INSTANCE,
@@ -9171,15 +9266,16 @@ public class SqlOptimiser implements Mutable {
     ) {
         nullProbeColumnTokens.clear();
         nullProbeColumnTypes.clear();
-        if (!collectNullProbeColumns(node, columnTypes, sqlExecutionContext) || nullProbeColumnTypes.size() == 0) {
+        if (!collectNullProbeColumns(node, columnTypes, sqlExecutionContext)) {
             return false;
         }
+        assert nullProbeColumnTypes.size() > 0;
         final ExpressionNode probe = expressionNodePool.next().of(OPERATION, "!=", 0, node.position);
         probe.paramCount = 2;
         probe.lhs = ExpressionNode.deepClone(expressionNodePool, node);
         probe.rhs = expressionNodePool.next().of(CONSTANT, "null", 0, node.position);
         renameNullProbeLiterals(probe.lhs);
-        return isFalseOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext);
+        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext) == NULL_ROW_FALSE;
     }
 
     // Returns true when a conjunct from collectNullRejectionConjuncts() filters after the join at position
@@ -9188,19 +9284,29 @@ public class SqlOptimiser implements Mutable {
     // them qualifies, and once per conjunct, on the first call that asks about it.
     private boolean isNullRejectedAfter(IQueryModel parent, int loIndex, int hiIndex, int position) {
         for (int i = 0, n = nullRejectionConjunctNodes.size(); i < n; i++) {
-            if (nullRejectionConjunctStates.getQuick(i) == NULL_REJECTION_REJECTING && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
+            if (nullRejectionConjunctStates.getQuick(i) >= NULL_REJECTION_REJECTING_CHEAP && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
                 return true;
             }
         }
         for (int i = 0, n = nullRejectionConjunctNodes.size(); i < n; i++) {
             if (nullRejectionConjunctStates.getQuick(i) == NULL_REJECTION_UNCHECKED && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
                 nullRejectionChecks++;
+                lastNullProbeComplexity = 0;
+                final ExpressionNode conjunctNode = nullRejectionConjunctNodes.getQuick(i);
                 final boolean isRejecting = isNullRejectingColumnPredicate(
                         parent.getJoinModels().getQuick(nullRejectionConjunctModels.getQuick(i)),
-                        nullRejectionConjunctNodes.getQuick(i),
+                        conjunctNode,
                         nullRejectionContext
                 );
-                nullRejectionConjunctStates.setQuick(i, isRejecting ? NULL_REJECTION_REJECTING : NULL_REJECTION_NOT_REJECTING);
+                final int state = !isRejecting
+                        ? NULL_REJECTION_NOT_REJECTING
+                        : (lastNullProbeComplexity < Function.COMPLEXITY_GEO
+                        ? NULL_REJECTION_REJECTING_CHEAP
+                        : NULL_REJECTION_REJECTING_EXPENSIVE);
+                nullRejectionConjunctStates.setQuick(i, state);
+                if (nullRejectionConjunctPositions.getQuick(i) == Integer.MAX_VALUE) {
+                    nullRejectionStateByNode.put(conjunctNode, state);
+                }
                 if (isRejecting) {
                     return true;
                 }
@@ -9240,13 +9346,29 @@ public class SqlOptimiser implements Mutable {
                 || (joinType == IQueryModel.JOIN_CROSS && hasOrderingDependents(joinModels, index));
     }
 
+    // Returns true when the conjunct rejects the NULL row of columnTypes, either because the whole conjunct
+    // evaluates to false on the NULL record (evaluateOnNullRow() == NULL_ROW_FALSE), or because it could not
+    // be evaluated as a whole (NULL_ROW_UNKNOWN) and is < > or BETWEEN with an operand that is NULL on the
+    // NULL row (hasNullOnNullRowOperand()). When evaluateOnNullRow() returns NULL_ROW_TRUE, the whole conjunct
+    // already evaluated to true on the NULL row, so it cannot reject the NULL row and operand probing is skipped.
+    // LateralJoinRewriter calls this for the columns of the tables of a LATERAL body.
+    boolean isNullRejectingPredicate(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        final int eval = evaluateOnNullRow(node, columnTypes, sqlExecutionContext);
+        return eval == NULL_ROW_FALSE
+                || (eval == NULL_ROW_UNKNOWN && hasNullOnNullRowOperand(node, columnTypes, sqlExecutionContext));
+    }
+
     // Returns true when the conjunct, which reads only columns of the table, is false on the NULL row of the
     // table, whatever the values of its bind variables and in every execution. That holds for < and > with a
     // bare column of the table on one side, and for BETWEEN with a bare column as its value, when the column
     // type has NULL: they are false for a NULL operand, whatever the other operands hold, while = <= and >=
     // hold when both operands are NULL. It also holds for a conjunct that reads one or more columns of the
     // table, of known types, whose other parts fold to constants, when the conjunct evaluates to false on
-    // the NULL row of the table, see isFalseOnNullRow(), and for < > and BETWEEN with an operand of such
+    // the NULL row of the table, see evaluateOnNullRow(), and for < > and BETWEEN with an operand of such
     // columns that is NULL on the NULL row, see hasNullOnNullRowOperand(). A part that varies between rows
     // or executions does not fold.
     private boolean isNullRejectingColumnPredicate(
@@ -9255,8 +9377,7 @@ public class SqlOptimiser implements Mutable {
             SqlExecutionContext sqlExecutionContext
     ) {
         return hasNullRejectingOperand(tableModel, node)
-                || isFalseOnNullRow(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext)
-                || hasNullOnNullRowOperand(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext);
+                || isNullRejectingPredicate(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext);
     }
 
     // Returns true when the comparison of the column with the compile-time constant, in the given operand
@@ -9293,7 +9414,7 @@ public class SqlOptimiser implements Mutable {
         comparisonNode.lhs = isColumnLhs ? columnNode : constCopy;
         comparisonNode.rhs = isColumnLhs ? constCopy : columnNode;
         comparisonNode.paramCount = 2;
-        return isFalseOnNullRecord(functionParser, comparisonNode, nullProbeMetadata(columnType), sqlExecutionContext);
+        return evaluateOnNullRecord(functionParser, comparisonNode, nullProbeMetadata(columnType), sqlExecutionContext) == NULL_ROW_FALSE;
     }
 
     private boolean isNullRejectingJoinConstant(
@@ -9451,40 +9572,153 @@ public class SqlOptimiser implements Mutable {
                 && !joinModels.getQuick(index).getAliasToColumnMap().excludes(literal, dot + 1, literal.length());
     }
 
-    // Returns true when the conjunct holds no sub-query and every largest part of it that reads no
-    // column has a value that stays the same within an execution, see Function.isStableWithinExecution():
+    // Returns true when the single-table conjunct holds no sub-query and every maximal part of it that reads
+    // no column has a value that stays the same within an execution, see Function.isStableWithinExecution():
     // a constant, a bind variable or now(), but not rnd_int() or systimestamp(). The scan of a table and
-    // the post-join filter then evaluate a copy of the conjunct to the same value.
-    private boolean isStableColumnPredicate(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
-        if (node == null || node.type == LITERAL || node.type == CONSTANT || node.type == BIND_VARIABLE) {
-            return true;
+    // the post-join filter then evaluate a copy of the conjunct to the same value. When probeColumnTypes is
+    // non-null, simultaneously collects probe columns into nullProbeColumnTokens/Types and tracks in
+    // nullProbeCollectable whether every literal resolved and every maximal literal-free subtree folded.
+    private boolean isStableColumnPredicate(
+            ExpressionNode node,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        probeConstNodes.clear();
+        if (probeColumnTypes != null) {
+            nullProbeColumnTokens.clear();
+            nullProbeColumnTypes.clear();
+            nullProbeCollectable = true;
         }
-        if (!hasNodeOfType(node, LITERAL)) {
-            return isStableColumnFreeExpression(node, sqlExecutionContext);
-        }
-        if (!isStableColumnPredicate(node.lhs, sqlExecutionContext) || !isStableColumnPredicate(node.rhs, sqlExecutionContext)) {
-            return false;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (!isStableColumnPredicate(node.args.getQuick(i), sqlExecutionContext)) {
-                return false;
-            }
-        }
-        return true;
+        final int res = walkPredicateAst(node, probeColumnTypes, true, sqlExecutionContext);
+        assert res == PROBE_FAILED || res == PROBE_HAS_LITERAL;
+        return res == PROBE_HAS_LITERAL;
     }
 
-    private boolean isStableColumnFreeExpression(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
-        if (hasNodeOfType(node, ExpressionNode.QUERY)) {
-            return false;
+    // Walks a predicate AST once bottom-up in O(AST), classifying each subtree as failing, constant,
+    // bind-variable, or column-bearing. When requireStable is true, rejects any unstable maximal
+    // literal-free subtree; when probeColumnTypes is non-null, collects distinct column tokens/types
+    // into nullProbeColumnTokens/Types and checks that every maximal literal-free subtree folds to a
+    // compile-time constant (aborting immediately when !requireStable, or clearing nullProbeCollectable
+    // when requireStable so stability analysis finishes for the rest of the predicate).
+    private int walkPredicateAst(
+            ExpressionNode node,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            boolean requireStable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null) {
+            return PROBE_TRIVIAL_CONST;
         }
+        nullProbeAstVisits++;
+        if (node.type == CONSTANT) {
+            return PROBE_TRIVIAL_CONST;
+        }
+        if (node.type == BIND_VARIABLE) {
+            return PROBE_BIND_VAR;
+        }
+        if (node.type == LITERAL) {
+            if (probeColumnTypes != null && (!requireStable || nullProbeCollectable) && !addNullProbeColumn(node, probeColumnTypes)) {
+                if (!requireStable) {
+                    return PROBE_FAILED;
+                }
+                nullProbeCollectable = false;
+            }
+            return PROBE_HAS_LITERAL;
+        }
+        if (node.type == ExpressionNode.QUERY) {
+            return PROBE_FAILED;
+        }
+        final int lhsRes = walkPredicateAst(node.lhs, probeColumnTypes, requireStable, sqlExecutionContext);
+        if (lhsRes == PROBE_FAILED) {
+            return PROBE_FAILED;
+        }
+        final int rhsRes = walkPredicateAst(node.rhs, probeColumnTypes, requireStable, sqlExecutionContext);
+        if (rhsRes == PROBE_FAILED) {
+            return PROBE_FAILED;
+        }
+        boolean hasLiteral = lhsRes == PROBE_HAS_LITERAL || rhsRes == PROBE_HAS_LITERAL;
+        final int n = node.args.size();
+        final int mark = probeConstNodes.size();
+        for (int i = 0; i < n; i++) {
+            final ExpressionNode arg = node.args.getQuick(i);
+            final int argRes = walkPredicateAst(arg, probeColumnTypes, requireStable, sqlExecutionContext);
+            if (argRes == PROBE_FAILED) {
+                probeConstNodes.setPos(mark);
+                return PROBE_FAILED;
+            }
+            if (argRes == PROBE_HAS_LITERAL) {
+                hasLiteral = true;
+            } else if (argRes != PROBE_TRIVIAL_CONST) {
+                probeConstNodes.add(arg);
+            }
+        }
+        if (!hasLiteral) {
+            probeConstNodes.setPos(mark);
+            return PROBE_NONTRIVIAL_CONST;
+        }
+        final boolean checkFoldable = probeColumnTypes != null;
+        if (!checkMaximalConstChild(node.lhs, lhsRes, requireStable, checkFoldable, sqlExecutionContext)
+                || !checkMaximalConstChild(node.rhs, rhsRes, requireStable, checkFoldable, sqlExecutionContext)) {
+            probeConstNodes.setPos(mark);
+            return PROBE_FAILED;
+        }
+        for (int i = mark, hi = probeConstNodes.size(); i < hi; i++) {
+            final ExpressionNode arg = probeConstNodes.getQuick(i);
+            final int argRes = arg.type == BIND_VARIABLE ? PROBE_BIND_VAR : PROBE_NONTRIVIAL_CONST;
+            if (!checkMaximalConstChild(arg, argRes, requireStable, checkFoldable, sqlExecutionContext)) {
+                probeConstNodes.setPos(mark);
+                return PROBE_FAILED;
+            }
+        }
+        probeConstNodes.setPos(mark);
+        return PROBE_HAS_LITERAL;
+    }
+
+    private boolean checkMaximalConstChild(
+            ExpressionNode child,
+            int childRes,
+            boolean requireStable,
+            boolean checkFoldable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (childRes == PROBE_BIND_VAR) {
+            if (!requireStable) {
+                return false;
+            }
+            if (checkFoldable) {
+                nullProbeCollectable = false;
+            }
+            return true;
+        }
+        if (childRes != PROBE_NONTRIVIAL_CONST) {
+            return true;
+        }
+        if (!requireStable) {
+            return isFoldableConstantExpression(child, sqlExecutionContext);
+        }
+        return checkStableColumnFreeExpression(child, checkFoldable, sqlExecutionContext);
+    }
+
+    private boolean checkStableColumnFreeExpression(
+            ExpressionNode node,
+            boolean checkFoldable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         Function function = null;
         try {
+            nullProbeFunctionParses++;
             function = functionParser.parseFunction(
                     ExpressionNode.deepClone(expressionNodePool, node),
                     EmptyRecordMetadata.INSTANCE,
                     sqlExecutionContext
             );
-            return function.isConstant() || function.isStableWithinExecution();
+            if (!function.isConstant() && !function.isStableWithinExecution()) {
+                return false;
+            }
+            if (checkFoldable && nullProbeCollectable && (!function.isConstant() || !isEffectivelyConstantExpression(node))) {
+                nullProbeCollectable = false;
+            }
+            return true;
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
             return false;
         } finally {
@@ -10786,10 +11020,11 @@ public class SqlOptimiser implements Mutable {
         return nullProbeColumnNames.getQuick(index);
     }
 
-    // Returns the metadata of the probe columns of isFalseOnNullRow(), each of the type of the column that
-    // its literals name
+    // Populates and returns the reusable scratch metadata for the probe columns of evaluateOnNullRow(),
+    // each of the type of the column that its literals name.
     private GenericRecordMetadata nullProbeColumnsMetadata() {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        clearNullProbeMetadata();
+        final GenericRecordMetadata metadata = nullProbeMetadata;
         for (int i = 0, n = nullProbeColumnTypes.size(); i < n; i++) {
             metadata.add(new TableColumnMetadata(
                     nullProbeColumnName(i),
@@ -10800,6 +11035,21 @@ public class SqlOptimiser implements Mutable {
                     null
             ));
         }
+        return metadata;
+    }
+
+    // Populates and returns the reusable scratch metadata for NULL_REJECTING_PROBE_COLUMN of the given type.
+    private GenericRecordMetadata nullProbeMetadata(int columnType) {
+        clearNullProbeMetadata();
+        final GenericRecordMetadata metadata = nullProbeMetadata;
+        metadata.add(new TableColumnMetadata(
+                NULL_REJECTING_PROBE_COLUMN,
+                columnType,
+                IndexType.NONE,
+                0,
+                false,
+                null
+        ));
         return metadata;
     }
 
@@ -12759,7 +13009,16 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    // Renames each literal of the probe of isFalseOnNullRow() to the name of its probe column
+    private void recordScanFilterNullRejector(int tableIndex, int index, boolean isCheap) {
+        if (isCheap) {
+            scanFilterCheapNullRejectors.add(tableIndex);
+        }
+        if (scanFilteredTables.add(tableIndex) || isCheap) {
+            scanFilterNullRejectorByTable.put(tableIndex, index);
+        }
+    }
+
+    // Renames each literal of the probe of evaluateOnNullRow() to the name of its probe column
     private void renameNullProbeLiterals(ExpressionNode node) {
         if (node == null) {
             return;
@@ -20019,12 +20278,13 @@ public class SqlOptimiser implements Mutable {
         return column;
     }
 
-    // Returns true when the predicate, whose columns are the probe columns of the metadata, is false on the
-    // NULL record of their types, which an outer join puts in the rows that it NULL-extends. Evaluating the
-    // predicate keeps the NULL semantics of each type: a BOOLEAN, BYTE or SHORT column holds false or 0, and
-    // a constant such as 'NaN' or NULL::int may read as NULL. Any failure to parse or evaluate the predicate
-    // returns false.
-    private boolean isFalseOnNullRecord(
+    // Evaluates the predicate, whose columns are the probe columns of the metadata, on the NULL record of
+    // their types, which an outer join puts in the rows that it NULL-extends. Returns NULL_ROW_FALSE when
+    // the predicate is false there (recording its complexity in lastNullProbeComplexity), NULL_ROW_TRUE
+    // when it is true there, or NULL_ROW_UNKNOWN when parsing or evaluation fails or yields non-boolean.
+    // Evaluating the predicate keeps the NULL semantics of each type: a BOOLEAN, BYTE or SHORT column holds
+    // false or 0, and a constant such as 'NaN' or NULL::int may read as NULL.
+    private int evaluateOnNullRecord(
             FunctionParser functionParser,
             ExpressionNode predicate,
             GenericRecordMetadata metadata,
@@ -20034,19 +20294,20 @@ public class SqlOptimiser implements Mutable {
         Record nullRecord = null;
         try {
             nullRecord = NullRecordFactory.getInstance(metadata);
+            nullProbeFunctionParses++;
             function = functionParser.parseFunction(predicate, metadata, sqlExecutionContext);
-            if (function == null || !ColumnType.isBoolean(function.getType())) {
-                return false;
+            if (!ColumnType.isBoolean(function.getType())) {
+                return NULL_ROW_UNKNOWN;
             }
             // some functions, such as IN on a SYMBOL column, read their state from init()
             function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
-            final boolean isFalse = !function.getBool(nullRecord);
-            if (isFalse) {
+            if (!function.getBool(nullRecord)) {
                 lastNullProbeComplexity = function.getComplexity();
+                return NULL_ROW_FALSE;
             }
-            return isFalse;
+            return NULL_ROW_TRUE;
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
-            return false;
+            return NULL_ROW_UNKNOWN;
         } finally {
             Misc.free(function);
             Misc.freeIfCloseable(nullRecord);
@@ -20074,20 +20335,6 @@ public class SqlOptimiser implements Mutable {
                 && (Chars.equalsIgnoreCase(node.token, "count")
                 || Chars.equalsIgnoreCase(node.token, "count_distinct")
                 || Chars.equalsIgnoreCase(node.token, "approx_count_distinct"));
-    }
-
-    // Returns the metadata of NULL_REJECTING_PROBE_COLUMN of the type, the only column a probe reads
-    private static GenericRecordMetadata nullProbeMetadata(int columnType) {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        metadata.add(new TableColumnMetadata(
-                NULL_REJECTING_PROBE_COLUMN,
-                columnType,
-                IndexType.NONE,
-                0,
-                false,
-                null
-        ));
-        return metadata;
     }
 
     static IQueryModel replaceAndTransferDependents(IQueryModel oldModel, IQueryModel newModel) {
