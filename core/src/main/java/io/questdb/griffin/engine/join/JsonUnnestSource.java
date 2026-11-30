@@ -520,9 +520,6 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         if (parser != null) {
             parser.setMemoryTracker(memoryTracker);
         }
-        if (result != null) {
-            result.setMemoryTracker(memoryTracker);
-        }
     }
 
     // Returns true when the document opens with an empty array: '[' and ']' with only JSON whitespace before

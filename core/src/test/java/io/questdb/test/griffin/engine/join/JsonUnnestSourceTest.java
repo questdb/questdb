@@ -34,6 +34,8 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.json.SimdJsonParser;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -120,14 +122,14 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
                     JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
                     JsonUnnestSource full = newSource(document)
             ) {
-                // Count-only path charges parser + jsonSink + result and releases to 0 on clear().
+                // Count-only path charges parser + jsonSink and releases to 0 on clear().
                 countOnly.setMemoryTracker(tracker);
                 Assert.assertEquals(10_000, countOnly.count(null));
                 Assert.assertTrue(tracker.getUsed() > large.length() * 5L);
                 countOnly.clear();
                 Assert.assertEquals(0, tracker.getUsed());
 
-                // Full extraction path charges bulkResultsPtr + stringBuf + parser + jsonSink + result.
+                // Full extraction path charges bulkResultsPtr + stringBuf + parser + jsonSink.
                 full.setMemoryTracker(tracker);
                 Assert.assertEquals(10_000, full.init(null));
                 Assert.assertEquals(9_999, full.getInt(0, 9_999));
@@ -158,6 +160,56 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
                     full.clear();
                 }
                 Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testMemoryTrackerDoesNotChargeSimdJsonResult() throws Exception {
+        assertMemoryLeak(() -> {
+            final DocumentFunction document = new DocumentFunction();
+            final String payload = "[1,2]";
+            try (
+                    DirectUtf8Sink paddedJson = new DirectUtf8Sink(payload.length() + SimdJsonParser.SIMDJSON_PADDING);
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                    JsonUnnestSource full = newSource(document)
+            ) {
+                paddedJson.put(payload);
+                Assert.assertTrue(paddedJson.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING);
+                document.value = paddedJson;
+
+                final long expectedParserBytes = 5L * paddedJson.size() + SimdJsonParser.SIMDJSON_PADDING;
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+
+                // Count-only over pre-padded JSON allocates only parser (tracked) and the fixed
+                // 16-byte SimdJsonResult struct (global counter only). An exact parser budget must
+                // succeed without SimdJsonResult charging 16 bytes to the per-query tracker.
+                tracker.setLimit(expectedParserBytes);
+                countOnly.setMemoryTracker(tracker);
+                Assert.assertEquals(2, countOnly.count(null));
+                Assert.assertEquals(expectedParserBytes, tracker.getUsed());
+                Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                countOnly.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+
+                // Full extraction charges parser + stringBuf + bulkResultsPtr (16 * 24 B) to the
+                // tracker, while SimdJsonResult's 16 B stays on global NATIVE_DEFAULT and still
+                // deflates on clear().
+                final long initialBulkResultsBytes = 16L * 24L;
+                final long expectedFullTracked = expectedParserBytes
+                        + JsonUnnestSource.DEFAULT_MAX_JSON_UNNEST_VALUE_SIZE
+                        + initialBulkResultsBytes;
+                tracker.setLimit(expectedFullTracked);
+                full.setMemoryTracker(tracker);
+                Assert.assertEquals(2, full.init(null));
+                Assert.assertEquals(2, full.getInt(0, 1));
+                Assert.assertEquals(expectedFullTracked, tracker.getUsed());
+                Assert.assertEquals(initialBulkResultsBytes + 16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                full.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
             }
         });
     }
