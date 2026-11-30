@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
@@ -34,6 +35,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -42,6 +44,7 @@ import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
@@ -118,6 +121,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
             boolean ignoreNulls,
             int nullsDescPos
     ) throws SqlException;
+
+    /**
+     * Configures the window of every row, which no partition, order or frame narrows: a RANGE frame from the first row
+     * to the last that excludes no row, over rows in no particular order and without a designated timestamp.
+     */
+    default void configureWindowOverEveryRow() throws SqlException {
+        configureWindowContext(null, null, null, false, RecordCursorFactory.SCAN_DIRECTION_OTHER, -1,
+                WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 0, 0, Long.MAX_VALUE, (char) 0, 0, 0,
+                WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.UNDEFINED, false, 0);
+    }
 
     default void containsSecret(boolean b) {
     }

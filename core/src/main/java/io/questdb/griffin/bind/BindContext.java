@@ -26,7 +26,6 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompilerTemporaries;
@@ -319,21 +318,13 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Whether a count reads the constant it receives as NULL: the constant's NULL or, for a CHAR, which has no NULL of
-     * its own, char 0, which the text a text parameter reads a CHAR as does not hold. A count read as not counting
-     * every row still counts its rows itself, so the answer only ever errs toward counting them.
+     * The type the overload of {@code count}, a call of one argument, reads an argument of {@code argumentType} at:
+     * the type it declares for it, see {@link FunctionFactoryDescriptor#getArgTypeWithFlags}; a geohash or decimal
+     * argument, which only a parameter of its family of any size takes, at its own type.
      */
-    private static boolean isCountedAsNull(ConstantExpression argument) {
-        return argument.isNull() || ColumnType.tagOf(argument.getDataType()) == ColumnType.CHAR && argument.getLongValue() == 0;
-    }
-
-    /**
-     * Whether {@code count}, a call of one argument, counts the rows in which its argument is not NULL, see
-     * {@link FunctionFactory#isNonNullRowCount()}, and receives a constant other than NULL, see {@link #isCountedAsNull}.
-     */
-    private static boolean isNonNullCount(FunctionExpression count) {
-        return count.getOverload().getFactory().isNonNullRowCount() && count.argumentAt(0) instanceof ConstantExpression argument
-                && !isCountedAsNull(argument);
+    private static int argumentReadType(FunctionExpression count, int argumentType) {
+        return ColumnType.isGeoHash(argumentType) || ColumnType.isDecimal(argumentType) ? argumentType
+                : FunctionFactoryDescriptor.toTypeTag(count.getOverload().getArgTypeWithFlags(0));
     }
 
     void addProjection(ProjectPlan project, BoundExpression expression, OutputSchema nestedSchema, CharSequence requestedName, boolean isVisible) {
@@ -712,14 +703,13 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Binds {@code call}, a window call over no columns, in the window of every row, which no partition, order or
-     * frame narrows: its overload, as the resolver selects it, is the same in any window.
+     * Binds {@code call}, a window call over no columns, in the window of every row, see
+     * {@link SqlExecutionContext#configureWindowOverEveryRow}: its overload, as the resolver selects it, is the same in
+     * any window.
      */
     private FunctionExpression bindOverAllRows(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
         assert executionContext.getWindowContext().isEmpty() : "a window call classifies outside the binding of a window";
-        executionContext.configureWindowContext(null, null, null, false, RecordCursorFactory.SCAN_DIRECTION_OTHER, -1,
-                WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 0, 0, Long.MAX_VALUE, (char) 0, 0, 0,
-                WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.UNDEFINED, false, 0);
+        executionContext.configureWindowOverEveryRow();
         try {
             return functionBinder.bindWindow(call, emptySchema, null, executionContext);
         } finally {
@@ -755,7 +745,7 @@ final class BindContext implements Mutable {
                     final FunctionExpression count = call.windowExpression == null
                             ? functionBinder.bindAggregate(call, emptySchema, null, executionContext)
                             : bindOverAllRows(call, executionContext);
-                    isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count);
+                    isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count, executionContext);
                 }
             } finally {
                 preparedFunctions.closeSince(mark, null);
@@ -781,6 +771,23 @@ final class BindContext implements Mutable {
     }
 
     /**
+     * Whether a count reads the constant it receives as NULL: the constant, folded to the type the bound overload reads
+     * it at, see {@link #argumentReadType}, is NULL, as char 0 is once a text parameter reads it. A count read as not
+     * counting every row still counts its rows itself, so the answer only ever errs toward counting them.
+     */
+    private boolean isCountedAsNull(FunctionExpression count, ConstantExpression argument, SqlExecutionContext executionContext)
+            throws SqlException {
+        final int type = argumentReadType(count, argument.getDataType());
+        if (argument.isNull() || ColumnType.tagOf(type) == ColumnType.tagOf(argument.getDataType())) {
+            return argument.isNull();
+        }
+        final int position = argument.getPosition();
+        final BoundExpression folded = functionBinder.bindCall("cast", position, argument, planNodes.types.next().of(type, position),
+                emptySchema, executionContext);
+        return !(folded instanceof ConstantExpression constant) || constant.isNull();
+    }
+
+    /**
      * Whether {@code expression} binds over no columns: it reads no column, bind variable or sub-query, and computes
      * no aggregate or window, none of which binds to a constant.
      */
@@ -798,6 +805,15 @@ final class BindContext implements Mutable {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether {@code count}, a call of one argument, counts the rows in which its argument is not NULL, see
+     * {@link FunctionFactory#isNonNullRowCount()}, and receives a constant other than NULL, see {@link #isCountedAsNull}.
+     */
+    private boolean isNonNullCount(FunctionExpression count, SqlExecutionContext executionContext) throws SqlException {
+        return count.getOverload().getFactory().isNonNullRowCount() && count.argumentAt(0) instanceof ConstantExpression argument
+                && !isCountedAsNull(count, argument, executionContext);
     }
 
     private int rowCountIndex(ExpressionNode call) {
