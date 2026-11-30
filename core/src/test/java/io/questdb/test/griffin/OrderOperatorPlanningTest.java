@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -1251,6 +1252,59 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\t3\t5.0
                             2024-01-01T01:00:00.000000Z\t2\t3.0
                             2024-01-01T00:00:00.000000Z\t1\t1.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testReadAgainCopiesUnderUncopyableColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String buckets = "(SELECT ts, sum(x) s, current_schemas(true) c FROM t GROUP BY ts)";
+            final String last = "SELECT * FROM (" + buckets + " LIMIT -1)";
+            assertPlanned(engine, sqlExecutionContext, last, AggregatePlan.class, aggregate -> {
+                Assert.assertTrue(aggregate.getStreamKeyIndex() >= 0);
+                Assert.assertEquals(RowCopy.REPLAY, aggregate.getOutputCopy());
+            });
+            assertQuery(last)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            ts\ts\tc
+                            2024-01-02T00:00:00.000000Z\t4\t{public}
+                            """);
+            final String filtered = "SELECT * FROM (" + buckets + " WHERE s > 1 LIMIT -2)";
+            assertPlanned(engine, sqlExecutionContext, filtered, FilterPlan.class,
+                    filter -> Assert.assertEquals(RowCopy.REPLAY, filter.getOutputCopy()));
+            assertQuery(filtered)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            ts\ts\tc
+                            2024-01-01T02:00:00.000000Z\t3\t{public}
+                            2024-01-02T00:00:00.000000Z\t4\t{public}
+                            """);
+            final String rewound = "SELECT a.x, b.ts, b.c FROM long_sequence(2) a CROSS JOIN " + buckets + " b";
+            assertPlanned(engine, sqlExecutionContext, rewound, AggregatePlan.class,
+                    aggregate -> Assert.assertEquals(RowCopy.RANDOM_ACCESS, aggregate.getOutputCopy()));
+            assertQuery(rewound)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            x\tts\tc
+                            1\t2024-01-01T00:00:00.000000Z\t{public}
+                            1\t2024-01-01T01:00:00.000000Z\t{public}
+                            1\t2024-01-01T02:00:00.000000Z\t{public}
+                            1\t2024-01-02T00:00:00.000000Z\t{public}
+                            2\t2024-01-01T00:00:00.000000Z\t{public}
+                            2\t2024-01-01T01:00:00.000000Z\t{public}
+                            2\t2024-01-01T02:00:00.000000Z\t{public}
+                            2\t2024-01-02T00:00:00.000000Z\t{public}
                             """);
         });
     }
