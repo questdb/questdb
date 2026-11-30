@@ -45,6 +45,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.json.SimdJsonNumberType;
+import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.json.SimdJsonType;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -54,6 +55,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class JsonExtractFunction implements Function {
+    private static final int INITIAL_DEST_SINK_CAPACITY = 128;
     private static final boolean defaultBool = false;
     private final TimestampDriver driver;
     private final Function json;
@@ -75,17 +77,18 @@ public class JsonExtractFunction implements Function {
         this.json = json;
         this.path = path;
         this.maxSize = maxSize;
+        final int initialSinkCapacity = Math.min(INITIAL_DEST_SINK_CAPACITY, maxSize);
         switch (ColumnType.tagOf(targetType)) {
             case ColumnType.IPv4:
             case ColumnType.DATE:
             case ColumnType.TIMESTAMP:
-                // cxx json code will not resize the utf8 sink, so the initial size is its max size
-                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), false);
+                // C++ extraction does not resize the sink; grow it lazily per input document up to maxSize.
+                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), false);
                 stateB = null;
                 break;
             case ColumnType.VARCHAR:
-                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), true);
-                stateB = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), true);
+                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
+                stateB = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
                 break;
             default:
                 stateA = new JsonExtractSupportingState(null, false);
@@ -447,10 +450,6 @@ public class JsonExtractFunction implements Function {
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        stateA.reopen();
-        if (stateB != null) {
-            stateB.reopen();
-        }
         json.init(symbolTableSource, executionContext);
         path.init(symbolTableSource, executionContext);
         pointer = Misc.free(pointer);
@@ -489,32 +488,38 @@ public class JsonExtractFunction implements Function {
 
     private @Nullable DirectUtf8Sink extractVarchar(Utf8Sequence json, JsonExtractSupportingState state) {
         if (json != null && pointer != null) {
-            assert state.destUtf8Sink != null;
-            state.destUtf8Sink.clear();
+            final int effectiveMaxSize = Math.min(json.size(), maxSize);
+            // Keep SIMDJSON_PADDING tail room when below maxSize so downstream JsonUnnestSource or
+            // nested json_extract() keeps its zero-copy initPaddedJson() fast path without pushing
+            // the power-of-two capacity past maxSize.
+            final int reserveCapacity = effectiveMaxSize <= maxSize - SimdJsonParser.SIMDJSON_PADDING
+                    ? effectiveMaxSize + SimdJsonParser.SIMDJSON_PADDING
+                    : maxSize;
+            final DirectUtf8Sink dest = state.prepareDestUtf8Sink(reserveCapacity);
             state.parser.queryPointerUtf8(
                     state.initPaddedJson(json),
                     pointer,
                     state.simdJsonResult,
-                    state.destUtf8Sink,
-                    maxSize
+                    dest,
+                    effectiveMaxSize
             );
 
             if (state.simdJsonResult.hasValue()) {
-                return state.destUtf8Sink;
+                return dest;
             }
         }
         return null;
     }
 
     private long queryPointerValue(Utf8Sequence jsonInput) {
-        assert stateA.destUtf8Sink != null;
-        stateA.destUtf8Sink.clear();
+        final int effectiveMaxSize = Math.min(jsonInput.size(), maxSize);
+        final DirectUtf8Sink dest = stateA.prepareDestUtf8Sink(effectiveMaxSize);
         return stateA.parser.queryPointerValue(
                 stateA.initPaddedJson(jsonInput),
                 pointer,
                 stateA.simdJsonResult,
-                stateA.destUtf8Sink,
-                maxSize
+                dest,
+                effectiveMaxSize
         );
     }
 }

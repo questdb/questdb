@@ -136,7 +136,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         assertLifecycleFactory(factory, isLight);
                         MemoryTracker tracker;
                         long live;
-                        // No hasNext: init alone inflates both output sinks. Double close must be safe.
+                        // No hasNext: init alone allocates the JSON path pointer sink. Double close must be safe.
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             tracker = sqlExecutionContext.getMemoryTracker();
                             live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
@@ -345,8 +345,10 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
 
     private static void assertJsonOutputReleased(long live, int jsonFunctions) {
         long released = live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-        long expectedMin = 2L * JSON_BUFFER_SIZE * jsonFunctions;
-        Assert.assertTrue("JSON output backing released=" + released + ", expected>=" + expectedMin, released >= expectedMin);
+        // Each json_extract() allocates at least its 32-byte JSON pointer sink on init(), plus any
+        // lazily grown output sink during evaluation; cursorClosed() must release all of them.
+        long expectedMin = 32L * jsonFunctions;
+        Assert.assertTrue("JSON cursor-scoped sinks released=" + released + ", expected>=" + expectedMin, released >= expectedMin);
     }
 
     private static void assertLifecycleFactory(RecordCursorFactory factory, boolean isLight) {

@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
@@ -35,6 +36,7 @@ import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -76,6 +78,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
     public void testJitBindVarInitFailureClearsFanOutSinks() throws Exception {
         Assume.assumeTrue(JitUtil.isJitSupported());
         assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE, 256 * 1024);
             execute(
                     """
                             CREATE TABLE tj AS (
@@ -101,12 +104,13 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
                     assertFactoryType(factory, SqlJitMode.JIT_MODE_ENABLED);
                     final long rssAfterCompile = Unsafe.getRssMemUsed();
+                    final long sinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                     final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
 
-                    // Allow enough headroom for negativeLimitRows (80 KB) to succeed, while super.init()
-                    // inflates ~8 MiB of JsonExtractFunction worker sinks past the limit so
-                    // AsyncFilterUtils.prepareBindVarMemory() hits OOM on bindVarMemory allocation.
-                    Unsafe.setRssMemLimit(rssAfterCompile + 4L * 1024 * 1024);
+                    // Allow enough headroom for negativeLimitRows (80 KB) and worker fan-out init
+                    // (pointer sinks) to succeed, while AsyncFilterUtils.prepareBindVarMemory()
+                    // hits OOM allocating its 256 KB bindVarMemory page.
+                    Unsafe.setRssMemLimit(rssAfterCompile + 128 * 1024L);
                     try {
                         try (RecordCursor ignore = factory.getCursor(ctx)) {
                             Assert.fail("Expected OOM during JIT bind-variable memory preparation");
@@ -117,12 +121,13 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                         Unsafe.setRssMemLimit(0);
                     }
 
-                    // AsyncJitFilterAtom.init() must clear() its fan-out so the ~8 MiB JsonExtractFunction
-                    // sinks are deflated immediately instead of remaining allocated on the factory.
+                    // AsyncJitFilterAtom.init() must clear() its fan-out so all worker JsonExtractFunction
+                    // cursor-scoped sinks are released immediately instead of remaining allocated on the factory.
                     // Only the factory-owned negativeLimitRows buffer (80_000 bytes) remains allocated.
                     final long rssAfterFail = Unsafe.getRssMemUsed();
                     Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
                     Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile);
                     Assert.assertTrue(
                             "Expected fan-out sinks to deflate on bindVar init failure, delta=" + (rssAfterFail - rssAfterCompile),
                             rssAfterFail - rssAfterCompile <= 128 * 1024L

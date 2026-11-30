@@ -17664,7 +17664,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // AsyncFilteredRecordCursorFactory.setFanOutLimit(). The filter cannot stop at the LIMIT rows of the
     // table, since UNNEST returns no row for an empty or NULL array, but it can stop at a negative LIMIT once
     // the rows it read unnest into the LIMIT rows. generateJoins() hands UNNEST over to the filter, see
-    // attachUnnestFanOut(). Returns null for any other level, and for a LIMIT that does not compile, which
+    // attachUnnestFanOut(). Returns null for any other level, for a constant non-negative or NULL LIMIT
+    // (which never activates negative-LIMIT fan-out counting), and for a LIMIT that does not compile, which
     // generateLimit() reports where it would without the fan-out limit.
     @Nullable
     private Function getFanOutLimitLoFunction(IQueryModel model, SqlExecutionContext executionContext) {
@@ -17675,7 +17676,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return null;
         }
         try {
-            return toLimitFunction(executionContext, model.getLimitAdviceLo(), null);
+            final Function limitFunc = toLimitFunction(executionContext, model.getLimitAdviceLo(), null);
+            if (limitFunc != null && limitFunc.isConstant()) {
+                final long limit = limitFunc.getLong(null);
+                if (limit >= 0 || limit == Numbers.LONG_NULL) {
+                    Misc.free(limitFunc);
+                    return null;
+                }
+            }
+            return limitFunc;
         } catch (SqlException e) {
             return null;
         }

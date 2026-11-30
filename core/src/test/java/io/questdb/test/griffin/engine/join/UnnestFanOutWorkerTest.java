@@ -166,6 +166,36 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantNonNegativeLimitSkipsFanOutCompilation() throws Exception {
+        // Constant positive, zero, and NULL LIMITs never activate negative-LIMIT fan-out counting, so
+        // SqlCodeGenerator must not compile AsyncFilterFanOut or per-worker UnnestFanOut copies for them,
+        // while constant negative and bind-variable LIMITs still compile worker copies.
+        withPool(context -> {
+            createJsonTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                for (String limit : new String[]{"LIMIT 2", "LIMIT 0", "LIMIT NULL::LONG"}) {
+                    try (RecordCursorFactory factory = select(JSON_SQL + " " + limit, context)) {
+                        Assert.assertNull("expected no fan-out for " + limit, findScanAtom(factory).getFanOut());
+                    }
+                }
+                assertRows(context, JSON_SQL + " LIMIT 2", JSON_HEADER + "1\t1\n2\t2\n");
+                assertRows(context, JSON_SQL + " LIMIT 0", JSON_HEADER);
+                assertRows(context, JSON_SQL + " LIMIT NULL::LONG", JSON_HEADER + "1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n");
+
+                try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT -3", context)) {
+                    Assert.assertNotNull(findScanAtom(factory).getFanOut());
+                }
+                bindVariableService.clear();
+                bindVariableService.setLong(0, -3);
+                try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT $1", context)) {
+                    Assert.assertNotNull(findScanAtom(factory).getFanOut());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCopyFailsToCompile() throws Exception {
         // The code generator compiles the UNNEST expression for UNNEST itself and once more for each worker. A
         // copy that fails to compile fails the query, and the copies compiled before it free their functions.
@@ -582,6 +612,65 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonExtractNegativeLimitAllocatesLazilyAndBounded() throws Exception {
+        // Per-worker VARCHAR json_extract() copies must not allocate 1 MiB / 2 MiB output sinks
+        // at compile time or getCursor() time, must size stateA lazily to the input document
+        // without ever opening unused stateB, and must deflate back to 0 on cursor close.
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE tj AS (
+                        SELECT x::INT id, x::INT x,
+                            CASE WHEN x <= 5 THEN '{"items":[' || x || ']}' ELSE '{"items":[]}' END::VARCHAR j,
+                            timestamp_sequence('2024-01-01', 864_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String sql = "SELECT t.id, u.v FROM tj t CROSS JOIN UNNEST(json_extract(t.j, '$.items') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+            final String expected = JSON_HEADER + "3\t3\n4\t4\n5\t5\n";
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                final long sinkBeforeCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    // Only JsonUnnestSource's column name sink (32 B) is allocated at compile time;
+                    // JsonExtractFunction copies allocate 0 bytes of output sink memory.
+                    Assert.assertTrue(
+                            "unexpected compile-time UTF8 sink bytes=" + (Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeCompile),
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeCompile <= 64
+                    );
+
+                    final long defAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                    for (int run = 0; run < 2; run++) {
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            // Before reading any row, only the tiny JSON pointer sinks (1 + WORKER_COUNT) exist,
+                            // never (1 + WORKER_COUNT) * 2 MiB of pre-allocated output sinks.
+                            final long sinkAtOpen = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile;
+                            Assert.assertTrue("expected small sink delta at open, got=" + sinkAtOpen, sinkAtOpen > 0 && sinkAtOpen < 4 * 1024);
+
+                            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+
+                            // Even after workers scanned 2,000 rows, live sinks stay sized to the small JSON docs.
+                            final long sinkAtScanEnd = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile;
+                            Assert.assertTrue("expected bounded live sink bytes, got=" + sinkAtScanEnd, sinkAtScanEnd > 0 && sinkAtScanEnd < 64 * 1024);
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defAfterCompile);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testJsonExtractNegativeLimitDeflatesAfterCursorClose() throws Exception {
         withPool(context -> {
             final int elements = 20_000;
@@ -610,6 +699,64 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 for (int run = 0; run < 2; run++) {
                     assertGatedFactoryRows(factory, context, expected);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractWrappedInMultiArgFunctionDeflatesAfterCursorClose() throws Exception {
+        // MultiArgFunction wrappers (CASE, 3-arg coalesce, ARRAY[...]) must forward cursorClosed()
+        // to nested JsonExtractFunction instances on both the owner and per-worker fan-out copies so
+        // no cursor-scoped JSON sinks remain pinned across executions of a cached factory.
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE tmw AS (
+                        SELECT x::INT id, x::INT x,
+                            CASE WHEN x <= 5 THEN '{"items":[' || x || '],"ts":"2024-01-01T00:00:0' || x || '.000000Z"}'
+                                 ELSE '{"items":[],"ts":"2024-01-01T00:00:00.000000Z"}' END::VARCHAR j,
+                            timestamp_sequence('2024-01-01', 864_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] jsonQueries = {
+                    "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.j, '$.items') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(coalesce(json_extract(t.j, '$.missing'), json_extract(t.j, '$.items'), '[]') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3"
+            };
+            final String expectedJson = JSON_HEADER + "3\t3\n4\t4\n5\t5\n";
+
+            for (String sql : jsonQueries) {
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    for (int run = 0; run < 2; run++) {
+                        assertGatedFactoryRows(factory, context, expectedJson);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                    }
+                }
+            }
+
+            // Typed TIMESTAMP json_extract() inside ARRAY[...] (FunctionArrayFunction implements MultiArgFunction).
+            final String arraySql = "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(CASE WHEN t.id <= 5 THEN ARRAY[json_extract(t.j, '$.ts')::timestamp::double] ELSE ARRAY[]::DOUBLE[] END) u(v) WHERE t.x > 0 LIMIT -2";
+            final String expectedArray = """
+                    id\tv
+                    4\t1.704067204E15
+                    5\t1.704067205E15
+                    """;
+            try (RecordCursorFactory factory = select(arraySql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                for (int run = 0; run < 2; run++) {
+                    assertGatedFactoryRows(factory, context, expectedArray);
+                    Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
                     Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
                     Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
                 }

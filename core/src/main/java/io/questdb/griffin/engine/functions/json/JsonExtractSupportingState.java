@@ -50,8 +50,8 @@ public class JsonExtractSupportingState implements QuietCloseable {
     // Only set for types that require UTF-8 storage: VARCHAR, TIMESTAMP, DATE or IPV4 parsing.
     public @Nullable DirectUtf8Sink destUtf8Sink;
     public DirectUtf8Sequence jsonSeq = null;
-    public SimdJsonParser parser = new SimdJsonParser();
-    public SimdJsonResult simdJsonResult = new SimdJsonResult();
+    public SimdJsonParser parser = new SimdJsonParser(true);
+    public SimdJsonResult simdJsonResult = new SimdJsonResult(true);
     private DirectUtf8Sink jsonSink = null;
 
     JsonExtractSupportingState(@Nullable DirectUtf8Sink destUtf8Sink, boolean useUtf6Sink) {
@@ -87,9 +87,13 @@ public class JsonExtractSupportingState implements QuietCloseable {
         if (parser != null) {
             parser.close();
         }
+        if (simdJsonResult != null) {
+            simdJsonResult.close();
+        }
     }
 
     public DirectUtf8Sequence initPaddedJson(@NotNull Utf8Sequence json) {
+        simdJsonResult.reopen();
         if (json.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING) {
             jsonSeq = (DirectUtf8Sequence) json;
         } else {
@@ -98,13 +102,11 @@ public class JsonExtractSupportingState implements QuietCloseable {
         return jsonSeq;
     }
 
-    public void reopen() {
-        if (destUtf8Sink != null) {
-            destUtf8Sink.reopen();
-        }
-        if (parser != null) {
-            parser.reopen();
-        }
+    public DirectUtf8Sink prepareDestUtf8Sink(int requiredCapacity) {
+        assert destUtf8Sink != null;
+        destUtf8Sink.reopen();
+        destUtf8Sink.reserve(requiredCapacity);
+        return destUtf8Sink;
     }
 
     private void initPaddedJsonSlow(@NotNull Utf8Sequence json) {
