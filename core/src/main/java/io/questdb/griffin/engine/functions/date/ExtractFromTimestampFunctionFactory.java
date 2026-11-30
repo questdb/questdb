@@ -64,7 +64,7 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
 
     @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) {
-        return YearFunctionFactory.YearFunction.invert(io, ColumnType.getTimestampDriver(ColumnType.getTimestampType(MonotonicTimestampFunctionFactory.timestampArgumentType(call, 1))));
+        return YearFunctionFactory.YearFunction.invert(io, ColumnType.getTimestampDriver(ColumnType.getTimestampType(call.argumentAt(1).getDataType())));
     }
 
     @Override

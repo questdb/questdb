@@ -32,11 +32,24 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIPv4ToStrFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIPv4ToVarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntToLong256FunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntervalToStrFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastLongToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastLongToLong256FunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastShortToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastSymbolToIntFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastUuidToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -116,6 +129,54 @@ public class FunctionBinderPrimitiveCastTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(memoryBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+        });
+    }
+
+    @Test
+    public void testImplicitCastsRecordTheirRegisteredCast() throws Exception {
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema()
+                    .add(70, "sym", ColumnType.SYMBOL, true)
+                    .add(71, "u", ColumnType.UUID, true)
+                    .add(72, "ip", ColumnType.IPv4, true)
+                    .add(73, "l", ColumnType.LONG, true)
+                    .add(74, "sh", ColumnType.SHORT, true)
+                    .add(75, "dec", ColumnType.getDecimalType(18, 2), true)
+                    .add(76, "l256", ColumnType.LONG256, true)
+                    .add(77, "i", ColumnType.INT, true)
+                    .add(78, "b", ColumnType.BYTE, true)
+                    .add(79, "t", ColumnType.TIMESTAMP, true);
+            final String[] expressions = {
+                    "abs(sym)", "length(u)", "length(ip)", "json_extract(ip, '$.a')", "length(interval(t, t))",
+                    "dec + i", "dec + l", "dec + sh", "dec + b", "l256 = i", "l256 = l"
+            };
+            final int[] castIndexes = {0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1};
+            final Class<?>[] casts = {
+                    CastSymbolToIntFunctionFactory.class, CastUuidToStrFunctionFactory.class, CastIPv4ToStrFunctionFactory.class,
+                    CastIPv4ToVarcharFunctionFactory.class, CastIntervalToStrFunctionFactory.class, CastIntToDecimalFunctionFactory.class,
+                    CastLongToDecimalFunctionFactory.class, CastShortToDecimalFunctionFactory.class, CastByteToDecimalFunctionFactory.class,
+                    CastIntToLong256FunctionFactory.class, CastLongToLong256FunctionFactory.class
+            };
+            final int[] types = {
+                    ColumnType.INT, ColumnType.STRING, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.STRING,
+                    ColumnType.getDecimalType(10, 0), ColumnType.getDecimalType(19, 0), ColumnType.getDecimalType(5, 0),
+                    ColumnType.getDecimalType(3, 0), ColumnType.LONG256, ColumnType.LONG256
+            };
+            final ObjList<FunctionFactoryDescriptor> registered = engine.getFunctionFactoryCache().getOverloadList("cast");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                for (int i = 0; i < expressions.length; i++) {
+                    final FunctionExpression call = (FunctionExpression) binder.bind(compiler.parseExpression(expressions[i]), input, null, sqlExecutionContext);
+                    final FunctionExpression cast = (FunctionExpression) call.argumentAt(castIndexes[i]);
+                    Assert.assertSame(expressions[i], casts[i], cast.getOverload().getFactory().getClass());
+                    Assert.assertTrue(expressions[i], registered.indexOf(cast.getOverload()) >= 0);
+                    Assert.assertEquals(expressions[i], types[i], cast.getDataType());
+                    binder.clear();
+                    compiler.clear();
+                }
+                final FunctionExpression same = (FunctionExpression) binder.bind(compiler.parseExpression("l256 = l256"), input, null, sqlExecutionContext);
+                Assert.assertTrue(same.argumentAt(1) instanceof ColumnExpression);
+            }
         });
     }
 

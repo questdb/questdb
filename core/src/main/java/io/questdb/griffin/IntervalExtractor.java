@@ -34,7 +34,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
-import io.questdb.griffin.engine.functions.RuntimeConstFunction;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
@@ -194,6 +194,16 @@ public final class IntervalExtractor implements Mutable {
         isIntrinsicFalse |= intervals.isEmptySet();
     }
 
+    /**
+     * The type of the value a bound reads: the text a conversion converts, see {@link TemporalTextFunctionFactory},
+     * otherwise its own type. Converted text bounds a comparison of the timestamp itself, see
+     * {@link #isRuntimeConvertedBound}; neither a monotonic operand nor a union of points reads it.
+     */
+    private static int boundType(BoundExpression bound) {
+        final BoundExpression text = TemporalTextFunctionFactory.textOf(bound);
+        return (text != null ? text : bound).getDataType();
+    }
+
     private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) throws NumericException {
         final int type = constant.getDataType();
         if (ColumnType.isTimestamp(type)) {
@@ -271,7 +281,7 @@ public final class IntervalExtractor implements Mutable {
      * the precision it spells, as interval extraction parses a literal.
      */
     private static boolean isRuntimeConvertedBound(BoundExpression bound) {
-        final int type = bound.getDataType();
+        final int type = boundType(bound);
         return (ColumnType.isVarcharOrString(type) || type == ColumnType.DATE) && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
 
@@ -280,7 +290,7 @@ public final class IntervalExtractor implements Mutable {
      * implement.
      */
     private static boolean isRuntimePoint(BoundExpression bound) {
-        final int type = bound.getDataType();
+        final int type = boundType(bound);
         return (ColumnType.isTimestamp(type) || type == ColumnType.INT || type == ColumnType.LONG)
                 && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
@@ -1060,7 +1070,7 @@ public final class IntervalExtractor implements Mutable {
         if (expression instanceof CursorExpression cursor) {
             return isBoundSpeculationAllowed && isTimestampCursor(cursor);
         }
-        final int type = ColumnType.tagOf(expression.getDataType());
+        final int type = ColumnType.tagOf(boundType(expression));
         return (expression instanceof ConstantExpression || (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0)
                 && (type == ColumnType.TIMESTAMP || type == ColumnType.INT || type == ColumnType.LONG
                 || type == ColumnType.SHORT || type == ColumnType.BYTE || type == ColumnType.NULL);
@@ -1119,7 +1129,7 @@ public final class IntervalExtractor implements Mutable {
     }
 
     private boolean isUnusableTimestampBound(BoundExpression expression) {
-        final int type = ColumnType.tagOf(expression.getDataType());
+        final int type = ColumnType.tagOf(boundType(expression));
         return !isScalarBound(expression) && (!(expression instanceof ConstantExpression)
                 && (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) == 0
                 || type != ColumnType.STRING && type != ColumnType.VARCHAR && type != ColumnType.SYMBOL && type != ColumnType.DATE);
@@ -1144,14 +1154,14 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * The function of a runtime bound; text, which the bound reads as a timestamp of the scan, converts as
-     * {@link TimestampTextRuntimeConstFunction} converts it in a filter.
+     * The function of a runtime bound. The bound tree records the conversion of the text a comparison of the timestamp
+     * reads, see {@link TemporalTextFunctionFactory}, so text arrives as the {@link TimestampTextRuntimeConstFunction}
+     * of the comparison, whose value at the precision the text spells the runtime interval model reads.
      */
     private Function runtimeBound(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         final Function function = bounds.instantiate(bound, input, executionContext);
-        return ColumnType.isVarcharOrString(function.getType())
-                ? RuntimeConstFunction.wrapTimestampText(function, timestampType, bound.getPosition(), true)
-                : function;
+        assert !ColumnType.isVarcharOrString(function.getType()) : "runtime bound of unconverted text";
+        return function;
     }
 
     private void setBetweenBoundary(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext)

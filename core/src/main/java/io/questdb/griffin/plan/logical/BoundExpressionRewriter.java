@@ -25,11 +25,14 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -41,13 +44,17 @@ import io.questdb.std.ObjectPool;
  * Rewrites bound expression trees into new descriptions over already-selected overloads: column remapping and
  * substitution, conjunction surgery and operand reshapes, never parsing SQL or building a function other than the
  * constants a call it describes reads to record its order facts, see
- * {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
+ * {@link MonotonicTimestampFunctionFactory#recordOrderFacts}. A call over runtime-constant text that a rewrite places
+ * in a TIMESTAMP or DATE parameter records the conversion of the text, as the binder records it for text it binds, see
+ * {@link FunctionResolver#convertTemporalText}.
  */
 public final class BoundExpressionRewriter implements Mutable {
     private static final int PROPAGATED_FLAGS = BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
             | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM;
     private final ObjList<BoundExpression> tmpArguments;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
+    private final ObjList<BoundExpression> conversionArguments = new ObjList<>(2);
+    private final IntList conversionPositions = new IntList(2);
     private final ObjectPool<ColumnExpression> columns;
     private final ObjectPool<ConstantExpression> constants;
     private final FunctionFactoryCache functionFactoryCache;
@@ -527,7 +534,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * facts its factory declares for them, see {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
      */
     private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) {
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position),
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(convertTemporalText(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position)),
                 constantArguments);
     }
 
@@ -537,7 +544,39 @@ public final class BoundExpressionRewriter implements Mutable {
      * the order of its timestamp, or stop reading one.
      */
     private FunctionExpression rewrite(FunctionExpression call, ObjList<BoundExpression> arguments, int flags) {
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, flags), constantArguments);
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(convertTemporalText(functions.next().of(call, arguments, flags)), constantArguments);
+    }
+
+    /**
+     * Records on the call the conversion of each runtime-constant text argument its overload's TIMESTAMP or DATE
+     * parameter receives, see {@link FunctionResolver#convertTemporalText}: the call of the conversion over the text,
+     * with the flags of the text, which the function of the conversion reports as its own.
+     */
+    private FunctionExpression convertTemporalText(FunctionExpression call) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        final FunctionFactory factory = overload.getFactory();
+        final ObjList<BoundExpression> arguments = call.getArguments();
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            final BoundExpression argument = arguments.getQuick(i);
+            final int compared = factory.getComparedTimestampIndex(i);
+            assert compared < n : "comparison declares an operand it does not have";
+            final int comparedType = compared >= 0 ? arguments.getQuick(compared).getDataType() : ColumnType.UNDEFINED;
+            final int type = FunctionResolver.receivedArgumentType(overload, i, argument.getDataType(),
+                    (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
+            if (type != argument.getDataType()) {
+                final int position = call.getArgumentPosition(i);
+                conversionArguments.clear();
+                conversionPositions.clear();
+                conversionArguments.add(argument);
+                conversionArguments.add(types.next().of(type, position));
+                conversionPositions.add(position);
+                conversionPositions.add(position);
+                arguments.setQuick(i, functions.next().of(TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i)),
+                        conversionArguments, conversionPositions, type, argument.getFunctionFlags(), position));
+                conversionArguments.clear();
+            }
+        }
+        return call;
     }
 
     private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) throws SqlException {

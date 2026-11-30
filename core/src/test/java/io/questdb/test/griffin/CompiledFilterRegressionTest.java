@@ -54,6 +54,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.jit.JitFilterBinding;
 import io.questdb.test.tools.TestUtils;
@@ -8507,6 +8508,45 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTextBindVariableComparedWithTemporalColumnRunsInJava() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tt (id INT, t TIMESTAMP, tn TIMESTAMP_NS, d DATE, l LONG, k SYMBOL)");
+            execute("""
+                    INSERT INTO tt VALUES
+                        (1, '2024-01-01T23:59:59.999999Z', '2024-01-01T23:59:59.999999999Z', '2024-01-01T23:59:59.999Z', 1, 'a'),
+                        (2, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', '2024-01-02T00:00:00.000Z', 2, 'b'),
+                        (3, '2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000000001Z', '2024-01-02T00:00:00.001Z', 3, 'a'),
+                        (4, NULL, NULL, NULL, 4, 'a')
+                    """);
+            final String[] predicates = {
+                    "? < :s", "? <= :s", "? > :s", "? >= :s", "? = :s", "? != :s", ":s < ?", "? BETWEEN :s AND :e",
+                    "? > :s AND l > 0", "k = 'a' AND ? != :s", "? < (:s || '')"
+            };
+            final String[] expected = {"1", "1 2", "3", "2 3", "2", "1 3 4", "3", "2 3", "3", "1 3 4", "1"};
+            bindVariableService.setTimestamp("ts", 1_704_153_600_000_000L);
+            assertJitScalarAndVectorMatchJava("SELECT id FROM tt WHERE t > :ts", "id\n3\n");
+            for (String column : new String[]{"t", "tn", "d"}) {
+                for (String textType : new String[]{"STRING", "VARCHAR"}) {
+                    bindVariableService.clear();
+                    if (textType.equals("STRING")) {
+                        bindVariableService.setStr("s", "2024-01-02");
+                        bindVariableService.setStr("e", "2024-01-03");
+                    } else {
+                        bindVariableService.setVarchar("s", new Utf8String("2024-01-02"));
+                        bindVariableService.setVarchar("e", new Utf8String("2024-01-03"));
+                    }
+                    for (int i = 0; i < predicates.length; i++) {
+                        assertJavaFilterInEveryJitMode(
+                                "SELECT id FROM tt WHERE " + predicates[i].replace("?", column),
+                                "id\n" + expected[i].replace(' ', '\n') + "\n"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTimestampComparison() throws Exception {
         final String query = "x where t1 != t2";
         final String ddl = "create table x as " +
@@ -10112,6 +10152,25 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
 
     private void assertGeneratedQueryNullable(CharSequence ddl, FilterGenerator gen) throws Exception {
         assertGeneratedQuery(ddl, gen, false);
+    }
+
+    private void assertJavaFilterInEveryJitMode(CharSequence query, CharSequence expected) throws SqlException {
+        final int callerJitMode = sqlExecutionContext.getJitMode();
+        try {
+            for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
+                sqlExecutionContext.setJitMode(mode);
+                final StringSink rows = new StringSink();
+                try (RecordCursorFactory factory = select(query)) {
+                    Assert.assertFalse("JIT compiled the filter [mode=" + mode + "] of query: " + query, factory.usesCompiledFilter());
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), rows);
+                    }
+                }
+                TestUtils.assertEquals("[mode=" + mode + "] result mismatch for query: " + query, expected, rows);
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(callerJitMode);
+        }
     }
 
     private void assertJitCountQuery(CharSequence countQuery, long expectedCount) throws SqlException {

@@ -76,7 +76,7 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
     @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return call.argumentAt(1) instanceof ConstantExpression
-                && preservesOrder(MonotonicTimestampFunctionFactory.timestampArgumentType(call, 0), call.getDataType(),
+                && preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(),
                 MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))));
     }
 

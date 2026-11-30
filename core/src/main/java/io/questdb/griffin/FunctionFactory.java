@@ -50,7 +50,8 @@ public interface FunctionFactory {
      * The argument a comparison of TIMESTAMP values compares argument {@code index} with, or -1 when the call compares
      * that argument with no TIMESTAMP operand, as any call other than a comparison or BETWEEN. Text, and a value finer
      * than the operand, reaches the comparison at the operand's precision, rounded as {@link #isTimestampRoundedUp} says:
-     * {@link FunctionResolver} wraps runtime-constant text so, and the binder converts constants so.
+     * {@link FunctionResolver#convertTemporalText} converts runtime-constant text so, and the binder converts constants
+     * so.
      */
     default int getComparedTimestampIndex(int index) {
         return -1;

@@ -1223,44 +1223,42 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
     }
 
-    private Function captureImplicitConversion(int index, Function function, int position, Class<? extends FunctionFactory> factoryClass) throws SqlException {
+    /**
+     * Records in the bound tree the conversion the resolver inserted at the argument index, see
+     * {@link FunctionResolver#getImplicitConversion}: the call of the conversion over the bound argument and the type
+     * it converts to, or the constant a constant conversion folds to.
+     */
+    private Function captureImplicitConversion(int index, Function function, int position, FunctionFactoryDescriptor overload) throws SqlException {
         if (function.isConstant()) {
             final Function folded = resolver.functionToConstant(function, position);
             final RequirementFact administrativeFact = RequirementFact.firstAdministrative(arguments.getQuick(index));
             arguments.setQuick(index, constant(folded, position).withAdministrativeFact(administrativeFact));
             return folded;
         }
-        final ObjList<FunctionFactoryDescriptor> casts = resolver.getFunctionFactoryCache().getOverloadList("cast");
-        for (int i = 0, n = casts.size(); i < n; i++) {
-            final FunctionFactoryDescriptor overload = casts.getQuick(i);
-            if (overload.getFactory().getClass() == factoryClass) {
-                ctx.tmpArguments.clear();
-                ctx.tmpPositions.clear();
-                try {
-                    ctx.tmpArguments.add(arguments.getQuick(index));
-                    ctx.tmpArguments.add(ctx.planNodes.types.next().of(function.getType(), position));
-                    ctx.tmpPositions.add(position);
-                    ctx.tmpPositions.add(position);
-                    final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(
-                            overload, ctx.tmpArguments, ctx.tmpPositions, function.getType(), BoundExpression.functionFlags(function), position
-                    ), constantArguments);
-                    if (!unconstructedIndex.excludes(arguments.getQuick(index))) {
-                        addUnconstructed(conversion);
-                    }
-                    arguments.setQuick(index, conversion);
-                    return function;
-                } finally {
-                    ctx.tmpArguments.clear();
-                    ctx.tmpPositions.clear();
-                }
+        ctx.tmpArguments.clear();
+        ctx.tmpPositions.clear();
+        try {
+            ctx.tmpArguments.add(arguments.getQuick(index));
+            ctx.tmpArguments.add(ctx.planNodes.types.next().of(function.getType(), position));
+            ctx.tmpPositions.add(position);
+            ctx.tmpPositions.add(position);
+            final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(
+                    overload, ctx.tmpArguments, ctx.tmpPositions, function.getType(), BoundExpression.functionFlags(function), position
+            ), constantArguments);
+            if (!unconstructedIndex.excludes(arguments.getQuick(index))) {
+                addUnconstructed(conversion);
             }
+            arguments.setQuick(index, conversion);
+            return function;
+        } finally {
+            ctx.tmpArguments.clear();
+            ctx.tmpPositions.clear();
         }
-        throw new IllegalStateException("implicit conversion factory is not registered as a cast");
     }
 
     private void captureImplicitConversions(ObjList<Function> args, IntList positions) throws SqlException {
         for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
-            final Class<? extends FunctionFactory> conversion = resolver.getImplicitConversion(i);
+            final FunctionFactoryDescriptor conversion = resolver.getImplicitConversion(i);
             if (conversion != null) {
                 try {
                     args.setQuick(i, captureImplicitConversion(i, args.getQuick(i), positions.getQuick(i), conversion));
@@ -1458,6 +1456,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return ctx.planNodes.staticTypes.next().of(staticType, (flags & BoundExpression.NO_PARALLELISM) == 0);
         }
         materializeCanonicalTimestamps(args);
+        resolver.convertTemporalText(overload, args, positions);
+        captureImplicitConversions(args, positions);
         final Function first = args != null && args.size() == 2 ? args.getQuick(0) : null;
         final Function second = first != null ? args.getQuick(1) : null;
         final Function function = resolver.createFunction(overload, position, name, args, positions, sqlExecutionContext);
