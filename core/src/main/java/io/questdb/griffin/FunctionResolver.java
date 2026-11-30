@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
@@ -763,6 +764,33 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Converts the text an EXPIRE ROWS policy passes to another type, in place of {@link #convertTemporalText}, and
+     * records each conversion for {@link #getImplicitConversion}, as an implicit cast is recorded. Every read of a
+     * materialized view applies its policy, and the reader can change neither the policy nor the rows of the view, so
+     * a value the policy cannot convert must not fail the read: it reads as NULL, as the type's NULL, or as the 0 a
+     * BYTE, SHORT or CHAR reads NULL text as, so the policy reads it as it reads a NULL value. Any other value converts
+     * exactly as it does outside a policy, by the same parse.
+     * <p>
+     * Runtime-constant text that a TIMESTAMP or DATE parameter receives converts as {@link #convertTemporalText}
+     * converts it, through the policy variant of the conversion, see {@link TemporalTextFunctionFactory}. Other text
+     * that a parameter of another type receives, see {@link #policyTextType}, converts through
+     * {@link PolicyTextFunctionFactory}, which parses it as the getter of the text function does outside a policy. A
+     * constant converts as it does outside a policy, so text that spells no value fails the statement that sets the
+     * policy. Each conversion takes ownership of the argument it replaces.
+     */
+    public void convertPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
+        convertTemporalText(overload, args, argPositions, true);
+        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
+            final Function arg = args.getQuick(i);
+            final int type = policyTextType(overload, i, arg);
+            if (type != ColumnType.UNDEFINED) {
+                args.setQuick(i, PolicyTextFunctionFactory.convert(arg, type));
+                implicitConversions.setQuick(i, PolicyTextFunctionFactory.POLICY_TEXT);
+            }
+        }
+    }
+
+    /**
      * Converts each runtime-constant STRING or VARCHAR argument that the overload's TIMESTAMP or DATE parameter
      * receives, so the factory reads the value the text spells, parsed once per cursor rather than on every row, and
      * records each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast.
@@ -772,20 +800,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * argument it replaces.
      */
     public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
-        final int count = args == null ? 0 : args.size();
-        implicitConversions.clear();
-        implicitConversions.setPos(count);
-        final FunctionFactory factory = overload.getFactory();
-        for (int i = 0; i < count; i++) {
-            final Function arg = args.getQuick(i);
-            final int comparedType = comparedType(factory, args, i);
-            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
-            if (type != arg.getType()) {
-                final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i));
-                args.setQuick(i, TemporalTextFunctionFactory.convert(conversion, arg, type, argPositions.getQuick(i)));
-                implicitConversions.setQuick(i, conversion);
-            }
-        }
+        convertTemporalText(overload, args, argPositions, false);
     }
 
     /**
@@ -1185,6 +1200,18 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Whether an EXPIRE ROWS policy converts any argument of a call of the overload, see {@link #policyTextType}.
+     */
+    public boolean hasPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args) {
+        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
+            if (policyTextType(overload, i, args.getQuick(i)) != ColumnType.UNDEFINED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a function factory has produced a CURSOR-typed function since the last
      * {@link #resetCursorFunctionInstantiated()}. The flag is raised on the <em>instantiated</em>
      * function rather than on the factory or the name, because the same name can be either: the
@@ -1216,6 +1243,33 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      */
     public void markCursorFunctionInstantiated() {
         cursorFunctionInstantiated = true;
+    }
+
+    /**
+     * The type an EXPIRE ROWS policy converts argument {@code index} of a call of the overload to through
+     * {@link PolicyTextFunctionFactory}, see {@link #convertPolicyText}, or {@link ColumnType#UNDEFINED} when the
+     * argument converts as it does outside a policy: it is no STRING, VARCHAR or SYMBOL value, it is a constant, or the
+     * parameter is of a type whose getter of the text function fails on no value or that the getter does not
+     * implement, as a SYMBOL function implements no DATE, FLOAT, SHORT or BYTE getter and reads any symbol as a CHAR. A
+     * TIMESTAMP parameter receives text as TIMESTAMP_NS, see {@link ColumnType#getTimestampType}. An overload that takes
+     * a cursor receives its arguments as they are, see {@link #coerceArguments}.
+     */
+    public int policyTextType(FunctionFactoryDescriptor overload, int index, Function arg) {
+        final int argType = arg.getType();
+        final boolean isSymbol = ColumnType.isSymbol(argType);
+        if (arg.isConstant() || !ColumnType.isVarcharOrString(argType) && !isSymbol
+                || index >= overload.getSigArgCount() || hasCursorParameter(overload)
+                || FunctionFactoryDescriptor.isArray(overload.getArgTypeWithFlags(index))) {
+            return ColumnType.UNDEFINED;
+        }
+        final short parameterType = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(index));
+        return switch (parameterType) {
+            case ColumnType.TIMESTAMP -> ColumnType.getTimestampType(argType);
+            case ColumnType.LONG, ColumnType.DOUBLE -> parameterType;
+            case ColumnType.DATE, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.FLOAT -> isSymbol ? ColumnType.UNDEFINED : parameterType;
+            default -> ColumnType.UNDEFINED;
+        };
     }
 
     public void resetCursorFunctionInstantiated() {
@@ -1771,6 +1825,29 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private void capture(int offset, RequirementFact fact) {
         for (int i = capturedFacts.size() - 2 + offset; i > -1 && capturedFacts.getQuick(i) == null; i -= 2) {
             capturedFacts.setQuick(i, fact);
+        }
+    }
+
+    private void convertTemporalText(
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
+            boolean isPolicy
+    ) {
+        final int count = args == null ? 0 : args.size();
+        implicitConversions.clear();
+        implicitConversions.setPos(count);
+        final FunctionFactory factory = overload.getFactory();
+        for (int i = 0; i < count; i++) {
+            final Function arg = args.getQuick(i);
+            final int comparedType = comparedType(factory, args, i);
+            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
+            if (type != arg.getType()) {
+                final FunctionFactoryDescriptor temporal = TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i));
+                final FunctionFactoryDescriptor conversion = isPolicy ? temporal.getPolicyVariant() : temporal;
+                args.setQuick(i, TemporalTextFunctionFactory.convert(conversion, arg, type, argPositions.getQuick(i)));
+                implicitConversions.setQuick(i, conversion);
+            }
         }
     }
 

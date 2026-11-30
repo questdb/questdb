@@ -1653,11 +1653,10 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
         //
         // and QuestDB compiles a single-branch CASE WHEN (<column> = <constant>) into a switch, which
         // demands the two operands have the same type where '=' converts one of them. So this bind refuses
-        // a cross-type equality that binds on its own. Some of those fail once rows are evaluated:
-        // s = 12345 on a STRING column casts each value to INT, so every read and every sweep of the view
-        // fails on a non-numeric value. Others, such as k = 12345 on a SYMBOL column, just match nothing.
-        // The strict bind refuses both at DDL time. The sweep itself does not compile a switch: it
-        // evaluates the predicate with the same comparison a read uses (RowExpiryUtil.buildRowExpiryKeepFilter).
+        // a cross-type equality that binds on its own. Some of those read each value as a number:
+        // s = 12345 on a STRING column reads every non-numeric value as NULL. Others, such as k = 12345 on a
+        // SYMBOL column, just match nothing. The strict bind refuses both at DDL time. The sweep itself does
+        // not compile a switch: it reads the view through the keep-filter a read applies.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (k SYMBOL INDEX, s STRING, i INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base VALUES ('a', 'x', 1, 1.0, '2024-01-01T00:00:00.000000Z')");

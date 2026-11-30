@@ -344,13 +344,24 @@ public class NanosTimestampDriver implements TimestampDriver {
 
     @Override
     public long fromDate(long date) {
-        if (date >= -MAX_NANOS_DATE && date <= MAX_NANOS_DATE) {
+        if (isNanosDate(date)) {
             return date * Nanos.MILLI_NANOS;
         }
         if (date == Numbers.LONG_NULL) {
             return Numbers.LONG_NULL;
         }
         throw ImplicitCastException.inconvertibleValue(date, ColumnType.DATE, ColumnType.TIMESTAMP_NANO);
+    }
+
+    @Override
+    public long fromDateChecked(long date) throws NumericException {
+        if (isNanosDate(date)) {
+            return date * Nanos.MILLI_NANOS;
+        }
+        if (date == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        throw NumericException.instance();
     }
 
     @Override
@@ -1848,6 +1859,13 @@ public class NanosTimestampDriver implements TimestampDriver {
 
     private static CairoException designatedTimestampOutOfBounds() {
         return CairoException.nonCritical().put("designated timestamp_ns before 1970-01-01 and beyond ").put(MAX_NANO_TIMESTAMP_STR).put(" is not allowed");
+    }
+
+    /**
+     * Whether a DATE, not NULL, lies within the range of TIMESTAMP_NS.
+     */
+    private static boolean isNanosDate(long date) {
+        return date >= -MAX_NANOS_DATE && date <= MAX_NANOS_DATE;
     }
 
     private static long partitionCeilDD(long nanos) {

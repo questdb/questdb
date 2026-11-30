@@ -63,6 +63,7 @@ public class FunctionFactoryDescriptor {
     private final String name;
     private final int openParenIndex;
     private final FunctionFactory.OrderDependence orderDependence;
+    private final FunctionFactoryDescriptor policyVariant;
     private final int sigArgCount;
 
     public FunctionFactoryDescriptor(FunctionFactory factory) throws SqlException {
@@ -149,6 +150,8 @@ public class FunctionFactoryDescriptor {
         this.sigArgCount = typeCount;
         this.isEquality = sigArgCount == 2 && "=".equals(name);
         this.isRowCount = sigArgCount == 0 && factory.isGroupBy() && factory.isNonNullRowCount();
+        final FunctionFactory variant = factory.getPolicyVariant();
+        this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isRelocatableScalar, isListed);
     }
 
     public static short getArgTypeTag(char c) {
@@ -316,6 +319,9 @@ public class FunctionFactoryDescriptor {
 
     void setCommutedEquality(FunctionFactoryDescriptor descriptor) {
         commutedEquality = descriptor;
+        if (policyVariant != this) {
+            policyVariant.commutedEquality = descriptor.policyVariant;
+        }
     }
 
     public FunctionFactory getFactory() {
@@ -332,6 +338,14 @@ public class FunctionFactoryDescriptor {
      */
     public FunctionFactory.OrderDependence getOrderDependence() {
         return orderDependence;
+    }
+
+    /**
+     * The overload a call an EXPIRE ROWS policy states binds instead of this one, see
+     * {@link FunctionFactory#getPolicyVariant}; this overload itself when its factory has no policy variant.
+     */
+    public FunctionFactoryDescriptor getPolicyVariant() {
+        return policyVariant;
     }
 
     public int getSigArgCount() {

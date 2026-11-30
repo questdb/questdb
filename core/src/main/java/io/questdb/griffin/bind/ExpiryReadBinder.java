@@ -151,7 +151,12 @@ final class ExpiryReadBinder implements Mutable {
         try {
             final QueryModel query = policyParser.parseKeepQuery(token, policy, binder.getParserCallback());
             query.setViewNameExpr(viewName);
-            keepQuery = binder.bindQuery(query, executionContext);
+            final boolean wasPolicyBinding = ctx.functionBinder.enterPolicy();
+            try {
+                keepQuery = binder.bindQuery(query, executionContext);
+            } finally {
+                ctx.functionBinder.exitPolicy(wasPolicyBinding);
+            }
         } catch (SqlException e) {
             throw policyError(e, token, position);
         } finally {
@@ -208,7 +213,8 @@ final class ExpiryReadBinder implements Mutable {
 
     /**
      * Pushes the negation of a parsed keep-filter down and binds the result as a filter over {@code input}, the output
-     * of {@code source}, or of a table no plan reads when {@code source} is null.
+     * of {@code source}, or of a table no plan reads when {@code source} is null, as an EXPIRE ROWS policy, see
+     * {@link FunctionBinder#enterPolicy}.
      */
     private BoundExpression bindParsedKeepFilter(
             ExpressionNode keepFilter,
@@ -217,8 +223,13 @@ final class ExpiryReadBinder implements Mutable {
             CharSequence alias,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final BoundExpression bound = binder.bindPredicate(
-                SqlUtil.optimiseBooleanNot(keepFilter, ctx.bindingExpressions), input, source, alias, executionContext);
+        final BoundExpression bound;
+        final boolean wasPolicyBinding = ctx.functionBinder.enterPolicy();
+        try {
+            bound = binder.bindPredicate(SqlUtil.optimiseBooleanNot(keepFilter, ctx.bindingExpressions), input, source, alias, executionContext);
+        } finally {
+            ctx.functionBinder.exitPolicy(wasPolicyBinding);
+        }
         bound.walk(POLICY_CALLS);
         return bound;
     }

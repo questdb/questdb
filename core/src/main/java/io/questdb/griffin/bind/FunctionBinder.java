@@ -155,6 +155,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private final ObjList<BoundExpression> unconstructed = new ObjList<>();
     private final ObjObjHashMap<BoundExpression, BoundExpression> unconstructedIndex = new ObjObjHashMap<>();
     private int canonicalTimestampCount;
+    private boolean isPolicyBinding;
     private SqlExecutionContext sqlExecutionContext;
 
     /**
@@ -463,6 +464,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         argumentTypes.clear();
         foldedReferences.clear();
         clearUnconstructed(0);
+        isPolicyBinding = false;
         sqlExecutionContext = null;
     }
 
@@ -1430,7 +1432,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (positions != null) {
                 argumentPositions.addAll(positions);
             }
-            final int declaredType = staticResultType(overload, role, count);
+            // a call whose text a policy converts records the conversion, which only a constructed call does
+            final int declaredType = isPolicyBinding && resolver.hasPolicyText(overload, args) ? ColumnType.UNDEFINED
+                    : staticResultType(overload, role, count);
             staticType = declaredType != ColumnType.UNDEFINED
                     && resolver.admitUnconstructed(overload, position, name, args, positions, sqlExecutionContext)
                     ? declaredType : ColumnType.UNDEFINED;
@@ -1456,7 +1460,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return ctx.planNodes.staticTypes.next().of(staticType, (flags & BoundExpression.NO_PARALLELISM) == 0);
         }
         materializeCanonicalTimestamps(args);
-        resolver.convertTemporalText(overload, args, positions);
+        if (isPolicyBinding) {
+            resolver.convertPolicyText(overload, args, positions);
+        } else {
+            resolver.convertTemporalText(overload, args, positions);
+        }
         captureImplicitConversions(args, positions);
         final Function first = args != null && args.size() == 2 ? args.getQuick(0) : null;
         final Function second = first != null ? args.getQuick(1) : null;
@@ -1961,7 +1969,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             assert args != null : "a CAST resolves with its arguments";
             return cast == args.getQuick(0) ? returnCastArgument(cast, args, position) : captureConstant(cast, position, null);
         }
-        final FunctionFactoryDescriptor overload = resolver.getSelectedOverload();
+        final FunctionFactoryDescriptor selected = resolver.getSelectedOverload();
+        final FunctionFactoryDescriptor overload = isPolicyBinding ? selected.getPolicyVariant() : selected;
         validateFactory(overload, role, position, args);
         resolver.coerceArguments(overload, position, name, args, positions, this, sqlExecutionContext);
         captureImplicitConversions(args, positions);
@@ -2437,6 +2446,25 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     BoundExpression bindStandalone(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         return bind(node, BindingRole.STANDALONE, ctx.emptySchema, null, ColumnType.UNDEFINED, null, null, null, executionContext);
+    }
+
+    /**
+     * Binds what follows as a part of an EXPIRE ROWS policy until {@link #exitPolicy}, which every read of a
+     * materialized view applies, so that a row value the policy cannot convert reads as NULL rather than failing the
+     * read. A call binds the policy variant of its overload, see {@link FunctionFactoryDescriptor#getPolicyVariant},
+     * and text a parameter of another type receives converts through a conversion the bound tree records, which reads
+     * a value as the conversion outside a policy does and a value that conversion rejects as NULL, see
+     * {@link FunctionResolver#convertPolicyText}. Returns whether it bound a policy before, which {@link #exitPolicy}
+     * restores.
+     */
+    boolean enterPolicy() {
+        final boolean wasPolicyBinding = isPolicyBinding;
+        isPolicyBinding = true;
+        return wasPolicyBinding;
+    }
+
+    void exitPolicy(boolean wasPolicyBinding) {
+        isPolicyBinding = wasPolicyBinding;
     }
 
     /**

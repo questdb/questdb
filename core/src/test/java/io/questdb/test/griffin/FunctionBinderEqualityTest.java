@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqSymTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqUuidStrFunctionFactory;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -128,6 +129,36 @@ public class FunctionBinderEqualityTest extends AbstractCairoTest {
                     Assert.assertFalse(owner.getBool(uuidRecord(0, 2)));
                     Assert.assertTrue(retained.getBool(uuidRecord(1, 1)));
                     Assert.assertFalse(retained.getBool(uuidRecord(1, 2)));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPolicyVariantsOfAliasesKeepTheirPairs() throws Exception {
+        // The swapped and negated aliases of an equality with a policy variant have policy variants over the variant
+        // of their source, so an EXPIRE ROWS policy binds the same pairs as a query does.
+        assertMemoryLeak(() -> {
+            final FunctionFactoryCache cache = new FunctionFactoryCache(configuration, List.of(new EqSymTimestampFunctionFactory(), new EqIntFunctionFactory()));
+            for (String token : new String[]{"=", "!=", "<>"}) {
+                final ObjList<FunctionFactoryDescriptor> overloads = cache.getOverloadList(token);
+                for (int i = 0; i < overloads.size(); i++) {
+                    final FunctionFactoryDescriptor descriptor = overloads.getQuick(i);
+                    final FunctionFactoryDescriptor variant = descriptor.getPolicyVariant();
+                    if (descriptor.getSigArgCount() == 2 && descriptor.getArgTypeWithFlags(0) == descriptor.getArgTypeWithFlags(1)) {
+                        Assert.assertSame(descriptor, variant);
+                        continue;
+                    }
+                    Assert.assertNotSame(descriptor, variant);
+                    Assert.assertSame(variant, variant.getPolicyVariant());
+                    Assert.assertSame(descriptor.getFactory().getClass(), variant.getFactory().getClass());
+                    Assert.assertEquals(descriptor.getFactory().getSignature(), variant.getFactory().getSignature());
+                    final FunctionFactoryDescriptor commuted = descriptor.getCommutedEquality();
+                    if (commuted == null) {
+                        Assert.assertNull(variant.getCommutedEquality());
+                    } else {
+                        Assert.assertSame(commuted.getPolicyVariant(), variant.getCommutedEquality());
+                    }
                 }
             }
         });

@@ -32,6 +32,8 @@ import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.ModeBooleanGroupByFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -72,6 +74,43 @@ public class FunctionFactoryDescriptorTest {
                 + "stddev_pop, stddev_samp, sum, sum_t, sumx, var_pop, var_samp, variance, vwap, weighted_avg, weighted_stddev, "
                 + "weighted_stddev_freq, weighted_stddev_rel]", independent.toString());
         Assert.assertEquals(FunctionFactory.OrderDependence.NONE, new FunctionFactoryDescriptor(new ModeBooleanGroupByFunctionFactory()).getOrderDependence());
+    }
+
+    @Test
+    public void testPolicyVariants() throws SqlException {
+        // Only the factories whose functions parse the text of an argument themselves have a policy variant; it
+        // keeps the signature, and the variant of a variant is the variant itself.
+        final TreeSet<String> variants = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final FunctionFactoryDescriptor variant = descriptor.getPolicyVariant();
+            if (variant != descriptor) {
+                variants.add(factory.getClass().getSimpleName() + ' ' + factory.getSignature());
+                Assert.assertNotSame(factory, variant.getFactory());
+                Assert.assertSame(factory.getClass(), variant.getFactory().getClass());
+                Assert.assertEquals(factory.getSignature(), variant.getFactory().getSignature());
+                Assert.assertSame(variant, variant.getPolicyVariant());
+                Assert.assertSame(variant.getFactory(), variant.getFactory().getPolicyVariant());
+            }
+        }
+        Assert.assertEquals("[CastStrToDecimalFunctionFactory cast(Sξ), CastVarcharToDecimalFunctionFactory cast(Øξ), "
+                + "EqSymTimestampFunctionFactory =(KN), InTimestampTimestampFunctionFactory in(NV)]", variants.toString());
+        // of the conversions the binder records, those of runtime-constant temporal text have a variant, and the
+        // conversion a policy records for other text is a variant of its own
+        for (FunctionFactoryDescriptor conversion : new FunctionFactoryDescriptor[]{
+                TemporalTextFunctionFactory.DATE_TEXT,
+                TemporalTextFunctionFactory.TIMESTAMP_TEXT,
+                TemporalTextFunctionFactory.TIMESTAMP_TEXT_CEIL,
+                TemporalTextFunctionFactory.TIMESTAMP_TEXT_FLOOR
+        }) {
+            final FunctionFactoryDescriptor variant = conversion.getPolicyVariant();
+            Assert.assertNotSame(conversion, variant);
+            Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
+            Assert.assertSame(variant, variant.getPolicyVariant());
+            Assert.assertTrue(variant.isRelocatableScalar());
+        }
+        Assert.assertSame(PolicyTextFunctionFactory.POLICY_TEXT, PolicyTextFunctionFactory.POLICY_TEXT.getPolicyVariant());
+        Assert.assertTrue(PolicyTextFunctionFactory.POLICY_TEXT.isRelocatableScalar());
     }
 
     @Test

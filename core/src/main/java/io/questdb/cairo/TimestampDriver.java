@@ -27,6 +27,7 @@ package io.questdb.cairo;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.IntervalConstant;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
@@ -48,7 +49,6 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
 import static io.questdb.cairo.PartitionBy.*;
-import static io.questdb.griffin.SqlUtil.castPGDates;
 
 public interface TimestampDriver {
     static CairoException expectedPartitionDirNameFormatCairoException(CharSequence partitionName, int lo, int hi, int partitionBy) {
@@ -261,6 +261,14 @@ public interface TimestampDriver {
     }
 
     long fromDate(long timestamp);
+
+    /**
+     * Converts a DATE as {@link #fromDate} does, and throws the flyweight {@link NumericException} for a DATE that
+     * {@link #fromDate} rejects, as one outside the range of TIMESTAMP_NS, rather than an {@link ImplicitCastException}.
+     */
+    default long fromDateChecked(long date) throws NumericException {
+        return fromDate(date);
+    }
 
     long fromDays(int days);
 
@@ -578,30 +586,20 @@ public interface TimestampDriver {
     int getYear(long timestamp);
 
     /**
-     * Performs implicit casting from a character sequence to timestamp.
-     * Attempts multiple parsing strategies in order: numeric parsing, ISO format parsing, and PostgreSQL date formats.
+     * Performs implicit casting from a character sequence to timestamp, see {@link #parseImplicitCast(CharSequence)}.
      *
      * @param value    the character sequence to cast
      * @param fromType the source column type (must be STRING or SYMBOL)
-     * @return the parsed timestamp value, or Numbers.LONG_NULL if parsing fails or value is null
+     * @return the parsed timestamp value, or Numbers.LONG_NULL if value is null
+     * @throws ImplicitCastException for text that spells no timestamp of the driver's type
      */
     default long implicitCast(CharSequence value, int fromType) {
         assert fromType == ColumnType.STRING || fromType == ColumnType.SYMBOL;
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException ignore) {
-            }
-
-            // Parse as ISO with variable length.
-            try {
-                return parseFloorLiteral(value);
-            } catch (NumericException ignore) {
-            }
-
-            return castPGDates(value, fromType, this);
+        try {
+            return parseImplicitCast(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, fromType, getTimestampType());
         }
-        return Numbers.LONG_NULL;
     }
 
     default long implicitCast(CharSequence value) {
@@ -609,21 +607,11 @@ public interface TimestampDriver {
     }
 
     default long implicitCastVarchar(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException ignore) {
-            }
-
-            // Parse as ISO with variable length.
-            try {
-                return parseFloorLiteral(value);
-            } catch (NumericException ignore) {
-            }
-
-            return castPGDates(value, ColumnType.VARCHAR, this);
+        try {
+            return parseImplicitCast(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, getTimestampType());
         }
-        return Numbers.LONG_NULL;
     }
 
     boolean inInterval(long value, int intervalType, Interval interval);
@@ -650,6 +638,48 @@ public interface TimestampDriver {
 
     default long parseFloorLiteral(@Nullable Utf8Sequence timestampLiteral) throws NumericException {
         return timestampLiteral != null ? parseFloor(timestampLiteral, 0, timestampLiteral.size()) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * Reads text as an implicit conversion to the driver's type reads it, trying in order an epoch number in the
+     * driver's unit, a timestamp literal ({@link #parseFloorLiteral(CharSequence)}) and a PostgreSQL date form
+     * ({@link SqlUtil#parsePGDate(CharSequence, TimestampDriver)}). {@link #implicitCast(CharSequence, int)} and the
+     * conversions that read text that spells no timestamp as NULL share it.
+     *
+     * @return the timestamp, or Numbers.LONG_NULL for null text
+     * @throws NumericException the flyweight, for text that spells no timestamp of the driver's type
+     */
+    default long parseImplicitCast(@Nullable CharSequence value) throws NumericException {
+        if (value == null) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return Numbers.parseLong(value);
+        } catch (NumericException ignore) {
+        }
+        try {
+            return parseFloorLiteral(value);
+        } catch (NumericException ignore) {
+        }
+        return SqlUtil.parsePGDate(value, this);
+    }
+
+    /**
+     * {@link #parseImplicitCast(CharSequence)} for VARCHAR text.
+     */
+    default long parseImplicitCast(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return Numbers.parseLong(value);
+        } catch (NumericException ignore) {
+        }
+        try {
+            return parseFloorLiteral(value);
+        } catch (NumericException ignore) {
+        }
+        return SqlUtil.parsePGDate(value, this);
     }
 
     void parseInterval(CharSequence input, int pos, int lim, short operation, LongList out) throws NumericException;

@@ -48,6 +48,15 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 
 public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
+    private final boolean isLenient;
+
+    public CastVarcharToDecimalFunctionFactory() {
+        this(false);
+    }
+
+    private CastVarcharToDecimalFunctionFactory(boolean isLenient) {
+        this.isLenient = isLenient;
+    }
 
     /**
      * Create a new instance of a Function that can cast a varchar to a decimal.
@@ -59,15 +68,33 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
      * @return an instance of a function that will handle the parsing
      */
     public static Function newInstance(Decimal256 decimal, int position, int targetType, Function value) {
+        return newInstance(decimal, position, targetType, value, false);
+    }
+
+    /**
+     * {@link #newInstance(Decimal256, int, int, Function)} whose function, when {@code isLenient}, reads text that
+     * spells no decimal as NULL rather than failing, as the cast an EXPIRE ROWS policy states does, see
+     * {@link #getPolicyVariant()}. A constant converts here either way, and text that spells no decimal fails.
+     */
+    public static Function newInstance(Decimal256 decimal, int position, int targetType, Function value, boolean isLenient) {
         if (value.isConstant()) {
             return newConstantInstance(decimal, position, targetType, value);
         }
         return switch (ColumnType.tagOf(targetType)) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
-                    new Func64(value, targetType, position);
-            case ColumnType.DECIMAL128 -> new Func128(value, targetType, position);
-            default -> new Func256(value, targetType, position);
+                    new Func64(value, targetType, position, isLenient);
+            case ColumnType.DECIMAL128 -> new Func128(value, targetType, position, isLenient);
+            default -> new Func256(value, targetType, position, isLenient);
         };
+    }
+
+    /**
+     * The factory whose function reads text that spells no decimal as NULL, which an EXPIRE ROWS policy binds, see
+     * {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new CastVarcharToDecimalFunctionFactory(true);
     }
 
     @Override
@@ -91,7 +118,7 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
         Function value = args.getQuick(0);
         int argPosition = argPositions.getQuick(0);
         int targetType = args.getQuick(1).getType();
-        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value, isLenient);
     }
 
     private static ConstantFunction newConstantInstance(Decimal256 decimal, int position, int targetType, Function value) {
@@ -117,13 +144,15 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
 
     private static class Func128 extends Decimal128Function implements UnaryFunction {
         private final Function arg;
+        private final boolean isLenient;
         private final int position;
         private final int precision;
         private final int scale;
 
-        public Func128(Function value, int targetType, int position) {
+        public Func128(Function value, int targetType, int position, boolean isLenient) {
             super(targetType);
             this.arg = value;
+            this.isLenient = isLenient;
             this.position = position;
             this.precision = ColumnType.getDecimalPrecision(targetType);
             this.scale = ColumnType.getDecimalScale(targetType);
@@ -144,6 +173,10 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(sequence.asAsciiCharSequence(), precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    sink.ofRawNull();
+                    return;
+                }
                 throw ImplicitCastException.inconvertibleValue(sequence, ColumnType.VARCHAR, type).position(position);
             }
         }
@@ -156,13 +189,15 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
 
     private static class Func256 extends Decimal256Function implements UnaryFunction {
         private final Function arg;
+        private final boolean isLenient;
         private final int position;
         private final int precision;
         private final int scale;
 
-        public Func256(Function value, int targetType, int position) {
+        public Func256(Function value, int targetType, int position, boolean isLenient) {
             super(targetType);
             this.arg = value;
+            this.isLenient = isLenient;
             this.position = position;
             this.precision = ColumnType.getDecimalPrecision(targetType);
             this.scale = ColumnType.getDecimalScale(targetType);
@@ -183,6 +218,10 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(sequence.asAsciiCharSequence(), precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    sink.ofRawNull();
+                    return;
+                }
                 throw ImplicitCastException.inconvertibleValue(sequence, ColumnType.VARCHAR, type).position(position);
             }
         }
@@ -194,9 +233,11 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
     }
 
     private static class Func64 extends AbstractCastToDecimal64Function {
+        private final boolean isLenient;
 
-        public Func64(Function value, int targetType, int position) {
+        public Func64(Function value, int targetType, int position, boolean isLenient) {
             super(value, targetType, position);
+            this.isLenient = isLenient;
         }
 
         protected boolean cast(Record rec) {
@@ -207,6 +248,9 @@ public class CastVarcharToDecimalFunctionFactory implements FunctionFactory {
             try {
                 decimal.ofString(sequence.asAsciiCharSequence(), precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    return false;
+                }
                 throw ImplicitCastException.inconvertibleValue(sequence, ColumnType.VARCHAR, type).position(position);
             }
             // NaN and Infinity parse to null

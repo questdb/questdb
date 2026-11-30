@@ -36,6 +36,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
 /**
@@ -49,6 +51,24 @@ import io.questdb.std.ObjList;
 public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     public static final int BITSET_OPTIMISATION_THRESHOLD = 1048576;
+    private final boolean isLenient;
+
+    public EqSymTimestampFunctionFactory() {
+        this(false);
+    }
+
+    private EqSymTimestampFunctionFactory(boolean isLenient) {
+        this.isLenient = isLenient;
+    }
+
+    /**
+     * The factory whose functions read a symbol that spells no timestamp as NULL, which an EXPIRE ROWS policy binds,
+     * see {@link FunctionFactory#getPolicyVariant}. It reads any other symbol as this factory's functions do.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new EqSymTimestampFunctionFactory(true);
+    }
 
     @Override
     public String getSignature() {
@@ -86,14 +106,30 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
 
         if (timestampFunc.isRuntimeConstant() && !symbolFunc.isNonDeterministic()) {
-            return new VarSymbolRuntimeConstTimestampFunction(symbolFunc, timestampFunc, driver);
+            return new VarSymbolRuntimeConstTimestampFunction(symbolFunc, timestampFunc, driver, isLenient);
         }
 
         if (timestampFunc.isConstant() && !symbolFunc.isNonDeterministic()) {
-            return new VarSymbolConstTimestampFunction(symbolFunc, timestampFunc, timestampFunc.getTimestamp(null), driver);
+            return new VarSymbolConstTimestampFunction(symbolFunc, timestampFunc, timestampFunc.getTimestamp(null), driver, isLenient);
         }
 
-        return new VarSymbolVarTimestampFunction(symbolFunc, timestampFunc, driver);
+        return new VarSymbolVarTimestampFunction(symbolFunc, timestampFunc, driver, isLenient);
+    }
+
+    /**
+     * The timestamp the symbol spells at the driver's precision, see {@link TimestampDriver#implicitCast}. A lenient
+     * function reads a symbol the implicit cast rejects as NULL through the same parse, which throws only the
+     * flyweight {@link NumericException}.
+     */
+    private static long symbolTimestamp(TimestampDriver driver, CharSequence value, boolean isLenient) {
+        if (!isLenient) {
+            return driver.implicitCast(value, ColumnType.SYMBOL);
+        }
+        try {
+            return driver.parseImplicitCast(value);
+        } catch (NumericException e) {
+            return Numbers.LONG_NULL;
+        }
     }
 
     private static class ConstSymbolVarTimestampFunction extends AbstractEqBinaryFunction {
@@ -114,16 +150,18 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     private static class VarSymbolConstTimestampFunction extends AbstractEqBinaryFunction {
         private final TimestampDriver driver;
         private final BitSet hits;
+        private final boolean isLenient;
         private final BitSet misses;
         private final long timestampConstant;
 
 
-        public VarSymbolConstTimestampFunction(Function symbolFunc, Function timestampFunc, long timestampConstant, TimestampDriver driver) {
+        public VarSymbolConstTimestampFunction(Function symbolFunc, Function timestampFunc, long timestampConstant, TimestampDriver driver, boolean isLenient) {
             super(symbolFunc, timestampFunc);
             this.timestampConstant = timestampConstant;
             this.hits = new BitSet();
             this.misses = new BitSet();
             this.driver = driver;
+            this.isLenient = isLenient;
         }
 
         @Override
@@ -147,7 +185,7 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
             }
 
             final CharSequence value = left.getSymbol(rec);
-            long symbol = driver.implicitCast(value, ColumnType.SYMBOL);
+            long symbol = symbolTimestamp(driver, value, isLenient);
             boolean result = negated == (symbol != timestampConstant);
             if (id >= 0 && id < BITSET_OPTIMISATION_THRESHOLD) {
                 if (result) {
@@ -174,11 +212,13 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     private static class VarSymbolRuntimeConstTimestampFunction extends AbstractEqBinaryFunction {
         private final TimestampDriver driver;
+        private final boolean isLenient;
         private VarSymbolConstTimestampFunction innerFunc;
 
-        public VarSymbolRuntimeConstTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver) {
+        public VarSymbolRuntimeConstTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver, boolean isLenient) {
             super(symbolFunc, timestampFunc);
             this.driver = driver;
+            this.isLenient = isLenient;
         }
 
         @Override
@@ -191,7 +231,7 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
             super.init(symbolTableSource, executionContext);
 
             long timestampConstant = right.getTimestamp(null);
-            this.innerFunc = new VarSymbolConstTimestampFunction(left, right, timestampConstant, driver);
+            this.innerFunc = new VarSymbolConstTimestampFunction(left, right, timestampConstant, driver, isLenient);
             if (negated) {
                 innerFunc.setNegated();
             }
@@ -200,16 +240,18 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     private static class VarSymbolVarTimestampFunction extends AbstractEqBinaryFunction {
         private final TimestampDriver driver;
+        private final boolean isLenient;
 
-        public VarSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver) {
+        public VarSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver, boolean isLenient) {
             super(symbolFunc, timestampFunc);
             this.driver = driver;
+            this.isLenient = isLenient;
         }
 
         @Override
         public boolean getBool(Record rec) {
             final CharSequence value = left.getSymbol(rec);
-            long symbol = driver.implicitCast(value, ColumnType.SYMBOL);
+            long symbol = symbolTimestamp(driver, value, isLenient);
             long timestamp = right.getTimestamp(rec);
             return negated == (symbol != timestamp);
         }
