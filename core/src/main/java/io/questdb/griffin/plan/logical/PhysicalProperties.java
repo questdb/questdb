@@ -1496,7 +1496,7 @@ public final class PhysicalProperties {
                     properties(Capability.YES, Capability.NO, Capability.NO, Capability.of(scan.isRequestedOrderDelivered()),
                             keyListDirection(scan));
             case SYMBOL_SUBQUERY ->
-                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.FORWARD);
+                    properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.of(scan.getScanDirection()));
             case SYMBOL_PATTERN -> symbolPattern(scan);
             case POSTING_DISTINCT -> computed(Capability.NO, ScanDirection.FORWARD);
             case LATEST_BY_VALUE, LATEST_BY_VALUES -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING

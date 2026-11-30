@@ -52,6 +52,7 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -899,6 +900,35 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             k\tc
                             0x01\t2
                             0x02\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSymbolSubqueryScanReadsForward() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (ts TIMESTAMP, sym SYMBOL INDEX, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 1),
+                        ('2024-01-01T01:00:00.000000Z', 'b', 2),
+                        ('2024-01-02T00:00:00.000000Z', 'a', 3)
+                    """);
+            execute("CREATE TABLE k (sym SYMBOL)");
+            execute("INSERT INTO k VALUES ('a')");
+            final String sql = "SELECT * FROM s WHERE sym IN (SELECT sym FROM k)";
+            assertPlanned(engine, sqlExecutionContext, sql + " ORDER BY ts DESC", ScanPlan.class, scan -> {
+                Assert.assertEquals(ScanPlan.AccessPath.SYMBOL_SUBQUERY, scan.getAccessPath());
+                Assert.assertEquals(SortDirection.ASCENDING, scan.getScanDirection());
+                Assert.assertEquals(ScanDirection.FORWARD, PhysicalProperties.scanDirection(scan));
+            });
+            assertDirection(ScanDirection.FORWARD, sql);
+            assertQuery(sql + " ORDER BY ts DESC")
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tsym\tx
+                            2024-01-02T00:00:00.000000Z\ta\t3
+                            2024-01-01T00:00:00.000000Z\ta\t1
                             """);
         });
     }
