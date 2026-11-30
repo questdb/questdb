@@ -47,17 +47,16 @@ import java.util.concurrent.TimeUnit;
 /**
  * End-to-end coverage of the per-query timeout of QWP egress, driven by the
  * pinned java-questdb-client. When the server advertises
- * {@code CAP_QUERY_TIMEOUT}, the client sends the query's remaining budget as
+ * {@code CAP_QUERY_TIMEOUT}, the client sends the query's timeout as
  * the {@code timeout_ms} field after {@code query_flags}. The server runs the
  * query under that timeout instead of {@code query.timeout} and ends an
  * over-budget query with {@code STATUS_QUERY_TIMEOUT}, keeping the connection
  * open for the next query.
  * <p>
- * The client also enforces the timeout on its own; it leaves that to a server
- * advertising the capability, and only reports the timeout itself after a grace
- * period (5 seconds by default). So a timeout that arrives with the server's
- * own message ({@code "timeout, query aborted"}) well within that grace proves
- * the server applied the client's timeout.
+ * The client keeps no deadline of its own: it only overrides the server's
+ * default. So a timeout that arrives with the server's own message
+ * ({@code "timeout, query aborted"}) proves the server applied the client's
+ * timeout.
  */
 public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest {
 
@@ -108,8 +107,7 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
 
                     Assert.assertEquals("expected a query timeout, got: " + handler.errorMessage,
                             QwpConstants.STATUS_QUERY_TIMEOUT, handler.errorStatus);
-                    // The server's own message: the client's grace period (5s) had not
-                    // run out, so the client did not report the timeout itself.
+                    // The server's own message: the client never reports a timeout itself.
                     TestUtils.assertContains(handler.errorMessage, "timeout, query aborted");
                     Assert.assertTrue("sleep(10) must end near the 1s client timeout, took " + elapsedMs + "ms",
                             elapsedMs >= 900 && elapsedMs < 4_000);
