@@ -48,6 +48,7 @@ import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -602,6 +603,76 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns(expected.toString());
+        });
+    }
+
+    @Test
+    public void testJoinOfEmptyCursorColumnSlaveCopiesNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String slave = "(SELECT ts, x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t)";
+            final String inner = "SELECT a.x, s.x sx, s.r FROM t a JOIN " + slave + " s ON a.x = s.x";
+            final String left = "SELECT a.x, s.x sx, s.r FROM t a LEFT JOIN " + slave + " s ON a.x = s.x";
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String sql : new String[]{inner, left}) {
+                    try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                            final JoinInput step = PlanShape.find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getQuick(1);
+                            Assert.assertTrue(PhysicalProperties.isKnownEmpty(step.getInput()));
+                            Assert.assertEquals(JoinInput.Algorithm.HASH, step.getAlgorithm());
+                        }
+                    }
+                }
+                assertQuery(inner).noLeakCheck().noRandomAccess().fullFatJoins(isFullFat).returns("x\tsx\tr\n");
+                assertQuery(left)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                x\tsx\tr
+                                1\tnull\t
+                                2\tnull\t
+                                3\tnull\t
+                                4\tnull\t
+                                """);
+            }
+            final String asOf = "SELECT a.x, b.x bx, b.r FROM t a ASOF JOIN " + slave + " b";
+            assertPlanned(engine, sqlExecutionContext, asOf, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.TEMPORAL, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            assertQuery(asOf)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\tbx\tr
+                            1\tnull\t
+                            2\tnull\t
+                            3\tnull\t
+                            4\tnull\t
+                            """);
+            assertQuery(asOf)
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .fails(asOf.indexOf("ASOF"), "right side column 'r' is of unsupported type");
+            final String keyed = "SELECT a.x, b.x bx, b.r FROM (SELECT ts, x, x::varchar v FROM t) a ASOF JOIN "
+                    + "(SELECT ts, x, x::varchar v, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t) b ON (v)";
+            assertPlanned(engine, sqlExecutionContext, keyed, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(step.getInput().getOutput().getColumnIndexQuiet("r"), PlanToFactoryRules.fullFatTemporalRejectedColumn(step));
+                Assert.assertEquals(JoinInput.Algorithm.TEMPORAL, step.getAlgorithm());
+            });
+            assertQuery(keyed)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\tbx\tr
+                            1\tnull\t
+                            2\tnull\t
+                            3\tnull\t
+                            4\tnull\t
+                            """);
         });
     }
 
@@ -1310,6 +1381,26 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadAgainOfEmptyCursorColumnCopiesItsInputs() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String last = "SELECT * FROM (SELECT s, r FROM (SELECT g.s, information_schema._pg_expandarray(ARRAY[1.0]) r FROM (SELECT ts, sum(x) s FROM t GROUP BY ts) g) LIMIT -1)";
+            assertPlanned(engine, sqlExecutionContext, last, JoinPlan.class, join -> {
+                Assert.assertTrue(PhysicalProperties.isKnownEmpty(join));
+                Assert.assertNull(join.getOutputCopy());
+                Assert.assertEquals(RowCopy.REPLAY, join.getOrderedInputs().getQuick(0).getInput().getOutputCopy());
+            });
+            assertQuery(last).noLeakCheck().noRandomAccess().withPlanContaining("Materialize").returns("s\tr\n");
+            final String cached = "SELECT m.ts, b.x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t m CROSS JOIN u b JOIN u c ON b.x = c.y";
+            assertPlanned(engine, sqlExecutionContext, cached, JoinPlan.class, join -> {
+                Assert.assertTrue(PhysicalProperties.isKnownEmpty(join));
+                Assert.assertFalse(join.walkTopDown(plan -> plan instanceof JoinPlan && plan.getOutputCopy() == RowCopy.JOIN_CACHE ? TreeWalk.STOP : TreeWalk.CONTINUE));
+            });
+            assertQuery(cached).noLeakCheck().noRandomAccess().timestamp("ts").withPlanContaining("Materialize").returns("ts\tx\tr\n");
+        });
+    }
+
+    @Test
     public void testResortDropsJoinMasterSort() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -1896,8 +1987,37 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertCursorColumnSortRejected("SELECT * FROM (SELECT t.x, u.y, pg_catalog.pg_class() r FROM t JOIN u ON t.x = u.x) ORDER BY y DESC");
             assertCursorColumnSortRejected("SELECT * FROM (SELECT t.x, u.y, pg_catalog.pg_class() r FROM t JOIN u ON t.x = u.x) ORDER BY y DESC LIMIT 3");
             assertCursorColumnSortRejected("SELECT * FROM ((SELECT x, pg_catalog.pg_class() r FROM t) UNION ALL (SELECT x, pg_catalog.pg_class() r FROM t)) ORDER BY x");
-            final String expanded = "SELECT * FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0, 2.0]) r FROM t) ORDER BY x DESC";
-            assertException(expanded, expanded.indexOf("information_schema"), "cannot sort rows with a RECORD column [column=r]");
+        });
+    }
+
+    @Test
+    public void testSortOfEmptyCursorColumnCopiesNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String joined = """
+                    SELECT * FROM (
+                        SELECT t.x, u.y, (information_schema._pg_expandarray(ARRAY[1.0])).n n, information_schema._pg_expandarray(ARRAY[1.0]) r
+                        FROM t JOIN u ON t.x = u.x
+                    ) WHERE x = (r).x ORDER BY y DESC, n""";
+            final String single = "SELECT * FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0, 2.0]) r FROM t) ORDER BY x DESC";
+            final String emptyMaster = "SELECT * FROM (SELECT s.x, pg_catalog.pg_class() r FROM information_schema._pg_expandarray(ARRAY[1.0]) s) ORDER BY x DESC";
+            for (String sql : new String[]{joined, single, emptyMaster}) {
+                assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class, sort -> {
+                    Assert.assertTrue(PhysicalProperties.isKnownEmpty(sort.getChild()));
+                    Assert.assertEquals(SortPlan.Algorithm.MATERIALIZED, sort.getAlgorithm());
+                });
+            }
+            assertQuery(joined)
+                    .noLeakCheck()
+                    .withPlanContaining("""
+                            Encode sort
+                              keys: [y desc, n]
+                            """)
+                    .returns("x\ty\tn\tr\n");
+            assertQuery(single).noLeakCheck().returns("x\tr\n");
+            assertQuery(emptyMaster).noLeakCheck().returns("x\tr\n");
+            final String rightJoined = "SELECT * FROM (SELECT a.x, u.y, a.r FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t) a RIGHT JOIN u ON a.x = u.x) ORDER BY y";
+            assertException(rightJoined, rightJoined.indexOf("information_schema"), "cannot sort rows with a RECORD column [column=r]");
         });
     }
 
@@ -2582,6 +2702,17 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertException(sql, sql.indexOf("pg_catalog"), "cannot cache window rows with a RECORD column [column=r]");
             final String varSized = "SELECT x, r, first_value(x::varchar) OVER (ORDER BY x DESC) fv FROM (SELECT x, pg_catalog.pg_class() r FROM t)";
             assertException(varSized, varSized.indexOf("pg_catalog"), "cannot cache window rows with a RECORD column [column=r]");
+        });
+    }
+
+    @Test
+    public void testWindowOfEmptyCursorColumnCachesNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT x, r, row_number() OVER (ORDER BY x DESC) rn FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t)";
+            assertPlanned(engine, sqlExecutionContext, sql, WindowPlan.class,
+                    window -> Assert.assertEquals(WindowPlan.Algorithm.CACHED, window.getAlgorithm()));
+            assertQuery(sql).noLeakCheck().returns("x\tr\trn\n");
         });
     }
 

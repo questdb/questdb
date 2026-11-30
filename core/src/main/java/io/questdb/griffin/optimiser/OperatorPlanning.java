@@ -169,7 +169,7 @@ final class OperatorPlanning implements Mutable {
      * {@link #copyRejection}.
      */
     private static <T> T copyFallback(LogicalPlan input, T copied, @Nullable T byRowId, String action) throws SqlException {
-        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
+        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input);
         if (rejectedIndex < 0) {
             return copied;
         }
@@ -243,7 +243,7 @@ final class OperatorPlanning implements Mutable {
         if (!isCopyNeeded(plan, isRandomAccessRead)) {
             return null;
         }
-        while (PlanToFactoryRules.copyRejectedColumn(plan.getOutput()) >= 0) {
+        while (PlanToFactoryRules.copyRejectedColumn(plan) >= 0) {
             plan = isRandomAccessRead ? PhysicalProperties.randomAccessInput(plan) : recomputedInput(plan);
             if (plan == null || !isCopyNeeded(plan, isRandomAccessRead)) {
                 return null;
@@ -822,7 +822,7 @@ final class OperatorPlanning implements Mutable {
      * slave join is {@link LogicalPlans#isStableJoinStep stable}, so every evaluation yields its rows.
      */
     private boolean isSlaveMaterialized(JoinPlan join, JoinInput step) {
-        if (!PlanToFactoryRules.isSlaveMaterializable(join, step) || PlanToFactoryRules.copyRejectedColumn(step.getInput().getOutput()) >= 0) {
+        if (!PlanToFactoryRules.isSlaveMaterializable(join, step) || PlanToFactoryRules.copyRejectedColumn(step.getInput()) >= 0) {
             return false;
         }
         final boolean isParallelGroupByEnabled = context.getExecutionContext().isParallelGroupByEnabled();
@@ -2064,7 +2064,7 @@ final class OperatorPlanning implements Mutable {
      */
     static boolean isMasterBuildForced(JoinPlan join, int inputIndex, JoinInput step) {
         final LogicalPlan slave = step.getInput();
-        return step.getJoinType() == JoinKind.INNER && PlanToFactoryRules.copyRejectedColumn(slave.getOutput()) >= 0
+        return step.getJoinType() == JoinKind.INNER && PlanToFactoryRules.copyRejectedColumn(slave) >= 0
                 && !isRandomAccessible(slave) && isMasterRandomAccessible(join, inputIndex);
     }
 

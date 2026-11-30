@@ -464,6 +464,15 @@ public class RecordSinkFactory {
     }
 
     /**
+     * Reports whether getInstance() builds a sink over a column of this type: every type whose values the sinks hold,
+     * see {@link #isSupportedColumnType}, and RECORD, whose value they skip. A copy of rows with a RECORD column holds
+     * none of its values, so only a copy that receives no rows keeps it.
+     */
+    public static boolean isWritableColumnType(int columnType) {
+        return isSupportedColumnType(columnType) || ColumnType.tagOf(columnType) == ColumnType.RECORD;
+    }
+
+    /**
      * Calculates chunk boundaries for splitting columns across multiple methods.
      * Returns an IntList where boundaries[i] to boundaries[i+1] defines chunk i.
      */

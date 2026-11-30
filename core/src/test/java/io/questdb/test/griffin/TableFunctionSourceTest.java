@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -67,6 +68,31 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
             assertFunctionSource("SELECT table_name FROM tables ORDER BY table_name", "table_name\nlp_catalogue\n", 1);
             assertFunctionSource("SELECT typname FROM pg_type WHERE oid=23", "typname\nint4\n", 24);
             assertFunctionSource("SELECT p.typname FROM pg_catalog.pg_type p WHERE p.oid=23", "typname\nint4\n", 24);
+        });
+    }
+
+    @Test
+    public void testDecorrelatedCopyOfEmptySourceStaysEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
+            final String sql = "SELECT s.x, l.c FROM information_schema._pg_expandarray(ARRAY[1.0]) s JOIN LATERAL (SELECT count() c FROM t WHERE t.x = s.x) l";
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final ObjList<FunctionSourcePlan> sources = new ObjList<>();
+                compiler.getPlanForTesting().walkTopDown(plan -> {
+                    if (plan instanceof FunctionSourcePlan source) {
+                        sources.add(source);
+                    }
+                    return TreeWalk.CONTINUE;
+                });
+                Assert.assertEquals(2, sources.size());
+                Assert.assertTrue(sources.getQuick(0).isEmpty());
+                Assert.assertTrue(sources.getQuick(1).isEmpty());
+            }
+            assertQuery(sql).noLeakCheck().noRandomAccess().returns("x\tc\n");
         });
     }
 

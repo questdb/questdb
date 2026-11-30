@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDateStyleCursorFactory;
@@ -221,8 +222,8 @@ public final class TableFunctionSources implements Closeable, Mutable {
     private static void describeSource(FunctionSourcePlan plan, RecordCursorFactory factory) {
         plan.setExternalDataSource(factory.usesExternalDataSource());
         plan.setDeterministic(!factory.isNonDeterministic());
-        plan.setPhysicalProperties(factory.recordCursorSupportsRandomAccess(), factory.supportsPageFrameCursor(),
-                PhysicalProperties.ScanDirection.of(factory.getScanDirection()), factory.getOrderedColumnIndex());
+        plan.setPhysicalProperties(factory instanceof EmptyTableRecordCursorFactory, factory.recordCursorSupportsRandomAccess(),
+                factory.supportsPageFrameCursor(), PhysicalProperties.ScanDirection.of(factory.getScanDirection()), factory.getOrderedColumnIndex());
     }
 
     private static TableToken existingShowTable(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {

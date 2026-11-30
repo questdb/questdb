@@ -85,13 +85,15 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The index of the first column of the schema a copy of the rows cannot hold, such as a RECORD, see
-     * {@link RecordSinkFactory#isSupportedColumnType}; -1 when a copy holds every column. A factory that keeps copies
-     * of the rows of an input, see {@link #isInputRowCopied}, reads only an input whose columns a copy holds.
+     * The index of the first column of the plan's output a copy of its rows cannot carry, see {@link #isCopyCarried};
+     * -1 when a copy carries every column. A factory that keeps copies of the rows of an input, see
+     * {@link #isInputRowCopied}, reads only an input whose columns a copy carries.
      */
-    public static int copyRejectedColumn(OutputSchema schema) {
+    public static int copyRejectedColumn(LogicalPlan plan) {
+        final OutputSchema schema = plan.getOutput();
+        final boolean isEmpty = PhysicalProperties.isKnownEmpty(plan);
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            if (!RecordSinkFactory.isSupportedColumnType(schema.getColumnType(i))) {
+            if (!isCopyCarried(schema.getColumnType(i), isEmpty)) {
                 return i;
             }
         }
@@ -109,17 +111,19 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The index, in the output of the temporal join step's slave, of the first column a copy of the slave rows holds,
-     * see {@link #copyRejectedColumn}, but the map value of the full-fat ASOF or LT join does not: a column that is not
-     * a slave key, which the join stores in its map value, of a type such as a variable-size one. -1 when the map value
-     * holds every such column. The full-fat join keeps copies of the slave rows, see {@link #isInputRowCopied}, so it
-     * carries no column a copy cannot hold either.
+     * The index, in the output of the temporal join step's slave, of the first column a copy of the slave rows carries,
+     * see {@link #isCopyCarried}, but the map value of the full-fat ASOF or LT join does not hold: a column that is not
+     * a slave key, which the join stores in its map value, of a type such as a variable-size one, or a RECORD of a
+     * slave that returns no rows. -1 when the map value holds every such column. The full-fat join keeps copies of the
+     * slave rows, see {@link #isInputRowCopied}, so it carries no column a copy does not carry either, see
+     * {@link #copyRejectedColumn}.
      */
     public static int fullFatTemporalRejectedColumn(JoinInput step) {
         final OutputSchema slave = step.getInput().getOutput();
+        final boolean isEmpty = PhysicalProperties.isKnownEmpty(step.getInput());
         for (int i = 0, n = slave.getColumnCount(); i < n; i++) {
             final int type = slave.getColumnType(i);
-            if (!RecordValueSinkFactory.isSupportedColumnType(type) && RecordSinkFactory.isSupportedColumnType(type) && !step.hasKeyOn(slave.getColumnId(i))) {
+            if (!RecordValueSinkFactory.isSupportedColumnType(type) && isCopyCarried(type, isEmpty) && !step.hasKeyOn(slave.getColumnId(i))) {
                 return i;
             }
         }
@@ -1031,11 +1035,21 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether a copy of the rows of a plan carries a column of the type: it holds its values, see
+     * {@link RecordSinkFactory#isSupportedColumnType}, or, when the plan returns no rows, see
+     * {@link PhysicalProperties#isKnownEmpty}, its sink can be built over the column, see
+     * {@link RecordSinkFactory#isWritableColumnType}, as over a RECORD, since it holds no value of any.
+     */
+    private static boolean isCopyCarried(int type, boolean isEmpty) {
+        return isEmpty ? RecordSinkFactory.isWritableColumnType(type) : RecordSinkFactory.isSupportedColumnType(type);
+    }
+
+    /**
      * True when the full-fat ASOF or LT join cannot carry the slave of the temporal step: its map value cannot hold a
      * slave column, see {@link #fullFatTemporalRejectedColumn}, or no copy holds one, see {@link #copyRejectedColumn}.
      */
     private static boolean isFullFatTemporalRejected(JoinInput step) {
-        return fullFatTemporalRejectedColumn(step) >= 0 || copyRejectedColumn(step.getInput().getOutput()) >= 0;
+        return fullFatTemporalRejectedColumn(step) >= 0 || copyRejectedColumn(step.getInput()) >= 0;
     }
 
     private static boolean isInputReadByRowId(@Nullable SortPlan.Algorithm algorithm) {
