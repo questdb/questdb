@@ -82,11 +82,9 @@ import java.util.concurrent.locks.ReentrantLock;
  *     commit that removes the last partition when a partition with the same timestamp replaces
  *     it before the next call.</li>
  * </ul>
- * The cache measures on every call: the partitions the writer may hold open for appends, the
- * files in the table root, and the directories {@code _txn} does not list (WAL segments, the
- * sequencer, detached partitions, partition versions awaiting purge). The writer holds open the
- * last partition and, when that partition is in Parquet format, possibly the newest native one,
- * whose column files stay grown to an append page until the writer closes them.
+ * The cache measures on every call: the last partition, which the writer holds open for appends,
+ * the files in the table root, and the directories {@code _txn} does not list (WAL segments, the
+ * sequencer, detached partitions, partition versions awaiting purge).
  * <p>
  * REINDEX rewrites index files in place without a {@code _txn} commit, so it evicts the table,
  * see {@link #evict(TableToken)}.
@@ -108,10 +106,14 @@ import java.util.concurrent.locks.ReentrantLock;
  * that are about to shrink. A partition that got such a write is walked on every call inside the
  * window and once more after it.
  * <p>
+ * The window also starts at the call that first sees a newer partition replace the last one. An
+ * ATTACH of a newer partition commits {@code _txn} and only then truncates the column files of the
+ * previous last partition, which the writer held open for appends, grown to an append page.
+ * <p>
  * A call that holds no earlier entry of a partition cannot see a change, so the window also
  * starts when the cache first measures a composite partition, which is what such a commit leaves
- * behind: after a server start, an eviction of the table or a TTL of 0, and when a newer partition
- * replaces it as the last one. Any other partition measured for the first time is kept at once.
+ * behind: after a server start, an eviction of the table or a TTL of 0. Any other partition
+ * measured for the first time is kept at once.
  * <p>
  * Callers measuring the same table serialize on a per-table lock; different tables proceed in
  * parallel.
@@ -281,6 +283,8 @@ public class TableDiskSizeCache {
         private int txnIndex;
         // fourth word of the partition's _txn entry at the last measurement, see TxReader#getPartitionVersionWord
         private long versionWord;
+        // whether the last measurement found the partition the last one in _txn
+        private boolean wasLast;
     }
 
     private static class TableEntry {
@@ -340,14 +344,10 @@ public class TableDiskSizeCache {
             final long epoch = ++this.epoch;
             final int partitionCount = txReader.getPartitionCount();
             boolean hasPrevLastPartition = false;
-            int lastNativeIndex = -1;
             PartitionEntry newestKnownPartition = null;
             for (int i = 0; i < partitionCount; i++) {
                 final long partitionTimestamp = txReader.getPartitionTimestampByIndex(i);
                 hasPrevLastPartition |= partitionTimestamp == lastPartitionTimestamp;
-                if (!txReader.isPartitionParquet(i)) {
-                    lastNativeIndex = i;
-                }
                 nameSink.clear();
                 TableUtils.setSinkForNativePartition(
                         nameSink,
@@ -411,7 +411,7 @@ public class TableDiskSizeCache {
                             }
                         }
                         total += partition != null
-                                ? measurePartition(partition, partitionCount, lastNativeIndex, txReader, path, ff, clock, ttl)
+                                ? measurePartition(partition, partitionCount, txReader, path, ff, clock, ttl)
                                 : ff.getDirSize(path);
                         circuitBreaker.statefulThrowExceptionIfTripped();
                     } while (ff.findNext(pFind) > 0);
@@ -429,7 +429,6 @@ public class TableDiskSizeCache {
         private long measurePartition(
                 PartitionEntry partition,
                 int partitionCount,
-                int lastNativeIndex,
                 TxReader txReader,
                 Path path,
                 FilesFacade ff,
@@ -437,11 +436,10 @@ public class TableDiskSizeCache {
                 long ttl
         ) {
             final int index = partition.txnIndex;
-            if (index == partitionCount - 1 || index == lastNativeIndex) {
-                // Appends land in the last partition and grow its files in place. When the last
-                // partition is in Parquet format, the writer may still hold the newest native
-                // partition open, its column files grown to an append page until it closes them.
+            if (index == partitionCount - 1) {
+                // appends land in the last partition and grow its files in place
                 partition.size = -1;
+                partition.wasLast = true;
                 return ff.getDirSize(path);
             }
 
@@ -456,17 +454,20 @@ public class TableDiskSizeCache {
                 path.trimTo(partitionLen).$();
             }
             final long now = clock.getTicks();
-            if (partition.rowCount != rowCount || partition.versionWord != versionWord) {
-                if (partition.rowCount > -1 || txReader.isPartitionComposite(index)) {
-                    // A commit changed the partition's files in place. The writer may still give back
-                    // the space the commit reserved and did not write, which it does right after the
-                    // commit and which nothing shows, so the cache keeps no size until the window passes.
-                    // A composite partition seen for the first time may be right after such a commit.
+            if (partition.wasLast || partition.rowCount != rowCount || partition.versionWord != versionWord) {
+                if (partition.wasLast || partition.rowCount > -1 || txReader.isPartitionComposite(index)) {
+                    // A commit changed the partition's files in place, or made a newer partition the
+                    // last one. The writer may still change the files right after the commit, which
+                    // nothing shows: it gives back the space a merge-append commit reserved and did not
+                    // write, and after an ATTACH it truncates the files of the previous last partition.
+                    // The cache keeps no size until the window passes. A composite partition seen for
+                    // the first time may be right after a merge-append commit.
                     partition.txnEntryChangedAt = now;
                 }
                 partition.rowCount = rowCount;
                 partition.versionWord = versionWord;
                 partition.size = -1;
+                partition.wasLast = false;
             }
             if (
                     partition.size > -1
