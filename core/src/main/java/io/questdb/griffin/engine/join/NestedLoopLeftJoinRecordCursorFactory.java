@@ -46,6 +46,7 @@ import org.jetbrains.annotations.Nullable;
  * and returns all row pairs matching filter plus all unmatched rows from master factory.
  */
 public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+    private final boolean preservesScanOrder;
     private NestedLoopLeftRecordCursor cursor;
     private Function filter;
 
@@ -57,14 +58,27 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             @NotNull Function filter,
             @NotNull Record nullRecord
     ) {
+        this(metadata, masterFactory, slaveFactory, columnSplit, filter, nullRecord, true);
+    }
+
+    public NestedLoopLeftJoinRecordCursorFactory(
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            int columnSplit,
+            @NotNull Function filter,
+            @NotNull Record nullRecord,
+            boolean preservesScanOrder
+    ) {
         super(metadata, null, masterFactory, slaveFactory);
+        this.preservesScanOrder = preservesScanOrder;
         this.filter = filter;
         this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord);
     }
 
     @Override
     public boolean followedOrderByAdvice() {
-        return masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -85,12 +99,13 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     public int getScanDirection() {
-        return masterFactory.getScanDirection();
+        return preservesScanOrder ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
     }
 
     @Override
     public @Nullable RecordCursorFactory getTailWindowBase() {
-        return filter.isStableWithinExecution()
+        return preservesScanOrder
+                && filter.isStableWithinExecution()
                 && cursor.outerJoinCheck == null
                 && !slaveFactory.isRewindRecomputing()
                 && slaveFactory.isStableWithinExecution()
@@ -99,7 +114,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     public boolean isTailWindowBlocking() {
-        return true;
+        return preservesScanOrder;
     }
 
     @Override
@@ -123,7 +138,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     public boolean supportsUpdateRowId(TableToken tableToken) {
-        return masterFactory.supportsUpdateRowId(tableToken);
+        return preservesScanOrder && masterFactory.supportsUpdateRowId(tableToken);
     }
 
     @Override

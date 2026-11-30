@@ -943,6 +943,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isMasterNullRejected() {
+        return delegate.isMasterNullRejected();
+    }
+
+    @Override
     public boolean isMovableAfterOuterJoins() {
         return delegate.isMovableAfterOuterJoins();
     }
@@ -1329,6 +1334,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setModelType(int modelType) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
         throw new UnsupportedOperationException();
     }
 

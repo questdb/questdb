@@ -188,10 +188,13 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                         sink.put(plan.getString(1)).put('\n');
                     }
                     TestUtils.assertContains(sink, """
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
+                            Count
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
                             """);
+                    Assert.assertFalse(sink.toString(), Chars.contains(sink, "Filter filter: 0<t0.c"));
                 }
             }
             try (PreparedStatement statement = connection.prepareStatement(

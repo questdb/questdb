@@ -145,6 +145,10 @@ public final class HashJoinGroupByCandidate {
         return isInputSwapped;
     }
 
+    public boolean isMasterNullRejected() {
+        return logicalJoinType == IQueryModel.JOIN_RIGHT_OUTER && getProbeModel().isMasterNullRejected();
+    }
+
     /**
      * True when the build table has no more rows than the probe table, so that an execution that
      * knows its build's row count may size the key table by it. A build table with more rows is
@@ -857,6 +861,10 @@ public final class HashJoinGroupByCandidate {
                 return false;
             }
             if (isPostJoin) {
+                expression.scanFilterOriginId = node.scanFilterOriginId;
+                expression.scanFilterOriginExecPos = node.scanFilterOriginExecPos;
+                expression.scanFilterCopyId = node.scanFilterCopyId;
+                expression.isNullExtensionFilter = node.isNullExtensionFilter;
                 resolvedPostJoinFilters.add(expression);
             }
             // Both plans compile the inputs in join order, each input's own WHERE clause with

@@ -4068,7 +4068,8 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO t2 VALUES (1), (2)");
             assertQuery("SELECT t0.c, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = 1 ORDER BY t2.k")
                     .noLeakCheck()
-                    .withPlanContaining("Filter filter: t0.c=1")
+                    .withPlanContaining("Hash Join Light", "filter: c=1")
+                    .withPlanNotContaining("Filter filter: t0.c=1")
                     .returns("""
                             c\tk\tk1
                             1\t1\t1
@@ -4826,7 +4827,11 @@ public class JoinTest extends AbstractCairoTest {
             for (String joinType : new String[]{"RIGHT OUTER", "FULL OUTER"}) {
                 final String literal = "SELECT a.av, b.k bk, b.bv, c.v cv FROM a " + joinType + " JOIN b ON b.k = c.k JOIN c ON c.k2 = a.k2 WHERE c.v = 1 ORDER BY bk";
                 bindVariableService.clear();
-                assertQuery(literal).noLeakCheck().withPlanContaining("Filter filter: c.v=1").returns(expected);
+                if ("RIGHT OUTER".equals(joinType)) {
+                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Right Join", "Filter filter: c.v=1").returns(expected);
+                } else {
+                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Left Join", "filter: v=1").withPlanNotContaining("Filter filter: c.v=1").returns(expected);
+                }
 
                 final String bind = "SELECT a.av, b.k bk, b.bv, c.v cv FROM a " + joinType + " JOIN b ON b.k = c.k JOIN c ON c.k2 = a.k2 WHERE c.v = :v::INT ORDER BY bk";
                 bindVariableService.clear();
@@ -14662,29 +14667,27 @@ public class JoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: (0<t2.k and 0<t0.k)
-                                    Nested Loop Full Join
+                                Filter filter: 0<t2.k
+                                    Nested Loop Left Join
                                       filter: t5.x<t4.x
                                         Hash Join Light
                                           condition: t5.k=t3.k
                                             Hash Join Light
                                               condition: t3.k=t0.k
-                                                Filter filter: 0<t0.k
-                                                    Hash Right Outer Join Light
+                                                Filter filter: t1.x<t2.x
+                                                    Hash Join Light
                                                       condition: t2.k=t0.k
-                                                      filter: t1.x<t2.x
-                                                        Filter filter: 0<t0.k
-                                                            Hash Full Outer Join Light
-                                                              condition: t1.k=t0.k
-                                                                Async JIT Filter workers: 1
-                                                                  filter: 0<k
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: t0
-                                                                Hash
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: t1
+                                                        Hash Left Outer Join Light
+                                                          condition: t1.k=t0.k
+                                                            Async JIT Filter workers: 1
+                                                              filter: 0<k
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: t0
+                                                            Hash
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: t1
                                                         Hash
                                                             PageFrame
                                                                 Row forward scan
@@ -15520,9 +15523,13 @@ public class JoinTest extends AbstractCairoTest {
             for (String joinType : new String[]{"RIGHT OUTER", "FULL OUTER"}) {
                 final String literal = "SELECT i, j FROM t1 " + joinType + " JOIN t2 ON i > 4 AND j < -3 WHERE i = 5 ORDER BY j";
 
-                // i=5 must stay above the join as a post-join Filter, not be pushed into t1.
+                // RIGHT OUTER keeps Nested Loop Right Join + post-join filter; FULL OUTER downgrades to Nested Loop Left Join.
                 bindVariableService.clear();
-                assertQuery(literal).noLeakCheck().withPlanContaining("Filter filter: t1.i=5").returns(expected);
+                if ("RIGHT OUTER".equals(joinType)) {
+                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Right Join", "Filter filter: t1.i=5").returns(expected);
+                } else {
+                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Left Join", "filter: i=5").withPlanNotContaining("Filter filter: t1.i=5").returns(expected);
+                }
 
                 final String bind = "SELECT i, j FROM t1 " + joinType + " JOIN t2 ON i > 4 AND j < -3 WHERE i = :v::INT ORDER BY j";
                 bindVariableService.clear();
@@ -16090,7 +16097,8 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT m.c1 FROM m " + joinType + " JOIN s ON m.k = s.k WHERE m.c1 < 100")
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("Filter filter: m.c1<100")
+                        .withPlanContaining("RIGHT OUTER".equals(joinType) ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: c1<100")
+                        .withPlanNotContaining("Filter filter: m.c1<100")
                         .returns(expected);
             }
         });
@@ -16569,7 +16577,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.w")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -16602,7 +16610,7 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY ax, aw, bx, bk, bu, ck
                         """.formatted(conjunct))
                         .noLeakCheck()
-                        .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.w")
+                        .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
                         .withPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\taw\tbx\tbk\tbu\tck
@@ -16777,7 +16785,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w")
+                    .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tck
@@ -16804,7 +16812,7 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY 1, 2, 3, 4, 5
                         """.formatted(conjunct))
                         .noLeakCheck()
-                        .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w")
+                        .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
                         .withPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\taw\tbx\tbk\tck
@@ -16892,7 +16900,7 @@ public class JoinTest extends AbstractCairoTest {
                             WHERE a0.x IN (1, 2)
                             ORDER BY i0, i1, i2
                             """,
-                            "Hash Right Outer Join Light", "condition: a1.ts=a0.ts",
+                            "Hash Join Light", "condition: a1.ts=a0.ts",
                             """
                             i0\ti1\ti2
                             1\t10\t20
@@ -16908,7 +16916,7 @@ public class JoinTest extends AbstractCairoTest {
                             WHERE a0.x IN (1, 2) AND a1.x IN (1, 2)
                             ORDER BY i0, i1, i2
                             """,
-                            "Hash Full Outer Join Light", "condition: a1.k=a0.k",
+                            "Hash Left Outer Join Light", "condition: a1.k=a0.k",
                             """
                             i0\ti1\ti2
                             1\t10\t20
@@ -16973,7 +16981,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(query.formatted("a0.x > $1"))
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: a1.k=a0.k")
+                    .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
                             1\t10\t20
@@ -16989,7 +16997,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 3);
             assertQuery(query.formatted("a0.x BETWEEN $1 AND $2"))
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: a1.k=a0.k")
+                    .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
                             1\t10\t20
@@ -17008,7 +17016,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 3);
             assertQuery(query.formatted("a0.x + a0.k > $1"))
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: a1.k=a0.k")
+                    .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
                             3\t12\t23
@@ -17108,9 +17116,14 @@ public class JoinTest extends AbstractCairoTest {
                     + " JOIN s2 a2 ON a2.k = a1.k AND a2.k = a0.k WHERE %s ORDER BY i0, i1, i2";
             for (String[] testCase : cases) {
                 try {
+                    final boolean isMultiTablePredicate = testCase[0].contains("a2.")
+                            || (testCase[0].contains("a1.") && !testCase[0].contains(" AND "));
                     assertQuery(query.formatted(testCase[0]))
                             .noLeakCheck()
-                            .withPlanContaining("Hash Right Outer Join Light", "condition: a1.k=a0.k")
+                            .withPlanContaining(
+                                    isMultiTablePredicate ? "Hash Right Outer Join Light" : "Hash Join Light",
+                                    "condition: a1.k=a0.k"
+                            )
                             .returns("i0\ti1\ti2\n" + testCase[1]);
                 } catch (Throwable e) {
                     throw new AssertionError("WHERE " + testCase[0], e);
@@ -17278,7 +17291,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -17485,15 +17498,16 @@ public class JoinTest extends AbstractCairoTest {
 
             final String expected = "e0\te1\ns2\t300\n";
             for (String joinType : new String[]{"RIGHT OUTER", "FULL OUTER"}) {
+                final String expectedJoin = "RIGHT OUTER".equals(joinType) ? "Hash Join Light" : "Hash Left Outer Join Light";
                 // Constant on the RHS of the equality (a.sym = 's2').
                 final String rhs = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE a.sym = 's2'";
                 bindVariableService.clear();
-                assertQuery(rhs).noLeakCheck().noRandomAccess().withPlanContaining("Filter filter: a.sym='s2'").returns(expected);
+                assertQuery(rhs).noLeakCheck().noRandomAccess().withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
 
                 // Constant on the LHS of the equality ('s2' = a.sym), the mirror analyseEquals branch.
                 final String lhs = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE 's2' = a.sym";
                 bindVariableService.clear();
-                assertQuery(lhs).noLeakCheck().noRandomAccess().withPlanContaining("Filter filter: a.sym='s2'").returns(expected);
+                assertQuery(lhs).noLeakCheck().noRandomAccess().withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
 
                 // Bind-variable form must produce the identical result under the full assertion battery.
                 final String bind = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE a.sym = :sym::SYMBOL";
@@ -18529,7 +18543,7 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT a.id, b.id FROM a RIGHT JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.kk=a.m and b.k2=a.m")
+                    .withPlanContaining("Hash Join Light", "condition: b.kk=a.m and b.k2=a.m")
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM a FULL JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
@@ -20404,10 +20418,12 @@ public class JoinTest extends AbstractCairoTest {
                     .withPlanContaining("filter: 0<x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns(positive);
-            // The left side is NULL-extended, so its predicate stays above the join.
+            // The left side is NULL-extended, so a.v > 0 rejects NULL-master rows: codegen downgrades
+            // the RIGHT join to Hash Join Light and elides the duplicate post-join filter.
             assertQuery(select + "a.v > 0 ORDER BY bk")
                     .noLeakCheck()
-                    .withPlanContaining("Filter filter: 0<a.v")
+                    .withPlanContaining("Hash Join Light", "filter: 0<v")
+                    .withPlanNotContaining("Filter filter: 0<a.v")
                     .returns("""
                             ak\tv\tbk\tx
                             1\t10\t1\t100
@@ -21987,7 +22003,12 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery("SELECT mm.col" + from + "= 1")
                             .noLeakCheck()
                             .noRandomAccess()
-                            .withPlanContaining("Filter filter: mm.col=1")
+                            .withPlanContaining(
+                                    "RIGHT JOIN".equals(inner) ? "Hash Join Light" : "Hash Left Outer Join Light",
+                                    "RIGHT JOIN".equals(outer) ? "Hash Join Light" : "Hash Left Outer Join Light",
+                                    "filter: col=1"
+                            )
+                            .withPlanNotContaining("Filter filter: mm.col=1")
                             .returns(expected);
 
                     // Bind-variable form must produce the identical result under the full battery.
@@ -23981,11 +24002,17 @@ public class JoinTest extends AbstractCairoTest {
                     "m RIGHT JOIN s ON m.sym = s.sym",
                     "m FULL JOIN s ON m.sym = s.sym",
                     "m SPLICE JOIN s ON (sym)"}) {
-                assertQuery("SELECT a, b FROM (SELECT m.sym a, m.c1 b FROM " + join + ") WHERE a = 's2'")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .withPlanContaining("Filter filter: m.sym='s2'")
-                        .returns(empty);
+                final String sql = "SELECT a, b FROM (SELECT m.sym a, m.c1 b FROM " + join + ") WHERE a = 's2'";
+                if (join.contains("SPLICE")) {
+                    assertQuery(sql).noLeakCheck().noRandomAccess().withPlanContaining("Filter filter: m.sym='s2'").returns(empty);
+                } else {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining(join.contains("RIGHT") ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: sym='s2'")
+                            .withPlanNotContaining("Filter filter: m.sym='s2'")
+                            .returns(empty);
+                }
             }
         });
     }

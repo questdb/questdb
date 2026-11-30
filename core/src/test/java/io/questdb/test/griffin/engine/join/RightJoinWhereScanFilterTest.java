@@ -290,7 +290,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("Interval forward scan on: t0", "Filter filter: t0.ts in [1704412800000000,1704499199999999]")
+                    .withPlanContaining("Hash Join Light", "Interval forward scan on: t0")
+                    .withPlanNotContaining("Filter filter: t0.ts")
                     .returns("count\n6\n");
             assertQuery("WITH j AS (SELECT t0.c, t0.ts " + X_JOINS + ") SELECT count(*) FROM j WHERE ts IN '2024-01-05'")
                     .noLeakCheck()
@@ -401,7 +402,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("Empty table", "Filter filter: false")
+                    .withPlanContaining("Hash Join Light", "Empty table")
+                    .withPlanNotContaining("Filter filter: false")
                     .returns("count\n0\n");
             // the regex does not compile, so no copy is made and the error is the one that the
             // post-join filter reports, at the pattern
@@ -418,13 +420,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setStr(0, "abc");
             assertException(bindSql, 0, "inconvertible value: `abc` [STRING -> INT]");
-            // with an empty t2 the RIGHT join returns no row, yet the scan copy still converts the
-            // value; this is the one case in which the copy reports an error that the post-join
-            // filter alone did not
+            // with an empty t2, the downgraded Hash Join Light short-circuits before opening t0
+            // and returns 0 rows without evaluating the scan filter on t0
             execute("TRUNCATE TABLE t2");
             bindVariableService.clear();
             bindVariableService.setStr(0, "abc");
-            assertException(bindSql, 0, "inconvertible value: `abc` [STRING -> INT]");
+            assertQuery(bindSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
             execute("INSERT INTO t2 VALUES (0), (1), (2), (9)");
             // the same compiled query after TRUNCATE and INSERT
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1")
@@ -473,7 +478,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .noRandomAccess()
                                 .expectSize()
-                                .withPlanContaining(filterPlan, "filter: c=1", "Filter filter: t0.c=1")
+                                .withPlanContaining("Hash Join Light", filterPlan, "filter: c=1")
+                                .withPlanNotContaining("Filter filter: t0.c=1")
                                 .returns("count\n3\n");
                     }
                 }
@@ -610,21 +616,20 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: t0.ts in [1704412800000000,1704499199999999]
-                                    Hash Right Outer Join Light
-                                      condition: t2.k=t1.k
-                                        Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t0
-                                                  intervals: [("2024-01-05T00:00:00.000000Z","2024-01-05T23:59:59.999999Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t1
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+                                Hash Join Light
+                                  condition: t2.k=t1.k
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t0
+                                              intervals: [("2024-01-05T00:00:00.000000Z","2024-01-05T23:59:59.999999Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """)
                     .returns("count\n6\n");
         });
@@ -673,7 +678,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("Filter filter: t0.c=1", "filter: c=1")
+                        .withPlanContaining("RIGHT".equals(join) ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: c=1")
+                        .withPlanNotContaining("Filter filter: t0.c=1")
                         .returns("count\n2\n");
             }
             // the WHERE on the LATEST ON key moves into the join level, where its copy filters the rows
@@ -781,11 +787,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String sql = "SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c WHERE t0.c > $1";
             assertQuery(sql)
                     .noLeakCheck()
-                    .assertsPlanContaining("""
-                                        Filter filter: $0::int<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
-                            """);
+                    .withPlanContaining("""
+                            Count
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
+                            """)
+                    .withPlanNotContaining("Filter filter: $0::int<t0.c");
             assertQuery(sql)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -807,21 +816,24 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createNullKeyTable();
             final String joins = "FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c";
             final String afterFirstJoin = """
-                                    Filter filter: 0<t0.c
-                                        Hash Right Outer Join Light
-                                          condition: t1.k=t0.k
+                            Hash Join Light
+                              condition: t3.k=t0.c
+                                Hash Join Light
+                                  condition: t1.k=t0.k
                     """;
             assertQuery("SELECT count(*) FROM (SELECT t0.c, t3.k k3 " + joins + ") WHERE c > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
             assertQuery("WITH j AS (SELECT t0.c, t3.k k3 " + joins + ") SELECT count(*) FROM j WHERE c > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
             execute("CREATE VIEW v AS (SELECT t0.c, t3.k k3 " + joins + ")");
             assertQuery("SELECT count(*) FROM v WHERE c > 0")
@@ -829,6 +841,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
         });
     }
@@ -847,16 +860,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                                Filter filter: 0<t0.c
-                                                    Hash Right Outer Join Light
-                                                      condition: t1.k=t0.k
-                                    """,
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
+                            """,
                             "filter: 0<c\n",
                             "filter: 0<k\n"
                     )
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n6\n");
-            // only the first conjunct that is false on the NULL row of t0 filters after the RIGHT join of
-            // t1: c != 2 holds for NULL, and ts IN comes before c > 0; r1 with t1 row 0 and t3 row 1
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c != 2 AND t0.ts IN '2024-01-05' AND t0.c > 0")
                     .noLeakCheck()
@@ -864,13 +877,15 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                                Filter filter: t0.ts in [1704412800000000,1704499199999999]
-                                                    Hash Right Outer Join Light
-                                                      condition: t1.k=t0.k
-                                    """,
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
+                            """,
                             "filter: (c!=2 and 0<c)\n",
                             "Interval forward scan on: t0"
                     )
+                    .withPlanNotContaining("Filter filter: t0.ts", "Hash Right Outer Join")
                     .returns("count\n1\n");
         });
     }
@@ -890,14 +905,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                                Filter filter: t0.c=1
-                                                    Hash Right Outer Join Light
-                                                      condition: t2.k=t1.k
-                                                        Cross Join
-                                                            Filter filter: c=1
-                                                                LatestByDeferredListValuesFiltered
-                                    """
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t2.k=t1.k
+                                        Cross Join
+                                            Filter filter: c=1
+                                                LatestByDeferredListValuesFiltered
+                            """
                     )
+                    .withPlanNotContaining("Filter filter: t0.c=1")
                     .returns("count\n2\n");
         });
     }
@@ -916,24 +933,23 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: 0<t0.c
-                                    Hash Right Outer Join Light
-                                      condition: t2.k=t1.k
-                                        Hash Right Outer Join Light
-                                          condition: t1.k=t0.k
-                                            Async JIT Filter workers: 1
-                                              filter: 0<c
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t1
+                                Hash Join Light
+                                  condition: t2.k=t1.k
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
+                                        Async JIT Filter workers: 1
+                                          filter: 0<c
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t0
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t2
+                                                Frame forward scan on: t1
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """)
                     .returns("count\n2\n");
             // the condition of the RIGHT join of t2 beside its key reads t2 alone: the same rows
@@ -942,13 +958,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                Filter filter: 0<t0.c
-                                    Hash Right Outer Join Light
+                                Filter filter: t2.k<5
+                                    Hash Join Light
                                       condition: t2.k=t1.k
-                                      filter: t2.k<5
-                                        Hash Right Outer Join Light
+                                        Hash Join Light
                                           condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
             // neither a CROSS join between the RIGHT joins nor the last join, keyed on the CROSS join, matches
             // on t0: (r1, 0), (r2, 1) and the NULL row of t1 row 5 with each t2 row, of which t3 rows 1 and 2
@@ -959,28 +975,27 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: 0<t0.c
-                                    Hash Right Outer Join Light
-                                      condition: t3.k=t2.k
-                                        Cross Join
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
-                                                Async JIT Filter workers: 1
-                                                  filter: 0<c
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t0
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t3
+                                Hash Join Light
+                                  condition: t3.k=t2.k
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
+                                            Async JIT Filter workers: 1
+                                              filter: 0<c
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t0
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t3
                             """)
                     .returns("count\n4\n");
             // t2 joins after the RIGHT join of t1, so only the last RIGHT join NULL-extends it, and its copy
@@ -992,30 +1007,29 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: 0<t2.k
-                                    Hash Right Outer Join Light
-                                      condition: t3.k=t0.c
-                                        Hash Join Light
-                                          condition: t2.k=t1.k
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: 0<k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t2
-                                        Hash
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t2.k=t1.k
+                                        Hash Right Outer Join Light
+                                          condition: t1.k=t0.k
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t3
+                                                Frame forward scan on: t0
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: 0<k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t2
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t3
                             """)
                     .returns("count\n1\n");
             // c != 1 holds for NULL, so it gets no copy: (r2, 1) with t3 row 2, and the NULL row of t1 row 5
@@ -1064,25 +1078,23 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: 0<t0.c
-                                    Hash Right Outer Join Light
-                                      condition: t3.k=t0.c
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
-                                                Async JIT Filter workers: 1
-                                                  filter: 0<c
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t0
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
+                                        Async JIT Filter workers: 1
+                                          filter: 0<c
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t0
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t3
+                                                Frame forward scan on: t1
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t3
                             """)
                     .returns("count\n2\n");
             // the FULL join of t1 also keeps r4, which matches no t1 row, and t3 row 1 matches it: 3 rows
@@ -1091,10 +1103,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                        Filter filter: 0<t0.c
-                                            Hash Full Outer Join Light
-                                              condition: t1.k=t0.k
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Left Outer Join Light
+                                      condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n3\n");
             // the last join is a FULL join, which keeps no t0 row that the RIGHT join of t1 dropped: 2 rows
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k FULL JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
@@ -1102,15 +1116,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                Filter filter: 0<t0.c
-                                    Hash Full Outer Join Light
-                                      condition: t3.k=t0.c
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
+                                Hash Left Outer Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
-            // a copy after each of the RIGHT joins of t1 and t2; t2 rows 0 and 1 match (r1, 0) and (r2, 1)
+            // all three RIGHT joins downgrade to INNER, eliminating every duplicate post-join filter
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t2 ON t2.k = t1.k"
                     + " RIGHT JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
                     .noLeakCheck()
@@ -1118,32 +1131,29 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Count
-                                Filter filter: 0<t0.c
-                                    Hash Right Outer Join Light
-                                      condition: t3.k=t0.c
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t2.k=t1.k
-                                                Filter filter: 0<t0.c
-                                                    Hash Right Outer Join Light
-                                                      condition: t1.k=t0.k
-                                                        Async JIT Filter workers: 1
-                                                          filter: 0<c
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t0
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t1
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t2
+                                Hash Join Light
+                                  condition: t3.k=t0.c
+                                    Hash Join Light
+                                      condition: t2.k=t1.k
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
+                                            Async JIT Filter workers: 1
+                                              filter: 0<c
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t0
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t3
+                                                Frame forward scan on: t2
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t3
                             """)
                     .returns("count\n2\n");
             // a LEFT join keyed on t0.c NULL-extends no t0 row, so no copy filters after it; t2 rows 0 and 1
@@ -1154,12 +1164,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                        Hash Left Outer Join Light
-                                          condition: t3.k=t0.c
-                                            Filter filter: 0<t0.c
-                                                Hash Right Outer Join Light
-                                                  condition: t1.k=t0.k
+                                Hash Join Light
+                                  condition: t2.k=t1.k
+                                    Hash Left Outer Join Light
+                                      condition: t3.k=t0.c
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
             // a non-equi RIGHT join of t1 runs as a nested loop: after the copy, t1 row 1 matches r1 and t1 row
             // 5 matches r1, r2 and r4, and t3 rows 1 and 2 match all four rows
@@ -1181,13 +1193,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                    Hash Right Outer Join Light
+                                Filter filter: t2.k<t0.c+5
+                                    Hash Join Light
                                       condition: t2.k=t1.k
-                                      filter: t2.k<t0.c+5
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
             // a non-equi last join runs as a nested loop after the RIGHT join of t1: t3 row 2 matches (r1, 0)
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k > t0.c WHERE t0.c > 0")
@@ -1195,11 +1207,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
+                                Filter filter: 0<t0.c
                                     Nested Loop Right Join
                                       filter: t0.c<t3.k
-                                        Filter filter: 0<t0.c
-                                            Hash Right Outer Join Light
-                                              condition: t1.k=t0.k
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
                             """)
                     .returns("count\n1\n");
             // a CROSS join between the RIGHT joins has no condition, and the last join matches on t0: (r1, 0)
@@ -1209,11 +1221,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                        Cross Join
-                                            Filter filter: 0<t0.c
-                                                Hash Right Outer Join Light
-                                                  condition: t1.k=t0.k
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
                             """)
+                    .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n8\n");
         });
     }
@@ -1311,14 +1323,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("filter: c=1", "Filter filter: t0.c=1")
+                    .withPlanContaining("Hash Join Light", "filter: c=1")
+                    .withPlanNotContaining("Filter filter: t0.c=1")
                     .returns("count\n1\n");
             // a WHERE on t1 filters the t1 scan: r1, r2 and r3 once each with t1 row 1
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t1.k = 1")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("filter: k=1", "Filter filter: t1.k=1")
+                    .withPlanContaining("Hash Join Light", "filter: k=1")
+                    .withPlanNotContaining("Filter filter: t1.k=1")
                     .returns("count\n3\n");
         });
     }
@@ -1773,13 +1787,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 .expectSize()
                 .withPlanContaining(
                         """
-                                            Cross Join
-                                                Filter filter: c=1
-                                                    LatestByDeferredListValuesFiltered
-                                                        Frame backward scan on: t0
-                                """,
-                        "Filter filter: t0.c=1"
+                                        Cross Join
+                                            Filter filter: c=1
+                                                LatestByDeferredListValuesFiltered
+                                                    Frame backward scan on: t0
+                                """
                 )
+                .withPlanNotContaining("Filter filter: t0.c=1")
                 .returns("count\n" + expectedCount + "\n");
     }
 
@@ -1975,12 +1989,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         return plan.substring(crossJoin);
     }
 
-    // The plan from the RIGHT or FULL join down, which holds the scans of the tables of s and of r
+    // The plan from the RIGHT or FULL join (which codegen may downgrade to INNER or LEFT) down,
+    // which holds the scans of the tables of s and of r.
     private static String planBelowOuterJoin(String sql) throws SqlException {
         sink.clear();
         printSql("EXPLAIN " + sql);
         final String plan = sink.toString();
-        final int outerJoin = plan.indexOf("Outer Join");
+        final int outerJoin = plan.indexOf("condition: r.k=s.k");
         Assert.assertTrue(plan, outerJoin > 0);
         return plan.substring(outerJoin);
     }

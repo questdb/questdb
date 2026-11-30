@@ -68,7 +68,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
     private static final String FUSED_COUNT_PLAN = """
             Async Hash Join Group By workers: 4
               logicalJoinType: right outer
-              physicalJoinType: left outer
+              physicalJoinType: inner
               inputSwapped: true
               condition: t2.k=t0.k
               buildStrategy: shared
@@ -128,13 +128,14 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
 
                 // Conditional scan filter on a bare bind equality (t0.v = $1 and indexed t0.sym = $1):
                 // build strips the non-framed conditional copy on retry so the fused parallel plan stays active.
+                // Null-rejection is only decided at runtime, so physicalJoinType remains left outer.
                 final String eqIntSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.v = $1";
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 10);
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(FUSED_COUNT_PLAN.formatted("t0.v=$0::int"));
+                        .assertsPlan(FUSED_COUNT_PLAN.replace("physicalJoinType: inner", "physicalJoinType: left outer").formatted("t0.v=$0::int"));
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -152,7 +153,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(FUSED_COUNT_PLAN.formatted("t0.sym=$0::string"));
+                        .assertsPlan(FUSED_COUNT_PLAN.replace("physicalJoinType: inner", "physicalJoinType: left outer").formatted("t0.sym=$0::string"));
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -226,14 +227,13 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withPlan("""
                                 Async Hash Join Group By workers: 4
                                   logicalJoinType: right outer
-                                  physicalJoinType: left outer
+                                  physicalJoinType: inner
                                   inputSwapped: true
                                   condition: t2.k=t0.k
                                   buildStrategy: shared
-                                  buildPayload: copied when the probe is large enough
                                   aggregation: scalar
+                                  countStrategy: per key
                                   values: [count(*)]
-                                  postJoinFilter: t0.ts>=2024-01-02T00:00:00.000000Z
                                     Probe
                                         PageFrame
                                             Row forward scan
@@ -255,14 +255,13 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .withPlan("""
                                     Async Hash Join Group By workers: 4
                                       logicalJoinType: right outer
-                                      physicalJoinType: left outer
+                                      physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t1.k
                                       buildStrategy: shared
-                                      buildPayload: copied when the probe is large enough
                                       aggregation: scalar
+                                      countStrategy: per key
                                       values: [count(*)]
-                                      postJoinFilter: t1.sym='a'
                                       %s: sym='a'
                                         Probe
                                             PageFrame
@@ -275,6 +274,54 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                     """.formatted(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "buildJitFilter" : "buildFilter"))
                             .returns("count\n3\n");
                 }
+            }
+        });
+    }
+
+    // With a cheap conjunct and an expensive conjunct on the build side of a RIGHT JOIN, the cheap
+    // conjunct runs as buildJitFilter and is elided from postJoinFilter while the expensive conjunct
+    // is pruned from the build scan and runs once in postJoinFilter.
+    @Test
+    public void testBuildMixedCheapAndExpensivePostJoinFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createT2();
+            execute("CREATE TABLE t1 (k INT, sym SYMBOL, v INT, lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t1 VALUES
+                    (1, 'a', 10, 0.1, 0.1, '2024-01-01T00:00'),
+                    (2, 'b', 20, 0.2, 0.2, '2024-01-01T01:00'),
+                    (3, 'a', 30, 50.0, 50.0, '2024-01-02T00:00'),
+                    (4, null, 40, null, null, '2024-01-02T01:00'),
+                    (5, 'c', 50, 0.3, 0.3, '2024-01-03T00:00')
+                    """);
+            try (SqlExecutionContextImpl context = fusedContext()) {
+                assertQuery("SELECT count(*) FROM t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t1.v > 15 AND geo_distance_meters(t1.lat, t1.lon, 0.0, 0.0) < 500000")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlan("""
+                                Async Hash Join Group By workers: 4
+                                  logicalJoinType: right outer
+                                  physicalJoinType: inner
+                                  inputSwapped: true
+                                  condition: t2.k=t1.k
+                                  buildStrategy: shared
+                                  buildPayload: copied when the probe is large enough
+                                  aggregation: scalar
+                                  values: [count(*)]
+                                  postJoinFilter: geo_distance_meters(t1.lat,t1.lon,0.0,0.0)<500000
+                                  buildJitFilter: 15<v
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
+                                    Build
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                """)
+                        .returns("count\n1\n");
             }
         });
     }
@@ -314,7 +361,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                   keys: [k]
                                     Async Hash Join Group By workers: 4
                                       logicalJoinType: right outer
-                                      physicalJoinType: left outer
+                                      physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t0.k
                                       buildStrategy: shared
@@ -354,7 +401,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                   keys: [sym]
                                     Async Hash Join Group By workers: 4
                                       logicalJoinType: right outer
-                                      physicalJoinType: left outer
+                                      physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t0.k
                                       buildStrategy: shared
@@ -440,17 +487,16 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlan("""
                                 Count
-                                    Filter filter: t0.sym='a'
-                                        Hash Right Outer Join Light
-                                          condition: t3.k=t0.k
-                                            DeferredSingleSymbolFilterPageFrame
-                                                Index forward scan on: sym deferred: true
-                                                  filter: sym='a'
-                                                Frame forward scan on: t0
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t3
+                                    Hash Join Light
+                                      condition: t3.k=t0.k
+                                        DeferredSingleSymbolFilterPageFrame
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='a'
+                                            Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t3
                                 """)
                         .returns("count\n2\n");
                 context.setParallelHashJoinGroupByEnabled(false);
@@ -461,17 +507,16 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlan("""
                                 Count
-                                    Filter filter: t0.sym='a'
-                                        Hash Right Outer Join Light
-                                          condition: t2.k=t0.k
-                                            DeferredSingleSymbolFilterPageFrame
-                                                Index forward scan on: sym deferred: true
-                                                  filter: sym='a'
-                                                Frame forward scan on: t0
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t2
+                                    Hash Join Light
+                                      condition: t2.k=t0.k
+                                        DeferredSingleSymbolFilterPageFrame
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='a'
+                                            Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
                                 """)
                         .returns("count\n3\n");
             }
@@ -574,7 +619,8 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym='a'", "buildJitFilter: sym='a'")
+                        .withPlanContaining("Async Hash Join Group By", "physicalJoinType: inner", "countStrategy: per key", "buildJitFilter: sym='a'")
+                        .withPlanNotContaining("postJoinFilter:")
                         .returns("count\n4\n");
                 execute("TRUNCATE TABLE t0");
                 assertFusedPlanCount(context, sql, "Async Hash Join Group By", 0);
@@ -601,7 +647,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withPlan("""
                                 Async Hash Join Group By workers: 4
                                   logicalJoinType: right outer
-                                  physicalJoinType: left outer
+                                  physicalJoinType: inner
                                   inputSwapped: true
                                   condition: t2.k=t0.k
                                   buildStrategy: shared
@@ -631,17 +677,16 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlan("""
                                 Count
-                                    Filter filter: t0.sym='a'
-                                        Hash Right Outer Join Light
-                                          condition: t2.k=t0.k
-                                            DeferredSingleSymbolFilterPageFrame
-                                                Index forward scan on: sym deferred: true
-                                                  filter: sym='a'
-                                                Frame forward scan on: t0
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t2
+                                    Hash Join Light
+                                      condition: t2.k=t0.k
+                                        DeferredSingleSymbolFilterPageFrame
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='a'
+                                            Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
                                 """)
                         .returns("count\n3\n");
                 // The build without the copy of t0.v > 15 still scans the index, so the query keeps the
@@ -653,19 +698,18 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlan("""
                                 Count
-                                    Filter filter: 15<t0.v
-                                        Hash Right Outer Join Light
-                                          condition: t2.k=t0.k
-                                            SelectedRecord
-                                                PageFrame
-                                                    Index forward scan on: sym deferred: true
-                                                      symbolFilter: sym='a'
-                                                      filter: 15<v
-                                                    Frame forward scan on: t0
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t2
+                                    Hash Join Light
+                                      condition: t2.k=t0.k
+                                        SelectedRecord
+                                            PageFrame
+                                                Index forward scan on: sym deferred: true
+                                                  symbolFilter: sym='a'
+                                                  filter: 15<v
+                                                Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
                                 """)
                         .returns("count\n1\n");
                 // An INNER join takes no copy, so its index scan keeps the ordinary plan.

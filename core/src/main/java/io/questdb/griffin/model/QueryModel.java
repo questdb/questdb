@@ -195,6 +195,7 @@ public class QueryModel implements IQueryModel {
     private ExpressionNode limitLo;
     // position of the limit clause token
     private int limitPosition;
+    private boolean masterNullRejected;
     private long metadataVersion = -1;
     private int modelPosition = 0;
     private int modelType = ExecutionModel.QUERY;
@@ -500,6 +501,7 @@ public class QueryModel implements IQueryModel {
         expressionModels.clear();
         distinct = false;
         nestedModelIsSubQuery = false;
+        masterNullRejected = false;
         movableAfterOuterJoins = false;
         unionModel = null;
         orderHash.clear();
@@ -1482,6 +1484,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isMasterNullRejected() {
+        return masterNullRejected;
+    }
+
+    @Override
     public boolean isMovableAfterOuterJoins() {
         return movableAfterOuterJoins;
     }
@@ -2039,6 +2046,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setModelType(int modelType) {
         this.modelType = modelType;
+    }
+
+    @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
+        this.masterNullRejected = masterNullRejected;
     }
 
     @Override

@@ -55,6 +55,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     private final int columnSplit;
     private final RecordSink masterSink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
+    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
     private HashJoinRecordCursor cursor;
@@ -78,9 +79,42 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                columnSplit,
+                joinContext,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                true
+        );
+    }
+
+    public HashJoinLightRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 2 INTs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            int columnSplit,
+            JoinContext joinContext,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.columnSplit = columnSplit;
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
+        this.preservesScanOrder = preservesScanOrder;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
         this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null ?
                 new SymbolTranslatingRecord(configuration, Math.max(masterFactory.getMetadata().getColumnCount(), slaveFactory.getMetadata().getColumnCount()),
@@ -97,6 +131,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public boolean followedOrderByAdvice() {
+        if (!preservesScanOrder) {
+            return false;
+        }
         boolean followOrderBy = masterFactory.followedOrderByAdvice();
         masterDetermined |= followOrderBy;
         return followOrderBy;
@@ -148,6 +185,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public int getScanDirection() {
+        if (!preservesScanOrder) {
+            return SCAN_DIRECTION_OTHER;
+        }
         int scanDirection = masterFactory.getScanDirection();
         masterDetermined |= scanDirection != RecordCursorFactory.SCAN_DIRECTION_OTHER;
         return scanDirection;
@@ -155,12 +195,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public @Nullable RecordCursorFactory getTailWindowBase() {
-        return slaveFilter == null || slaveFilter.isStableWithinExecution() ? masterFactory : null;
+        return preservesScanOrder && (slaveFilter == null || slaveFilter.isStableWithinExecution()) ? masterFactory : null;
     }
 
     @Override
     public boolean isTailWindowBlocking() {
-        return true;
+        return preservesScanOrder;
     }
 
     @Override
@@ -181,7 +221,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public boolean supportsUpdateRowId(TableToken tableToken) {
-        return masterFactory.supportsUpdateRowId(tableToken);
+        return preservesScanOrder && masterFactory.supportsUpdateRowId(tableToken);
     }
 
     @Override

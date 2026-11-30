@@ -53,6 +53,7 @@ import static io.questdb.griffin.engine.join.AbstractHashOuterJoinRecordCursor.p
 public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final boolean isMasterRewindRecomputing;
     private final RecordSink masterKeySink;
+    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private HashJoinRecordCursor cursor;
     private SymbolTranslatingRecord symbolTranslatingRecord;
@@ -72,8 +73,43 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterKeySink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                joinContext,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                true
+        );
+    }
+
+    public HashJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterKeySink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            JoinContext joinContext,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.isMasterRewindRecomputing = masterFactory.isRewindRecomputing();
+        this.preservesScanOrder = preservesScanOrder;
         Map joinKeyMap = null;
         RecordChain slaveChain = null;
         try {
@@ -102,7 +138,7 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
 
     @Override
     public boolean followedOrderByAdvice() {
-        return masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -131,17 +167,17 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
 
     @Override
     public int getScanDirection() {
-        return masterFactory.getScanDirection();
+        return preservesScanOrder ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
     }
 
     @Override
     public RecordCursorFactory getTailWindowBase() {
-        return masterFactory;
+        return preservesScanOrder ? masterFactory : null;
     }
 
     @Override
     public boolean isTailWindowBlocking() {
-        return true;
+        return preservesScanOrder;
     }
 
     @Override
@@ -151,7 +187,7 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
 
     @Override
     public boolean supportsUpdateRowId(TableToken tableToken) {
-        return masterFactory.supportsUpdateRowId(tableToken);
+        return preservesScanOrder && masterFactory.supportsUpdateRowId(tableToken);
     }
 
     @Override

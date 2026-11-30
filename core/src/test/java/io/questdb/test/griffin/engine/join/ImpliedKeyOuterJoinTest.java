@@ -1337,7 +1337,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .withPlanNotContaining("Nested Loop")
                     .returns("ax\tbu\n");
         });

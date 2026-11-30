@@ -93,6 +93,16 @@ public class ExpressionNode implements Mutable, Sinkable {
     // that filters a table before the master-nulling join that NULL-extends it. The post-join filter
     // of that join keeps the conjunct itself, so a plan may compile the table's scan without the copy.
     public byte scanFilterCopyKind;
+    // Per-compile id set on a scan-filter copy (scanFilterCopyKind != SCAN_FILTER_COPY_NONE) so
+    // SqlCodeGenerator can track whether every copy was enforced or pruned.
+    public int scanFilterCopyId;
+    // Links a post-join WHERE conjunct (or an intermediate addNullExtensionFilters clone) back to the
+    // scan-filter copy (scanFilterCopyId) created for it.
+    public int scanFilterOriginId;
+    // Execution position of the table whose scan copy was created for this post-join origin, or -1.
+    public int scanFilterOriginExecPos = -1;
+    // True on intermediate null-extension-only clones added by SqlOptimiser.addNullExtensionFilters().
+    public boolean isNullExtensionFilter;
     // A synthetic timestamp reference keeps the column live without declaring output order.
     // Code generation inherits the input factory's designation, including no designation.
     public boolean isTimestampOrderInherited;
@@ -350,6 +360,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         isConstantExpression = false;
         isOptimiserAndOffset = false;
         scanFilterCopyKind = SCAN_FILTER_COPY_NONE;
+        scanFilterCopyId = 0;
+        scanFilterOriginId = 0;
+        scanFilterOriginExecPos = -1;
+        isNullExtensionFilter = false;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
@@ -384,6 +398,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.isConstantExpression = other.isConstantExpression;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
         this.scanFilterCopyKind = other.scanFilterCopyKind;
+        this.scanFilterCopyId = other.scanFilterCopyId;
+        this.scanFilterOriginId = other.scanFilterOriginId;
+        this.scanFilterOriginExecPos = other.scanFilterOriginExecPos;
+        this.isNullExtensionFilter = other.isNullExtensionFilter;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
@@ -892,6 +910,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.isConstantExpression = node.isConstantExpression;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
         copy.scanFilterCopyKind = node.scanFilterCopyKind;
+        copy.scanFilterCopyId = node.scanFilterCopyId;
+        copy.scanFilterOriginId = node.scanFilterOriginId;
+        copy.scanFilterOriginExecPos = node.scanFilterOriginExecPos;
+        copy.isNullExtensionFilter = node.isNullExtensionFilter;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;

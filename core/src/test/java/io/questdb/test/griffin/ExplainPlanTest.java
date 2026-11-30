@@ -277,12 +277,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 Filter filter: a.ts>=dateadd('m',-1,b2.ts)
                                     Cross Join
-                                        Filter filter: a.age=b.age
-                                            Nested Loop Left Join
-                                              filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: table_1
+                                        Hash Left Outer Join Light
+                                          condition: b.age=a.age
+                                          impliedKey: true
+                                          filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_1
+                                            Hash
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: table_2
@@ -6054,9 +6056,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
             for (int i = 0; i < 3; i++) {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
-                // RIGHT and FULL OUTER NULL-extend T1, so a T1 predicate stays a post-join filter.
-                // T1.value=1 is false on the NULL row of T1, so a copy of it also filters the scan of T1.
+                // RIGHT and FULL OUTER NULL-extend T1, so SqlOptimiser keeps T1.value=1 post-join and
+                // copies it onto T1's scan. Since T1.value=1 rejects NULL T1, codegen downgrades RIGHT
+                // to INNER and FULL to LEFT OUTER and elides the duplicate post-join filter.
                 boolean isLeftNulled = "RIGHT".equals(joinType) || "FULL".equals(joinType);
+                String downgradedFactoryType = "RIGHT".equals(joinType)
+                        ? "Hash Join Light"
+                        : "FULL".equals(joinType)
+                          ? "Hash Left Outer Join Light"
+                          : factoryType;
                 // The three-input queries below keep the ordinary plan; the two parent-model
                 // ones are two-input joins that the fused hash join GROUP BY takes, except for the
                 // RIGHT join's predicate on T2, its preserved side.
@@ -6066,9 +6074,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T1.value=1")
                         .noLeakCheck()
-                        .assertsPlan(isLeftNulled
-                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: T1.value=1\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                Async JIT Filter workers: 1\n" + "                  filter: value=1\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
-                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + downgradedFactoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
 
                 // A RIGHT join preserves T2, so the predicate narrows T2's scan to an interval.
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
@@ -7121,7 +7127,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         + " b ON b.id = a.id) WHERE k = 5")
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("Hash\n                Async JIT Filter workers: 1\n                  filter: id=5")
+                        .withPlanContaining("Hash\n            Async JIT Filter workers: 1\n              filter: id=5")
                         .returns("k\tbid\n5\t5\n");
             }
         });

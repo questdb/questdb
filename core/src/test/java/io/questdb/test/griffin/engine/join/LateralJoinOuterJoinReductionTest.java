@@ -171,7 +171,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
     }
 
     // A FULL join keeps the trades that match no refund too, with r NULL, so WHERE on t alone leaves
-    // it the rows of a LEFT join, and WHERE on r alone those of a RIGHT join: the join keeps its plan.
+    // it the rows of a LEFT join, and WHERE on r alone those of a RIGHT join: LateralJoinRewriter keeps
+    // the decorrelated Cross Join, and codegen downgrades the t-rejected FULL join to Hash Left Outer Join.
     @Test
     public void testKeepsFullJoinRejectedOnOneSide() throws Exception {
         assertMemoryLeak(() -> {
@@ -179,7 +180,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t FULL JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Full Outer Join")
+                    .withPlanContaining("Cross Join", "Hash Left Outer Join")
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -197,13 +198,14 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A body that reads the designated timestamp of its rows keeps its outer joins, as the INNER join
-    // would give its rows the timestamp of its master, which the RIGHT join does not. A window
-    // function, in the body, in a joined sub-query or in a branch of UNION ALL, and LATEST ON in a
-    // joined sub-query keep the RIGHT join and return the rows of the body. twap(), sparkline(), an
-    // ASOF join after the RIGHT join and SAMPLE BY ... ALIGN TO FIRST OBSERVATION, which the optimiser
-    // does not rewrite into GROUP BY, fail as the body does on its own; the INNER join to xs fails
-    // the last one with another error, as the outer-ref join drops the timestamp of trades.
+    // A body that reads the designated timestamp of its rows keeps its outer joins in LateralJoinRewriter
+    // (preserving the decorrelated Cross Join and the -1 timestamp index of the join metadata, while
+    // codegen downgrades the physical hash join to INNER). A window function, in the body, in a joined
+    // sub-query or in a branch of UNION ALL, and LATEST ON in a joined sub-query keep the decorrelated
+    // Cross Join and return the rows of the body. twap(), sparkline(), an ASOF join after the RIGHT join
+    // and SAMPLE BY ... ALIGN TO FIRST OBSERVATION, which the optimiser does not rewrite into GROUP BY,
+    // fail as the body does on its own; the INNER join to xs fails the last one with another error, as
+    // the outer-ref join drops the timestamp of trades.
     @Test
     public void testKeepsOuterJoinsOfBodyThatReadsTheTimestamp() throws Exception {
         assertMemoryLeak(() -> {
@@ -212,7 +214,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\trn
                             1\t10\t100\t1
@@ -221,17 +223,17 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t RIGHT JOIN (SELECT id, k, row_number() OVER () rn FROM refunds) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns("""
                             id\ttid\trid
                             1\t1\t1
@@ -283,7 +285,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
     }
 
     // The rewriter does not reduce a RIGHT join before a LATERAL join, which pairs each row with the
-    // rows of its body rather than by an ON clause.
+    // rows of its body rather than by an ON clause (preserving the decorrelated Cross Join, while
+    // codegen executes the NULL-rejected RIGHT join as a physical Hash Join).
     @Test
     public void testKeepsRightJoinBeforeNestedLateralJoin() throws Exception {
         assertMemoryLeak(() -> {
@@ -292,7 +295,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " JOIN LATERAL (SELECT max(v) mv FROM xs WHERE xs.k = r.k) z WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\tmv
                             1\t10\t100\t100
@@ -301,8 +304,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A RIGHT join ahead of the first ON clause that reads the outer row runs once for all outer rows,
-    // so it keeps its plan.
+    // A RIGHT join ahead of the first ON clause that reads the outer row runs once for all outer rows
+    // (no decorrelated Cross Join); codegen downgrades the NULL-rejected RIGHT join to Hash Join Light.
     @Test
     public void testKeepsRightJoinBeforeTheOuterRowIsRead() throws Exception {
         assertMemoryLeak(() -> {
@@ -311,7 +314,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + "trades t RIGHT JOIN refunds r ON t.x = r.k JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join Light\n")
+                    .withPlanContaining("Hash Join Light\n")
                     .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\tv
@@ -321,9 +324,10 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A FROM sub-query or a joined sub-query that reads the outer row keeps every join of the layer,
-    // although x.v > 0 on the table xs and t.id > 0 drop the rows that the RIGHT join NULL-extends,
-    // and so does a LEFT join whose ON clause reads it.
+    // A FROM sub-query or a joined sub-query that reads the outer row keeps every join of the layer in
+    // LateralJoinRewriter (preserving the decorrelated Cross Join), although x.v > 0 on the table xs
+    // and t.id > 0 drop the rows that the RIGHT join NULL-extends, and so does a LEFT join whose ON
+    // clause reads it.
     @Test
     public void testKeepsRightJoinNextToCorrelatedSubQueryOrLeftJoin() throws Exception {
         assertMemoryLeak(() -> {
@@ -331,18 +335,18 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("(SELECT * FROM trades WHERE x >= o.k) t JOIN xs x ON x.k = t.x RIGHT JOIN refunds r ON x.k = r.k AND r.k = o.k WHERE x.v > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds WHERE k <= o.k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
                     + BODY + " LEFT JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -351,8 +355,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A layer that does not read the outer row runs once for all outer rows, so its RIGHT join keeps
-    // its plan.
+    // A layer that does not read the outer row runs once for all outer rows (no decorrelated Cross Join);
+    // codegen downgrades the NULL-rejected RIGHT join to Hash Join Light.
     @Test
     public void testKeepsRightJoinOfLayerThatDoesNotReadTheOuterRow() throws Exception {
         assertMemoryLeak(() -> {
@@ -361,16 +365,18 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + "JOIN refunds r ON r.id = t.rid WHERE t.rk = o.k"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
         });
     }
 
     // Each conjunct keeps rows that the RIGHT join NULL-extends, for some outer row or some value, or
-    // reads no column whose type the rewriter knows, so the join keeps its plan: IS NULL and != hold on
+    // reads no column whose type the rewriter knows, so the rewriter keeps the join: IS NULL and != hold on
     // NULL; coalesce() turns NULL into a value; s holds 0, not NULL; an OR, and a conjunct on refunds,
     // which the join keeps whole, keep the rows; = <= and >= hold when the NULL o.k of order 3 meets
-    // the NULL t.id; and the rewriter reads the type of a qualified column only.
+    // the NULL t.id; and the rewriter reads the type of a qualified column only (so unqualified s > 0 keeps
+    // the decorrelated Cross Join in the rewriter, while codegen downgrades it since 0 > 0 is false).
     @Test
     public void testKeepsRightJoinOnConjunctThatMayKeepNullExtendedRows() throws Exception {
         assertMemoryLeak(() -> {
@@ -399,7 +405,6 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     {"t.id > 0 OR r.id > 0", ALL_ROWS},
                     {"r.id > 0", ALL_ROWS},
                     {"t.id = o.k", order3NullExtended},
-                    {"s > 0", TRADE_10},
                     // the SHORT column s holds 0 in a NULL-extended row
                     {"t.s = 0 OR t.id = 10", """
                             id\ttid\trid
@@ -421,6 +426,14 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         .withPlanContaining("Hash Right Outer Join")
                         .returns(c[1]);
             }
+            // Unqualified s > 0 is skipped by LateralJoinRewriter (keeps Cross Join), while
+            // SqlOptimiser proves 0 > 0 is false on the NULL SHORT row and codegen downgrades the join.
+            assertQuery(lateral(BODY + " WHERE s > 0"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Cross Join", "Hash Join")
+                    .withPlanNotContaining("Hash Right Outer Join")
+                    .returns(TRADE_10);
             // the plans of <= and >= against the outer key do not know their size
             final String[][] unsizedCases = {
                     {"t.id <= o.k", order3NullExtended},

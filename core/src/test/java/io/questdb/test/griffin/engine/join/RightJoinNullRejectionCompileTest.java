@@ -338,12 +338,14 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
                                 1\t10\t10\t10
                                 """);
                 final String plan = planOf(expThenCheapSql);
-                // The intermediate filter on the first RIGHT JOIN (b) uses cheap a.x=10, not md5(a.s).
-                final int secondRightJoin = plan.indexOf("Hash Right Outer Join");
-                Assert.assertTrue(plan, secondRightJoin > 0);
-                final String belowOuterRight = plan.substring(secondRightJoin);
-                Assert.assertTrue(belowOuterRight, belowOuterRight.contains("a.x=10"));
+                // Both RIGHT joins downgrade to Hash Join Light; cheap x=10 runs on the scan of a
+                // (and is elided post-join), while md5(a.s) stays post-join above the outer join (d).
+                final int outerRightJoin = plan.indexOf("condition: d.id=a.id");
+                Assert.assertTrue(plan, outerRightJoin > 0);
+                final String belowOuterRight = plan.substring(outerRightJoin);
+                Assert.assertTrue(belowOuterRight, belowOuterRight.contains("filter: x=10"));
                 Assert.assertFalse(belowOuterRight, belowOuterRight.contains("md5("));
+                Assert.assertTrue(plan, plan.contains("Filter filter: md5(a.s) is not null"));
 
                 // Cached unstable rejecting predicate must still be rejected by stability check in assignFilters.
                 final String cachedUnstableSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
@@ -582,7 +584,10 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
                     + " WHERE a.x > 0 AND a.y = $1 AND a.y = rnd_int(0, 5, 0)";
             bindVariableService.clear();
             bindVariableService.setInt(0, 20);
-            Assert.assertFalse(planOf(unstableAfterCheap).substring(planOf(unstableAfterCheap).indexOf("Hash Right Outer Join")).contains("rnd_int"));
+            final String unstableAfterCheapPlan = planOf(unstableAfterCheap);
+            final int unstableJoinPos = unstableAfterCheapPlan.indexOf("Hash Join Light");
+            Assert.assertTrue(unstableAfterCheapPlan, unstableJoinPos > 0);
+            Assert.assertFalse(unstableAfterCheapPlan, unstableAfterCheapPlan.substring(unstableJoinPos).contains("rnd_int"));
 
             // Two consecutive expensive null-rejectors keep the first one (scanFilteredTables.add == false && !isCheap).
             final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
@@ -799,7 +804,8 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
         bindVariableService.clear();
         bindVariableService.setInt(0, 5);
         final String plan = planOf(sql);
-        final int joinPos = plan.indexOf("Hash Right Outer Join");
+        final String expectedJoin = expectUnconditionalScanFilter ? "Hash Join Light" : "Hash Right Outer Join";
+        final int joinPos = plan.indexOf(expectedJoin);
         Assert.assertTrue(plan, joinPos > 0);
         final String belowJoin = plan.substring(joinPos);
         if (expectUnconditionalScanFilter) {

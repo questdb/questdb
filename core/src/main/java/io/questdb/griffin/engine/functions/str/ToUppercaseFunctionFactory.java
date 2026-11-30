@@ -68,6 +68,11 @@ public class ToUppercaseFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public String getName() {
             return "to_uppercase";
         }

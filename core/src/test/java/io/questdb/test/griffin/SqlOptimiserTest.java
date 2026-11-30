@@ -1528,14 +1528,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Right Outer Join Light
+                                Filter filter: ep.ActionTypeId=8
+                                    Hash Join Light
                                       condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                      filter: ep.ActionTypeId=8
-                                        Filter filter: el.UserId=19
-                                            Hash Right Outer Join Light
+                                        Filter filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                            Hash Join Light
                                               condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                              filter: (ep0.ActionTypeId=13 and ep0.Message='2')
                                                 Async JIT Filter workers: 1
                                                   filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
                                                     PageFrame
@@ -1576,28 +1574,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Full Outer Join Light
-                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                      filter: ep.ActionTypeId=8
-                                        Filter filter: el.UserId=19
-                                            Hash Full Outer Join Light
-                                              condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                              filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                                Async JIT Filter workers: 1
-                                                  filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Interval forward scan on: WorkflowEvent
-                                                          intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: WorkflowEventAction
+                                Hash Left Outer Join Light
+                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                  filter: ep.ActionTypeId=8
+                                    Hash Left Outer Join Light
+                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
                                         Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: WorkflowEventAction
                             """);
 
             assertQuery("select-virtual 1 1 from (select [Id, CreateDate, UserId, TenantId, EventTypeId] from WorkflowEvent el timestamp (CreateDate) join (select [WorkflowEventId, CreateDate, ActionTypeId, Message] from WorkflowEventAction ep0 timestamp (CreateDate) where ActionTypeId = 13 and Message = '2') ep0 on ep0.WorkflowEventId = el.Id and ep0.CreateDate = el.CreateDate join (select [WorkflowEventId, CreateDate, ActionTypeId] from WorkflowEventAction ep timestamp (CreateDate) where ActionTypeId = 8) ep on ep.WorkflowEventId = el.Id and ep.CreateDate = el.CreateDate where UserId = 19 and TenantId = 24024 and EventTypeId = 1 and CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU') and CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')) el", """
@@ -1694,18 +1690,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    // RIGHT nulls the master, so the same WHERE must stay a post-join Filter. Its
-                    // conjuncts are false on the NULL row of el, so copies of them also filter the
-                    // scan of el, which the bounds prune to an interval.
-                    .withPlanContaining("Filter filter:", "Interval forward scan on: WorkflowEvent\n")
+                    // RIGHT nulls the master, and its WHERE conjuncts reject the NULL row of el, so
+                    // copies filter the scan of el (pruning to an interval) while codegen downgrades
+                    // the physical join to Hash Join Light and elides the duplicate post-join el filter.
+                    .withPlanContaining("Hash Join Light", "Interval forward scan on: WorkflowEvent\n")
+                    .withPlanNotContaining("el.UserId")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
                             """);
 
-            // FULL nulls the master the same way RIGHT does: the master-only WHERE stays post-join,
-            // and its copies prune the scan of el to an interval. The single matched row is the only
-            // output (no NULL rows).
+            // FULL nulls the master the same way RIGHT does: its copies prune the scan of el to
+            // an interval, and codegen downgrades the physical join to Hash Left Outer Join Light
+            // and elides the duplicate post-join el filter.
             assertQuery("""
                     SELECT  *
                     FROM    WorkflowEvent el
@@ -1723,7 +1720,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Filter filter:", "Interval forward scan on: WorkflowEvent\n")
+                    .withPlanContaining("Hash Left Outer Join Light", "Interval forward scan on: WorkflowEvent\n")
+                    .withPlanNotContaining("el.UserId")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2

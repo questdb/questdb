@@ -175,6 +175,11 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public ArrayView getArray(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             if (arr.isNull()) {

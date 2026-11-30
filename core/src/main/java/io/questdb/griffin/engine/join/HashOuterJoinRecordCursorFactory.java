@@ -54,6 +54,7 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
     private final int columnSplit;
     private final int joinType;
     private final RecordSink masterSink;
+    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Map joinKeyMap;
@@ -76,7 +77,44 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                true
+        );
+    }
+
+    public HashOuterJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
+        this.preservesScanOrder = preservesScanOrder;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -103,7 +141,7 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public boolean followedOrderByAdvice() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -166,17 +204,17 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public int getScanDirection() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
     }
 
     @Override
     public @Nullable RecordCursorFactory getTailWindowBase() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory : null;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory : null;
     }
 
     @Override
     public boolean isTailWindowBlocking() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER;
     }
 
     @Override

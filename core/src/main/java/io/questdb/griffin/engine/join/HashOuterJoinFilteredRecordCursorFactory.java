@@ -72,6 +72,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
     private final int @Nullable [] masterNullKeyColIndices;
     private final int @Nullable [] masterNullKeyColTypes;
     private final RecordSink masterSink;
+    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Function filter;
@@ -101,6 +102,52 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                filter,
+                isMasterOnlyFilter,
+                isSlaveOnlyFilter,
+                masterNullKeyColIndices,
+                masterNullKeyColTypes,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                true
+        );
+    }
+
+    public HashOuterJoinFilteredRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            @NotNull Function filter,
+            boolean isMasterOnlyFilter,
+            boolean isSlaveOnlyFilter,
+            int @Nullable [] masterNullKeyColIndices,
+            int @Nullable [] masterNullKeyColTypes,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.isMasterOnlyFilter = isMasterOnlyFilter;
         this.isSlaveOnlyFilter = isSlaveOnlyFilter;
@@ -108,6 +155,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         assert !isImpliedKey || (masterNullKeyColTypes != null && masterNullKeyColIndices.length == masterNullKeyColTypes.length && masterNullKeyColIndices.length > 0);
         this.masterNullKeyColIndices = masterNullKeyColIndices;
         this.masterNullKeyColTypes = masterNullKeyColTypes;
+        this.preservesScanOrder = preservesScanOrder;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -134,7 +182,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
 
     @Override
     public boolean followedOrderByAdvice() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -212,17 +260,17 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
 
     @Override
     public int getScanDirection() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
     }
 
     @Override
     public @Nullable RecordCursorFactory getTailWindowBase() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER && filter.isStableWithinExecution() ? masterFactory : null;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && filter.isStableWithinExecution() ? masterFactory : null;
     }
 
     @Override
     public boolean isTailWindowBlocking() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER;
     }
 
     @Override

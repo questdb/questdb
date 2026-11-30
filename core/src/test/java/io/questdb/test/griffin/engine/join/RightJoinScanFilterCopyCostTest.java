@@ -61,6 +61,214 @@ import org.junit.Test;
 public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
     @Test
+    public void testChainedMixedNonEquiAndNestedSubqueryPostJoinElision() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO d VALUES (1), (2), (9), (NULL)");
+
+            // Intermediate non-equi RIGHT JOIN (not downgraded) followed by equi RIGHT JOIN (downgraded):
+            // lastNonDowngradedNullingExecPos must keep the post-join filter so NULL-master rows from
+            // Nested Loop Right Join b do not leak, even when a has an exact interval scan!
+            final String nonEquiThenEquiInterval = "SELECT a.id, b.k bk, d.k dk FROM a RIGHT JOIN b ON a.v > b.v"
+                    + " RIGHT JOIN d ON a.id = d.k WHERE a.ts IN '2024-01-05' ORDER BY a.id, bk, dk";
+            assertMatchesReference(nonEquiThenEquiInterval);
+            final String nonEquiThenEquiIntervalPlan = explainPlan(nonEquiThenEquiInterval);
+            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Nested Loop Right Join"));
+            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Interval forward scan on: a"));
+            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Filter filter: a.ts in "));
+
+            final String nonEquiThenEquiId = "SELECT a.id, b.k bk, d.k dk FROM a RIGHT JOIN b ON a.v > b.v"
+                    + " RIGHT JOIN d ON a.id = d.k WHERE a.id > 0 ORDER BY a.id, bk, dk";
+            assertMatchesReference(nonEquiThenEquiId);
+            final String nonEquiThenEquiIdPlan = explainPlan(nonEquiThenEquiId);
+            Assert.assertTrue(nonEquiThenEquiIdPlan, nonEquiThenEquiIdPlan.contains("Nested Loop Right Join"));
+            Assert.assertTrue(nonEquiThenEquiIdPlan, nonEquiThenEquiIdPlan.contains("Filter filter: 0<a.id"));
+
+            // Nested subquery with inner equi RIGHT JOIN inside outer equi RIGHT JOIN:
+            // both downgrade to Hash Join Light and 0<id runs once on a's scan (zero post-join Filter).
+            final String nestedEqui = "SELECT sub.id, d.k FROM (SELECT a.id, a.s FROM a RIGHT JOIN b ON a.id = b.k) sub"
+                    + " RIGHT JOIN d ON sub.id = d.k WHERE sub.id > 0 ORDER BY sub.id, d.k";
+            assertMatchesReference(nestedEqui);
+            final String nestedEquiPlan = explainPlan(nestedEqui);
+            Assert.assertEquals(nestedEquiPlan, 2, countOccurrences(nestedEquiPlan, "Hash Join Light"));
+            Assert.assertFalse(nestedEquiPlan, nestedEquiPlan.contains("Hash Right Outer Join"));
+            Assert.assertFalse(nestedEquiPlan, nestedEquiPlan.contains("Filter filter:"));
+            Assert.assertEquals(nestedEquiPlan, 1, countOccurrences(nestedEquiPlan, "0<id"));
+
+            // Nested subquery with inner non-equi RIGHT JOIN inside outer equi RIGHT JOIN:
+            // inner post-join filter enforces 0<a.id and propagates enforcement to outer join, which elides it.
+            final String nestedNonEqui = "SELECT sub.id, d.k FROM (SELECT a.id, a.v, a.s FROM a RIGHT JOIN b ON a.v > b.v) sub"
+                    + " RIGHT JOIN d ON sub.id = d.k WHERE sub.id > 0 ORDER BY sub.id, d.k";
+            assertMatchesReference(nestedNonEqui);
+            final String nestedNonEquiPlan = explainPlan(nestedNonEqui);
+            Assert.assertTrue(nestedNonEquiPlan, nestedNonEquiPlan.contains("Nested Loop Right Join"));
+            Assert.assertTrue(nestedNonEquiPlan, nestedNonEquiPlan.contains("Hash Join Light"));
+            Assert.assertEquals(nestedNonEquiPlan, 1, countOccurrences(nestedNonEquiPlan, "0<a.id"));
+
+            // Same nested non-equi with expensive md5: inner prunes md5, outer keeps md5 once.
+            final String nestedNonEquiMd5 = "SELECT sub.id, d.k FROM (SELECT a.id, a.v, a.s FROM a RIGHT JOIN b ON a.v > b.v) sub"
+                    + " RIGHT JOIN d ON sub.id = d.k WHERE md5(sub.s) IS NOT NULL ORDER BY sub.id, d.k";
+            assertMatchesReference(nestedNonEquiMd5);
+            final String nestedNonEquiMd5Plan = explainPlan(nestedNonEquiMd5);
+            Assert.assertEquals(nestedNonEquiMd5Plan, 1, countOccurrences(nestedNonEquiMd5Plan, "md5("));
+
+            // Partial UNION ALL pushdown (second branch fenced by LIMIT) before RIGHT JOIN:
+            final String partialUnion = "SELECT u.id, b.k FROM ("
+                    + "SELECT id, ts FROM a UNION ALL SELECT id, ts FROM (SELECT id, ts FROM a LIMIT 100)"
+                    + ") u RIGHT JOIN b ON u.id = b.k WHERE u.ts IN '2024-01-05' ORDER BY u.id, b.k";
+            assertMatchesReference(partialUnion);
+            final String partialUnionPlan = explainPlan(partialUnion);
+            Assert.assertTrue(partialUnionPlan, partialUnionPlan.contains("Hash Join Light"));
+            Assert.assertFalse(partialUnionPlan, partialUnionPlan.contains("Filter filter: u.ts"));
+
+            // Keyless LEFT JOIN before RIGHT JOIN (OuterJoinNullCheck interaction):
+            final String keylessLeftBeforeRight = "SELECT a.id, t1.k tk, b.k bk FROM a LEFT JOIN t1 ON true"
+                    + " RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 ORDER BY a.id, tk, bk";
+            assertMatchesReference(keylessLeftBeforeRight);
+            final String keylessLeftPlan = explainPlan(keylessLeftBeforeRight);
+            Assert.assertTrue(keylessLeftPlan, keylessLeftPlan.contains("Hash Join Light"));
+            Assert.assertFalse(keylessLeftPlan, keylessLeftPlan.contains("Hash Right Outer Join"));
+            Assert.assertFalse(keylessLeftPlan, keylessLeftPlan.contains("Filter filter: 0<a.id"));
+        });
+    }
+
+    @Test
+    public void testDowngradedJoinsOnFiltersBindVariablesAndHeavyArrayFunctions() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO d VALUES (1), (2), (9)");
+
+            // Equi RIGHT JOIN + non-equi ON predicate: downgraded to Hash Join Light + post-join ON filter,
+            // with cheap WHERE predicate elided post-join.
+            final String rightNonEquiOn = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k AND a.v > b.v WHERE a.id > 0 ORDER BY a.id, b.k";
+            assertMatchesReference(rightNonEquiOn);
+            final String rightNonEquiOnPlan = explainPlan(rightNonEquiOn);
+            Assert.assertTrue(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("Hash Join Light"));
+            Assert.assertTrue(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("Filter filter: b.v<a.v"));
+            Assert.assertFalse(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("0<a.id"));
+
+            // Constant-false and constant-true ON predicates on downgraded RIGHT and FULL joins (single & chained)
+            for (String sql : new String[]{
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k AND false WHERE a.id > 0 ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k AND true WHERE a.id > 0 ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k, d.k dk FROM a RIGHT JOIN b ON a.id = b.k AND false RIGHT JOIN d ON b.k = d.k WHERE a.id > 0 ORDER BY a.id, b.k, dk",
+                    "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k AND false WHERE a.id > 0 ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k AND true WHERE a.id > 0 ORDER BY a.id, b.k",
+            }) {
+                assertMatchesReference(sql);
+            }
+
+            // Runtime-constant ON predicate ($1) on downgraded RIGHT and FULL joins, re-executed across true/false/null
+            for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                final String rtSql = "SELECT a.id, b.k FROM a " + joinType + " JOIN b ON a.id = b.k AND $1 WHERE a.id > 0 ORDER BY a.id, b.k";
+                final String refSql = "SELECT a.id, b.k FROM (SELECT * FROM a LIMIT 1000000) a " + joinType + " JOIN b ON a.id = b.k AND $1 WHERE a.id > 0 ORDER BY a.id, b.k";
+                bindVariableService.clear();
+                bindVariableService.setBoolean(0, true);
+                try (RecordCursorFactory factory = select(rtSql)) {
+                    for (Boolean val : new Boolean[]{Boolean.TRUE, Boolean.FALSE, null, Boolean.TRUE}) {
+                        if (val == null) {
+                            bindVariableService.setBoolean(0, false);
+                        } else {
+                            bindVariableService.setBoolean(0, val);
+                        }
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory, cursor);
+                        }
+                        final String actual = sink.toString();
+                        sink.clear();
+                        printSql(refSql);
+                        Assert.assertEquals(joinType + " val=" + val, sink.toString(), actual);
+                    }
+                }
+            }
+
+            // Mixed cheap + expensive (md5 and replace): cheap elided post-join, expensive kept post-join only
+            for (String mixedSql : new String[]{
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND replace(a.s, 'a', 'b') > '' ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND lower(a.s) > '' ORDER BY a.id, b.k",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND to_str(a.ts, 'yyyy-MM-dd') > '' ORDER BY a.id, b.k",
+            }) {
+                assertMatchesReference(mixedSql);
+                final String plan = explainPlan(mixedSql);
+                Assert.assertTrue(plan, plan.contains("Hash Join Light"));
+                Assert.assertTrue(plan, plan.contains("Async JIT Filter"));
+                Assert.assertEquals(plan, 1, countOccurrences(plan, "0<id"));
+                Assert.assertFalse(plan, plan.contains("0<a.id"));
+            }
+
+            // Mixed cheap + volatile + non-null-rejecting siblings
+            final String volatileSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.c >= rnd_int(-1000000, -100000, 0) ORDER BY a.id, b.k";
+            assertMatchesReference(volatileSql);
+            final String volatilePlan = explainPlan(volatileSql);
+            Assert.assertTrue(volatilePlan, volatilePlan.contains("Hash Join Light"));
+            Assert.assertFalse(volatilePlan, volatilePlan.contains("0<a.id"));
+            Assert.assertTrue(volatilePlan, volatilePlan.contains("rnd_int"));
+
+            // Downgraded RIGHT/FULL joins must not advertise ascending scan order (e.g., for sparkline)
+            for (String sparklineSql : new String[]{
+                    "SELECT sparkline(a.lat) FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0",
+                    "SELECT sparkline(a.lat) FROM a FULL JOIN b ON a.id = b.k WHERE a.id > 0",
+                    "SELECT sparkline(a.lat) FROM a FULL JOIN b ON a.id < b.k WHERE a.id > 0",
+            }) {
+                assertException(
+                        sparklineSql,
+                        7,
+                        "sparkline() requires the base query to provide ascending designated timestamp order"
+                );
+            }
+
+            final String nonNullRejSibling = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.c != 1 ORDER BY a.id, b.k";
+            assertMatchesReference(nonNullRejSibling);
+            final String nonNullRejPlan = explainPlan(nonNullRejSibling);
+            Assert.assertTrue(nonNullRejPlan, nonNullRejPlan.contains("Hash Join Light"));
+            Assert.assertFalse(nonNullRejPlan, nonNullRejPlan.contains("Filter filter:"));
+
+            // Heavy array functions (array_sort, matmul): pruned on DIRECT, kept on AMPLIFIED
+            execute("CREATE TABLE arr_a (id INT, arr DOUBLE[], m DOUBLE[][])");
+            execute("INSERT INTO arr_a VALUES (1, ARRAY[3.0, 1.0, 2.0], ARRAY[[1.0, 2.0]]), (2, ARRAY[5.0, 4.0], ARRAY[[2.0, 1.0]]), (3, NULL, NULL)");
+            for (String where : new String[]{
+                    "array_sort(arr_a.arr)[1] >= 0",
+                    "array_sort(arr_a.arr, true)[1] >= 0",
+                    "array_sort(arr_a.arr, true, true)[1] >= 0",
+            }) {
+                final String directSql = "SELECT arr_a.id, b.k FROM arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE " + where + " ORDER BY arr_a.id, b.k";
+                final String refSql = "SELECT arr_a.id, b.k FROM (SELECT * FROM arr_a LIMIT 1000000) arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE " + where + " ORDER BY arr_a.id, b.k";
+                sink.clear();
+                printSql(directSql);
+                final String actual = sink.toString();
+                sink.clear();
+                printSql(refSql);
+                Assert.assertEquals(directSql, sink.toString(), actual);
+                final String directBelow = planFrom(directSql, "Hash Join Light");
+                Assert.assertFalse(directSql + '\n' + directBelow, directBelow.contains("Filter"));
+
+                final String ampSql = "SELECT arr_a.id, t1.k, b.k FROM arr_a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE " + where + " ORDER BY arr_a.id, t1.k, b.k";
+                final String ampBelow = planFrom(ampSql, "Cross Join");
+                Assert.assertTrue(ampSql + '\n' + ampBelow, ampBelow.contains("Filter"));
+            }
+            // matmul paired with null-rejecting arr_a.id > 0: pruned on DIRECT scan (0<id kept), kept on AMPLIFIED scan
+            final String matmulDirect = "SELECT arr_a.id, b.k FROM arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, b.k";
+            final String matmulRef = "SELECT arr_a.id, b.k FROM (SELECT * FROM arr_a LIMIT 1000000) arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, b.k";
+            sink.clear();
+            printSql(matmulDirect);
+            final String matmulActual = sink.toString();
+            sink.clear();
+            printSql(matmulRef);
+            Assert.assertEquals(matmulDirect, sink.toString(), matmulActual);
+            final String matmulDirectBelow = planFrom(matmulDirect, "Hash Join Light");
+            Assert.assertTrue(matmulDirectBelow, matmulDirectBelow.contains("0<id"));
+            Assert.assertFalse(matmulDirectBelow, matmulDirectBelow.contains("matmul"));
+            final String matmulAmp = "SELECT arr_a.id, t1.k, b.k FROM arr_a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, t1.k, b.k";
+            final String matmulAmpBelow = planFrom(matmulAmp, "Cross Join");
+            Assert.assertTrue(matmulAmpBelow, matmulAmpBelow.contains("matmul"));
+        });
+    }
+
+    @Test
     public void testCrossJoinSlaveRescannedVsMasterAmplified() throws Exception {
         assertMemoryLeak(() -> {
             createRichTables();
@@ -110,7 +318,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String keyedPrefix = "SELECT a.id, t1.k, b.k FROM a JOIN t1 ON t1.k = a.id RIGHT JOIN b ON b.k = a.id"
                     + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
             assertMatchesReference(keyedPrefix);
-            final String keyedPrefixBelow = planFrom(keyedPrefix, "Hash Right Outer Join Light");
+            final String keyedPrefixBelow = planFrom(keyedPrefix, "Hash Join Light");
             Assert.assertFalse(keyedPrefixBelow, keyedPrefixBelow.contains("md5("));
             Assert.assertTrue(keyedPrefixBelow, keyedPrefixBelow.contains("filter: 0<id"));
         });
@@ -125,7 +333,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
                     + " WHERE md5(a.s) IS NOT NULL AND a.s ~ '^alpha' ORDER BY a.id, b.k";
             assertMatchesReference(twoExpensive);
-            final String twoExpensiveBelow = planFrom(twoExpensive, "Hash Right Outer Join Light");
+            final String twoExpensiveBelow = planFrom(twoExpensive, "Hash Join Light");
             Assert.assertFalse(twoExpensiveBelow, twoExpensiveBelow.contains("Filter") || twoExpensiveBelow.contains("md5(") || twoExpensiveBelow.contains(" ~ "));
 
             // Non-thread-safe NONE predicate + 1/2/3 cheap DIRECT conjuncts + expensive DIRECT conjunct
@@ -150,7 +358,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                                     + "1\t1\n",
                             sql
                     );
-                    final String below = planFrom(sql, "Hash Right Outer Join Light");
+                    final String below = planFrom(sql, "Hash Join Light");
                     Assert.assertFalse(below, below.contains("md5("));
                     Assert.assertTrue(below, below.contains("s ~ ^alpha") && below.contains("0<id"));
                 }
@@ -254,7 +462,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\tt1_four\t4\n", postJoinSql);
             assertMatchesReference(postJoinSql);
-            final String postJoinBelow = planFrom(postJoinSql, "Hash Right Outer Join Light");
+            final String postJoinBelow = planFrom(postJoinSql, "Hash Join Light");
             Assert.assertTrue(postJoinBelow, postJoinBelow.contains("10<v"));
             Assert.assertFalse(postJoinBelow, postJoinBelow.contains("md5("));
 
@@ -271,7 +479,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\tk\n1\t1\n", cteSql);
             assertMatchesReference(cteSql);
-            final String cteBelow = planFrom(cteSql, "Hash Full Outer Join Light");
+            final String cteBelow = planFrom(cteSql, "Hash Left Outer Join Light");
             Assert.assertTrue(cteBelow, cteBelow.contains("filter: active"));
             Assert.assertFalse(cteBelow, cteBelow.contains("note ~ ^BUY"));
 
@@ -309,7 +517,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnSubqSql);
             assertMatchesReference(latestOnSubqSql);
-            final String latestOnBelow = planFrom(latestOnSubqSql, "Hash Right Outer Join Light");
+            final String latestOnBelow = planFrom(latestOnSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnBelow, latestOnBelow.contains("LatestBy"));
             Assert.assertFalse(latestOnBelow, latestOnBelow.contains("md5("));
 
@@ -326,7 +534,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnWhereSubqSql);
             assertMatchesReference(latestOnWhereSubqSql);
-            final String latestOnWhereBelow = planFrom(latestOnWhereSubqSql, "Hash Right Outer Join Light");
+            final String latestOnWhereBelow = planFrom(latestOnWhereSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnWhereBelow, latestOnWhereBelow.contains("LatestBy") && latestOnWhereBelow.contains("10<v"));
             Assert.assertFalse(latestOnWhereBelow, latestOnWhereBelow.contains("md5("));
 
@@ -343,7 +551,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\ta_four\t4\n", intervalSubqSql);
             assertMatchesReference(intervalSubqSql);
-            final String intervalSubqBelow = planFrom(intervalSubqSql, "Hash Right Outer Join Light");
+            final String intervalSubqBelow = planFrom(intervalSubqSql, "Hash Join Light");
             Assert.assertTrue(intervalSubqBelow, intervalSubqBelow.contains("Interval forward scan on: c"));
             Assert.assertFalse(intervalSubqBelow, intervalSubqBelow.contains("md5("));
 
@@ -360,7 +568,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\tsym\tk\n2\ts2\t2\n4\ts2\t4\n", distinctSubqSql);
             assertMatchesReference(distinctSubqSql);
-            final String distinctBelow = planFrom(distinctSubqSql, "Hash Right Outer Join Light");
+            final String distinctBelow = planFrom(distinctSubqSql, "Hash Join Light");
             Assert.assertTrue(distinctBelow, distinctBelow.contains("Interval forward scan on: c2"));
             Assert.assertFalse(distinctBelow, distinctBelow.contains("md5("));
 
@@ -442,7 +650,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\ta_four\t4\n", intrinsicSql);
             assertMatchesReference(intrinsicSql);
-            final String intrinsicBelow = planFrom(intrinsicSql, "Hash Right Outer Join Light");
+            final String intrinsicBelow = planFrom(intrinsicSql, "Hash Join Light");
             Assert.assertTrue(intrinsicBelow, intrinsicBelow.contains("Index forward scan on: idx_sym") && intrinsicBelow.contains("10<v"));
             Assert.assertFalse(intrinsicBelow, intrinsicBelow.contains("md5("));
 
@@ -459,7 +667,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """;
             assertSql("id\ts\tk\n4\ta_four\t4\n", adaptiveSql);
             assertMatchesReference(adaptiveSql);
-            final String adaptiveBelow = planFrom(adaptiveSql, "Hash Right Outer Join Light");
+            final String adaptiveBelow = planFrom(adaptiveSql, "Hash Join Light");
             Assert.assertTrue(adaptiveBelow, adaptiveBelow.contains("AdaptiveSymbolPattern") && adaptiveBelow.contains("10<v"));
             Assert.assertFalse(adaptiveBelow, adaptiveBelow.contains("md5("));
         });
@@ -482,19 +690,36 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha256(a.bin) IS NOT NULL",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s ~ '[a-z]+[0-9]+'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str ~ '[a-z]+[0-9]+'",
-                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.s, '[0-9]+', 'X') != ''",
-                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.str, '[0-9]+', 'X') != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.s, '[0-9]+', 'X') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.str, '[0-9]+', 'X') > ''",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s LIKE '%a%1%'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s ILIKE '%A%1%'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str LIKE '%a%1%'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE glob(a.str, '*a*1*')",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE json_extract(a.j, '$.k') = 'v1'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE geo_distance_meters(a.lat, a.lon, 0.0, 0.0) < 500000",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE replace(a.s, 'a', 'b') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE replace(a.str, 'a', 'b') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lower(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lower(a.str) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE upper(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE upper(a.str) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE split_part(a.s, 'a', 1) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE split_part(a.str, 'a', 1) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lpad(a.s, 10) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lpad(a.s, 10, 'x') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lpad(a.str, 10) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE lpad(a.str, 10, 'x') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.s, 10) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.s, 10, 'x') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.str, 10) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.str, 10, 'x') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE to_str(a.ts, 'yyyy-MM-dd') > ''",
             };
 
             for (String sql : queries) {
                 assertMatchesReference(sql);
-                final String below = planFrom(sql, "Hash Right Outer Join Light");
+                final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertFalse("Expected no scan filter below RIGHT JOIN for: " + sql + '\n' + below,
                         below.contains("Filter"));
             }
@@ -504,7 +729,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "%a%1%");
             final String bindLikeSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.s LIKE $1";
             assertMatchesReference(bindLikeSql);
-            final String bindLikeBelow = planFrom(bindLikeSql, "Hash Right Outer Join Light");
+            final String bindLikeBelow = planFrom(bindLikeSql, "Hash Join Light");
             Assert.assertTrue(bindLikeBelow, bindLikeBelow.contains("filter: 0<id"));
             Assert.assertFalse(bindLikeBelow, bindLikeBelow.contains("$1"));
         });
@@ -525,7 +750,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             };
             for (String[] c : cheapCases) {
                 assertMatchesReference(c[0]);
-                final String below = planFrom(c[0], "Hash Right Outer Join Light");
+                final String below = planFrom(c[0], "Hash Join Light");
                 Assert.assertTrue(c[0] + '\n' + below, below.contains(c[1]));
             }
 
@@ -536,7 +761,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }
             final String manyCheapSql = manyCheap.toString();
             assertMatchesReference(manyCheapSql);
-            final String manyBelow = planFrom(manyCheapSql, "Hash Right Outer Join Light");
+            final String manyBelow = planFrom(manyCheapSql, "Hash Join Light");
             Assert.assertTrue(manyBelow, manyBelow.contains("Async JIT Filter") || manyBelow.contains("Filter"));
             Assert.assertTrue(manyBelow, manyBelow.contains("c!=-35"));
         });
@@ -562,7 +787,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
             for (String sql : queries) {
                 assertMatchesReference(sql);
-                final String below = planFrom(sql, "Hash Right Outer Join Light");
+                final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
                         below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
                 Assert.assertFalse("Expected expensive conjunct dropped from scan for: " + sql + '\n' + below,
@@ -581,7 +806,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String intervalAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
                     + " WHERE a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
             assertMatchesReference(intervalAndMd5);
-            final String intervalBelow = planFrom(intervalAndMd5, "Hash Right Outer Join Light");
+            final String intervalBelow = planFrom(intervalAndMd5, "Hash Join Light");
             Assert.assertTrue(intervalBelow, intervalBelow.contains("Interval forward scan on: a"));
             Assert.assertFalse(intervalBelow, intervalBelow.contains("md5("));
 
@@ -589,7 +814,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String idxEqAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
                     + " WHERE a.idx_sym = 's1' AND md5(a.s) IS NOT NULL";
             assertMatchesReference(idxEqAndMd5);
-            final String idxEqBelow = planFrom(idxEqAndMd5, "Hash Right Outer Join Light");
+            final String idxEqBelow = planFrom(idxEqAndMd5, "Hash Join Light");
             Assert.assertTrue(idxEqBelow, idxEqBelow.contains("Index forward scan on: idx_sym")
                     || idxEqBelow.contains("Covering Index"));
             Assert.assertFalse(idxEqBelow, idxEqBelow.contains("md5("));
@@ -598,7 +823,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String idxPatAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
                     + " WHERE a.idx_sym ~ '^s1' AND md5(a.s) IS NOT NULL";
             assertMatchesReference(idxPatAndMd5);
-            final String idxPatBelow = planFrom(idxPatAndMd5, "Hash Right Outer Join Light");
+            final String idxPatBelow = planFrom(idxPatAndMd5, "Hash Join Light");
             Assert.assertTrue(idxPatBelow, idxPatBelow.contains("idx_sym ~ ^s1"));
             Assert.assertFalse(idxPatBelow, idxPatBelow.contains("md5("));
         });
@@ -618,14 +843,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         // DIRECT expensive predicate dropped in ALL (jit, parallel) modes
                         final String directMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL";
                         assertMatchesReference(directMd5);
-                        final String directMd5Below = planFrom(directMd5, "Hash Right Outer Join Light");
+                        final String directMd5Below = planFrom(directMd5, "Hash Join Light");
                         Assert.assertFalse("jit=" + jitMode + ", parallel=" + isParallel + '\n' + directMd5Below,
                                 directMd5Below.contains("Filter"));
 
                         // DIRECT cheap + expensive -> cheap kept, expensive dropped in ALL modes
                         final String directMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
                         assertMatchesReference(directMixed);
-                        final String directMixedBelow = planFrom(directMixed, "Hash Right Outer Join Light");
+                        final String directMixedBelow = planFrom(directMixed, "Hash Join Light");
                         Assert.assertTrue(directMixedBelow, directMixedBelow.contains("filter: 0<id"));
                         Assert.assertFalse(directMixedBelow, directMixedBelow.contains("md5("));
 
@@ -655,7 +880,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertMatchesReference(reentrant);
             final String reentrantPlan = explainPlan(reentrant);
             // Neither the outer RIGHT JOIN scan nor the inner RIGHT JOIN scan should run md5 on PageFrame
-            final int firstOuterJoin = reentrantPlan.indexOf("Hash Right Outer Join Light");
+            final int firstOuterJoin = reentrantPlan.indexOf("Hash Join Light");
             Assert.assertTrue(reentrantPlan, firstOuterJoin > 0);
             // Count occurrences of md5( in the entire plan: should appear ONLY in the two post-join filters (2 times)
             Assert.assertEquals(reentrantPlan, 2, countOccurrences(reentrantPlan, "md5("));
@@ -670,21 +895,21 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // Equi FULL JOIN: drops md5 from scan (eliminates double evaluation), keeps cheap sibling
             final String equiFull = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
             assertMatchesReference(equiFull);
-            final String equiFullBelow = planFrom(equiFull, "Hash Full Outer Join Light");
+            final String equiFullBelow = planFrom(equiFull, "Hash Left Outer Join Light");
             Assert.assertTrue(equiFullBelow, equiFullBelow.contains("Async JIT Filter") && equiFullBelow.contains("filter: 0<id"));
             Assert.assertFalse(equiFullBelow, equiFullBelow.contains("md5("));
 
             // Non-equi FULL JOIN: master is outer loop (DIRECT, scanned once), so keeps cheap sibling and drops md5
             final String nonEquiFullMixed = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
             assertMatchesReference(nonEquiFullMixed);
-            final String nonEquiFullMixedBelow = planFrom(nonEquiFullMixed, "Nested Loop Full Join");
+            final String nonEquiFullMixedBelow = planFrom(nonEquiFullMixed, "Nested Loop Left Join");
             Assert.assertTrue(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("filter: 0<id"));
             Assert.assertFalse(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("md5("));
 
             // Non-equi FULL JOIN with md5 alone -> no scan filter under Nested Loop Full Join
             final String nonEquiFullMd5 = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE md5(a.s) IS NOT NULL";
             assertMatchesReference(nonEquiFullMd5);
-            final String nonEquiFullMd5Below = planFrom(nonEquiFullMd5, "Nested Loop Full Join");
+            final String nonEquiFullMd5Below = planFrom(nonEquiFullMd5, "Nested Loop Left Join");
             Assert.assertFalse(nonEquiFullMd5Below, nonEquiFullMd5Below.contains("Filter"));
         });
     }
@@ -709,6 +934,29 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertTrue(exprComplexity("glob(str, '*a*')") >= Function.COMPLEXITY_REGEX);
             Assert.assertTrue(exprComplexity("json_extract(j, '$.k') = 'v1'") >= Function.COMPLEXITY_JSON);
             Assert.assertTrue(exprComplexity("geo_distance_meters(lat, lon, 0.0, 0.0) < 100") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("replace(s, 'a', 'b') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("replace(str, 'a', 'b') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lower(s) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lower(str) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("upper(s) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("upper(str) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("split_part(s, 'a', 1) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("split_part(str, 'a', 1) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("split_part(str, 'a'::char, 1) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lpad(s, 10) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lpad(s, 10, 'x') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lpad(str, 10) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("lpad(str, 10, 'x') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("rpad(s, 10) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("rpad(s, 10, 'x') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("rpad(str, 10) > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("rpad(str, 10, 'x') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("to_str(ts, 'yyyy-MM-dd') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("to_str(ts::date, 'yyyy-MM-dd') > ''") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("array_sort(ARRAY[lat, lon])[1] >= 0") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("array_sort(ARRAY[lat, lon], true)[1] >= 0") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("array_sort(ARRAY[lat, lon], true, true)[1] >= 0") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("matmul(ARRAY[[lat, lon]], ARRAY[[lat], [lon]])[1, 1] >= 0") >= Function.COMPLEXITY_GEO);
 
             bindVariableService.clear();
             bindVariableService.setStr(0, "%a%");
@@ -743,17 +991,18 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             execute("CREATE TABLE d (k INT)");
             execute("INSERT INTO d VALUES (1), (2), (NULL), (NULL)");
 
-            // md5 is written FIRST, before cheap a.c > 0; addNullExtensionFilters on the intermediate
-            // RIGHT JOIN must pick 0<a.c rather than md5(a.s) is not null, and a's scan must keep 0<c only.
+            // md5 is written FIRST, before cheap a.c > 0; both RIGHT JOINs are downgraded to INNER,
+            // a's scan keeps 0<c only, neither intermediate nor final post-join filter repeats 0<a.c,
+            // and md5 runs only once in the outermost post-join filter.
             final String sql = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
                     + " WHERE md5(a.s) IS NOT NULL AND a.c > 0";
             assertMatchesReference(sql);
             final String plan = explainPlan(sql);
-            // md5 must appear ONLY ONCE (on the outermost post-join filter), NOT on intermediate RIGHT JOIN or scan of a
             Assert.assertEquals(plan, 1, countOccurrences(plan, "md5("));
-            final String belowOuter = planFrom(sql, "Hash Right Outer Join Light");
-            Assert.assertTrue(belowOuter, belowOuter.contains("Filter filter: 0<a.c"));
-            Assert.assertTrue(belowOuter, belowOuter.contains("filter: 0<c"));
+            Assert.assertEquals(plan, 2, countOccurrences(plan, "Hash Join Light"));
+            Assert.assertFalse(plan, plan.contains("Hash Right Outer Join"));
+            Assert.assertFalse(plan, plan.contains("0<a.c"));
+            Assert.assertTrue(plan, plan.contains("filter: 0<c"));
 
             // Also verify equality (resolved via isFalseOnNullRow, not hasNullRejectingOperand) beats earlier md5
             final String sqlEq = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
@@ -761,9 +1010,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertMatchesReference(sqlEq);
             final String planEq = explainPlan(sqlEq);
             Assert.assertEquals(planEq, 1, countOccurrences(planEq, "md5("));
-            final String belowOuterEq = planFrom(sqlEq, "Hash Right Outer Join Light");
-            Assert.assertTrue(belowOuterEq, belowOuterEq.contains("Filter filter: a.c=1"));
-            Assert.assertTrue(belowOuterEq, belowOuterEq.contains("filter: c=1"));
+            Assert.assertEquals(planEq, 2, countOccurrences(planEq, "Hash Join Light"));
+            Assert.assertFalse(planEq, planEq.contains("Hash Right Outer Join"));
+            Assert.assertFalse(planEq, planEq.contains("a.c=1"));
+            Assert.assertTrue(planEq, planEq.contains("filter: c=1"));
         });
     }
 
@@ -830,7 +1080,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String outerWhereSubq = "SELECT * FROM (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)"
                     + " WHERE id > 0 AND md5(s) IS NOT NULL";
             assertMatchesReference(outerWhereSubq);
-            final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Right Outer Join Light");
+            final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Join Light");
             Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains("Async JIT Filter") && outerWhereBelow.contains("filter: 0<id"));
             Assert.assertFalse(outerWhereBelow, outerWhereBelow.contains("md5("));
 
@@ -838,21 +1088,21 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String cteSql = "WITH j AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)"
                     + " SELECT id, k FROM j WHERE md5(s) IS NOT NULL";
             assertMatchesReference(cteSql);
-            final String cteBelow = planFrom(cteSql, "Hash Right Outer Join Light");
+            final String cteBelow = planFrom(cteSql, "Hash Join Light");
             Assert.assertFalse(cteBelow, cteBelow.contains("md5("));
 
             // View wrapping RIGHT JOIN
             execute("CREATE VIEW v_rj AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)");
             final String viewSql = "SELECT id, k FROM v_rj WHERE md5(s) IS NOT NULL";
             assertMatchesReference(viewSql);
-            final String viewBelow = planFrom(viewSql, "Hash Right Outer Join Light");
+            final String viewBelow = planFrom(viewSql, "Hash Join Light");
             Assert.assertFalse(viewBelow, viewBelow.contains("md5("));
 
             // UNION ALL on left of RIGHT JOIN: md5 dropped from both branches
             final String unionSql = "SELECT u.id, b.k FROM (SELECT id, s FROM a UNION ALL SELECT id, s FROM a) u"
                     + " RIGHT JOIN b ON u.id = b.k WHERE u.id > 0 AND md5(u.s) IS NOT NULL";
             assertMatchesReference(unionSql);
-            final String unionBelow = planFrom(unionSql, "Hash Right Outer Join Light");
+            final String unionBelow = planFrom(unionSql, "Hash Join Light");
             Assert.assertFalse(unionBelow, unionBelow.contains("md5("));
             Assert.assertTrue(unionBelow, unionBelow.contains("filter: 0<id"));
 
@@ -860,14 +1110,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String userOwnWhere = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE md5(s) IS NOT NULL) sub"
                     + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0";
             assertMatchesReference(userOwnWhere);
-            final String userOwnBelow = planFrom(userOwnWhere, "Hash Right Outer Join Light");
+            final String userOwnBelow = planFrom(userOwnWhere, "Hash Join Light");
             Assert.assertTrue(userOwnBelow, userOwnBelow.contains("md5(s) is not null"));
 
             // Timestamp offset (and_offset) pushdown through subquery + md5 sibling
             final String offsetSql = "SELECT sub.id, b.k FROM (SELECT id, s, dateadd('h', 1, ts) ts2 FROM a) sub"
                     + " RIGHT JOIN b ON sub.id = b.k WHERE sub.ts2 IN '2024-01-05' AND md5(sub.s) IS NOT NULL";
             assertMatchesReference(offsetSql);
-            final String offsetBelow = planFrom(offsetSql, "Hash Right Outer Join Light");
+            final String offsetBelow = planFrom(offsetSql, "Hash Join Light");
             Assert.assertTrue(offsetBelow, offsetBelow.contains("Interval forward scan on: a"));
             Assert.assertFalse(offsetBelow, offsetBelow.contains("md5("));
 
@@ -875,7 +1125,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String latestByEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
                     + " RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL";
             assertMatchesReference(latestByEqui);
-            final String latestByEquiBelow = planFrom(latestByEqui, "Hash Right Outer Join Light");
+            final String latestByEquiBelow = planFrom(latestByEqui, "Hash Join Light");
             Assert.assertFalse(latestByEquiBelow, latestByEquiBelow.contains("md5("));
 
             final String latestByNonEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
@@ -888,7 +1138,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String latestOnEqui = "SELECT s.id, b.k FROM (SELECT * FROM a LATEST ON ts PARTITION BY sym) s"
                     + " RIGHT JOIN b ON s.id = b.k WHERE md5(s.s) IS NOT NULL";
             assertMatchesReference(latestOnEqui);
-            final String latestOnEquiBelow = planFrom(latestOnEqui, "Hash Right Outer Join Light");
+            final String latestOnEquiBelow = planFrom(latestOnEqui, "Hash Join Light");
             Assert.assertFalse(latestOnEquiBelow, latestOnEquiBelow.contains("md5("));
 
             final String latestOnNonEqui = "SELECT s.id, b.k FROM (SELECT * FROM a LATEST ON ts PARTITION BY sym) s"
@@ -908,7 +1158,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // Native Parquet partition: DIRECT drops md5 and keeps cheap JIT filter
             final String equiMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
             assertMatchesReference(equiMixed);
-            final String equiMixedBelow = planFrom(equiMixed, "Hash Right Outer Join Light");
+            final String equiMixedBelow = planFrom(equiMixed, "Hash Join Light");
             Assert.assertTrue(equiMixedBelow, equiMixedBelow.contains("filter: 0<id"));
             Assert.assertFalse(equiMixedBelow, equiMixedBelow.contains("md5("));
 

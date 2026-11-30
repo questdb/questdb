@@ -181,6 +181,11 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, TernaryFunction.super.getComplexity());
+        }
+
+        @Override
         public Function getLeft() {
             return value;
         }

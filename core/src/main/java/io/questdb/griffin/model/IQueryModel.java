@@ -557,6 +557,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
      */
     ExpressionNode getLateralCountCoalesceGuard();
 
+    // True for a master-nulling join (RIGHT/FULL) whose master-side NULL-extended rows are guaranteed
+    // rejected by a stable WHERE conjunct anchored at or after this join.
+    boolean isMasterNullRejected();
+
     // True for a LEFT join without join keys that may run after the RIGHT and FULL joins with join keys
     // written after it, see SqlOptimiser.constrainRightAndFullJoinsAfterPrefix(). Run there, it returns a
     // row that such a join NULL-extends once, with NULL in its own columns, see OuterJoinNullCheck.
@@ -714,6 +718,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setLimitAdvice(ExpressionNode lo, ExpressionNode hi);
 
     void setLimitPosition(int limitPosition);
+
+    void setMasterNullRejected(boolean masterNullRejected);
 
     void setMetadataVersion(long metadataVersion);
 

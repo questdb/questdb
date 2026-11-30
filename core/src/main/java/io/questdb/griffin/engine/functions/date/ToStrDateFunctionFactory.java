@@ -108,6 +108,11 @@ public class ToStrDateFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public CharSequence getStrA(Record rec) {
             return toSink(rec, sinkA);
         }

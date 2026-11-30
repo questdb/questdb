@@ -94,17 +94,41 @@ public class ExpressionNodeTest {
                 ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED
         }) {
             node.scanFilterCopyKind = kind;
+            node.scanFilterCopyId = 7;
+            node.scanFilterOriginId = 9;
+            node.scanFilterOriginExecPos = 2;
+            node.isNullExtensionFilter = true;
             node.clear();
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
+            Assert.assertEquals(0, node.scanFilterCopyId);
+            Assert.assertEquals(0, node.scanFilterOriginId);
+            Assert.assertEquals(-1, node.scanFilterOriginExecPos);
+            Assert.assertFalse(node.isNullExtensionFilter);
 
             node.scanFilterCopyKind = kind;
+            node.scanFilterCopyId = 7;
+            node.scanFilterOriginId = 9;
+            node.scanFilterOriginExecPos = 2;
+            node.isNullExtensionFilter = true;
             node.of(ExpressionNode.OPERATION, "=", 0, 0);
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
+            Assert.assertEquals(0, node.scanFilterCopyId);
+            Assert.assertEquals(0, node.scanFilterOriginId);
+            Assert.assertEquals(-1, node.scanFilterOriginExecPos);
+            Assert.assertFalse(node.isNullExtensionFilter);
 
             node.scanFilterCopyKind = kind;
+            node.scanFilterCopyId = 7;
+            node.scanFilterOriginId = 9;
+            node.scanFilterOriginExecPos = 2;
+            node.isNullExtensionFilter = true;
             pool.clear();
             Assert.assertSame(node, pool.next());
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
+            Assert.assertEquals(0, node.scanFilterCopyId);
+            Assert.assertEquals(0, node.scanFilterOriginId);
+            Assert.assertEquals(-1, node.scanFilterOriginExecPos);
+            Assert.assertFalse(node.isNullExtensionFilter);
         }
     }
 
@@ -185,20 +209,43 @@ public class ExpressionNodeTest {
             node.rhs = pool.next().of(ExpressionNode.CONSTANT, "'a'", 0, 0);
             node.paramCount = 2;
             node.scanFilterCopyKind = kind;
+            node.scanFilterCopyId = 11;
+            node.scanFilterOriginId = 13;
+            node.scanFilterOriginExecPos = 3;
+            node.isNullExtensionFilter = true;
 
             final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
             Assert.assertNotSame(node, clone);
             Assert.assertEquals(kind, clone.scanFilterCopyKind);
+            Assert.assertEquals(11, clone.scanFilterCopyId);
+            Assert.assertEquals(13, clone.scanFilterOriginId);
+            Assert.assertEquals(3, clone.scanFilterOriginExecPos);
+            Assert.assertTrue(clone.isNullExtensionFilter);
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, clone.lhs.scanFilterCopyKind);
+            Assert.assertEquals(0, clone.lhs.scanFilterCopyId);
+            Assert.assertEquals(-1, clone.lhs.scanFilterOriginExecPos);
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, clone.rhs.scanFilterCopyKind);
 
             final ExpressionNode copy = pool.next().copyFrom(node);
             Assert.assertEquals(kind, copy.scanFilterCopyKind);
+            Assert.assertEquals(11, copy.scanFilterCopyId);
+            Assert.assertEquals(13, copy.scanFilterOriginId);
+            Assert.assertEquals(3, copy.scanFilterOriginExecPos);
+            Assert.assertTrue(copy.isNullExtensionFilter);
 
             node.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_NONE;
+            node.scanFilterCopyId = 0;
+            node.scanFilterOriginId = 0;
+            node.scanFilterOriginExecPos = -1;
+            node.isNullExtensionFilter = false;
             Assert.assertEquals(kind, clone.scanFilterCopyKind);
+            Assert.assertEquals(11, clone.scanFilterCopyId);
             copy.copyFrom(node);
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, copy.scanFilterCopyKind);
+            Assert.assertEquals(0, copy.scanFilterCopyId);
+            Assert.assertEquals(0, copy.scanFilterOriginId);
+            Assert.assertEquals(-1, copy.scanFilterOriginExecPos);
+            Assert.assertFalse(copy.isNullExtensionFilter);
             Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, ExpressionNode.deepClone(pool, node).scanFilterCopyKind);
         }
     }
