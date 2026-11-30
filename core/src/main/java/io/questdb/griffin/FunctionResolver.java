@@ -152,8 +152,8 @@ import static io.questdb.griffin.SqlKeywords.*;
  * Resolves and constructs functions for every consumer that builds them: literal constants, bind variables and
  * calls. A call resolves in phases over its already-built and folded ({@link #foldArgument}) arguments -
  * {@link #resolveCast}, then {@link #selectOverload}, both driven by {@link #resolveCastOrOverload}, then
- * {@link #coerceArguments} - and is then constructed by {@link #createFunction}, once {@link #convertTemporalText}
- * converted its runtime-constant text, or admitted unconstructed by {@link #admitUnconstructed}. Arguments are
+ * {@link #coerceArguments} - and is then constructed by {@link #createFunction}, which converts its runtime-constant
+ * text, see {@link #convertTemporalText}, or admitted unconstructed by {@link #admitUnconstructed}. Arguments are
  * functions: constants, columns, and the placeholders of calls left unconstructed. Every phase but
  * {@link #resolveCast} releases the arguments when it fails.
  */
@@ -942,14 +942,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         equalityPositions.add(rightPosition);
         resolveCastOrOverload("=", rightPosition, equalityArgs, equalityPositions, null, 0, executionContext);
         coerceArguments(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, TimestampTextError.INVALID_DATE, executionContext);
-        convertTemporalText(selectedOverload, equalityArgs, equalityPositions);
         return createFunction(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, executionContext);
     }
 
     /**
      * Constructs a previously selected overload without parsing or resolving an expression.
-     * Argument types, required constants, implicit casts and the conversion of runtime-constant
-     * text must already have been resolved, see {@link #coerceArguments} and {@link #convertTemporalText}.
+     * Argument types, required constants and implicit casts must already have been resolved, see
+     * {@link #coerceArguments}. Runtime-constant text that a TIMESTAMP or DATE parameter receives
+     * reaches the factory converted, see {@link #convertTemporalText}, so every caller gets a call
+     * that parses the text once per cursor; a caller that records the conversion converts first.
      * The factory may modify both argument lists. Argument ownership is transferred to the
      * returned function on success, or released here on failure; callers must not close the
      * arguments separately. The argument list is cleared after a successful transfer.
@@ -965,6 +966,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         final FunctionFactory factory = overload.getFactory();
         try {
             admitRequirements(factory.getExecutionRequirements(), position, name, false, executionContext);
+            convertTemporalText(overload, args, argPositions);
         } catch (Throwable th) {
             Misc.freeObjList(args, th);
             throw th;

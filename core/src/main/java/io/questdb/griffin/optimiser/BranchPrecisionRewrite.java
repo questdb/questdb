@@ -56,7 +56,8 @@ import io.questdb.std.ObjectPool;
  * instants and exact arguments, and any other call is exact when every argument is exact or reads no column.</li>
  * </ul>
  * Every call over the column binds again over the branch's column through {@link OptimiserContext#bindCall}, as the
- * same SQL would bind at the branch's precision, so a comparison with a constant of the operation's precision takes
+ * same SQL would bind at the branch's precision, over the arguments the SQL spells rather than the conversions the
+ * call's binding inserted for the operation's column, so a comparison with a constant of the operation's precision takes
  * the binder's exact rounding: a lower bound rounds up and an upper bound down, an equality with a value the branch
  * cannot hold folds to false and its negation to true, and an IN element the branch cannot hold drops out. Bind
  * variables and runtime constants stay as they are; the comparison rounds them the same way when it evaluates them.
@@ -114,6 +115,16 @@ final class BranchPrecisionRewrite {
         return ComparisonOperator.of(name) != null || SqlKeywords.isInKeyword(name) || SqlKeywords.isBetweenKeyword(name);
     }
 
+    /**
+     * The argument as the SQL spells it: a conversion the binding inserted for it, see
+     * {@link FunctionExpression#isConversion()}, gives way to the argument it converts. The call decided the conversion
+     * for the operation's column, so the call bound again over the branch's column decides it for that column.
+     */
+    private static BoundExpression spelledArgument(FunctionExpression call, int index) {
+        final BoundExpression argument = call.argumentAt(index);
+        return argument instanceof FunctionExpression conversion && conversion.isConversion() ? conversion.argumentAt(0) : argument;
+    }
+
     // A cast to DATE or a timestamp; a cast returns its target type.
     private static boolean isTemporalCast(FunctionExpression call) {
         final int target = call.getDataType();
@@ -148,7 +159,7 @@ final class BranchPrecisionRewrite {
         boolean isTimestampCompared = true;
         boolean isValue = true;
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final BoundExpression argument = call.argumentAt(i);
+            final BoundExpression argument = spelledArgument(call, i);
             final int kind = classify(argument);
             hasInstant |= kind == INSTANT;
             isExact &= kind != NOT_EXACT;
@@ -208,7 +219,7 @@ final class BranchPrecisionRewrite {
         final int mark = rebuiltArguments.size();
         try {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                rebuiltArguments.add(rebuild(call.argumentAt(i), output));
+                rebuiltArguments.add(rebuild(spelledArgument(call, i), output));
             }
             callArguments.clear();
             for (int i = mark, n = rebuiltArguments.size(); i < n; i++) {

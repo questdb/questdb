@@ -53,8 +53,6 @@ public final class BoundExpressionRewriter implements Mutable {
             | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM;
     private final ObjList<BoundExpression> tmpArguments;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
-    private final ObjList<BoundExpression> conversionArguments = new ObjList<>(2);
-    private final IntList conversionPositions = new IntList(2);
     private final ObjectPool<ColumnExpression> columns;
     private final ObjectPool<ConstantExpression> constants;
     private final FunctionFactoryCache functionFactoryCache;
@@ -565,15 +563,8 @@ public final class BoundExpressionRewriter implements Mutable {
                     (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
             if (type != argument.getDataType()) {
                 final int position = call.getArgumentPosition(i);
-                conversionArguments.clear();
-                conversionPositions.clear();
-                conversionArguments.add(argument);
-                conversionArguments.add(types.next().of(type, position));
-                conversionPositions.add(position);
-                conversionPositions.add(position);
-                arguments.setQuick(i, functions.next().of(TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i)),
-                        conversionArguments, conversionPositions, type, argument.getFunctionFlags(), position));
-                conversionArguments.clear();
+                arguments.setQuick(i, functions.next().ofConversion(TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i)),
+                        argument, types.next().of(type, position), position));
             }
         }
         return call;
