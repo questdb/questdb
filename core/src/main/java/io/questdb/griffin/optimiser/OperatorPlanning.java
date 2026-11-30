@@ -233,21 +233,17 @@ final class OperatorPlanning implements Mutable {
      * id, {@code isRandomAccessRead}, or again, needs no copy, see {@link #isCopyNeeded}, or none can hold them: the
      * plan, as its consumer reads them, above filters and projections, so the copy holds the fewest and narrowest rows;
      * unless the plan has a value no copy holds, such as a RECORD, see {@link PlanToFactoryRules#copyRejectedColumn}:
-     * then the input under a filter, a LIMIT, a sort that keeps the input order or a projection, and the master of a
-     * join, that still needs the copy. A copy for a read by row id goes only into the input whose random access the
-     * operator has, see {@link PhysicalProperties#randomAccessInput}, as under any other it gives the plan none. A node
-     * whose rows have a copy already holds no other.
+     * then the input that still needs the copy. A copy for a read by row id goes only into the input whose random
+     * access the operator has, see {@link PhysicalProperties#randomAccessInput}, as under any other it gives the plan
+     * none; a copy for a read again goes into the input whose rows a rewind of the operator computes again, see
+     * {@link #recomputedInput}. A node whose rows have a copy already holds no other.
      */
     private static LogicalPlan copyTarget(LogicalPlan plan, boolean isRandomAccessRead) {
         if (!isCopyNeeded(plan, isRandomAccessRead)) {
             return null;
         }
         while (PlanToFactoryRules.copyRejectedColumn(plan.getOutput()) >= 0) {
-            if (isRandomAccessRead) {
-                plan = PhysicalProperties.randomAccessInput(plan);
-            } else {
-                plan = PhysicalProperties.isRowPassedThrough(plan) ? plan.inputAt(0) : plan instanceof JoinPlan join ? join.getOrderedInputs().getQuick(0).getInput() : null;
-            }
+            plan = isRandomAccessRead ? PhysicalProperties.randomAccessInput(plan) : recomputedInput(plan);
             if (plan == null || !isCopyNeeded(plan, isRandomAccessRead)) {
                 return null;
             }
@@ -479,6 +475,23 @@ final class OperatorPlanning implements Mutable {
         } else {
             read.setAlgorithm(DomainReadPlan.Algorithm.REGENERATED);
         }
+    }
+
+    /**
+     * The first input a rewind of the plan reads again, see {@link PlanToFactoryRules#isRewoundInput}, that computes
+     * its rows again, see {@link #isCopyNeeded}, as {@link PhysicalProperties#rewindRecomputes} finds them; null when
+     * there is none.
+     */
+    private static @Nullable LogicalPlan recomputedInput(LogicalPlan plan) {
+        for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
+            if (PlanToFactoryRules.isRewoundInput(plan, i)) {
+                final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
+                if (isCopyNeeded(input, false)) {
+                    return input;
+                }
+            }
+        }
+        return null;
     }
 
     /**
