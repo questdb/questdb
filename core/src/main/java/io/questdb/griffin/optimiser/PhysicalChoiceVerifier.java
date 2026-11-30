@@ -291,10 +291,13 @@ final class PhysicalChoiceVerifier {
     /**
      * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
      * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
-     * see {@link PlanToFactoryRules#copyRejectedColumn}.
+     * see {@link PlanToFactoryRules#copyRejectedColumn}. A consumer that reads them once more, {@code isReadOnceMore},
+     * takes a copy that replays them under the input for one, see {@link PhysicalProperties#rewindRecomputesUncopied};
+     * one that reads them again for each row of another input does not, see {@link PhysicalProperties#rewindRecomputes}.
      */
-    private static boolean isRecomputedOnRewind(LogicalPlan input) {
-        return PhysicalProperties.rewindRecomputes(input) == PhysicalProperties.Capability.YES
+    private static boolean isRecomputedOnRewind(LogicalPlan input, boolean isReadOnceMore) {
+        return (isReadOnceMore ? PhysicalProperties.rewindRecomputesUncopied(input) : PhysicalProperties.rewindRecomputes(input))
+                == PhysicalProperties.Capability.YES
                 && PlanToFactoryRules.copyRejectedColumn(input.getOutput()) < 0;
     }
 
@@ -454,14 +457,15 @@ final class PhysicalChoiceVerifier {
             if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input.getOutput()) >= 0) {
                 return PlanVerifier.INPUT_COPY;
             }
-            switch (PlanToFactoryRules.inputAccess(plan, i)) {
+            final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, i);
+            switch (access) {
                 case BY_ROW_ID -> {
                     if (isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
                         return PlanVerifier.INPUT_RANDOM_ACCESS;
                     }
                 }
                 case REREAD, REWOUND -> {
-                    if (isRecomputedOnRewind(input)) {
+                    if (isRecomputedOnRewind(input, access == PlanToFactoryRules.InputAccess.REREAD)) {
                         return PlanVerifier.INPUT_RECOMPUTED;
                     }
                 }
@@ -486,7 +490,7 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final boolean isNeeded = switch (copy) {
-            case REPLAY -> PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
+            case REPLAY -> PhysicalProperties.rewindRecomputesUncopiedWithoutCopy(plan) == PhysicalProperties.Capability.YES;
             case RANDOM_ACCESS ->
                     PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES
                             || PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;

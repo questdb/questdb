@@ -1517,15 +1517,15 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }
             // A SAMPLE BY over the copy computes its rows from the copy again, as it did before the copy.
             assertCopyCount(compiler, context, "SELECT ts, k, sum(c) s FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1m LIMIT -100) SAMPLE BY 1h LIMIT -5", 1);
-            // A UNION ALL shows no copy under it, so the LIMIT over it makes one. Its last rows are those of its second
-            // query, which a hash GROUP BY returns in order only outside a UNION.
-            assertCopyCount(
-                    compiler,
-                    context,
-                    "SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1h UNION ALL SELECT ts, k, count() c FROM t SAMPLE BY 1h) LIMIT -5",
-                    "SELECT ts, k, count() c FROM t SAMPLE BY 1h LIMIT -5",
-                    1
-            );
+            // A UNION ALL shows no copy under it, so the LIMIT over it makes one: the new planner over each stream input
+            // of the UNION, which a rewind reads again, see testRereadCopiesStreamInputsOfJoinsAndUnions, and the legacy
+            // planner over the UNION. Its last rows are those of its second query, which a hash GROUP BY returns in order
+            // only outside a UNION.
+            final String union = "SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1h UNION ALL SELECT ts, k, count() c FROM t SAMPLE BY 1h) LIMIT -5";
+            final String lastRows = "SELECT ts, k, count() c FROM t SAMPLE BY 1h LIMIT -5";
+            assertCopyCount(compiler, context, union, lastRows, 2);
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            assertCopyCount(compiler, context, union, lastRows, 1);
         });
     }
 

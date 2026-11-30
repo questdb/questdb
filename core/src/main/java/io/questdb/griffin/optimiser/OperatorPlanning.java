@@ -194,11 +194,11 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Has the consumer of {@code input} read the copy {@code copy} of the input's rows, see
-     * {@link LogicalPlan#getOutputCopy()}, at the node {@link #copyTarget} finds; returns whether it does.
+     * Has the consumer of {@code input}, which reads the input's rows as {@code read} says, read the copy {@code copy} of
+     * them, see {@link LogicalPlan#getOutputCopy()}, at the node {@link #copyTarget} finds; returns whether it does.
      */
-    private static boolean copyRows(LogicalPlan input, RowCopy copy, boolean isRandomAccessRead) {
-        final LogicalPlan target = copyTarget(input, isRandomAccessRead);
+    private static boolean copyRows(LogicalPlan input, RowCopy copy, PlanToFactoryRules.InputAccess read) {
+        final LogicalPlan target = copyTarget(input, read);
         if (target == null) {
             return false;
         }
@@ -207,45 +207,45 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Has the consumer of {@code input}, which reads the input again, read the copy {@code copy} of the input's rows
-     * where rewinding the input computes them again, see {@link #copyRows}. Rows that come through filters, LIMITs and
-     * projections from a join or a set operation are joined or combined again from copies {@code inputCopy} of those
+     * Has the consumer of {@code input}, which reads the input again as {@code read} says, read the copy {@code copy}
+     * of the input's rows where rewinding the input computes them again, see {@link #copyRows}. Rows that come through
+     * filters, LIMITs and projections from a join or a set operation are joined or combined again from copies of those
      * of its inputs a rewind reads again, see {@link PlanToFactoryRules#isRewoundInput}, when each such input can be
-     * replayed: such copies hold fewer rows.
+     * replayed: such copies hold fewer rows, see {@link #rereadInputCopy}.
      */
-    private static void copyRowsForReread(LogicalPlan input, RowCopy copy, RowCopy inputCopy) {
-        if (!isCopyNeeded(input, false)) {
+    private static void copyRowsForReread(LogicalPlan input, RowCopy copy, PlanToFactoryRules.InputAccess read) {
+        if (!isCopyNeeded(input, read)) {
             return;
         }
         final LogicalPlan source = rowSource(input);
-        if (!isReplayable(source)) {
-            copyRows(input, copy, false);
+        if (!isReplayable(source, read)) {
+            copyRows(input, copy, read);
             return;
         }
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(source); i < n; i++) {
             if (PlanToFactoryRules.isRewoundInput(source, i)) {
-                copyRowsForReread(PlanToFactoryRules.accessedInput(source, i), inputCopy, inputCopy);
+                copyRowsForReread(PlanToFactoryRules.accessedInput(source, i), rereadInputCopy(read), read);
             }
         }
     }
 
     /**
-     * The node whose rows a copy of the rows of {@code plan} holds, null when the consumer, which reads the rows by row
-     * id, {@code isRandomAccessRead}, or again, needs no copy, see {@link #isCopyNeeded}, or none can hold them: the
-     * plan, as its consumer reads them, above filters and projections, so the copy holds the fewest and narrowest rows;
-     * unless the plan has a value no copy holds, such as a RECORD, see {@link PlanToFactoryRules#copyRejectedColumn}:
-     * then the input that still needs the copy. A copy for a read by row id goes only into the input whose random
-     * access the operator has, see {@link PhysicalProperties#randomAccessInput}, as under any other it gives the plan
-     * none; a copy for a read again goes into the input whose rows a rewind of the operator computes again, see
-     * {@link #recomputedInput}. A node whose rows have a copy already holds no other.
+     * The node whose rows a copy of the rows of {@code plan} holds, null when the consumer, which reads the rows as
+     * {@code read} says, needs no copy, see {@link #isCopyNeeded}, or none can hold them: the plan, as its consumer
+     * reads them, above filters and projections, so the copy holds the fewest and narrowest rows; unless the plan has a
+     * value no copy holds, such as a RECORD, see {@link PlanToFactoryRules#copyRejectedColumn}: then the input that
+     * still needs the copy. A copy for a read by row id goes only into the input whose random access the operator has,
+     * see {@link PhysicalProperties#randomAccessInput}, as under any other it gives the plan none; a copy for a read
+     * again goes into the input whose rows a rewind of the operator computes again, see {@link #recomputedInput}. A
+     * node whose rows have a copy already holds no other.
      */
-    private static LogicalPlan copyTarget(LogicalPlan plan, boolean isRandomAccessRead) {
-        if (!isCopyNeeded(plan, isRandomAccessRead)) {
+    private static LogicalPlan copyTarget(LogicalPlan plan, PlanToFactoryRules.InputAccess read) {
+        if (!isCopyNeeded(plan, read)) {
             return null;
         }
         while (PlanToFactoryRules.copyRejectedColumn(plan.getOutput()) >= 0) {
-            plan = isRandomAccessRead ? PhysicalProperties.randomAccessInput(plan) : recomputedInput(plan);
-            if (plan == null || !isCopyNeeded(plan, isRandomAccessRead)) {
+            plan = read == PlanToFactoryRules.InputAccess.BY_ROW_ID ? PhysicalProperties.randomAccessInput(plan) : recomputedInput(plan, read);
+            if (plan == null || !isCopyNeeded(plan, read)) {
                 return null;
             }
         }
@@ -342,15 +342,23 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when a consumer that reads the rows of the plan by row id, {@code isRandomAccessRead}, or again, reads a
-     * copy of them, see {@link #copyRows}: the plan lacks random access because a stream GROUP BY under it does, see
-     * {@link PhysicalProperties#isRandomAccessLostToStream}, or rewinding it computes them again, see
+     * True when a consumer that reads the rows of the plan as {@code read} says reads a copy of them, see
+     * {@link #copyRows}: by row id, the plan lacks random access because a stream GROUP BY under it does, see
+     * {@link PhysicalProperties#isRandomAccessLostToStream}; again, rewinding it computes them again. A consumer that
+     * reads them once more takes a copy only where no copy holds them on their way, see
+     * {@link PhysicalProperties#rewindRecomputesUncopied}: a copy under the plan that replays them already spares the
+     * second run while it holds them, which is all another such copy could do. A consumer that reads them again for
+     * each row of another input takes one wherever they come from a copy that may read its input again, see
      * {@link PhysicalProperties#rewindRecomputes}. The copy stands in for the map of a hash GROUP BY, which gives row
      * ids, replays its rows and only the query memory limit bounds.
      */
-    private static boolean isCopyNeeded(LogicalPlan plan, boolean isRandomAccessRead) {
-        return (isRandomAccessRead ? PhysicalProperties.isRandomAccessLostToStream(plan) : PhysicalProperties.rewindRecomputes(plan))
-                == PhysicalProperties.Capability.YES;
+    private static boolean isCopyNeeded(LogicalPlan plan, PlanToFactoryRules.InputAccess read) {
+        return switch (read) {
+            case BY_ROW_ID -> PhysicalProperties.isRandomAccessLostToStream(plan);
+            case REREAD -> PhysicalProperties.rewindRecomputesUncopied(plan);
+            case REWOUND -> PhysicalProperties.rewindRecomputes(plan);
+            case ONCE, MAYBE_BY_ROW_ID -> throw new IllegalStateException("no copy serves a read of the rows once");
+        } == PhysicalProperties.Capability.YES;
     }
 
     private static boolean isEncodedKey(WindowSpec spec, OutputSchema input) {
@@ -433,22 +441,22 @@ final class OperatorPlanning implements Mutable {
      * True when a consumer that reads the rows of the plan by row id reads them from a copy, see {@link #copyRows}.
      */
     private static boolean isRandomAccessCopyable(LogicalPlan plan) {
-        return copyTarget(plan, true) != null;
+        return copyTarget(plan, PlanToFactoryRules.InputAccess.BY_ROW_ID) != null;
     }
 
     /**
      * True when the plan is a join or a set operation each of whose inputs a rewind reads again, see
-     * {@link PlanToFactoryRules#isRewoundInput}, computes no rows again or can be replayed, see
+     * {@link PlanToFactoryRules#isRewoundInput}, computes no rows again for the read or can be replayed, see
      * {@link #copyRowsForReread}.
      */
-    private static boolean isReplayable(LogicalPlan plan) {
+    private static boolean isReplayable(LogicalPlan plan, PlanToFactoryRules.InputAccess read) {
         if (!(plan instanceof JoinPlan) && !(plan instanceof SetOperationPlan)) {
             return false;
         }
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
             if (PlanToFactoryRules.isRewoundInput(plan, i)) {
                 final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
-                if (isCopyNeeded(input, false) && !isReplayable(rowSource(input)) && copyTarget(input, false) == null) {
+                if (isCopyNeeded(input, read) && !isReplayable(rowSource(input), read) && copyTarget(input, read) == null) {
                     return false;
                 }
             }
@@ -480,17 +488,27 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The first input a rewind of the plan reads again, see {@link PlanToFactoryRules#isRewoundInput}, that computes
-     * its rows again, see {@link #isCopyNeeded}, as {@link PhysicalProperties#rewindRecomputes} finds them; null when
-     * the plan computes them again itself, as a stream GROUP BY does.
+     * its rows again for the read, see {@link #isCopyNeeded}; null when the plan computes them again itself, as a
+     * stream GROUP BY does.
      */
-    private static @Nullable LogicalPlan recomputedInput(LogicalPlan plan) {
+    private static @Nullable LogicalPlan recomputedInput(LogicalPlan plan, PlanToFactoryRules.InputAccess read) {
         LogicalPlan recomputed = null;
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n && recomputed == null; i++) {
-            if (PlanToFactoryRules.isRewoundInput(plan, i) && isCopyNeeded(PlanToFactoryRules.accessedInput(plan, i), false)) {
+            if (PlanToFactoryRules.isRewoundInput(plan, i) && isCopyNeeded(PlanToFactoryRules.accessedInput(plan, i), read)) {
                 recomputed = PlanToFactoryRules.accessedInput(plan, i);
             }
         }
         return recomputed;
+    }
+
+    /**
+     * The copy that holds the rows of an input of a join or a set operation a consumer that reads its rows again as
+     * {@code read} says replays, see {@link #copyRowsForReread}: one that replays them for a consumer that reads them
+     * once more, and one with row ids, which fails at the memory limit, for a consumer that reads them again for each
+     * row of another input.
+     */
+    private static RowCopy rereadInputCopy(PlanToFactoryRules.InputAccess read) {
+        return read == PlanToFactoryRules.InputAccess.REREAD ? RowCopy.REPLAY : RowCopy.RANDOM_ACCESS;
     }
 
     /**
@@ -601,16 +619,16 @@ final class OperatorPlanning implements Mutable {
             case BY_ROW_ID -> {
                 // the first step reads the master by row id
                 final boolean isBatched = ordered != null && ordered.getQuick(Math.max(index, 1)).getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH;
-                if (!copyRows(input, isBatched ? RowCopy.RANDOM_ACCESS_IN_BATCHES : RowCopy.RANDOM_ACCESS, true)
+                if (!copyRows(input, isBatched ? RowCopy.RANDOM_ACCESS_IN_BATCHES : RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.BY_ROW_ID)
                         && step != null && step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL && input.getOutputCopy() == null
                         && !isRandomAccess(input)) {
                     input.setOutputCopy(RowCopy.JOIN_RANDOM_ACCESS);
                 }
             }
             case REREAD -> copyRowsForReread(input,
-                    PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY, RowCopy.REPLAY);
+                    PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
             case REWOUND -> {
-                copyRowsForReread(input, RowCopy.RANDOM_ACCESS, RowCopy.RANDOM_ACCESS);
+                copyRowsForReread(input, RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.REWOUND);
                 if (step != null && input.getOutputCopy() == null && isSlaveMaterialized((JoinPlan) consumer, step)) {
                     input.setOutputCopy(RowCopy.JOIN_CACHE);
                 }
