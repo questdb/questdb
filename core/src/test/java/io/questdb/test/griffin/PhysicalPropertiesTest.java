@@ -40,6 +40,7 @@ import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
@@ -382,7 +383,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMarkoutMasterRandomAccessAndLongSequenceSlave() throws Exception {
+    public void testMarkoutMasterRandomAccessAndOrderedSlave() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
             execute("INSERT INTO orders VALUES (1, 0::TIMESTAMP), (2, 1::TIMESTAMP)");
@@ -399,8 +400,8 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 final JoinInput master = join.getOrderedInputs().getQuick(0);
                 final JoinInput slave = join.getOrderedInputs().getQuick(1);
                 Assert.assertEquals(Capability.YES, PhysicalProperties.supportsRandomAccess(master.getInput()));
-                Assert.assertEquals(Capability.YES, PhysicalProperties.isLongSequence(slave.getInput()));
-                Assert.assertEquals(Capability.NO, PhysicalProperties.isLongSequence(master.getInput()));
+                Assert.assertEquals(JoinInput.Algorithm.MARKOUT, slave.getAlgorithm());
+                Assert.assertTrue(PhysicalProperties.isMarkoutOffsetOrdered(slave, OrderProof.NONE));
                 Assert.assertEquals(Capability.YES, PhysicalProperties.followsOrderAdvice(join));
                 Assert.assertEquals(-1, PhysicalProperties.timestampIndex(join));
             }
@@ -1159,7 +1160,6 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final WindowJoinPlan windowJoin = find(plan, WindowJoinPlan.class);
             Assert.assertEquals(expected, windowJoin.getSteps().getQuick(0).getAlgorithm());
             Assert.assertEquals(Capability.NO, PhysicalProperties.followsOrderAdvice(plan));
-            Assert.assertEquals(Capability.NO, PhysicalProperties.isLongSequence(plan));
             Assert.assertFalse(factory.followedOrderByAdvice());
         }
     }

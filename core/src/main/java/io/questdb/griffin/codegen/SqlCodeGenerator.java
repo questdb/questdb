@@ -303,9 +303,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (!isAgreed(PhysicalProperties.implementsLimit(plan), factory.implementsLimit())) {
             return "derived LIMIT implementation differs from the factory's";
         }
-        if (!isAgreed(PhysicalProperties.isLongSequence(plan), factory.isLongSequence())) {
-            return "derived long_sequence() source differs from the factory's";
-        }
         if (!isAgreed(PhysicalProperties.followsOrderAdvice(plan), factory.followedOrderByAdvice())) {
             return "derived order advice differs from the factory's";
         }
@@ -341,8 +338,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * false and an empty window join. A scan builds it exactly where its access path is empty. The factory of an
      * operator whose consumer reads a copy of its rows, see {@link LogicalPlan#getOutputCopy()}, shows the properties
      * of the plan once copied, {@code isCopy}; before, the check reads its random access, which the copy hides from
-     * every reader but the planner, while the order, the designated timestamp and the long_sequence() source the copy
-     * keeps, and the check of the copy covers them.
+     * every reader but the planner, while the copy keeps the order and the designated timestamp, and the check of the
+     * copy covers them.
      */
     private static RecordCursorFactory verifyPhysicalProperties(LogicalPlan plan, RecordCursorFactory factory, boolean isCopy) {
         final ScanPlan scan = plan instanceof LatestByPlan latest ? PlanToFactoryRules.latestByScan(latest) : LogicalPlans.scanThroughFilter(plan);

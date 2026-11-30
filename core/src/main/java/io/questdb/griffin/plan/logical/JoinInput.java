@@ -529,7 +529,7 @@ public final class JoinInput implements PlanFactSource {
          */
         LIGHT_HASH,
         /**
-         * Expands each master row over a long_sequence() slave of horizon offsets, in master timestamp order.
+         * Expands each master row over a slave of ascending horizon offsets, in master timestamp order.
          */
         MARKOUT,
         /**
