@@ -68,7 +68,6 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final PageFrameReducer REDUCER = AsyncJitFilteredRecordCursorFactory::reduce;
 
-    private final SCSequence collectSubSeq = new SCSequence();
     private final ExpressionNode filterExpr;
     private Function limitLoFunction;
     private final int limitLoPos;
@@ -273,7 +272,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                     // and leak its TableReader or worker fan-out buffers.
                     final DirectLongList rows = getNegativeLimitRows();
                     atom.setFanOutRowLimit(fanOutRowLimit);
-                    negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
+                    negativeLimitCursor.of(execute(executionContext, null, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
                     return negativeLimitCursor;
                 }
             }
@@ -290,11 +289,11 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
             }
             // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open.
             final DirectLongList rows = getNegativeLimitRows();
-            negativeLimitCursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining, rows, null);
+            negativeLimitCursor.of(execute(executionContext, null, order), rowsRemaining, rows, null);
             return negativeLimitCursor;
         }
 
-        cursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining);
+        cursor.of(execute(executionContext, null, order), rowsRemaining);
         return cursor;
     }
 

@@ -68,7 +68,6 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     private static volatile Runnable constructorFailureHookForTesting;
     private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::reduce;
     private RecordCursorFactory base;
-    private final SCSequence collectSubSeq = new SCSequence();
     private AsyncFilteredRecordCursor cursor;
     // counts the rows above the scan for a fan-out limit, see setFanOut()
     private RecordFanOut fanOut;
@@ -234,7 +233,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
                     // and leak its TableReader or worker fan-out buffers.
                     final DirectLongList rows = getNegativeLimitRows();
                     atom.setFanOutRowLimit(fanOutRowLimit);
-                    negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
+                    negativeLimitCursor.of(execute(executionContext, null, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
                     return negativeLimitCursor;
                 }
             }
@@ -251,11 +250,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             }
             // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open.
             final DirectLongList rows = getNegativeLimitRows();
-            negativeLimitCursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining, rows, null);
+            negativeLimitCursor.of(execute(executionContext, null, order), rowsRemaining, rows, null);
             return negativeLimitCursor;
         }
 
-        cursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining);
+        cursor.of(execute(executionContext, null, order), rowsRemaining);
         return cursor;
     }
 
