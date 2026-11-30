@@ -2978,7 +2978,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
             final String sql = "SELECT timestamp_floor('1U', ts) bucket, sym, "
                     + "count(*), sum(v), avg(d), first(v), last(v) FROM $table ORDER BY bucket";
             assertMatchesHash(compiler, context, sql);
-            if (parallel) {
+            // The frame results count against the query memory limit. With no workers the owner reduces the frames one at
+            // a time, so the frame results are what passes the limit. Workers reduce the frames at once, and a frame
+            // that opens the span map of its last bucket as the others fill their results may pass the limit first.
+            if (parallel && workers == 0) {
                 try (RecordCursorFactory factory = compiler.compile(sql.replace("$table", "trades"), context).getRecordCursorFactory()) {
                     final String expected = read(factory, context);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024);
