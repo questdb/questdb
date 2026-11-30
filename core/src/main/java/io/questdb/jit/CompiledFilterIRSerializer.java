@@ -502,8 +502,8 @@ public class CompiledFilterIRSerializer implements Mutable {
                     continue;
                 }
                 final int type = constant.getDataType();
-                // the binder reads every text element of an IN list into an instant or attaches its intervals
-                if (ColumnType.isVarcharOrString(type) && (!call.isMembershipTest() || call.getArgumentCount() == 1)) {
+                if (ColumnType.isVarcharOrString(type)) {
+                    assert !call.isMembershipTest() : "the binder reads every text element of an IN list into an instant or attaches its intervals";
                     return false;
                 }
                 if (ColumnType.isTimestamp(type) && type != timestampType && (constant.getTimestampText() == null

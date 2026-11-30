@@ -260,6 +260,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
             // [-1500 us, -501 us] holds -1 ms only, and [-500 us, 499 us] holds 0 ms only.
             assertFilterWithAndWithoutJit("dt IN '1969-12-31T23:59:59.998500;1T'", "k\n4\n", true);
             assertFilterWithAndWithoutJit("dt IN '1969-12-31T23:59:59.999500;1T'", "k\n5\n", true);
+            // list elements read in milliseconds, text and numbers alike
+            assertFilterWithAndWithoutJit("dt IN ('1969-12-31T23:59:59.999', 0)", "k\n4\n5\n", true);
+            assertFilterWithAndWithoutJit("dt IN ('-86400000', -2)", "k\n2\n3\n", true);
+            // a DATE the JIT reads no text of stays with the Java filter
+            assertFilterWithAndWithoutJit("dt IN (-9_300_000_000_000_000, 0)", "k\n5\n", false);
 
             // CompiledFilterTickBounds rounds the bounds of a date variable the same way.
             final long dec31At10 = -Micros.DAY_MICROS + 10 * Micros.HOUR_MICROS;
