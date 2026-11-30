@@ -107,6 +107,355 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDirectScanFilterPruningMultipleExpensiveConjunctsAndWorkerFilters() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Multiple expensive DIRECT conjuncts alone: all dropped -> no scan filter below RIGHT JOIN
+            final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE md5(a.s) IS NOT NULL AND a.s ~ '^alpha' ORDER BY a.id, b.k";
+            assertMatchesReference(twoExpensive);
+            final String twoExpensiveBelow = planFrom(twoExpensive, "Hash Right Outer Join Light");
+            Assert.assertFalse(twoExpensiveBelow, twoExpensiveBelow.contains("Filter") || twoExpensiveBelow.contains("md5(") || twoExpensiveBelow.contains(" ~ "));
+
+            // Non-thread-safe NONE predicate + 1/2/3 cheap DIRECT conjuncts + expensive DIRECT conjunct
+            // under parallel filter execution: exercises conjoin() building And/Ternary/Quaternary functions
+            // and verifies compileWorkerFiltersConditionally() class identity assertion.
+            final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
+            final int origJit = sqlExecutionContext.getJitMode();
+            try {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                final String[] workerQueries = {
+                        "SELECT sub.id, b.k FROM (SELECT id, c, v, s FROM a WHERE s ~ '^alpha') sub"
+                                + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0 AND md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k",
+                        "SELECT sub.id, b.k FROM (SELECT id, c, v, s FROM a WHERE s ~ '^alpha') sub"
+                                + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0 AND sub.c = 1 AND md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k",
+                        "SELECT sub.id, b.k FROM (SELECT id, c, v, s FROM a WHERE s ~ '^alpha') sub"
+                                + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0 AND sub.c = 1 AND sub.v >= 100 AND md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k",
+                };
+                for (String sql : workerQueries) {
+                    assertSql(
+                            "id\tk\n"
+                                    + "1\t1\n",
+                            sql
+                    );
+                    final String below = planFrom(sql, "Hash Right Outer Join Light");
+                    Assert.assertFalse(below, below.contains("md5("));
+                    Assert.assertTrue(below, below.contains("s ~ ^alpha") && below.contains("0<id"));
+                }
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(origParallel);
+                sqlExecutionContext.setJitMode(origJit);
+            }
+
+            // Untyped bind variable ($1, ColumnType.UNDEFINED) inside AND alongside an expensive DIRECT copy:
+            // compile before setting $1 (simulating PGWire PREPARE), then bind true/false and execute.
+            bindVariableService.clear();
+            final String untypedBindSql = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE $1 AND id > 0) sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k";
+            try (RecordCursorFactory factory = select(untypedBindSql)) {
+                bindVariableService.setBoolean(0, true);
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+
+                bindVariableService.setBoolean(0, false);
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("id\tk\n", sink.toString());
+            }
+
+            // Error handling & leak safety when splitting AND:
+            // 1) rhs DIRECT copy throws after lhs subquery compiled cleanly -> frees lhs without leaking
+            execute("CREATE TABLE c_err (k INT, v INT)");
+            execute("INSERT INTO c_err VALUES (1, 5), (4, 20)");
+            final String rhsThrows = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE id >= (SELECT k FROM c_err WHERE v > 10 LIMIT 1)) sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE sub.s ~ '['";
+            assertException(rhsThrows, rhsThrows.indexOf("'['") + 1, "Unclosed character class");
+
+            // 2) non-boolean NONE leaf inside split AND throws "boolean expression expected" at the leaf
+            final String nonBoolLeaf = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE id) sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE md5(sub.s) IS NOT NULL";
+            assertException(nonBoolLeaf, nonBoolLeaf.indexOf("WHERE id") + 6, "boolean expression expected");
+
+            // 3) left-to-right error ordering preserved when both inner NONE and outer DIRECT fail
+            final String bothBad = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE s ~ '[') sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE sub.s ~ '('";
+            assertException(bothBad, bothBad.indexOf("'['") + 1, "Unclosed character class");
+        });
+    }
+
+    @Test
+    public void testDirectScanFilterPruningPreservesSiblingSubqueriesAcrossAllCallsites() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, s VARCHAR, sym SYMBOL, idx_sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 'a_one',   's1', 's1', '2024-01-05T01:00:00.000000Z'),
+                    (2, 'a_two',   's2', 's2', '2024-01-05T02:00:00.000000Z'),
+                    (3, 'a_three', 's1', 's1', '2024-01-05T03:00:00.000000Z'),
+                    (4, 'a_four',  's2', 's2', '2024-01-05T04:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE t1 (id INT, v INT, s VARCHAR)");
+            execute("INSERT INTO t1 VALUES (1, 1, 't1_one'), (2, 1, 't1_two'), (3, 1, 't1_three'), (4, 1, 't1_four')");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3), (4), (5)");
+            execute("CREATE TABLE c (k INT, v INT, sym SYMBOL, idx_sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO c VALUES
+                    (1, 5,  's1', 's1', '2024-01-05T01:00:00.000000Z'),
+                    (4, 20, 's1', 's1', '2024-01-05T02:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE c2 (idx_sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO c2 VALUES
+                    ('s1', '2024-01-05T01:00:00.000000Z'),
+                    ('s2', '2024-01-06T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE orders (id INT, sym SYMBOL, note VARCHAR)");
+            execute("INSERT INTO orders VALUES (1, 'AAPL', 'BUY 100'), (2, 'DEAD', 'BUY 200'), (3, 'AAPL', 'SELL 50'), (4, 'DEAD', 'BUY 300')");
+            execute("CREATE TABLE instruments (sym SYMBOL, active BOOLEAN)");
+            execute("INSERT INTO instruments VALUES ('AAPL', true), ('DEAD', false)");
+            execute("CREATE TABLE benchmarks (k INT)");
+            execute("INSERT INTO benchmarks VALUES (1), (2), (9)");
+            execute("""
+                    CREATE VIEW active_orders_view AS (
+                        SELECT id, sym, note FROM orders
+                        WHERE sym IN (SELECT sym FROM instruments WHERE active = true)
+                    )
+                    """);
+
+            // 1) generateJoins post-join filter callsite: derived LEFT JOIN + scalar WHERE subquery + RIGHT JOIN + md5
+            final String postJoinSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT a.id, t1.s
+                        FROM a LEFT JOIN t1 ON a.id = t1.id
+                        WHERE a.id + t1.v > (SELECT k FROM c WHERE c.v > 10 LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\tt1_four\t4\n", postJoinSql);
+            assertMatchesReference(postJoinSql);
+            final String postJoinBelow = planFrom(postJoinSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(postJoinBelow, postJoinBelow.contains("10<v"));
+            Assert.assertFalse(postJoinBelow, postJoinBelow.contains("md5("));
+
+            // 2) generateFilter0 callsite: idiomatic CTE & VIEW with IN (SELECT ... WHERE ...) + FULL JOIN + ~
+            final String cteSql = """
+                    WITH active_orders AS (
+                        SELECT id, sym, note FROM orders
+                        WHERE sym IN (SELECT sym FROM instruments WHERE active = true)
+                    )
+                    SELECT o.id, b.k
+                    FROM active_orders o FULL JOIN benchmarks b ON o.id = b.k
+                    WHERE o.note ~ '^BUY'
+                    ORDER BY o.id, b.k
+                    """;
+            assertSql("id\tk\n1\t1\n", cteSql);
+            assertMatchesReference(cteSql);
+            final String cteBelow = planFrom(cteSql, "Hash Full Outer Join Light");
+            Assert.assertTrue(cteBelow, cteBelow.contains("filter: active"));
+            Assert.assertFalse(cteBelow, cteBelow.contains("note ~ ^BUY"));
+
+            final String viewSql = """
+                    SELECT o.id, b.k
+                    FROM active_orders_view o FULL JOIN benchmarks b ON o.id = b.k
+                    WHERE o.note ~ '^BUY'
+                    ORDER BY o.id, b.k
+                    """;
+            assertSql("id\tk\n1\t1\n", viewSql);
+            assertMatchesReference(viewSql);
+
+            // Also verify CTE under JIT=DISABLED and parallelFilter=false
+            final int origJit = sqlExecutionContext.getJitMode();
+            final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
+            try {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                sqlExecutionContext.setParallelFilterEnabled(false);
+                assertSql("id\tk\n1\t1\n", cteSql);
+            } finally {
+                sqlExecutionContext.setJitMode(origJit);
+                sqlExecutionContext.setParallelFilterEnabled(origParallel);
+            }
+
+            // 3) generateFilter0 callsite: scalar LATEST ON subquery (latestBy must not be cleared)
+            final String latestOnSubqSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE id >= (SELECT k FROM c LATEST ON ts PARTITION BY sym LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnSubqSql);
+            assertMatchesReference(latestOnSubqSql);
+            final String latestOnBelow = planFrom(latestOnSubqSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(latestOnBelow, latestOnBelow.contains("LatestBy"));
+            Assert.assertFalse(latestOnBelow, latestOnBelow.contains("md5("));
+
+            // 4) generateFilter0 callsite: scalar LATEST ON + WHERE subquery (both must survive)
+            final String latestOnWhereSubqSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE id >= (SELECT k FROM c WHERE v > 10 LATEST ON ts PARTITION BY sym LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnWhereSubqSql);
+            assertMatchesReference(latestOnWhereSubqSql);
+            final String latestOnWhereBelow = planFrom(latestOnWhereSubqSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(latestOnWhereBelow, latestOnWhereBelow.contains("LatestBy") && latestOnWhereBelow.contains("10<v"));
+            Assert.assertFalse(latestOnWhereBelow, latestOnWhereBelow.contains("md5("));
+
+            // 5) generateFilter0 callsite: subquery with intrinsic timestamp interval (generateSelectChoose)
+            final String intervalSubqSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE id >= (SELECT k FROM c WHERE ts >= '2024-01-05T02:00:00.000000Z' LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\ta_four\t4\n", intervalSubqSql);
+            assertMatchesReference(intervalSubqSql);
+            final String intervalSubqBelow = planFrom(intervalSubqSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(intervalSubqBelow, intervalSubqBelow.contains("Interval forward scan on: c"));
+            Assert.assertFalse(intervalSubqBelow, intervalSubqBelow.contains("md5("));
+
+            // 6) generateFilter0 callsite: IN (SELECT DISTINCT idx_sym ... WHERE ts ...)
+            final String distinctSubqSql = """
+                    SELECT sub.id, sub.sym, b.k
+                    FROM (
+                        SELECT id, s, sym FROM a
+                        WHERE sym IN (SELECT DISTINCT idx_sym FROM c2 WHERE ts >= '2024-01-06T00:00:00.000000Z')
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\tsym\tk\n2\ts2\t2\n4\ts2\t4\n", distinctSubqSql);
+            assertMatchesReference(distinctSubqSql);
+            final String distinctBelow = planFrom(distinctSubqSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(distinctBelow, distinctBelow.contains("Interval forward scan on: c2"));
+            Assert.assertFalse(distinctBelow, distinctBelow.contains("md5("));
+
+            // 7) generateFilter0 callsite: scalar boolean subquery coerced inside split AND
+            final String boolSubqFalseSql = """
+                    SELECT sub.id, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE (SELECT active FROM instruments WHERE sym = 'DEAD' LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\tk\n", boolSubqFalseSql);
+            assertMatchesReference(boolSubqFalseSql);
+
+            final String boolSubqTrueSql = """
+                    SELECT sub.id, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE (SELECT active FROM instruments WHERE sym = 'AAPL' LIMIT 1) AND id = 4
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\tk\n4\t4\n", boolSubqTrueSql);
+            assertMatchesReference(boolSubqTrueSql);
+
+            // 8) Shared CTE referenced in sibling subquery alongside expensive DIRECT copy
+            final String sharedCteSql = """
+                    WITH shared_c AS (
+                        SELECT k, v FROM c WHERE v > 10
+                    )
+                    SELECT sub.id, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE id >= (SELECT k FROM shared_c LIMIT 1)
+                          AND id <= (SELECT max(k) FROM shared_c)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\tk\n4\t4\n", sharedCteSql);
+            assertMatchesReference(sharedCteSql);
+
+            // 9) Nested re-entrant RIGHT JOIN + md5 inside sibling subquery
+            final String reentrantSubqSql = """
+                    SELECT sub.id, b.k
+                    FROM (
+                        SELECT id, s FROM a
+                        WHERE id >= (
+                            SELECT max(x.id) FROM a x RIGHT JOIN b y ON x.id = y.k
+                            WHERE x.id < 3 AND md5(x.s) IS NOT NULL
+                        )
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\tk\n2\t2\n3\t3\n4\t4\n", reentrantSubqSql);
+            assertMatchesReference(reentrantSubqSql);
+            final String reentrantPlan = explainPlan(reentrantSubqSql);
+            Assert.assertEquals(reentrantPlan, 2, countOccurrences(reentrantPlan, "md5("));
+            Assert.assertTrue(reentrantPlan, reentrantPlan.contains("id<3"));
+
+            // 10) compileFilter(IntrinsicModel) callsite: indexed symbol lookup + scalar WHERE subquery + md5
+            final String intrinsicSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT id, s, idx_sym FROM a
+                        WHERE idx_sym = 's2' AND id >= (SELECT k FROM c WHERE c.v > 10 LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\ta_four\t4\n", intrinsicSql);
+            assertMatchesReference(intrinsicSql);
+            final String intrinsicBelow = planFrom(intrinsicSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(intrinsicBelow, intrinsicBelow.contains("Index forward scan on: idx_sym") && intrinsicBelow.contains("10<v"));
+            Assert.assertFalse(intrinsicBelow, intrinsicBelow.contains("md5("));
+
+            // 11) tryGenerateSymbolPatternIndex callsite: adaptive symbol pattern + scalar WHERE subquery + md5
+            final String adaptiveSql = """
+                    SELECT sub.id, sub.s, b.k
+                    FROM (
+                        SELECT id, s, idx_sym FROM a
+                        WHERE idx_sym ~ '^s' AND id >= (SELECT k FROM c WHERE c.v > 10 LIMIT 1)
+                    ) sub
+                    RIGHT JOIN b ON sub.id = b.k
+                    WHERE md5(sub.s) IS NOT NULL
+                    ORDER BY b.k, sub.id
+                    """;
+            assertSql("id\ts\tk\n4\ta_four\t4\n", adaptiveSql);
+            assertMatchesReference(adaptiveSql);
+            final String adaptiveBelow = planFrom(adaptiveSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(adaptiveBelow, adaptiveBelow.contains("AdaptiveSymbolPattern") && adaptiveBelow.contains("10<v"));
+            Assert.assertFalse(adaptiveBelow, adaptiveBelow.contains("md5("));
+        });
+    }
+
+    @Test
     public void testEquiRightJoinDropsExpensivePredicatesAlone() throws Exception {
         assertMemoryLeak(() -> {
             createRichTables();
@@ -561,6 +910,12 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertTrue(nonEquiBelow, nonEquiBelow.contains("Interval forward scan on: a"));
             Assert.assertFalse(nonEquiBelow, nonEquiBelow.contains("md5("));
         });
+    }
+
+    private static void assertSql(String expected, String sql) throws SqlException {
+        sink.clear();
+        printSql(sql);
+        Assert.assertEquals(sql, expected, sink.toString());
     }
 
     private static int countOccurrences(String haystack, String needle) {
