@@ -260,6 +260,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
             // [-1500 us, -501 us] holds -1 ms only, and [-500 us, 499 us] holds 0 ms only.
             assertFilterWithAndWithoutJit("dt IN '1969-12-31T23:59:59.998500;1T'", "k\n4\n", true);
             assertFilterWithAndWithoutJit("dt IN '1969-12-31T23:59:59.999500;1T'", "k\n5\n", true);
+            // list elements read in milliseconds, text and numbers alike
+            assertFilterWithAndWithoutJit("dt IN ('1969-12-31T23:59:59.999', 0)", "k\n4\n5\n", true);
+            assertFilterWithAndWithoutJit("dt IN ('-86400000', -2)", "k\n2\n3\n", true);
+            // a DATE the JIT reads no text of stays with the Java filter
+            assertFilterWithAndWithoutJit("dt IN (-9_300_000_000_000_000, 0)", "k\n5\n", false);
 
             // CompiledFilterTickBounds rounds the bounds of a date variable the same way.
             final long dec31At10 = -Micros.DAY_MICROS + 10 * Micros.HOUR_MICROS;
@@ -2767,7 +2772,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
     public void testTemporalInUnquotedIntegerMatchesJava() throws Exception {
         // InTimestampTimestampFunctionFactory reads an unquoted integer as a point in the key's
         // unit: 2024 is the 2024th microsecond to a TIMESTAMP, the 2024th nanosecond to a
-        // TIMESTAMP_NS, and no DATE holds it, since a DATE compares in whole milliseconds. The JIT
+        // TIMESTAMP_NS, and the 2024th millisecond to a DATE, as dt = 2024 reads it. The JIT
         // used to parse it as a tick expression, where four digits are a year.
         assertMemoryLeak(() -> {
             createTemporalInTable();
@@ -2789,12 +2794,13 @@ public class CompiledFilterTest extends AbstractCairoTest {
             bindVariableService.setStr("s", "2024");
             assertFilterWithAndWithoutJit("tm IN :s", "k\n1\n2\n3\n5\n", false);
 
-            assertFilterWithAndWithoutJit("dt IN 2024", "k\n", false);
+            assertFilterWithAndWithoutJit("dt IN 2024", "k\n6\n", false);
+            assertSqlCursors("SELECT k FROM x WHERE dt = 2024", "SELECT k FROM x WHERE dt IN 2024");
             assertFilterWithAndWithoutJit("dt IN 1970", "k\n", false);
-            assertFilterWithAndWithoutJit("NOT (dt IN 2024)", "k\n1\n2\n3\n4\n5\n6\n", false);
-            assertFilterWithAndWithoutJit("dt NOT IN 2024", "k\n1\n2\n3\n4\n5\n6\n", false);
-            assertFilterWithAndWithoutJit("dt IN 2024 OR k = 1", "k\n1\n", false);
-            assertFilterWithAndWithoutJit("dt IN 2024_000", "k\n6\n", false);
+            assertFilterWithAndWithoutJit("NOT (dt IN 2024)", "k\n1\n2\n3\n4\n5\n", false);
+            assertFilterWithAndWithoutJit("dt NOT IN 2024", "k\n1\n2\n3\n4\n5\n", false);
+            assertFilterWithAndWithoutJit("dt IN 2024 OR k = 1", "k\n1\n6\n", false);
+            assertFilterWithAndWithoutJit("dt IN 2024_000", "k\n", false);
             for (String c : new String[]{"tm", "tn"}) {
                 assertFilterWithAndWithoutJit(c + " IN 2024", "k\n6\n", false);
                 assertFilterWithAndWithoutJit(c + " IN 1970", "k\n", false);

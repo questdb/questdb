@@ -162,12 +162,13 @@ public final class IntervalExtractor implements Mutable {
         isIntrinsicFalse |= intervals.isEmptySet();
     }
 
-    private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) throws NumericException {
+    private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) {
         final int type = constant.getDataType();
         if (ColumnType.isTimestamp(type)) {
-            // Text truncates fractional digits; a typed negative epoch truncates toward zero.
-            return constant.getTimestampText() != null ? driver.parseFloorLiteral(constant.getTimestampText())
-                    : driver.from(constant.getLongValue(), ColumnType.getTimestampType(type));
+            // A value typed from text rounds down; a typed negative epoch truncates toward zero.
+            final int timestampType = ColumnType.getTimestampType(type);
+            return constant.getTimestampText() != null ? driver.floorFrom(constant.getLongValue(), timestampType)
+                    : driver.from(constant.getLongValue(), timestampType);
         }
         return pointValue(constant);
     }
@@ -347,7 +348,7 @@ public final class IntervalExtractor implements Mutable {
         if ("between".equals(operator) && call.getArgumentCount() == 3) {
             return intersectBetween(call, false, timestampColumnId, input, executionContext);
         }
-        if ("in".equals(operator) && call.getArgumentCount() >= 2) {
+        if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
             return intersectIn(call, false, timestampColumnId, input, executionContext);
         }
         if ("not".equals(operator) && call.getArgumentCount() == 1
@@ -355,7 +356,7 @@ public final class IntervalExtractor implements Mutable {
             final BoundExpression remaining;
             if ("between".equals(negated.getName()) && negated.getArgumentCount() == 3) {
                 remaining = intersectBetween(negated, true, timestampColumnId, input, executionContext);
-            } else if ("in".equals(negated.getName()) && negated.getArgumentCount() >= 2) {
+            } else if (negated.isMembershipTest() && negated.getArgumentCount() >= 2) {
                 remaining = intersectIn(negated, true, timestampColumnId, input, executionContext);
             } else if (negated.getArgumentCount() == 2 && FunctionResolver.isOrderingOperator(negated.getName())) {
                 remaining = intersectComparison(negated, true, timestampColumnId, input, executionContext);
@@ -426,10 +427,6 @@ public final class IntervalExtractor implements Mutable {
             setBetweenBoundary(hi, input, executionContext);
             isIntrinsicFalse |= intervals.isEmptySet();
             return null;
-        } catch (NumericException e) {
-            final SqlException invalidDate = SqlException.invalidDate(predicate.getPosition());
-            failure = invalidDate;
-            throw invalidDate;
         } catch (Throwable th) {
             failure = th;
             throw th;
@@ -521,7 +518,7 @@ public final class IntervalExtractor implements Mutable {
                 && (left.getDataType() != timestampType || right.getDataType() != timestampType)) {
             return column.isDirectReference() ? predicate : intersectMonotonic(predicate, negated, timestampColumnId, input, executionContext);
         }
-        final boolean isEquality = "=".equals(operator);
+        final boolean isEquality = predicate.isEquality();
         final boolean isExclusion = "!=".equals(operator) || "<>".equals(operator);
         final boolean isLower;
         final boolean isStrict;
@@ -618,7 +615,7 @@ public final class IntervalExtractor implements Mutable {
                 return predicate;
             }
             if (bound instanceof ConstantExpression constant) {
-                if (ColumnType.isVarcharOrString(bound.getDataType())) {
+                if (IntervalSearch.isSingleIntervalText(count, bound.getDataType())) {
                     final IntervalSearch search = intervalSearch(constant);
                     if (search == null) {
                         return predicate;
@@ -738,7 +735,7 @@ public final class IntervalExtractor implements Mutable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         final String operator = predicate.getName();
-        final boolean isEquality = "=".equals(operator);
+        final boolean isEquality = predicate.isEquality();
         final boolean isLess = "<".equals(operator) || "<=".equals(operator);
         final boolean isGreater = ">".equals(operator) || ">=".equals(operator);
         if (!isEquality && !isLess && !isGreater) {
@@ -790,13 +787,13 @@ public final class IntervalExtractor implements Mutable {
                     : intersectMonotonicRange(predicate, predicate.argumentAt(0), element, element, (short) 0, (short) 0,
                     false, false, timestampColumnId, input, executionContext);
         }
-        if (!(element instanceof ConstantExpression constant) || constant.getDataType() != ColumnType.STRING
-                || constant.getStrValue() == null) {
+        if (!(element instanceof ConstantExpression constant)) {
             return predicate;
         }
         final IntervalSearch search = constant.getIntervalSearch();
         final LongList searched = search != null ? search.getIntervals() : null;
-        if (searched == null || searched.size() != 2) {
+        // a monotonic function of the designated timestamp is never NULL, which NULL text searches
+        if (searched == null || searched.size() != 2 || searched.getQuick(0) == Numbers.LONG_NULL) {
             return predicate;
         }
         final Function head = bounds.instantiate(predicate.argumentAt(0), input, executionContext);
@@ -1063,7 +1060,7 @@ public final class IntervalExtractor implements Mutable {
             return isTimestampUnion(call.argumentAt(0), timestampColumnId, timestampType)
                     && isTimestampUnion(call.argumentAt(1), timestampColumnId, timestampType);
         }
-        if ("in".equals(call.getName()) && call.getArgumentCount() >= 2) {
+        if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
             if (!(call.argumentAt(0) instanceof ColumnExpression column) || !column.isDirectReference()
                     || column.getColumnId() != timestampColumnId || column.getDataType() != timestampType) {
                 return false;
@@ -1072,7 +1069,7 @@ public final class IntervalExtractor implements Mutable {
                 final BoundExpression bound = call.argumentAt(i);
                 if (bound instanceof ConstantExpression constant) {
                     if (isUnusableTimestampBound(bound) || ColumnType.isTimestamp(bound.getDataType()) && bound.getDataType() != timestampType
-                            || n == 2 && ColumnType.isVarcharOrString(bound.getDataType()) && intervalSearch(constant) == null) {
+                            || IntervalSearch.isSingleIntervalText(n, bound.getDataType()) && intervalSearch(constant) == null) {
                         return false;
                     }
                 } else if (bound instanceof CursorExpression || !isRuntimePoint(bound)) {
@@ -1081,7 +1078,7 @@ public final class IntervalExtractor implements Mutable {
             }
             return true;
         }
-        if (!"=".equals(call.getName()) || call.getArgumentCount() != 2) {
+        if (!call.isEquality()) {
             return false;
         }
         final BoundExpression left = call.argumentAt(0);
@@ -1127,7 +1124,7 @@ public final class IntervalExtractor implements Mutable {
     }
 
     private void setBetweenBoundary(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext)
-            throws SqlException, NumericException {
+            throws SqlException {
         if (bound instanceof ConstantExpression constant) {
             final int type = constant.getDataType();
             if (ColumnType.isTimestamp(type) && type != timestampType) {
@@ -1164,20 +1161,19 @@ public final class IntervalExtractor implements Mutable {
                 ? identityColumn.of(column.getColumnId(), column.getDataType(), operand.getPosition(), false, true) : null;
     }
 
-    private long timestampValue(ConstantExpression constant) throws SqlException {
+    /**
+     * The value of a constant compared with the scan's timestamp at its precision. The binder reads text compared with
+     * a timestamp into a TIMESTAMP constant, or into the intervals it spells, see {@link #elementIntervals}, so no text
+     * reaches here.
+     */
+    private long timestampValue(ConstantExpression constant) {
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        try {
-            return switch (ColumnType.tagOf(constant.getDataType())) {
-                case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
-                    final CharSequence text = constant.getText();
-                    yield text == null ? Numbers.LONG_NULL : driver.parseFloorLiteral(text);
-                }
-                case ColumnType.DATE -> driver.fromDate(constant.getLongValue());
-                default -> constantBoundValue(constant, driver);
-            };
-        } catch (NumericException e) {
-            throw SqlException.invalidDate(constant.getPosition());
-        }
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR ->
+                    throw new IllegalStateException("text compared with the timestamp that the binder did not read");
+            case ColumnType.DATE -> driver.fromDate(constant.getLongValue());
+            default -> constantBoundValue(constant, driver);
+        };
     }
 
     /**
@@ -1209,9 +1205,9 @@ public final class IntervalExtractor implements Mutable {
         if (call.isOr()) {
             unionTimestampPredicates((FunctionExpression) call.argumentAt(0), input, executionContext);
             unionTimestampPredicates((FunctionExpression) call.argumentAt(1), input, executionContext);
-        } else if ("in".equals(call.getName())) {
-            if (call.getArgumentCount() == 2 && call.argumentAt(1) instanceof ConstantExpression constant
-                    && ColumnType.isVarcharOrString(constant.getDataType())) {
+        } else if (call.isMembershipTest()) {
+            if (call.argumentAt(1) instanceof ConstantExpression constant
+                    && IntervalSearch.isSingleIntervalText(call.getArgumentCount(), constant.getDataType())) {
                 final IntervalSearch search = intervalSearch(constant);
                 assert search != null : "union of text without its interval search";
                 unionSearch(search);

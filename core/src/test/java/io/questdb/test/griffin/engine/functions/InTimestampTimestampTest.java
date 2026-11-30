@@ -122,10 +122,208 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantKeySearchesTheIntervalsAColumnKeySearches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (d DATE, t TIMESTAMP, n TIMESTAMP_NS)");
+            execute("INSERT INTO x VALUES ('2024-01-10T00:00:00.000Z', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z')");
+            // the key, the column it stands for, and the IN after it, which a constant key and the column read alike
+            final String[][] cases = {
+                    {"'2024-01-10'::DATE", "d", "IN '1704844800000'"},
+                    {"'2024-01-10'::DATE", "d", "IN '1704844800000#Wed'"},
+                    {"'2024-01-10'::DATE", "d", "IN ('1704844800000', '2023')"},
+                    {"'2024-01-10'::DATE", "d", "IN (1704844800000, 0)"},
+                    {"'2024-01-10'::DATE", "d", "NOT IN '2024-01'"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN '1704844800000000'::VARCHAR"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN '2024-01'"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN ('2024-01', '2023')"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN ('2024-01-[09..10]', '2023')"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN ('2024-01-10T00:00:00.0000001', '2023')"},
+                    {"'2024-01-10'::TIMESTAMP_NS", "n", "IN ('2024-01-10T00:00:00.000000000', '2023')"},
+                    {"'2024-01-10'::TIMESTAMP_NS", "n", "NOT IN '2024-01-10;1s'"}
+            };
+            final String[] expected = {"true", "true", "true", "true", "false", "true", "true", "false", "true", "false", "true", "false"};
+            for (int i = 0; i < cases.length; i++) {
+                assertQuery("SELECT " + cases[i][0] + " " + cases[i][2] + " AS v").noLeakCheck().expectSize().returns("v\n" + expected[i] + "\n");
+                assertSqlCursors("SELECT " + cases[i][1] + " " + cases[i][2] + " AS v FROM x", "SELECT " + cases[i][0] + " " + cases[i][2] + " AS v");
+            }
+            // a string literal over a TIMESTAMP spells no epoch, for a constant key as for a column
+            assertQuery("SELECT '2024-01-10'::TIMESTAMP IN '1704844800000000'").noLeakCheck().fails(34, "Invalid date: 1704844800000000");
+            assertQuery("SELECT t IN '1704844800000000' FROM x").noLeakCheck().fails(12, "Invalid date: 1704844800000000");
+        });
+    }
+
+    @Test
+    public void testFirstInvalidElementReportsItsError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (n TIMESTAMP_NS, d DATE)");
+            final String[] lists = {
+                    "('3000-01-01'::DATE, '3001-01-01'::DATE)",
+                    "('3000-01-01'::DATE, 'abc')",
+                    "('abc', '3000-01-01'::DATE)",
+                    "('abc', 'def')",
+                    "('2024', 'abc', '3000-01-01'::DATE)"
+            };
+            // the first invalid element, which a typed constant reports at its cast
+            final String[] errors = {"::DATE", "::DATE", "'abc'", "'abc'", "'abc'"};
+            for (int i = 0; i < lists.length; i++) {
+                final String sql = "SELECT * FROM x WHERE n IN " + lists[i];
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf(errors[i]),
+                        errors[i].equals("'abc'") ? "Invalid date: abc" : "inconvertible value: 32503680000000 [DATE -> TIMESTAMP_NS]");
+            }
+            // an epoch number over a DATE is an instant in a list, beside text that spells no instant
+            final String sql = "SELECT * FROM x WHERE d IN ('1704844800000', '2024-13')";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("'2024-13'"), "Invalid date: 2024-13");
+            // text that spells an instant outside the range of the key fails as a typed constant does, and so does the
+            // same text bound at runtime
+            final String outOfRange = "SELECT * FROM x WHERE n IN ('2024', '3000-01-01')";
+            assertQuery(outOfRange).noLeakCheck().fails(outOfRange.indexOf("'3000-01-01'"), "inconvertible value: 32503680000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "3000-01-01");
+            final String runtimeOutOfRange = "SELECT * FROM x WHERE n IN ('2024', $1)";
+            assertQuery(runtimeOutOfRange).noLeakCheck()
+                    .fails(runtimeOutOfRange.indexOf("$1"), "inconvertible value: `3000-01-01` [STRING -> TIMESTAMP_NS]");
+        });
+    }
+
+    @Test
+    public void testIntegralElementsOverDateReadMilliseconds() throws Exception {
+        // a number in a list over a DATE reads as a DATE in milliseconds, as d = 1704844800000 reads it, whether a constant,
+        // a parameter or a column
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, d DATE, l LONG, i INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '1970-01-01T00:00:00.001Z', 1, 1),
+                        (2, '2024-01-10T00:00:00.000Z', 1704844800000, 86400000),
+                        (3, '1970-01-02T00:00:00.000Z', 0, 86400000),
+                        (4, NULL, NULL, NULL)
+                    """);
+            final String[][] cases = {
+                    {"(1704844800000)", "d = 1704844800000", "2"},
+                    {"(86400000)", "d = 86400000", "3"},
+                    {"(1, 1704844800000)", "d = 1 OR d = 1704844800000", "1,2"},
+                    {"(NULL::LONG, 1)", "d = NULL::LONG OR d = 1", "1,4"},
+                    {"(NULL::INT, 86400000)", "d = NULL::INT OR d = 86400000", "3,4"},
+                    {"(l)", "d = l", "1,2,4"},
+                    {"(i, 0)", "d = i OR d = 0", "1,3,4"},
+                    {"(l, '1970-01-02')", "d = l OR d = '1970-01-02'", "1,2,3,4"},
+                    {"($1, 0)", "d = $1 OR d = 0", "2"},
+                    {"($2, 0)", "d = $2 OR d = 0", "3"},
+                    {"($1, '2024-01-[09..11]')", "d = $1 OR d IN '2024-01-[09..11]'", "2"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] c : cases) {
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, 1_704_844_800_000L);
+                        bindVariableService.setInt(1, 86_400_000);
+                        final String in = "SELECT id FROM x WHERE d IN " + c[0] + " ORDER BY id";
+                        assertQuery(in).noLeakCheck().sizeMayVary().returns(idsOf(c[2], 4, false));
+                        assertSqlCursors("SELECT id FROM x WHERE " + c[1] + " ORDER BY id", in);
+                        final String notIn = "SELECT id FROM x WHERE d NOT IN " + c[0] + " ORDER BY id";
+                        assertQuery(notIn).noLeakCheck().sizeMayVary().returns(idsOf(c[2], 4, true));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testSingleSymbolElementReadsAsListElement() throws Exception {
+        // only a STRING or VARCHAR element alone after the key reads as intervals; a SYMBOL reads as an element of a
+        // list: the instant it spells, else the intervals, whether the scan extracts the designated timestamp or not
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, t TIMESTAMP, n TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z', '2024-01-10T00:00:00.000000Z'),
+                        (2, '2024-01-10T12:00:00.000000Z', '2024-01-10T12:00:00.000000000Z', '2024-01-10T12:00:00.000000Z'),
+                        (3, '2024-01-11T00:00:00.000000Z', '2024-01-11T00:00:00.000000000Z', '2024-01-11T00:00:00.000000Z')
+                    """);
+            final String[][] cases = {
+                    {"'2024-01-10T00:00:00.0000001Z'::SYMBOL", ""},
+                    {"'2024-01-10'::SYMBOL", "1"},
+                    {"'2024-01-10T00:00:00.000000Z'::SYMBOL", "1"},
+                    {"'2024-01-[10..11]'::SYMBOL", "1,2,3"},
+                    {"'2024-01-10#Wed'::SYMBOL", "1,2"},
+                    {"NULL::SYMBOL", ""},
+                    {"'2024-01-10'", "1,2"},
+                    {"'2024-01-10'::VARCHAR", "1,2"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"t", "n", "ts"}) {
+                        for (String[] c : cases) {
+                            final String in = "SELECT id FROM x WHERE " + column + " IN " + c[0] + " ORDER BY id";
+                            assertQuery(in).noLeakCheck().sizeMayVary().returns(idsOf(c[1], 3, false));
+                            final String notIn = "SELECT id FROM x WHERE " + column + " NOT IN " + c[0] + " ORDER BY id";
+                            assertQuery(notIn).noLeakCheck().sizeMayVary().returns(idsOf(c[1], 3, true));
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testDateKeyReadsEpochMillisInEveryIntervalForm() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-01-09T00:00:00.000Z', '2024-01-09'),
+                        (2, '2024-01-10T00:00:00.000Z', '2024-01-10'),
+                        (3, '2024-01-10T00:00:00.001Z', '2024-01-10'),
+                        (4, '2024-01-11T00:00:00.000Z', '2024-01-11'),
+                        (5, NULL, '2024-01-12')
+                    """);
+            // 1704844800000 is 2024-01-10T00:00:00.000Z, a Wednesday, and 1704931200000 the next midnight
+            final String[][] cases = {
+                    {"1704844800000", "2024-01-10T00:00:00.000Z", "2"},
+                    {"1704844800000#Wed", "2024-01-10T00:00:00.000Z#Wed", "2"},
+                    {"1704844800000#Thu", "2024-01-10T00:00:00.000Z#Thu", ""},
+                    {"1704844800000#workday", "2024-01-10T00:00:00.000Z#workday", "2"},
+                    {"[1704844800000,1704931200000]", "[2024-01-10T00:00:00.000Z,2024-01-11T00:00:00.000Z]", "2,4"},
+                    {"[1704844800000,1704931200000]#Thu", "[2024-01-10T00:00:00.000Z,2024-01-11T00:00:00.000Z]#Thu", "4"},
+                    {"[$today,1704931200000]", "[$today,2024-01-11T00:00:00.000Z]", "4"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] c : cases) {
+                        for (String textType : new String[]{"", "::VARCHAR"}) {
+                            final String in = "SELECT id FROM x WHERE d IN '" + c[0] + "'" + textType + " ORDER BY id";
+                            assertQuery(in).noLeakCheck().sizeMayVary().returns(ids(c[2], "", false));
+                            assertSqlCursors("SELECT id FROM x WHERE d IN '" + c[1] + "' ORDER BY id", in);
+                            final String notIn = "SELECT id FROM x WHERE d NOT IN '" + c[0] + "'" + textType + " ORDER BY id";
+                            assertQuery(notIn).noLeakCheck().sizeMayVary().returns(ids(c[2], "", true).replace("6\n", ""));
+                        }
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, c[0]);
+                        assertQuery("SELECT id FROM x WHERE d IN $1 ORDER BY id").noLeakCheck().sizeMayVary().returns(ids(c[2], "", false));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
     public void testInStrColumnParsesEachRow() throws Exception {
         // The tick string of each row gives the intervals that t must fall in. 2024-01-15 is a
-        // Monday, so the day filter of row 5 drops the only day. A malformed string (row 6), a NULL
-        // string (row 7) and a NULL timestamp (row 8) match nothing, so NOT IN holds for them.
+        // Monday, so the day filter of row 5 drops the only day. A malformed string (row 6) matches
+        // nothing; a NULL string searches NULL, as constant NULL text does, so it matches only a NULL
+        // timestamp (row 9), and not a timestamp (row 7), nor does a string match a NULL timestamp (row 8).
         assertQuery("SELECT k, t IN s AS in_s, t NOT IN s AS not_in_s, t IN v AS in_v, t NOT IN v AS not_in_v FROM x")
                 .ddl(
                         "CREATE TABLE x (k INT, t TIMESTAMP, s STRING, v VARCHAR)",
@@ -138,7 +336,8 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                     (5, '2024-01-15T10:00:00.000000Z', '2024-01-15#tue', '2024-01-15#tue'),
                                     (6, '2024-01-15T10:00:00.000000Z', '2024-01-[15', '2024-01-[15'),
                                     (7, '2024-01-15T10:00:00.000000Z', NULL, NULL),
-                                    (8, NULL, '2024-01-15', '2024-01-15')
+                                    (8, NULL, '2024-01-15', '2024-01-15'),
+                                    (9, NULL, NULL, NULL)
                                 """
                 )
                 .expectSize()
@@ -152,6 +351,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                         6\tfalse\ttrue\tfalse\ttrue
                         7\tfalse\ttrue\tfalse\ttrue
                         8\tfalse\ttrue\tfalse\ttrue
+                        9\ttrue\tfalse\ttrue\tfalse
                         """);
     }
 
@@ -478,9 +678,10 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         .returns("id\n2\n3\n");
                             }
                         }
+                        // NULL text searches NULL, as NULL text that does not vary by row does
                         assertQuery("SELECT id FROM test WHERE ts IN (" + column + ") ORDER BY id")
                                 .noLeakCheck()
-                                .returns("id\n1\n2\n");
+                                .returns("id\n1\n2\n4\n");
                     }
                 }
             } finally {
@@ -513,7 +714,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     "'2024-03-[04..05]', '2024-03#Mon'::VARCHAR, '2024-03-09;1d'::SYMBOL"
             };
             final String[] listIds = {"", "1,2", "1,4", "3", "1,2,3,4"};
-            final String[] parameterTypes = {"STRING", "VARCHAR", "NULL"};
+            // the text a parameter binds: an instant, NULL, intervals, a month, which in a list is the instant it starts at, a
+            // day filter, an epoch number in the column's unit, and, over a DATE, a PostgreSQL date with a zone name
+            final String[] parameterTypes = {"STRING", "VARCHAR", "NULL", "INTERVAL", "MONTH", "DAY_FILTER", "EPOCH", "ZONE"};
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
                 for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
@@ -521,6 +724,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     for (String column : new String[]{"d", "t", "n", "ts"}) {
                         for (int i = 0; i < lists.length; i++) {
                             for (String parameterType : parameterTypes) {
+                                if (parameterType.equals("ZONE") && !column.equals("d")) {
+                                    continue;
+                                }
                                 // the parameter, the literal it stands for, and the id it keeps
                                 bindVariableService.clear();
                                 final String literal;
@@ -534,6 +740,37 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                     case "VARCHAR" -> {
                                         bindVariableService.setVarchar(0, new Utf8String("2024-04-02T10:00:00.000Z"));
                                         literal = "'2024-04-02T10:00:00.000Z'::VARCHAR";
+                                        parameterId = "5";
+                                    }
+                                    case "INTERVAL" -> {
+                                        bindVariableService.setVarchar(0, new Utf8String("2024-04-[01..02]"));
+                                        literal = "'2024-04-[01..02]'::VARCHAR";
+                                        parameterId = "5";
+                                    }
+                                    case "MONTH" -> {
+                                        bindVariableService.setStr(0, "2024-04");
+                                        literal = "'2024-04'";
+                                        parameterId = "";
+                                    }
+                                    case "DAY_FILTER" -> {
+                                        bindVariableService.setStr(0, "2024-04#Tue");
+                                        literal = "'2024-04#Tue'";
+                                        parameterId = "5";
+                                    }
+                                    case "EPOCH" -> {
+                                        // 2024-04-02T10:00:00Z; a string literal over a TIMESTAMP spells no epoch, folded text does
+                                        final String epoch = switch (column) {
+                                            case "d" -> "1712052000000";
+                                            case "n" -> "1712052000000000000";
+                                            default -> "1712052000000000";
+                                        };
+                                        bindVariableService.setStr(0, epoch);
+                                        literal = "'" + epoch + "'::VARCHAR";
+                                        parameterId = "5";
+                                    }
+                                    case "ZONE" -> {
+                                        bindVariableService.setStr(0, "2024-04-02 10:00:00UTC");
+                                        literal = "'2024-04-02 10:00:00UTC'";
                                         parameterId = "5";
                                     }
                                     default -> {
@@ -558,17 +795,21 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         .returns(ids(listIds[i] + ",4", parameterId, false));
                                 assertSqlCursors(union.replace("$1", literal), union);
                             }
-                            // text that spells no timestamp fails at the parameter, naming the precision the key reads at
-                            for (String textType : new String[]{"STRING", "VARCHAR"}) {
-                                bindVariableService.clear();
-                                if (textType.equals("STRING")) {
-                                    bindVariableService.setStr(0, "abc");
-                                } else {
-                                    bindVariableService.setVarchar(0, new Utf8String("abc"));
+                            // text that spells neither an instant nor intervals fails at the parameter, naming the key's
+                            // type, non-ASCII text included, and so does a date variable, which only a single interval
+                            // text reads, as a literal element does
+                            for (String text : new String[]{"abc", "$today", "äö"}) {
+                                for (String textType : new String[]{"STRING", "VARCHAR"}) {
+                                    bindVariableService.clear();
+                                    if (textType.equals("STRING")) {
+                                        bindVariableService.setStr(0, text);
+                                    } else {
+                                        bindVariableService.setVarchar(0, new Utf8String(text));
+                                    }
+                                    final String sql = "SELECT id FROM x WHERE " + column + " IN (" + lists[i] + ", $1)";
+                                    assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `" + text + "` [" + textType + " -> "
+                                            + (column.equals("n") ? "TIMESTAMP_NS]" : column.equals("d") ? "DATE]" : "TIMESTAMP]"));
                                 }
-                                final String sql = "SELECT id FROM x WHERE " + column + " IN (" + lists[i] + ", $1)";
-                                assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `abc` [" + textType + " -> "
-                                        + (column.equals("n") ? "TIMESTAMP_NS]" : "TIMESTAMP]"));
                             }
                         }
                         // an element that varies by row reads as an instant beside the intervals of the text
@@ -692,6 +933,17 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             final String text = Integer.toString(id);
             final boolean isKept = parameterId.equals(text) || (',' + listIds + ',').contains(',' + text + ',');
             if (isKept != isNegated) {
+                ids.append(id).append('\n');
+            }
+        }
+        return ids.toString();
+    }
+
+    // The ids of the rows 1 to count that the comma-separated kept ids name, or, when negated, those they do not name.
+    private static String idsOf(String kept, int count, boolean isNegated) {
+        final StringBuilder ids = new StringBuilder("id\n");
+        for (int id = 1; id <= count; id++) {
+            if ((',' + kept + ',').contains(',' + Integer.toString(id) + ',') != isNegated) {
                 ids.append(id).append('\n');
             }
         }

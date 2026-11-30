@@ -314,6 +314,22 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             // text IN spans its interval in every branch, computed text included
             assertMixedFilter(micros, "c IN '2024-01-01T00:00:00.001'", "id\n2\n12\n13\n", 0);
             assertMixedFilter(micros, "c IN concat('2024-01-01T00:00:00', '.001')", "id\n2\n12\n13\n", 0);
+            // an epoch number in interval text reads in the unit of the set's type in every branch, also where a day
+            // filter rebuilds the text and in a list: 1704067200001000 microseconds is 2024-01-01T00:00:00.001, a Monday
+            assertMixedFilter(micros, "c IN '1704067200001000#Mon'", "id\n2\n12\n", 0);
+            assertMixedFilter(micros, "c IN '1704067200001000'::VARCHAR", "id\n2\n12\n", 0);
+            assertMixedFilter(micros, "c IN ('1704067200001000#Mon', '2023')", "id\n2\n12\n", 0);
+            assertMixedFilter(micros, "c NOT IN '1704067200001000#Mon'", "id\n1\n3\n4\n11\n13\n", 0);
+            final String nanos = "(SELECT d c,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_nano)";
+            assertMixedFilter(nanos, "c IN '1704067200001000000#Mon'", "id\n2\n22\n", 0);
+            assertMixedFilter(nanos, "c IN ('2024-01-01T00:00:00.000999999;2n', '2023')", "id\n2\n21\n22\n", 0);
+            // intervals between two microseconds hold no DATE value
+            assertMixedFilter(nanos, "c IN '2024-01-01T00:00:00.000999999'", "id\n21\n", 0);
+            assertMixedFilter(nanos, "c NOT IN '2024-01-01T00:00:00.000999999'", "id\n1\n2\n3\n4\n22\n23\n", 0);
+            assertMixedFilter(nanos, "c IN ('2024-01-01T00:00:00.000999999;1n', '2023')", "id\n21\n", 0);
+            // a date variable binds into a DATE branch at the precision it was read at, and stays above any other
+            assertMixedFilter(micros, "c NOT IN '$today'", "id\n1\n2\n3\n4\n11\n12\n13\n", 0);
+            assertMixedFilter(nanos, "c NOT IN '$today'", "id\n1\n2\n3\n4\n21\n22\n23\n", 1);
             // a DATE comparison reads a text parameter at the precision it spells, so it binds into the DATE branch
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-01T00:00:00.000999Z");
@@ -1043,8 +1059,9 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     /**
      * Text that spells no instant fails where the first branch of the set reads it, at the text, as the filter above the
      * set fails: a comparison reads the text by the rule of the set's type, which it names, in every branch, and an IN
-     * list, which reads a DATE key in microseconds, names TIMESTAMP. A DATE branch so rejects the epoch milliseconds and
-     * zone names it would read on its own.
+     * list over runtime text stays above a branch of another type, so it reads the text at the set's type too. A DATE
+     * branch so rejects the epoch milliseconds and zone names it would read on its own; an IN list reads the epoch
+     * number as the interval it spells in the unit of the set's type, fenced or not.
      */
     private void assertInvalidTextFails(String set, String setType) throws Exception {
         final String[] predicates = {"c >= $1", "c = $1", "NOT c < $1", "c BETWEEN $2 AND $1", "c IN ($2, $1)"};
@@ -1060,17 +1077,15 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     bindVariableService.setVarchar(1, new Utf8String("2024-01-01T00:00:00.000Z"));
                 }
                 for (String predicate : predicates) {
-                    if (predicate.contains(" IN ") && !text.equals("no instant")) {
+                    final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
+                    final String fenced = "SELECT id FROM (SELECT * FROM " + set + " LIMIT 100) WHERE " + predicate + " ORDER BY id";
+                    if (predicate.contains(" IN ") && text.equals("1704067200000")) {
+                        assertSqlCursors(fenced, sql);
                         continue;
                     }
-                    final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
-                    final String type = predicate.contains(" IN ") ? "TIMESTAMP" : setType;
-                    final String message = "inconvertible value: `" + text + "` [" + textType + " -> " + type + ']';
+                    final String message = "inconvertible value: `" + text + "` [" + textType + " -> " + setType + ']';
                     assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), message);
-                    if (!predicate.contains(" IN ")) {
-                        final String fenced = "SELECT id FROM (SELECT * FROM " + set + " LIMIT 100) WHERE " + predicate + " ORDER BY id";
-                        assertExceptionNoLeakCheck(fenced, fenced.indexOf("$1"), message);
-                    }
+                    assertExceptionNoLeakCheck(fenced, fenced.indexOf("$1"), message);
                 }
             }
         }

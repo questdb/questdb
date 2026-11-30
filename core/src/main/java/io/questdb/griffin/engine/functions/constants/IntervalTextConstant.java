@@ -27,9 +27,9 @@ package io.questdb.griffin.engine.functions.constants;
 import io.questdb.griffin.model.IntervalSearch;
 
 /**
- * The STRING or VARCHAR constant right operand of an interval IN, {@code key IN '<interval>'}, or a text element of an
- * IN list over timestamps that spells intervals, which carries the intervals the binder parsed from its text, so that
- * InTimestampTimestampFunctionFactory reads them instead of parsing the text again.
+ * The STRING or VARCHAR constant right operand of an interval IN, {@code key IN '<interval>'}, or a STRING, VARCHAR or
+ * SYMBOL element of an IN list over timestamps that spells intervals, which carries the intervals the binder parsed
+ * from its text, so that InTimestampTimestampFunctionFactory reads them instead of parsing the text again.
  */
 public interface IntervalTextConstant extends ConstantFunction {
 

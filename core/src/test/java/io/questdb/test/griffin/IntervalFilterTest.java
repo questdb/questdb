@@ -2687,6 +2687,34 @@ public class IntervalFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMonotonicInSearchesTheIntervalsOfFoldedText() throws Exception {
+        // text a monotonic function of the designated timestamp is searched in reads as the intervals the binder
+        // parsed, whatever text type it folds to, and the scan reads them; NULL text matches no row of the function,
+        // which is never NULL, so the scan leaves it to the filter
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE x (k INT, ts #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", timestampType.getTypeName());
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, '2024-01-04T12:00:00.000000Z'),
+                    (2, '2024-01-05T12:00:00.000000Z'),
+                    (3, '2024-01-06T12:00:00.000000Z')
+                    """);
+            for (String text : new String[]{"'2024-01-06'", "'2024-01-06'::VARCHAR", "('2024-01-' || '06')", "(('2024-01-' || '06')::VARCHAR)"}) {
+                assertQuery("SELECT k FROM x WHERE dateadd('d', 1, ts) IN " + text)
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: x")
+                        .returns("k\n2\n");
+            }
+            for (String text : new String[]{"NULL::STRING", "NULL::VARCHAR"}) {
+                assertQuery("SELECT k FROM x WHERE dateadd('d', 1, ts) IN " + text)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: x")
+                        .returns("k\n");
+            }
+        });
+    }
+
+    @Test
     public void testNotInIntervalWithNoIntervals() throws Exception {
         // 2024-01-06 is a Saturday, so '2024-01-06#workday' holds no interval, and neither does
         // '$today#workday' on that day. Subtracting no interval used to leave no row.

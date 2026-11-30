@@ -106,8 +106,8 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 assertError(table, "ts <> '1583077401000000'", 6, "invalid timestamp");
                 assertError(table, "ts IN ('2024-01;1d', 'abc')", 21, "Invalid date");
                 assertError(table, "ts IN ('abc', 'def')", 7, "Invalid date");
-                assertError(table, "ts IN ('$today', '2024')", 7, "Invalid date");
-                assertError(table, "ts IN ('abc'::symbol, '2024')", 12, "Invalid date [str=abc]");
+                assertError(table, "ts IN ('$today', '2024')", 7, "date variables are not supported in an element of an IN list, use them in IN with a single interval text: $today");
+                assertError(table, "ts IN ('abc'::symbol, '2024')", 12, "Invalid date: abc");
             }
         });
     }
@@ -353,7 +353,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             assertError("xd", "'abc' >= d", 0, "Invalid date [str=abc]");
             assertError("xd", "d = 'abc'", 4, "Invalid date [str=abc]");
             assertError("xd", "d != 'abc'", 5, "Invalid date [str=abc]");
-            assertError("xd", "d IN ('2014', 'abc')", 14, "Invalid date [str=abc]");
+            assertError("xd", "d IN ('2014', 'abc')", 14, "Invalid date: abc");
         });
     }
 
@@ -443,10 +443,10 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             for (String table : TABLES) {
                 assertError(table, "ts = 'äö'::varchar", 9, "Invalid date [str=äö]");
                 assertError(table, "ts < 'äö'::varchar", 9, "Invalid date [str=äö]");
-                assertError(table, "ts IN ('2024'::varchar, 'äö'::varchar)", 28, "Invalid date [str=äö]");
+                assertError(table, "ts IN ('2024'::varchar, 'äö'::varchar)", 28, "Invalid date: äö");
             }
             execute("CREATE TABLE xd (d DATE, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
-            assertError("xd", "d IN ('2014'::varchar, 'äö'::varchar)", 27, "Invalid date [str=äö]");
+            assertError("xd", "d IN ('2014'::varchar, 'äö'::varchar)", 27, "Invalid date: äö");
         });
     }
 
@@ -471,7 +471,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             execute("CREATE TABLE xd (d DATE, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertError("xd", "d = 'a'", 4, "Invalid date [str=a]");
             assertError("xd", "d < 'a'", 4, "Invalid date [str=a]");
-            assertError("xd", "d IN ('2014', 'a')", 14, "Invalid date [str=a]");
+            assertError("xd", "d IN ('2014', 'a')", 14, "Invalid date: a");
             assertError("xd", "d BETWEEN 'a' AND '2014'", 10, "Invalid date [str=a]");
             assertQuery("SELECT 'a' = 'a' eq, 'a'::char c, 'a' < 'b' lt")
                     .noLeakCheck()

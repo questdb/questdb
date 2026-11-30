@@ -27,7 +27,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.VarcharTypeDriver;
@@ -76,7 +76,6 @@ import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.Uuid;
-import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
@@ -491,6 +490,11 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             if (call.argumentAt(i) instanceof ConstantExpression constant) {
+                // the Java filter searches the intervals of a list element, over a DATE key too; an interval IN does
+                // not reach here
+                if (constant.getIntervalSearch() != null) {
+                    return false;
+                }
                 if (timestampType == ColumnType.UNDEFINED) {
                     if (ColumnType.isTimestamp(constant.getDataType())) {
                         return false;
@@ -498,8 +502,8 @@ public class CompiledFilterIRSerializer implements Mutable {
                     continue;
                 }
                 final int type = constant.getDataType();
-                if (ColumnType.isVarcharOrString(type) && (!"in".equals(call.getName()) || call.getArgumentCount() == 1
-                        || call.getArgumentCount() > 2 && !isJitTimestampText(constant, timestampType))) {
+                if (ColumnType.isVarcharOrString(type)) {
+                    assert !call.isMembershipTest() : "the binder reads every text element of an IN list into an instant or attaches its intervals";
                     return false;
                 }
                 if (ColumnType.isTimestamp(type) && type != timestampType && (constant.getTimestampText() == null
@@ -526,7 +530,7 @@ public class CompiledFilterIRSerializer implements Mutable {
      */
     private static @Nullable IntervalSearch intervalSearch(FunctionExpression call) {
         if (call.getArgumentCount() == 2 && call.argumentAt(1) instanceof ConstantExpression interval
-                && ColumnType.isVarcharOrString(interval.getDataType())) {
+                && IntervalSearch.isSingleIntervalText(2, interval.getDataType())) {
             final IntervalSearch search = interval.getIntervalSearch();
             assert search == null || search.getTimestampType() == ColumnType.getTimestampType(call.argumentAt(0).getDataType())
                     : "interval search parsed at another precision";
@@ -544,21 +548,6 @@ public class CompiledFilterIRSerializer implements Mutable {
             case "=", "!=", "<>", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "and", "or" -> true;
             default -> false;
         };
-    }
-
-    private static boolean isJitTimestampText(ConstantExpression constant, int timestampType) {
-        final CharSequence text = constant.getDataType() == ColumnType.VARCHAR
-                ? constant.getVarcharValue() == null ? null : constant.getVarcharValue().asAsciiCharSequence()
-                : constant.getStrValue();
-        if (text == null || ComparedInstant.getAdaptiveTimestampType(text, timestampType) != timestampType) {
-            return false;
-        }
-        try {
-            ColumnType.getTimestampDriver(timestampType).parseFloorLiteral(text);
-            return true;
-        } catch (NumericException e) {
-            return false;
-        }
     }
 
     // TIMESTAMP, TIMESTAMP_NS or DATE: the key types of InTimestampTimestampFunctionFactory.
@@ -4806,10 +4795,10 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
 
         if (Chars.isQuoted(token)) {
-            if (ColumnType.isTimestamp(predicateContext.columnType)) {
+            if (ColumnType.isTimestamp(predicateContext.columnType) || predicateContext.columnType == ColumnType.DATE) {
                 // The IR compares raw I8 values at the column's precision, so it takes only a
-                // literal that precision represents exactly.
-                final TimestampDriver driver = ColumnType.getTimestampDriver(predicateContext.columnType);
+                // literal that precision represents exactly, read as every comparison reads text.
+                final TimestampDriver driver = ComparedInstant.getDriver(predicateContext.columnType);
                 final CharSequence literal = GenericLexer.unquote(token);
                 final long value;
                 try {
@@ -4821,15 +4810,6 @@ public class CompiledFilterIRSerializer implements Mutable {
                     throw SqlException.invalidDate(token, position);
                 }
                 putOperand(offset, IMM, I8_TYPE, value);
-                return;
-            } else if (predicateContext.columnType == ColumnType.DATE) {
-                try {
-                    // This is a hack for DATA column type. We use a TIMESTAMP specific driver to
-                    // do the work and then derive millis
-                    putOperand(offset, IMM, I8_TYPE, MicrosTimestampDriver.INSTANCE.toDate(MicrosTimestampDriver.INSTANCE.parseQuotedLiteral(token)));
-                } catch (NumericException e) {
-                    throw SqlException.invalidDate(token, position);
-                }
                 return;
             } else if (predicateContext.columnType == ColumnType.IPv4) {
                 try {
@@ -5160,8 +5140,8 @@ public class CompiledFilterIRSerializer implements Mutable {
                 // The Java filter matches a DATE d when d * 1000 lies in [lo, hi]. In milliseconds, that is d in
                 // [ceil(lo / 1000), floor(hi / 1000)], which is empty when the interval holds no whole millisecond.
                 // NULL stays NULL: DATE and TIMESTAMP share the sentinel.
-                lo = lo == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.ceilDiv(lo, Micros.MILLI_MICROS);
-                hi = hi == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.floorDiv(hi, Micros.MILLI_MICROS);
+                lo = MillisTimestampDriver.INSTANCE.ceilFrom(lo, search.getTimestampType());
+                hi = MillisTimestampDriver.INSTANCE.floorFrom(hi, search.getTimestampType());
             }
             if (lo == hi) {
                 // A point, e.g. a literal at full precision: one comparison instead of two.

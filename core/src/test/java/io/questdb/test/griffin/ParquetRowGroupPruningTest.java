@@ -163,8 +163,6 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                             (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day) || LocalDate.of(2023, 8, 1).equals(day), 2},
                     // no element holds an instant
                     {"? IN ('2024-01-06#workday', '2024-01-07#workday')", (Predicate<LocalDate>) day -> false, 0},
-                    // a number is no instant of the column's precision
-                    {"? IN ('2024-03-[04..06]', 0)", march4To6, 0},
                     // the IN reads text it parses when it runs, which the pruner does not read
                     {"? IN $1", year, 0},
                     {"? IN ($2, $1)", (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day), 0},
@@ -198,11 +196,31 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                             bindVariableService.setStr(0, "abc");
                             final String sql = "SELECT id FROM " + table + " WHERE " + column + " IN ('2024-03-[04..06]', $1)";
                             assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `abc` [STRING -> "
-                                    + (column.equals("n") ? "TIMESTAMP_NS]" : "TIMESTAMP]"));
+                                    + (column.equals("n") ? "TIMESTAMP_NS]" : column.equals("d") ? "DATE]" : "TIMESTAMP]"));
                         }
                         final String empty = "SELECT id FROM tp WHERE " + column + " IN () ORDER BY id";
                         assertExceptionNoLeakCheck(empty, empty.indexOf("IN ()"), "too few arguments for 'in'");
                     }
+                    // a number in a list over a TIMESTAMP column is a value of its precision, which the pruner does not read,
+                    // and over a DATE column it is a DATE in milliseconds, as d = 0 reads it, which bounds the hull: the
+                    // noon of 2024-03-05 is 1709640000000, and 86400000 is 1970-01-02, which no row group holds
+                    assertIntervalInMatchesNative("t IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 0);
+                    assertIntervalInMatchesNative("n IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 0);
+                    assertIntervalInMatchesNative("d IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 1);
+                    assertIntervalInMatchesNative("d IN (1709640000000, 86400000)", intervalInIds(day -> LocalDate.of(2024, 3, 5).equals(day)), 3);
+                    assertIntervalInMatchesNative("d IN (86400000::INT)", "id\n", 4);
+                    assertIntervalInMatchesNative("d NOT IN (1709640000000)",
+                            intervalInIds(day -> !LocalDate.of(2024, 3, 5).equals(day)), 0);
+                    // a DATE column reads an epoch number in milliseconds, also where a day filter or a date list
+                    // rebuilds the text: 1709640000000 is the noon of 2024-03-05, a Tuesday, and 1688212800000 the
+                    // noon of 2023-07-01
+                    final Predicate<LocalDate> march5 = day -> LocalDate.of(2024, 3, 5).equals(day);
+                    assertIntervalInMatchesNative("d IN '1709640000000'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Tue'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Wed'", "id\n", 0);
+                    assertIntervalInMatchesNative("d IN '[1709640000000,1688212800000]'",
+                            intervalInIds(day -> march5.test(day) || LocalDate.of(2023, 7, 1).equals(day)), 1);
+                    assertIntervalInMatchesNative("d NOT IN '1709640000000#Tue'", intervalInIds(march5.negate()), 0);
                     // an IN over a column of another type prunes by its values
                     assertIntervalInMatchesNative("id IN (5, 395)", "id\n5\n395\n", 2);
                 }

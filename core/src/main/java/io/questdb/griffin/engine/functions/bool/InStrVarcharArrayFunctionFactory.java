@@ -63,6 +63,11 @@ public class InStrVarcharArrayFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isMembershipTest() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

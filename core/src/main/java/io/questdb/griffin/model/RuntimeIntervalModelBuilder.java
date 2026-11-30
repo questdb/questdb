@@ -38,7 +38,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 
 import java.time.temporal.ChronoUnit;
 
@@ -75,7 +74,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     private final LongList parsedIntervals = new LongList();
     // Scratch for the and_offset shift inversion, reused across source intervals and calls.
     private final Interval shiftedInterval = new Interval();
-    private final StringSink sink = new StringSink();
     // All data needed to re-evaluate intervals is stored in 2 lists - a LongList and a list of
     // functions. The LongList starts with plain [lo, hi] static interval pairs and ends with
     // STATIC_LONGS_PER_DYNAMIC_INTERVAL encoded entries per dynamic interval (see the class doc)
@@ -219,30 +217,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         final Throwable failure = freeAndClearBestEffort();
         intervalApplied = true;
         CairoException.rethrowCleanupFailure(failure);
-    }
-
-    public void intersectIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        if (isEmptySet()) {
-            return;
-        }
-
-        // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
-        // so that cached queries always use the current time.
-        // compileTickExpr() validates the expression at compile time and returns
-        // a CompiledTickExpression that re-evaluates on each query execution.
-        if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            final Function compiled = compileTickExpr(seq, lo, lim, position);
-            intersectCompiledTickExpr(compiled);
-            return;
-        }
-
-        try {
-            parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
-            intersectParsedIntervals();
-        } finally {
-            parsedIntervals.clear();
-        }
     }
 
     /**
@@ -805,28 +779,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
-    public void subtractIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        if (isEmptySet()) {
-            return;
-        }
-
-        // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
-        // so that cached queries always use the current time.
-        if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            final Function compiled = compileTickExpr(seq, lo, lim, position);
-            subtractCompiledTickExpr(compiled);
-            return;
-        }
-
-        try {
-            parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
-            subtractParsedIntervals();
-        } finally {
-            parsedIntervals.clear();
-        }
-    }
-
     /**
      * Subtracts the intervals a parse produced, see {@link #intersectIntervals(LongList)}.
      */
@@ -916,25 +868,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
-    public void unionIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
-        // so that cached queries always use the current time.
-        if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            final Function compiled = compileTickExpr(seq, lo, lim, position);
-            unionCompiledTickExpr(compiled);
-            return;
-        }
-
-        // Parse and expand the interval string (may produce multiple pairs for periodic intervals).
-        try {
-            parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
-            unionParsedIntervals();
-        } finally {
-            parsedIntervals.clear();
-        }
-    }
-
     /**
      * Unions the intervals a parse produced, see {@link #intersectIntervals(LongList)}.
      */
@@ -958,10 +891,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         } catch (Throwable th) {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
         }
-    }
-
-    protected Function compileTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        return IntervalUtils.compileTickExpr(timestampDriver, configuration, seq, lo, lim, position);
     }
 
     /**
@@ -1249,16 +1178,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
         lo = timestampDriver.from(lo, modelTimestampDriver.getTimestampType());
         return subtractSaturating(lo, loOffset);
-    }
-
-    /**
-     * Resolves a tick string without date variables into plain [lo, hi] pairs in parsedIntervals,
-     * also when a run-time interval precedes it. The callers then combine the whole list with the
-     * preceding expression in one step, so the result does not depend on the order of the AND or
-     * OR operands.
-     */
-    private void parseStaticTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        IntervalUtils.parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, parsedIntervals, sink);
     }
 
     /**

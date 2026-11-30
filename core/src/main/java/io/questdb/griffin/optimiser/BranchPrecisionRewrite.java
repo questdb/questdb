@@ -29,6 +29,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.TimestampPrecisionUse;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -52,7 +53,7 @@ import io.questdb.std.ObjectPool;
  * <li>an instant is the column, a cast of an instant to DATE or a timestamp, or a call that returns the same instant
  * at every precision ({@link TimestampPrecisionUse#PRESERVING}) over instants and exact arguments;</li>
  * <li>a comparison, IN or BETWEEN is exact when it compares instants only with each other and with timestamp values,
- * see {@link #isTimestampValue};</li>
+ * see {@link #isTimestampValue}, and an IN reads no runtime text, see {@link #isMemberReadAtBranch};</li>
  * <li>a call whose value does not depend on the precision ({@link TimestampPrecisionUse#INVARIANT}) is exact over
  * instants and exact arguments, and any other call is exact when every argument is exact or reads no column.</li>
  * </ul>
@@ -164,6 +165,27 @@ final class BranchPrecisionRewrite {
                 ? conversion.argumentAt(0) : argument;
     }
 
+    /**
+     * Whether a membership test reads its text over the branch's column as it reads it over the operation's: an IN reads
+     * text by its key's type, its epoch unit and its errors included, so runtime text reads otherwise over a column of
+     * another type, while constant text carries the intervals its binding parsed, which the branch adopts at its
+     * precision, see {@link IntervalSearch#atKeyType}, but for a date variable at another precision.
+     */
+    private boolean isMemberReadAtBranch(FunctionExpression call) {
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression argument = spelledArgument(call, i);
+            if (argument instanceof ConstantExpression constant) {
+                final IntervalSearch search = constant.getIntervalSearch();
+                if (search != null && !search.isConvertibleTo(branchType)) {
+                    return false;
+                }
+            } else if (ColumnType.isVarcharOrString(argument.getDataType())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private int classifyCall(FunctionExpression call) {
         boolean hasInstant = false;
         boolean isExact = true;
@@ -187,7 +209,7 @@ final class BranchPrecisionRewrite {
             return EXACT;
         }
         if (isComparison(call)) {
-            return isTimestampCompared ? EXACT : NOT_EXACT;
+            return isTimestampCompared && (!call.isMembershipTest() || isMemberReadAtBranch(call)) ? EXACT : NOT_EXACT;
         }
         if (isTemporalCast(call)) {
             return INSTANT;

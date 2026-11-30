@@ -60,6 +60,11 @@ public final class InUuidFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isMembershipTest() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

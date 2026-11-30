@@ -174,6 +174,14 @@ public final class FunctionExpression extends BoundExpression {
         return overload.isEquality();
     }
 
+    /**
+     * Whether the call holds when its first argument matches any other, as IN does, see
+     * {@link io.questdb.griffin.FunctionFactory#isMembershipTest()}.
+     */
+    public boolean isMembershipTest() {
+        return overload.getFactory().isMembershipTest();
+    }
+
     public boolean isNot() {
         return overload.isNot();
     }

@@ -35,12 +35,12 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             createTables();
             execute("CREATE TABLE xd (d DATE, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO xd VALUES ('2014-01-02T12:30:00.000Z', '2014-01-02T12:30:00.000Z', 1)");
-            assertError("SELECT * FROM xd WHERE d IN ('2014', 'abc')", 37, "Invalid date [str=abc]");
-            assertError("SELECT * FROM xd WHERE d IN ('abc', 'def')", 29, "Invalid date [str=abc]");
+            assertError("SELECT * FROM xd WHERE d IN ('2014', 'abc')", 37, "Invalid date: abc");
+            assertError("SELECT * FROM xd WHERE d IN ('abc', 'def')", 29, "Invalid date: abc");
             assertError("SELECT * FROM xd WHERE d IN ('abc')", 29, "Invalid date: abc");
             assertError("SELECT * FROM xd WHERE d = 'abc'", 27, "Invalid date [str=abc]");
             assertError("SELECT * FROM xd WHERE d BETWEEN 'abc' AND '2014'", 33, "Invalid date [str=abc]");
-            assertError("SELECT d IN ('2014', 'abc') FROM xd", 21, "Invalid date [str=abc]");
+            assertError("SELECT d IN ('2014', 'abc') FROM xd", 21, "Invalid date: abc");
             assertQuery("SELECT * FROM xd WHERE d IN ('2014-01-02T12:30:00.000Z', '2015')").noLeakCheck().timestamp("ts").returns("""
                     d\tts\tv
                     2014-01-02T12:30:00.000Z\t2014-01-02T12:30:00.000000Z\t1
@@ -79,7 +79,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts = 'abc'::varchar", 32, "Invalid date [str=abc]");
             assertError("SELECT * FROM x WHERE ts < '2015-02-23T10:00:55.000Z;30m'::varchar", 57, "Invalid date [str=2015-02-23T10:00:55.000Z;30m]");
             assertError("SELECT * FROM x WHERE ts BETWEEN 'abc'::varchar AND '2014-01-02T12:30:00.000Z'", 38, "Invalid date [str=abc]");
-            assertError("SELECT * FROM x WHERE ts IN ('2014-01-02T12:30:00.000Z', 'abc'::varchar)", 62, "Invalid date [str=abc]");
+            assertError("SELECT * FROM x WHERE ts IN ('2014-01-02T12:30:00.000Z', 'abc'::varchar)", 62, "Invalid date: abc");
             assertError("SELECT * FROM x WHERE ts = cast('2015;1h' as string)", 27, "Not a date, use IN keyword with intervals");
             assertError("SELECT * FROM x WHERE ts = '2015' || ';1h'", 34, "Not a date, use IN keyword with intervals");
             assertError("SELECT * FROM x WHERE ts < '2015' || ';1h'", 34, "Invalid date [str=2015;1h]");
@@ -163,7 +163,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts != 'abc'::symbol", 33, "Invalid date [str=abc]");
             assertError("SELECT * FROM x WHERE ts = '2015;1h'::symbol", 36, "Not a date, use IN keyword with intervals");
             assertError("SELECT * FROM x WHERE ts < 'abc'::symbol", 32, "Invalid date [str=abc]");
-            assertError("SELECT * FROM x WHERE ts IN ('2014', 'abc'::symbol)", 42, "Invalid date [str=abc]");
+            assertError("SELECT * FROM x WHERE ts IN ('2014', 'abc'::symbol)", 42, "Invalid date: abc");
             assertError("SELECT * FROM xn WHERE ts = 'abc'::symbol", 33, "Invalid date [str=abc]");
             assertError("SELECT * FROM x WHERE ts2 < 'abc'::symbol", 33, "Invalid date [str=abc]");
         });
