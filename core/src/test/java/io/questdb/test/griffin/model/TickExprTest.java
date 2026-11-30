@@ -3210,6 +3210,11 @@ public class TickExprTest {
                 "$today@Europe/London", "$today@+02:00", "$now@-03:30",
                 "[$yesterday, $today, $tomorrow]@America/Santiago", "[$yesterday, $today]@Asia/Beirut",
                 "[$today]T[00:00,23:00]@Atlantic/Azores;1h", "[$today, $tomorrow]@America/Santiago#workday",
+                "[$today]T[09:00@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@+00:00,10:00]@Europe/London",
+                "[$today]T[01:30,10:00@America/New_York]@Europe/London",
+                "[$today, $now]T[01:30@Europe/London,10:00@America/New_York]@America/New_York",
                 "$now - 1h..$now", "$now - 1d..$now", "$today..$today+5d", "$yesterday..$tomorrow",
                 "$now..$now + 1M", "$today - 1y..$today", "$now - 3h..$today", "$today..$now",
                 "$now - 1h..$now@+05:30", "$today..$today+5d@-03:00",
@@ -3229,9 +3234,10 @@ public class TickExprTest {
             // Each expression yields an interval at some point, so the walk did evaluate it.
             Assert.assertTrue(expression, maxIntervalCountForAnyNow(expression) > 0);
         }
-        // A time slot with a timezone of its own parses on every evaluation, as the IR cannot
-        // represent it, so the JIT filter gets no bound for it.
-        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]", Integer.MAX_VALUE, -1);
+        // A time list whose slots carry their own timezone parses on every evaluation while keeping
+        // a bound-only IR for the JIT filter: London never repeats 09:00 and New York never repeats
+        // 10:00, so the bound is 2.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]", Integer.MAX_VALUE, 2);
         // The bound counts a run of static intervals as one, and some "now" away from the runs
         // yields as many intervals as the bound. 2024-01-01 is a Monday.
         assertMaxIntervalCountReached("[$today, 2024-01-[01..20]]", 2);
@@ -3577,6 +3583,139 @@ public class TickExprTest {
         assertMaxIntervalCountReached("$todayT00:30@Europe/London;1h", 2);
         assertMaxIntervalCountReached("$today@Europe/London;90m", 2);
         assertMaxIntervalCountReached("$todayT09:30@America/New_York;6h30m", 1);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfPerSlotZoneTimeLists() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // Time lists with per-slot timezones parse on evaluation (bound-only IR) while proving a
+        // per-slot bound for the JIT filter: each slot checks its own timezone (1 for a numeric
+        // offset or non-repeating zone), or inherits the global timezone if omitted.
+        final String trigger = "[$today]T[09:00@Europe/London,10:00@America/New_York]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, trigger, 0, trigger.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(2, compiled.getMaxIntervalCount(10));
+        }
+
+        // Plain named per-slot zones, bare date variables, single bracketed slots, and DST edges.
+        assertMaxIntervalCount(trigger, 10, 2);
+        assertMaxIntervalCount("$todayT[09:00@Europe/London,10:00@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London]", 10, 1);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London]", 10, 3);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London,10:00@America/New_York]", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:00@Europe/London,01:59@Europe/London]", 10, 4);
+        assertMaxIntervalCount("[$today]T[12:00@America/New_York,23:59@America/St_Johns]", 10, 5);
+        assertMaxIntervalCount("[$today]T[01:30@UTC,01:30@Asia/Dubai]", 10, 2);
+
+        // Numeric per-slot offsets never repeat, even when a repeating global timezone is present.
+        assertMaxIntervalCount("[$today]T[09:00@+00:00,10:00@-05:00]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@+00:00,10:00]@Europe/London", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@+00:00,10:00@-05:00];367d", 10, 2);
+
+        // Mixed slots: slots without '@' inherit the global timezone, while slots with '@' use
+        // their own timezone.
+        assertMaxIntervalCount("[$today]T[01:30,10:00@America/New_York]@Europe/London", 10, 4);
+        assertMaxIntervalCount("[$today]T[09:00,01:30@America/New_York]@Europe/London", 10, 4);
+        assertMaxIntervalCount("[$today]T[09:00,10:00@America/New_York]", 10, 2);
+
+        // Durations (positive, negative, zero, and >1 year overflow), day filters, and multi-var lists.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];1h", 10, 2);
+        assertMaxIntervalCount("[$today]T[00:30@Europe/London,10:00@America/New_York];1h", 10, 3);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-1h", 10, 4);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];0s", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];367d", 10, 6);
+        assertMaxIntervalCount("[$today, $yesterday]T[09:00@Europe/London,10:00@America/New_York]", 10, 4);
+        assertMaxIntervalCount("[$today, $today]T[09:00@Europe/London,10:00@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]#workday", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon", 10, 2);
+
+        // $now ignores the time list and uses only the global timezone.
+        assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]", 10, 1);
+        assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]@America/New_York", 10, 2);
+        assertMaxIntervalCount("[$now, $today]T[01:30@Europe/London,10:00@America/New_York]", 10, 5);
+
+        // Cap enforcement and early exit inside countDayElementIntervals().
+        assertMaxIntervalCount(
+                "[$today]T[09:00@Europe/London,09:10@Europe/London,09:20@Europe/London,09:30@Europe/London,"
+                        + "09:40@Europe/London,10:00@America/New_York,10:10@America/New_York,10:20@America/New_York,"
+                        + "10:30@America/New_York,10:40@America/New_York]",
+                10,
+                10
+        );
+        assertMaxIntervalCount(
+                "[$today]T[09:00@Europe/London,09:10@Europe/London,09:20@Europe/London,09:30@Europe/London,"
+                        + "09:40@Europe/London,09:50@Europe/London,10:00@America/New_York,10:10@America/New_York,"
+                        + "10:20@America/New_York,10:30@America/New_York,10:40@America/New_York]",
+                10,
+                -1
+        );
+        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", Integer.MAX_VALUE, 12);
+
+        // Evaluation reaches the computed bounds.
+        assertMaxIntervalCountReached(trigger, 2);
+        assertMaxIntervalCountReached("[$today]T[01:00@Europe/London,10:00@America/New_York]", 3);
+
+        // Fractional seconds inside per-slot zoned time lists keep their per-slot bounds.
+        assertMaxIntervalCount("[$today]T[09:00:00.500@Europe/London,10:00:00.250@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30:00.500@Europe/London]", 10, 3);
+
+        // Expressions that keep COMPILE_NONE (no bound) for ranges, static elements, repeating
+        // suffixes, ISO 'Z' times, non-time-list brackets, trailing suffixes, or unknown units.
+        for (String unbounded : new String[]{
+                "[$today..$tomorrow]T[09:00@Europe/London,10:00@America/New_York]",
+                "$today..$tomorrowT[09:00@Europe/London,10:00@America/New_York]",
+                "[$today, 2024-01-15]T[09:00@Europe/London]",
+                "[$today]T[09:00@Europe/London];1h;1d;2",
+                "[$today]T[15:00:00Z@Europe/London]",
+                "[$today]T[09@Europe/London]",
+                "[$today]T[09:00@Europe/London]:[00,30]",
+                "[$today]T[09:00@Europe/London];1x",
+                "[$today + 1x]T[09:00@Europe/London]"
+        }) {
+            assertMaxIntervalCount(unbounded, Integer.MAX_VALUE, -1);
+        }
+
+        // Malformed per-slot-zone lists fall back to parse-on-evaluation without IR, so validate()
+        // and evaluate() fail with the exact parser error and position.
+        final long jan2 = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        assertParsedAndCompiledFail("[$today]T[09:00@Bogus/Zone]", jan2, "invalid timezone: Bogus/Zone", null);
+        assertParsedAndCompiledFail("[$today]T[25:00@Europe/London]", jan2, "Invalid date: 2024-01-02T25:00", null);
+        assertParsedAndCompiledFail("[$today]T[,09:00@Europe/London]", jan2, "Empty element in time list", null);
+        assertParsedAndCompiledFail("[, $today]T[09:00@Europe/London]", jan2, "Empty element in date list", null);
+        assertParsedAndCompiledFail("[$today]T[09:00@Europe/London", jan2, "Unclosed '[' in interval", "Unclosed '[' in time list");
+        assertParsedAndCompiledFail("[$today]T[09:00@Europe/London,10:00@America/New_York", jan2, "Unclosed '[' in interval", null);
+        assertParsedAndCompiledFail("[$today]T[09:00.", jan2, "Unclosed '[' in interval", "Unclosed '[' in time list");
+        // parseTickExpr() accepts a trailing comma inside a per-slot-zone time list;
+        // compileTickExpr() falls back to parse-on-evaluation without IR rather than failing.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,]", Integer.MAX_VALUE, -1);
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]",
+                "[$today]T[09:00@Europe/London,]",
+                "2024-01-02T10:00:00.000000Z"
+        );
+
+        // Bound-only evaluation keeps exact parseTickExpr() semantics on DST fall-back, DST gap,
+        // and global-timezone + day-filter combinations.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T00:30:00.000000Z, hi=2024-10-27T00:30:59.999999Z},"
+                        + "{lo=2024-10-27T01:30:00.000000Z, hi=2024-10-27T01:30:59.999999Z},"
+                        + "{lo=2024-10-27T14:00:00.000000Z, hi=2024-10-27T14:00:59.999999Z}]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "2024-10-27T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T14:00:00.000000Z, hi=2024-03-31T14:00:59.999999Z}]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "2024-03-31T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-02-05T09:00:00.000000Z, hi=2024-02-05T09:00:59.999999Z},"
+                        + "{lo=2024-02-06T04:30:00.000000Z, hi=2024-02-06T04:30:59.999999Z}]",
+                "[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon",
+                "2024-02-05T12:00:00.000000Z"
+        );
     }
 
     @Test

@@ -356,6 +356,8 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                     for (String expression : new String[]{
                             "[$today,garbage]T[09:00,10:00]",
                             "$todayT[09,14]:[00,99]",
+                            "[$today]T[09:00@Bogus/Zone]",
+                            "[$today]T[25:00@Europe/London]",
                             "[$today, 2024-01-03]T[09:00@Bogus/Zone]",
                             // a range between two points in time, with a duration that does not parse
                             "[$now - 1h..$now@+00:00];1h#Tue",

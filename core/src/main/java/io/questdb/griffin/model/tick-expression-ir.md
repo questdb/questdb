@@ -40,17 +40,18 @@ Bits 63–27, 24 and 22–7 are reserved (zero).
 ## Expressions Parsed on Evaluation
 
 `compileTickExpr()` returns an expression without IR when the IR cannot hold
-it exactly, see `isCompilable()`: numeric brackets in the time
-(`T[09..17]:30`), brackets after a time list, a time list slot with its own
-timezone, a repeating interval suffix (`;1h;1d;3`, or any second `;`), an
-element with its own timezone or day filter (`[$today#Mon]`), a static element
-under a time list or with a time of its own under a time override, or a month
-or year element with a duration outside the forms the IR expands. It does the
-same for an offset or duration unit that the timestamp driver does not add, and
-for a time override that `parseInterval()` rejects but `parseTickExpr()`
-accepts (such as an ISO `Z` or numeric offset suffix like `T15:00:00Z` or
-`T15:00:00+01:00`). `evaluate()` parses such an expression against the "now" of
-the query, as it parses a bind variable.
+it or bound it, see `compileMode()`: numeric brackets in the time
+(`T[09..17]:30`), brackets after a time list, a repeating interval suffix
+(`;1h;1d;3`, or any second `;`), an element with its own timezone or day filter
+(`[$today#Mon]`), a static element under a time list or with a time of its own
+under a time override, a month or year element with a duration outside the
+forms the IR expands, or a time list with per-slot timezones combined with a
+tick calendar or a date range. It does the same for an offset or duration unit
+that the timestamp driver does not add, and for a time override that
+`parseInterval()` rejects but `parseTickExpr()` accepts (such as an ISO `Z` or
+numeric offset suffix like `T15:00:00Z` or `T15:00:00+01:00`). `evaluate()`
+parses such an expression against the "now" of the query, as it parses a bind
+variable.
 
 A list with a tick calendar whose only `;` starts its duration keeps the own
 extent of each fixed date in its STATIC entries: the tick calendar cuts the
@@ -60,14 +61,20 @@ whose fixed dates are windows as long as the duration and sets `parseFirst`:
 `evaluate()` parses the list as its bind variable, and evaluates the IR only
 where the evaluation is lenient and the parse fails.
 
-The compiler writes the STATIC entries of a list where its first static
-element stands, so the interval limit check after each day of a range of date
-variables after it counts the static elements after the range too, which
-`parseTickExpr()` counts only after the range. For a list with a range between
-two static elements, that check would fail where the bind variable does not,
-or with another error, so the compiler sets `boundOnly`: `evaluate()` parses
-the list as its bind variable, and the IR only bounds its intervals, see
-"Interval Count Bound".
+The compiler sets `boundOnly` for two shapes whose `evaluate()` parses the
+expression as its bind variable while the IR bounds its intervals for the JIT
+filter (see "Interval Count Bound"):
+
+- A time list whose slots carry their own timezone (e.g.
+  `[$today]T[09:00@Europe/London,10:00@America/New_York]`) over single date
+  variables without a tick calendar: DST conversion and day filtering run per
+  slot in the parser, and the IR's time-override triples supply each slot's
+  timezone for `getMaxIntervalCount()`.
+- A list with a range of date variables between two static elements: the
+  compiler writes all STATIC entries where the first static element stands, so
+  the IR's interval limit check after each day of the range would count static
+  elements after the range too, which `parseTickExpr()` counts only after the
+  range.
 
 `isParsedOnEvaluation()` tells these forms apart from an evaluated IR.
 
@@ -104,21 +111,19 @@ as three consecutive longs:
 ```
 ir[offset + 0] = timeOffset       offset from midnight (in driver units)
 ir[offset + 1] = precisionWidth   width derived from string precision
-ir[offset + 2] = zoneMatch        result of dateLocale.matchZone(), or Long.MIN_VALUE
+ir[offset + 2] = zoneMatch        Long.MIN_VALUE (global TZ), Long.MAX_VALUE (numeric per-slot offset),
+                                  or dateLocale.matchZone() result (named per-slot TZ)
 ```
 
 For example, `T09:30` produces `timeOffset = micros(9h30m)` from epoch midnight
 and `precisionWidth = micros(1 minute) - 1` (minute precision).
 
-Numeric timezone offsets (e.g. `@+05:00`) are pre-applied to `timeOffset` at
-compile time (adjusting both `timeOffset` and `precisionWidth`), so
-`zoneMatch = Long.MIN_VALUE`.
-
-Named timezones (e.g. `@Europe/London`) store the raw `matchZone()` result in
-`zoneMatch`. At construction time, the `CompiledTickExpression` resolves each
-non-`MIN_VALUE` entry to a `TimeZoneRules` object via
-`dateLocale.getZoneRules()`, and at runtime applies `driver.toUTC()` when the
-actual date is known (for correct DST handling).
+A time list with per-slot timezones sets `boundOnly`, so `evaluate()` parses it
+instead of running the IR. `getMaxIntervalCount()` reads `zoneMatch` for each
+slot: `Long.MAX_VALUE` (numeric offset, e.g. `@+05:00`) never repeats and
+counts one interval, `Long.MIN_VALUE` inherits the global `tzRules`, and any
+other value resolves the slot's `TimeZoneRules` via
+`dateLocale.getZoneRules()` to count repeated times of day for that slot.
 
 ## Elements
 
@@ -282,13 +287,16 @@ one.
 
 For the date variable elements, the day filter only drops intervals, and a
 numeric offset maps each interval to one. A named timezone with clock changes
-converts an interval that starts or ends inside a repeated hour to up to three;
+converts an interval that starts or ends inside a repeated hour to up to three
+(for time lists with per-slot timezones, each slot checks its own timezone
+rules or inherits the global zone if omitted, while a numeric per-slot offset
+counts one);
 a whole day stays whole unless the clocks fall back across midnight, where
 `CompiledFilterTickBounds` fails the query rather than lose rows. Phase 5 only
 joins intervals. The method returns -1 (no bound) for an expression without
 IR or with `parseFirst`, for an exchange calendar, for any other range, and
 when the sum exceeds `cap`. A list with `boundOnly` gets the bound of its IR:
-the parse yields the intervals that the IR yields without the interval limit.
+the parse yields no more intervals than the IR bound.
 
 ## Compile-Time Construction
 

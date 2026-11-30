@@ -105,11 +105,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final long TAG_STATIC = 0x4000_0000_0000_0000L;
     // ---- Header (ir[0]) bits that IntervalUtils.compileTickExpr() sets ----
     // evaluate() parses the expression as its bind variable, and the IR only bounds its intervals, see
-    // getMaxIntervalCount(). The compiler sets it for a list with a range of date variables between two
-    // fixed dates: the IR writes the fixed dates where the first of them stands, so the interval limit
-    // check after each day of the range would count the fixed dates after the range too, which the
-    // parser counts only after the range, and would fail where the bind variable does not, or with
-    // another error. The parse yields the intervals that the IR yields without the limit.
+    // getMaxIntervalCount(). The compiler sets it for:
+    // - a time list whose slots carry their own timezone, whose DST conversion and day filtering run
+    //   per slot in the parser
+    // - a list with a range of date variables between two fixed dates, where the IR moves all fixed
+    //   dates before the range so its interval limit check would count fixed dates after the range too
     static final long HDR_BOUND_ONLY_BIT = 1L << 26;
     // evaluate() parses the expression as its bind variable, with the dates of the list keeping their
     // own extent, and evaluates the IR, whose static dates are windows as long as the duration, only
@@ -430,11 +430,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     the local times that the clocks repeat, see {@link TimeZoneRules#isRepeatedTimeOfDay}.
      *     A day-aligned value starts at a local midnight, so its time slots, and the whole day with a
      *     duration, start and end at the same times of day on every date, and each counts one, plus
-     *     one for each end at a time of day that the zone ever repeats. A duration of more than a
-     *     year counts three: its end can overflow on some date, which puts it at another time of day
-     *     there. A whole day counts one: a repeated hour that starts or ends at midnight, or holds no
-     *     midnight, leaves the days whole. A zone whose clocks fall back across midnight would split
-     *     a day, and
+     *     one for each end at a time of day that its timezone (per-slot if present, otherwise global)
+     *     ever repeats; a numeric offset always counts one. A duration of more than a
+     *     year counts three in a repeating zone: its end can overflow on some date, which puts it at
+     *     another time of day there. A whole day counts one: a repeated hour that starts or ends at
+     *     midnight, or holds no midnight, leaves the days whole. A zone whose clocks fall back across
+     *     midnight would split a day, and
      *     {@link io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds} fails the query
      *     rather than lose rows when the bound falls short. $now and an offset below a day yield one
      *     interval, whatever the time overrides, which can start and end at any time of day, so it
@@ -459,6 +460,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // a named timezone whose clocks went back turns a local interval into up to three where an
         // end falls inside the local times that the clocks repeat
         final boolean hasRepeatedTimes = tzRules != null && tzRules.hasRepeatedTimesOfDay();
+        // a bound-only IR with time overrides can carry per-slot timezones even when tzRules is null
+        final boolean hasDayZoneBounds = hasRepeatedTimes || (isBoundOnly && timeOverrideCount > 0);
         final boolean isContiguousRange = timeOverrideCount == 0
                 && durationPartCount == 0
                 && dayFilterMask == 0
@@ -486,12 +489,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         }
                         count += pointElementCount;
                     }
-                } else if (!hasRepeatedTimes || (timeOverrideCount == 0 && durationPartCount == 0)) {
+                } else if (!hasDayZoneBounds || (timeOverrideCount == 0 && durationPartCount == 0)) {
                     // a zone whose clocks never went back, or a whole day
                     count += perDayCount;
                 } else {
                     if (dayElementCount < 0) {
-                        dayElementCount = countDayElementIntervals();
+                        dayElementCount = countDayElementIntervals(cap);
                     }
                     count += dayElementCount;
                 }
@@ -718,20 +721,38 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // The intervals that the timezone step makes at most of those of a day-aligned element with a
     // time override or a duration, see getMaxIntervalCount(). The element starts at a local
     // midnight, as emitDayInterval() receives it, so each interval starts and ends at the same times
-    // of day on every date.
-    private long countDayElementIntervals() {
+    // of day on every date. Each time slot uses its own timezone if present (Long.MAX_VALUE marks a
+    // fixed numeric offset, which never repeats) and otherwise inherits the global tzRules.
+    private long countDayElementIntervals(int cap) {
         if (timeOverrideCount == 0) {
             // the whole day with a duration
-            return countIntervals(0, applyDuration(0));
+            return countIntervals(0, applyDuration(0), tzRules);
         }
         long count = 0;
         for (int j = 0; j < timeOverrideCount; j++) {
             final int slot = toOff + j * 3;
-            // IntervalUtils.compileTickExpr() keeps no IR for a time slot with a timezone of its own
-            assert ir.getQuick(slot + 2) == Long.MIN_VALUE : "time slot with its own timezone";
-            final long offset = ir.getQuick(slot);
-            final long end = durationPartCount > 0 ? applyDuration(offset) : offset + ir.getQuick(slot + 1) + 1;
-            count += countIntervals(offset, end);
+            final long zoneMatch = ir.getQuick(slot + 2);
+            final TimeZoneRules slotRules;
+            if (zoneMatch == Long.MIN_VALUE) {
+                slotRules = tzRules;
+            } else if (zoneMatch == Long.MAX_VALUE) {
+                slotRules = null;
+            } else {
+                slotRules = dateLocale.getZoneRules(
+                        Numbers.decodeLowInt(zoneMatch),
+                        timestampDriver.getTZRuleResolution()
+                );
+            }
+            if (slotRules == null || !slotRules.hasRepeatedTimesOfDay()) {
+                count++;
+            } else {
+                final long offset = ir.getQuick(slot);
+                final long end = durationPartCount > 0 ? applyDuration(offset) : offset + ir.getQuick(slot + 1) + 1;
+                count += countIntervals(offset, end, slotRules);
+            }
+            if (count > cap) {
+                return count;
+            }
         }
         return count;
     }
@@ -740,7 +761,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // element, which starts at the given start on 1970-01-01 and ends right before the given end, or
     // starts at the end and ends right before the start, for a negative duration: one, plus one for
     // each end at a time of day that the clocks of the zone repeat.
-    private long countIntervals(long start, long end) {
+    private long countIntervals(long start, long end, TimeZoneRules rules) {
         final long year = timestampDriver.fromDays(366);
         if (end > start + year || end < start - year) {
             // the end of a longer duration can overflow on some date, which puts it at another time
@@ -748,8 +769,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             return 3;
         }
         final long day = timestampDriver.fromDays(1);
-        return 1 + (tzRules.isRepeatedTimeOfDay(Math.floorMod(start, day)) ? 1 : 0)
-                + (tzRules.isRepeatedTimeOfDay(Math.floorMod(end, day)) ? 1 : 0);
+        return 1 + (rules.isRepeatedTimeOfDay(Math.floorMod(start, day)) ? 1 : 0)
+                + (rules.isRepeatedTimeOfDay(Math.floorMod(end, day)) ? 1 : 0);
     }
 
     // The intervals that the timezone step makes at most of the interval of $now or of an offset
@@ -795,7 +816,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             for (int j = 0; j < timeOverrideCount; j++) {
                 long offset = ir.getQuick(toOff + j * 3);
                 long width = ir.getQuick(toOff + j * 3 + 1);
-                long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
+                // IntervalUtils.compileTickExpr() marks time lists with per-slot timezones
+                // HDR_BOUND_ONLY_BIT so evaluate() parses them instead of running the IR.
+                assert ir.getQuick(toOff + j * 3 + 2) == Long.MIN_VALUE : "time slot with its own timezone";
                 long anchor = dayStart + offset;
                 long lo = anchor;
                 long hi;
@@ -805,21 +828,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     hi = IntervalUtils.resolveDurationHi(anchor, endExclusive);
                 } else {
                     hi = anchor + width;
-                }
-                if (zoneMatch != Long.MIN_VALUE) {
-                    // Per-element tz: convert to UTC first
-                    if (zoneMatch != Long.MAX_VALUE && dateLocale != null) {
-                        TimeZoneRules elemRules = dateLocale.getZoneRules(
-                                Numbers.decodeLowInt(zoneMatch),
-                                timestampDriver.getTZRuleResolution()
-                        );
-                        lo = timestampDriver.toUTC(lo, elemRules);
-                        hi = timestampDriver.toUTC(hi, elemRules);
-                    }
-                    // lo/hi are now UTC; convert to global-local so Phase 3
-                    // (applyTimezone) produces the correct UTC result
-                    lo = utcToGlobalLocal(lo);
-                    hi = utcToGlobalLocal(hi);
                 }
                 out.add(lo, hi);
             }
@@ -1068,20 +1076,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
-    }
-
-    /**
-     * Converts a UTC timestamp to the global timezone's local time,
-     * so that Phase 3 (applyTimezone) can convert it back to UTC correctly.
-     * Used for per-element timezone entries that are already in UTC.
-     */
-    private long utcToGlobalLocal(long utc) {
-        if (numericTzOffset != Long.MIN_VALUE) {
-            return utc + numericTzOffset;
-        } else if (tzRules != null) {
-            return utc + tzRules.getOffset(utc);
-        }
-        return utc;
     }
 
     private long evaluateExpr(long encoded) {

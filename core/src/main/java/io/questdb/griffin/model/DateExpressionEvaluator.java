@@ -314,7 +314,7 @@ public class DateExpressionEvaluator {
      * {@link IntervalUtils} splits a bare date variable expression from its time part at such a 'T',
      * both when it parses the expression and when it compiles it, and {@link #indexOfDateVariable}
      * ends a variable name there. All of them use this method, so that the detector finds a date
-     * variable in every expression that the parser resolves one in. IntervalUtils.isCompilable()
+     * variable in every expression that the parser resolves one in. IntervalUtils.compileMode()
      * finds the time part of a static date list element with it as well.
      */
     static boolean isTimeSuffixStart(CharSequence seq, int index, int lim) {

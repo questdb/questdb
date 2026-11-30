@@ -768,6 +768,56 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 // $now evaluates to the local time 01:30 at 02:30Z, and the hour from then covers
                 // both occurrences of 01:30 to 02:00 BST on 2024-10-27, and 01:30 to 02:30 GMT.
                 assertFilterFollowsClock(c + " IN '$now - 1h@Europe/London;1h'", true, oct27Now, keys(4, 6), oct26Now, keys(1));
+                // Per-slot zones inside a time list keep the JIT filter and handle repeated hours.
+                assertFilterFollowsClock(c + " IN '[$today]T[01:30@Europe/London]'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00@Europe/London,07:00@America/New_York]'", true, oct27, keys(7, 8), oct26, keys(2));
+                assertFilterFollowsClock(c + " IN '[$today]T[01:30@Europe/London,07:00@America/New_York]'", true, oct27, keys(4, 6, 8), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00@+00:00,07:00@-04:00]'", true, oct27, keys(7, 8), oct26, keys());
+            }
+            // A designated timestamp predicate under OR stays a residual filter and keeps the JIT.
+            assertFollowsClock(
+                    "SELECT k FROM x WHERE ts IN '[$today]T[09:00@Europe/London,07:00@America/New_York]' OR k = 1",
+                    true,
+                    oct27, keys(1, 7, 8),
+                    oct26, keys(1, 2)
+            );
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalPerSlotZoneTimeListsSpringForwardAndDayFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x
+                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
+                    FROM (
+                        SELECT 1 k, '2024-02-05T09:00:10.000000Z'::TIMESTAMP t UNION ALL
+                        SELECT 2, '2024-02-06T04:30:10.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 3, '2024-03-31T01:30:10.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 4, '2024-03-31T14:00:10.000000Z'::TIMESTAMP
+                    )
+                    """);
+            // 2024-03-31: Europe/London springs forward over 01:00..02:00 (01:30 does not exist),
+            // while America/New_York is EDT (-04:00), so 10:00 NY is 14:00Z (row 4 only).
+            final long mar31 = Micros.toMicros(2024, 3, 31, 12, 0);
+            // 2024-02-05 is Monday: 09:00 London is 09:00Z (row 1) and 23:30 NY is 2024-02-06T04:30Z
+            // (row 2), which is Tuesday in Asia/Tokyo; #Mon filters on local $today before per-slot TZ.
+            final long mon = Micros.toMicros(2024, 2, 5, 12, 0);
+            final long tue = Micros.toMicros(2024, 2, 6, 12, 0);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(
+                        c + " IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'",
+                        true,
+                        mar31, keys(4),
+                        mon, keys()
+                );
+                assertFilterFollowsClock(
+                        c + " IN '[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon'",
+                        true,
+                        mon, keys(1, 2),
+                        tue, keys()
+                );
             }
         });
     }
@@ -798,6 +848,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 final long mon = Micros.toMicros(2025, 1, 27, 1, 0);
                 for (String c : new String[]{"dt", "tm", "tn"}) {
                     assertFilterFollowsClock(c + " IN '$today#XNYS'", false, fri, keys(2), mon, keys(3));
+                    assertFilterFollowsClock(c + " IN '[$today]T[15:00@UTC]#XNYS'", false, fri, keys(2), mon, keys(3));
                     assertFilterFollowsClock(c + " IN ('$today#XNYS')", false, sat, keys(), mon, keys(3));
                     assertFilterFollowsClock(c + " NOT IN '$today#XNYS'", false, fri, keys(1, 3, 4), sat, keys(1, 2, 3, 4));
                     assertFilterFollowsClock(c + " IN '$today#XNYS' OR k = 1", false, sat, keys(1), fri, keys(1, 2));

@@ -1793,6 +1793,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestampns IN '$now - 1h@Europe/London;1h'", 2);
         assertDateVariableCheckCount("atimestamp IN '$now@Europe/London;100d'", 3);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", 4);
+        // Time lists whose slots carry their own timezone keep a per-slot bound for the JIT filter.
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'", 2);
+        assertDateVariableCheckCount("atimestampns IN '$todayT[09:00@Europe/London,10:00@America/New_York]'", 2);
+        assertDateVariableCheckCount("adate IN ('[$today]T[09:00@+00:00,10:00@-05:00]')", 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London]'", 3);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'", 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@+00:00,10:00]@Europe/London'", 2);
 
         bindVariableService.clear();
         bindVariableService.setTimestamp("ts", 0);
@@ -1845,6 +1852,34 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         serialize("atimestamp IN '[$today, 2020-01-01]'");
         assertTickBounds(fri, jan1Start, jan1End, friStart, friEnd, 0);
         assertTickBounds(Micros.toMicros(2020, 1, 2, 10, 0), jan1Start, jan1End + Micros.DAY_MICROS, empty, emptyHi, 1);
+
+        // Per-slot zoned time lists resolve bounds per execution and select the lean filter when
+        // at most one interval is live (non-DST day for a repeated-hour slot).
+        final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+        final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+        serialize("atimestamp IN '[$today]T[01:30@Europe/London]'");
+        assertTickBounds(
+                oct26,
+                Micros.toMicros(2024, 10, 26, 0, 30), Micros.toMicros(2024, 10, 26, 0, 31) - 1,
+                empty, emptyHi,
+                empty, emptyHi,
+                1
+        );
+        assertTickBounds(
+                oct27,
+                Micros.toMicros(2024, 10, 27, 0, 30), Micros.toMicros(2024, 10, 27, 0, 31) - 1,
+                Micros.toMicros(2024, 10, 27, 1, 30), Micros.toMicros(2024, 10, 27, 1, 31) - 1,
+                empty, emptyHi,
+                0
+        );
+
+        serialize("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'");
+        assertTickBounds(
+                Micros.toMicros(2024, 2, 5, 12, 0),
+                Micros.toMicros(2024, 2, 5, 9, 0), Micros.toMicros(2024, 2, 5, 9, 1) - 1,
+                Micros.toMicros(2024, 2, 5, 15, 0), Micros.toMicros(2024, 2, 5, 15, 1) - 1,
+                0
+        );
     }
 
     @Test
@@ -1864,6 +1899,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 "[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00,11:00]",
                 // Four slots inside the hour that London repeats, three intervals each.
                 "[$today]T[01:10,01:20,01:30,01:40]@Europe/London",
+                "[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]",
+                // A date range with per-slot zones has no fixed bound.
+                "[$today..$tomorrow]T[09:00@Europe/London,10:00@America/New_York]",
                 // Ten minutes on ten days and $today.
                 "[$today, 2020-01-[01..10]T10:00]",
                 // An unknown offset unit.
