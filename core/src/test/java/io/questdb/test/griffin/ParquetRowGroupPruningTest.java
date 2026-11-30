@@ -53,6 +53,10 @@ import org.junit.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.DayOfWeek;
+import java.time.LocalDate;
+import java.time.temporal.IsoFields;
+import java.util.function.Predicate;
 
 public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     // Rows createRepeatedFloatPartialParquet() writes into the parquet partition. The value is large
@@ -118,6 +122,102 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setJitMode(savedJitMode);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(isPruningEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalInPrunesTemporalColumnsByTheIntervalsItSearches() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            createIntervalInTables();
+            final Predicate<LocalDate> year = day -> day != null && day.getYear() == 2024;
+            final Predicate<LocalDate> march = day -> year.test(day) && day.getMonthValue() == 3;
+            final Predicate<LocalDate> week10 = day -> isIsoWeek(day, 10);
+            final Predicate<LocalDate> march4To6 = day -> march.test(day) && day.getDayOfMonth() >= 4 && day.getDayOfMonth() <= 6;
+            final Predicate<LocalDate> june17To23 = day -> year.test(day) && day.getMonthValue() == 6 && day.getDayOfMonth() >= 17 && day.getDayOfMonth() <= 23;
+            // the predicate, the days the IN keeps, and the row groups of the parquet partition it prunes: the first
+            // holds 2023-07-01 to 2023-10-08, the second 2023-10-09 to 2024-01-16, the third 2024-01-17 to 2024-04-25
+            // and the fourth 2024-04-26 to 2024-08-03; only the first and third hold NULL
+            final Object[][] cases = {
+                    {"? IN '2024'", year, 1},
+                    {"? IN ('2024')", year, 1},
+                    {"? IN '2024'::VARCHAR", year, 1},
+                    {"? IN '2024-03'", march, 3},
+                    {"? IN '2024-W10'", week10, 3},
+                    {"? IN '2024-03#Mon'", (Predicate<LocalDate>) day -> march.test(day) && day.getDayOfWeek() == DayOfWeek.MONDAY, 3},
+                    {"? IN '2024-03-[04..06]'", march4To6, 3},
+                    {"? IN ('2024-02-[01..03]', '2024-06-[17..23]')",
+                            (Predicate<LocalDate>) day -> year.test(day) && day.getMonthValue() == 2 && day.getDayOfMonth() <= 3 || june17To23.test(day), 2},
+                    {"? IN ('2024-03-[04..06]', '2023-08-01T12:00:00.000Z')",
+                            (Predicate<LocalDate>) day -> march4To6.test(day) || LocalDate.of(2023, 8, 1).equals(day), 1},
+                    {"? IN ('2024-03-[04..06]'::SYMBOL)", march4To6, 3},
+                    // in a list, the week is the instant it starts, which no row holds
+                    {"? IN ('2024-W10'::VARCHAR, '2024-03-[04..06]'::VARCHAR)", march4To6, 3},
+                    {"? IN NULL::STRING", (Predicate<LocalDate>) day -> day == null, 2},
+                    {"? IN ('2024-03-[04..06]', NULL)", (Predicate<LocalDate>) day -> day == null || march4To6.test(day), 0},
+                    {"? NOT IN '2024'", year.negate(), 0},
+                    {"? NOT IN ('2024-03-[04..06]', '2024-06-[17..23]')", (Predicate<LocalDate>) day -> !march4To6.test(day) && !june17To23.test(day), 0},
+                    // instants alone prune as points
+                    {"? IN ('2024-03-05T12:00:00.000Z', '2023-08-01T12:00:00.000Z')",
+                            (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day) || LocalDate.of(2023, 8, 1).equals(day), 2},
+                    // no element holds an instant
+                    {"? IN ('2024-01-06#workday', '2024-01-07#workday')", (Predicate<LocalDate>) day -> false, 0},
+                    // a number is no instant of the column's precision
+                    {"? IN ('2024-03-[04..06]', 0)", march4To6, 0},
+                    // the IN reads text it parses when it runs, which the pruner does not read
+                    {"? IN $1", year, 0},
+                    {"? IN ($2, $1)", (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day), 0}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"d", "t", "n"}) {
+                        for (Object[] c : cases) {
+                            @SuppressWarnings("unchecked") final Predicate<LocalDate> model = (Predicate<LocalDate>) c[1];
+                            assertIntervalInMatchesNative(((String) c[0]).replace("?", column), intervalInIds(model), (int) c[2]);
+                        }
+                        // a date variable spells intervals that depend on when the query runs
+                        assertIntervalInMatchesNative(column + " IN '$today'", null, 0);
+                        // an IN list with a parameter reads its text elements as instants when it runs, so it rejects
+                        // text that spells intervals, on parquet partitions as on native ones
+                        for (String table : new String[]{"tn", "tp"}) {
+                            bindVariableService.clear();
+                            bindVariableService.setTimestamp(0, 1_709_640_000_000_000L);
+                            final String sql = "SELECT id FROM " + table + " WHERE " + column + " IN ('2024-03-[04..06]', $1)";
+                            assertExceptionNoLeakCheck(sql, sql.indexOf("'2024-03"), "inconvertible value: `2024-03-[04..06]` [STRING -> "
+                                    + (column.equals("n") ? "TIMESTAMP_NS]" : "TIMESTAMP]"));
+                        }
+                        final String empty = "SELECT id FROM tp WHERE " + column + " IN () ORDER BY id";
+                        assertExceptionNoLeakCheck(empty, empty.indexOf("IN ()"), "too few arguments for 'in'");
+                    }
+                    // an IN over a column of another type prunes by its values
+                    assertIntervalInMatchesNative("id IN (5, 395)", "id\n5\n395\n", 2);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalInOverTextKeepsEveryRowWithLegacyPlanner() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createIntervalInTables();
+            // the legacy planner compiles each IN element as plain text, which the pruner does not read
+            for (String column : new String[]{"d", "t", "n"}) {
+                assertIntervalInMatchesNative(column + " IN '2024'", intervalInIds(day -> day != null && day.getYear() == 2024), 0);
+                // a number bounds the column in its own unit, which every row group exceeds
+                assertIntervalInMatchesNative(column + " < 1", "id\n", 4);
+                for (String predicate : new String[]{
+                        "? IN ('2024')", "? IN '2024'::VARCHAR", "? IN ('2024', '2025')", "? IN ('2024'::VARCHAR, '2025'::VARCHAR)",
+                        "? IN $1", "? IN ($2, $1)", "? < '2024'", "? >= '2024'"
+                }) {
+                    assertIntervalInMatchesNative(predicate.replace("?", column), null, 0);
+                }
             }
         });
     }
@@ -6919,6 +7019,64 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     .returns("c6\n5.0\n");
             Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
         });
+    }
+
+    private static boolean isIsoWeek(LocalDate day, int week) {
+        return day != null && day.get(IsoFields.WEEK_BASED_YEAR) == 2024 && day.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR) == week;
+    }
+
+    // The day the row of the id holds at noon, null for a NULL, see createIntervalInTables.
+    private static LocalDate intervalInDay(int id) {
+        if (id == 401) {
+            return LocalDate.of(2024, 3, 5);
+        }
+        return id % 200 == 51 ? null : LocalDate.of(2023, 7, 1).plusDays(id - 1);
+    }
+
+    // The ids, in order, whose day the model keeps.
+    private static String intervalInIds(Predicate<LocalDate> model) {
+        final StringBuilder ids = new StringBuilder("id\n");
+        for (int id = 1; id <= 401; id++) {
+            if (model.test(intervalInDay(id))) {
+                ids.append(id).append('\n');
+            }
+        }
+        return ids.toString();
+    }
+
+    /**
+     * The rows of the predicate over tp, with $1 bound to '2024' and $2 to the noon of 2024-03-05, match the same
+     * rows of the native tn, and the expected ids when given, and one pass over tp prunes the given number of row
+     * groups.
+     */
+    private void assertIntervalInMatchesNative(String predicate, String expected, int rowGroupsSkipped) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setStr(0, "2024");
+        bindVariableService.setStr(1, "2024-03-05T12:00:00.000Z");
+        final String nativeSql = "SELECT id FROM tn WHERE " + predicate + " ORDER BY id";
+        final String parquetSql = "SELECT id FROM tp WHERE " + predicate + " ORDER BY id";
+        printSql(nativeSql);
+        final String nativeRows = sink.toString();
+        if (expected != null) {
+            TestUtils.assertEquals(nativeSql, expected, nativeRows);
+        }
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        printSql(parquetSql);
+        TestUtils.assertEquals(parquetSql, nativeRows, sink);
+        Assert.assertEquals(parquetSql, rowGroupsSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
+        assertQuery(parquetSql).noLeakCheck().sizeMayVary().returns(nativeRows);
+    }
+
+    // A row a day at noon from 2023-07-01, NULL in the 51st and 251st, in four row groups of 100 of a parquet
+    // partition, and the noon of 2024-03-05 in a later partition, which stays native; tn keeps every partition native.
+    private void createIntervalInTables() throws Exception {
+        for (String table : new String[]{"tn", "tp"}) {
+            execute("CREATE TABLE " + table + " (id INT, d DATE, t TIMESTAMP, n TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO " + table + " SELECT x::INT, v::DATE, v, v::TIMESTAMP_NS, timestamp_sequence('2024-01-01', 1_000_000) FROM "
+                    + "(SELECT x, CASE WHEN x % 200 = 51 THEN NULL ELSE dateadd('d', x::INT - 1, '2023-07-01T12:00:00'::TIMESTAMP) END v FROM long_sequence(400))");
+            execute("INSERT INTO " + table + " VALUES (401, '2024-03-05T12:00:00.000Z', '2024-03-05T12:00:00.000Z', '2024-03-05T12:00:00.000Z', '2024-01-02')");
+        }
+        execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
     }
 
     // All-native tn and a partial-parquet sibling tp with identical data: two single-row

@@ -38,9 +38,9 @@ import org.jetbrains.annotations.Nullable;
  * The intervals an interval IN searches, {@code key IN '<interval>'}, or a text element of an IN list over timestamps
  * that spells intervals rather than a timestamp, parsed once from the constant text at the key's precision: the
  * intervals themselves, or the compiled tick expression of a text with a date variable, which yields them for each
- * "now". The binder parses the text, and the Java filter, the JIT and interval extraction all read the result, so they
- * search the same intervals. Every function and interval model built from the binding shares the result and reads it
- * without changing it.
+ * "now". The binder parses the text, and the Java filter, the JIT, interval extraction and the parquet row-group
+ * pushdown all read the result, so they search the same intervals. Every function and interval model built from the
+ * binding shares the result and reads it without changing it.
  * <p>
  * Text over a key reads a bare number as an epoch, see {@link #isEpochAllowed}, in the key's unit: milliseconds for a
  * DATE key, as a DATE reads a number, and the key's precision for a TIMESTAMP one.

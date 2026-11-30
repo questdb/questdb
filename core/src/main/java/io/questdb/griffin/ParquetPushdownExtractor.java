@@ -25,10 +25,13 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -36,7 +39,9 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 /**
@@ -203,11 +208,7 @@ public final class ParquetPushdownExtractor {
         } else if ("in".equals(name) && call.getArgumentCount() >= 2) {
             final int index = sourceIndex(call.argumentAt(0), input, sourceIndexes);
             if (index >= 0) {
-                conditions.add(new PushdownFilterCondition(source.getColumnName(index), source.getWriterIndex(index), source.getColumnType(index)));
-                valueCounts.add(call.getArgumentCount() - 1);
-                for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
-                    conditionValues.add(call.argumentAt(i));
-                }
+                collectIn(call, source, index);
             }
         } else if ("between".equals(name) && call.getArgumentCount() == 3) {
             final int index = sourceIndex(call.argumentAt(0), input, sourceIndexes);
@@ -224,6 +225,99 @@ public final class ParquetPushdownExtractor {
                 && comparison.getArgumentCount() == 2) {
             collectComparison(comparison, true, input, sourceIndexes, source);
         }
+    }
+
+    /**
+     * Collects an IN over the column at {@code index} of {@code source}. Over a TIMESTAMP or DATE column the IN reads
+     * text by its own rule: the binder parsed constant text that spells intervals into them, see
+     * {@link ConstantExpression#getIntervalSearch}, and the IN parses any other text when it runs. The condition reads
+     * those intervals and never the text, so an IN that searches intervals prunes by them, see
+     * {@link #collectIntervalIn}, and an IN over other text is not pushed.
+     */
+    private void collectIn(FunctionExpression call, RecordMetadata source, int index) {
+        final int type = source.getColumnType(index);
+        final int count = call.getArgumentCount();
+        if (ColumnType.isTimestamp(type) || type == ColumnType.DATE) {
+            boolean hasIntervals = false;
+            for (int i = 1; i < count; i++) {
+                final BoundExpression element = call.argumentAt(i);
+                if (element instanceof ConstantExpression constant && constant.getIntervalSearch() != null) {
+                    hasIntervals = true;
+                } else if (ColumnType.isSymbolOrStringOrVarchar(element.getDataType())) {
+                    return;
+                }
+            }
+            if (hasIntervals) {
+                collectIntervalIn(call, source, index);
+                return;
+            }
+        }
+        conditions.add(new PushdownFilterCondition(source.getColumnName(index), source.getWriterIndex(index), type));
+        valueCounts.add(count - 1);
+        for (int i = 1; i < count; i++) {
+            conditionValues.add(call.argumentAt(i));
+        }
+    }
+
+    /**
+     * Collects an IN over a TIMESTAMP or DATE column that searches the intervals the binder parsed from text: a
+     * BETWEEN over the hull of those intervals and of the instants of the other elements, at the precision of the
+     * intervals, which the pruner reads at the column's, see {@link TemporalReading#SYMMETRIC}, or IS NULL when the IN
+     * searches NULL alone. The hull keeps every row group with a row the IN keeps. The IN is not pushed when an element
+     * is no constant, spells a date variable, whose intervals depend on when the query runs, or is neither intervals
+     * nor an instant, or when the IN searches NULL beside an instant.
+     */
+    private void collectIntervalIn(FunctionExpression call, RecordMetadata source, int index) {
+        final int type = source.getColumnType(index);
+        final int timestampType = ColumnType.getTimestampType(type);
+        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        long lo = Long.MAX_VALUE;
+        long hi = Long.MIN_VALUE;
+        boolean isNullSearched = false;
+        for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+            if (!(call.argumentAt(i) instanceof ConstantExpression element)) {
+                return;
+            }
+            final IntervalSearch search = element.getIntervalSearch();
+            if (search != null) {
+                final LongList intervals = search.getIntervals();
+                if (intervals == null) {
+                    return;
+                }
+                assert search.getTimestampType() == timestampType : "intervals parsed at another precision";
+                for (int k = 0, m = intervals.size(); k < m; k += 2) {
+                    final long intervalLo = intervals.getQuick(k);
+                    if (intervalLo == Numbers.LONG_NULL) {
+                        isNullSearched = true;
+                    } else {
+                        lo = Math.min(lo, intervalLo);
+                        hi = Math.max(hi, intervals.getQuick(k + 1));
+                    }
+                }
+            } else if (element.isNull()) {
+                isNullSearched = true;
+            } else {
+                final int elementType = element.getDataType();
+                if (!ColumnType.isTimestamp(elementType) && elementType != ColumnType.DATE) {
+                    return;
+                }
+                lo = Math.min(lo, driver.floorFrom(element.getLongValue(), elementType));
+                hi = Math.max(hi, driver.ceilFrom(element.getLongValue(), elementType));
+            }
+        }
+        if (isNullSearched) {
+            if (lo > hi) {
+                assert PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NULL) : "temporal NULL not pushable";
+                add(source, index, PushdownFilterExtractor.OP_IS_NULL, null, TemporalReading.EXACT);
+            }
+            return;
+        }
+        if (lo > hi) {
+            return;
+        }
+        final PushdownFilterCondition condition = add(source, index, PushdownFilterExtractor.OP_BETWEEN, null, TemporalReading.SYMMETRIC);
+        condition.addValueFunction(TimestampConstant.newInstance(lo, timestampType));
+        condition.addValueFunction(TimestampConstant.newInstance(hi, timestampType));
     }
 
     /**
