@@ -61,6 +61,7 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cairo.TestFilesFacade;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -1234,6 +1235,192 @@ public class ReaderPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFailedCloseReleasesReader() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isArmed.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R reader = pool.get(tableToken);
+            Assert.assertEquals(2, reader.getPartitionCount());
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isArmed.set(true);
+            try {
+                reader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            final ReaderPool.R detached = pool.get(tableToken);
+            Assert.assertNotSame(reader, detached);
+            Assert.assertEquals(48, detached.size());
+            pool.detach(detached);
+            detached.incrementDetachedRefCount();
+            detached.openPartition(0);
+            detached.openPartition(1);
+            isArmed.set(true);
+            try {
+                detached.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertEquals(0, detached.getDetachedRefCount());
+            pool.attach(detached);
+            detached.close();
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testFailedCloseRetryKeepsOtherBorrowerSlot() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isFailing.get()) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R failed = pool.get(tableToken);
+            failed.openPartition(0);
+            failed.openPartition(1);
+            isFailing.set(true);
+            try {
+                failed.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+                Assert.assertEquals(1, e.getSuppressed().length);
+            } finally {
+                isFailing.set(false);
+            }
+            Assert.assertTrue(failed.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            final ReaderPool.R borrowed = pool.get(tableToken);
+            Assert.assertNotSame(failed, borrowed);
+            Assert.assertEquals(failed.getIndex(), borrowed.getIndex());
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            failed.close();
+            Assert.assertFalse(failed.isOpen());
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            final ReaderPool.R next = pool.get(tableToken);
+            Assert.assertNotSame(borrowed, next);
+            Assert.assertNotSame(failed, next);
+            Assert.assertEquals(2, pool.getBusyCount());
+            Assert.assertEquals(48, borrowed.size());
+            Assert.assertEquals(48, next.size());
+            next.close();
+            borrowed.close();
+            Assert.assertTrue(borrowed.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testFailedLockFreesSlotsForGetAndLock() throws Exception {
+        // A lock that meets a busy reader hands back the slot it took before it: get() can use every slot again, and
+        // another thread can lock once the reader is closed.
+        assertWithPool(pool -> {
+            final TableReader idle = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            idle.close();
+            Assert.assertFalse(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertFalse(idle.isOpen());
+            Assert.assertTrue(busy.isOpen());
+            busy.close();
+
+            // the pool holds two readers
+            try (TableReader r1 = pool.get(uTableToken); TableReader r2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(r1, r2);
+                Assert.assertEquals(2, pool.getBusyCount());
+            }
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, poolConfiguration(2, 1));
+    }
+
+    @Test
+    public void testFailedLockInSecondSegmentLeavesEntryUnlocked() throws Exception {
+        // The busy reader sits past the first segment: the failed lock must still unlock the entry, whose lock sits in
+        // the first segment, or no thread could take a reader of the table again.
+        assertWithPool(pool -> {
+            final TableReader r0 = pool.get(uTableToken);
+            final TableReader r1 = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            r0.close();
+            r1.close();
+            Assert.assertFalse(lockAndUnlockInThread(pool, uTableToken));
+
+            try (TableReader r = pool.get(uTableToken)) {
+                Assert.assertTrue(r.isOpen());
+                Assert.assertEquals(2, pool.getBusyCount());
+            }
+            busy.close();
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, poolConfiguration(2, 2));
+    }
+
+    @Test
+    public void testFailedLockOnOwnBusyReaderFreesSlots() throws Exception {
+        // The thread that locks holds a busy reader itself, past an idle one
+        assertWithPool(pool -> {
+            final TableReader idle = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            idle.close();
+            Assert.assertFalse(pool.lock(uTableToken));
+            Assert.assertTrue(busy.isOpen());
+            busy.close();
+
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            try (TableReader r1 = pool.get(uTableToken); TableReader r2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(r1, r2);
+            }
+        }, poolConfiguration(2, 1));
+    }
+
+    @Test
     public void testGetAndCloseRace() throws Exception {
         TableModel model = new TableModel(configuration, "xyz", PartitionBy.NONE).col("ts", ColumnType.DATE);
         AbstractCairoTest.create(model);
@@ -1305,9 +1492,9 @@ public class ReaderPoolTest extends AbstractCairoTest {
     @Test
     public void testGetOwnerThreads() throws Exception {
         // getOwnerThreads() lists the thread that holds each slot of a table, in every segment of the
-        // pool, and takes no slot. It lists a reader that the calling thread holds, and leaves out a
-        // slot that a failed lock() of the calling thread kept, which lock() on the thread passes
-        // over.
+        // pool, and takes no slot. It lists a reader that the calling thread holds, and leaves out the
+        // slots of a lock() that the calling thread holds, which lock() on the thread passes over. A
+        // failed lock() of the calling thread keeps no slot.
         final CairoConfiguration poolConfig = new DefaultTestCairoConfiguration(root) {
             @Override
             public int getPoolSegmentSize() {
@@ -1350,18 +1537,19 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 Assert.assertEquals("[" + thread + "," + otherThread.get() + "]", owners.toString());
                 owners.clear();
 
-                // a lock attempt of this thread takes the first slot, and fails at the second
+                // a lock attempt of this thread takes the first slot, fails at the second, and frees
+                // the first slot again
                 firstReader.close();
                 Assert.assertFalse(pool.lock(uTableToken));
                 pool.getOwnerThreads(uTableToken, owners);
                 Assert.assertEquals("[" + otherThread.get() + "]", owners.toString());
                 owners.clear();
 
-                // the slot that the lock attempt kept and the other thread's slot are busy, so this
-                // thread's next reader takes the first slot of the second segment
+                // the failed lock attempt kept no slot, so this thread's next reader takes the first
+                // slot again
                 try (TableReader ignore = pool.get(uTableToken)) {
                     pool.getOwnerThreads(uTableToken, owners);
-                    Assert.assertEquals("[" + otherThread.get() + "," + thread + "]", owners.toString());
+                    Assert.assertEquals("[" + thread + "," + otherThread.get() + "]", owners.toString());
                     owners.clear();
                 }
             } finally {
@@ -1369,7 +1557,17 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 holder.join();
             }
             Assert.assertNull(holderError.get());
-            // only the slot that the lock attempt kept is taken now
+            pool.getOwnerThreads(uTableToken, owners);
+            Assert.assertEquals("[]", owners.toString());
+
+            // the lock of this thread holds every slot with no tenant
+            Assert.assertTrue(pool.lock(uTableToken));
+            try {
+                pool.getOwnerThreads(uTableToken, owners);
+                Assert.assertEquals("[]", owners.toString());
+            } finally {
+                pool.unlock(uTableToken);
+            }
             pool.getOwnerThreads(uTableToken, owners);
             Assert.assertEquals("[]", owners.toString());
         }, poolConfig);
@@ -1813,6 +2011,45 @@ public class ReaderPoolTest extends AbstractCairoTest {
             pool.unlock(tableToken);
             Assert.assertEquals(1, counter.get());
         });
+    }
+
+    // Locks the entry of the table on another thread, and unlocks it there when locked: the thread that locks must
+    // be the one that unlocks. Returns whether it locked.
+    private static boolean lockAndUnlockInThread(ReaderPool pool, TableToken tableToken) throws InterruptedException {
+        final AtomicBoolean isLocked = new AtomicBoolean();
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                if (pool.lock(tableToken)) {
+                    isLocked.set(true);
+                    pool.unlock(tableToken);
+                }
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        });
+        thread.start();
+        thread.join();
+        if (error.get() != null) {
+            throw new AssertionError(error.get());
+        }
+        return isLocked.get();
+    }
+
+    private static CairoConfiguration poolConfiguration(int segmentSize, int maxSegments) {
+        return new DefaultTestCairoConfiguration(root) {
+            @Override
+            public int getPoolSegmentSize() {
+                return segmentSize;
+            }
+
+            @Override
+            public int getReaderPoolMaxSegments() {
+                return maxSegments;
+            }
+        };
     }
 
     private void assertWithPool(PoolAwareCode code) throws Exception {
