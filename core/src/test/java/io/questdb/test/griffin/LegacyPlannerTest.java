@@ -473,7 +473,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\tb\t2
                             2024-01-03T00:00:00.000000Z\ta\t3
                             """);
-            // the key column orders the index scan of one partition
+            // the key column orders the index scan of one partition, which owns no function this fault could leak
             try (SqlCompiler compiler = faultEngine.getSqlCompiler()) {
                 final String sql = "SELECT * FROM ti WHERE ts IN '2024-01-03' AND s = 'a' ORDER BY s";
                 TestUtils.assertContains(printSql(compiler, context, "EXPLAIN " + sql), "DeferredSingleSymbolFilterPageFrame");
@@ -543,6 +543,25 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                 spec.scanDirection = RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
                 fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
                 assertLegacyRows(sql, "ts\tk\tid\n");
+            }
+        });
+    }
+
+    @Test
+    public void testConstructorFailureClosesNestedLoopLeftAndRightJoinSidesOnce() throws Exception {
+        // the NULL record of the outer side reads its metadata before the join takes its sides and filter over
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(LegacyPlannerImpl.getFunctionFactoryCache(engine));
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                fixture.table("id", ColumnType.LONG);
+                fixture.table("v", ColumnType.LONG);
+                for (String join : new String[]{"LEFT", "RIGHT"}) {
+                    final String sql = "SELECT a.id, b.v FROM owned_table(0) a " + join + " JOIN owned_table(1) b ON a.id < b.v";
+                    TestUtils.assertContains(printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql), "Nested Loop " + (join.equals("LEFT") ? "Left" : "Right") + " Join");
+                    fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
+                    assertLegacyRows(sql, "id\tv\n");
+                }
             }
         });
     }
@@ -801,7 +820,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     public void testSampleByFillSortsMatchTheNewPlanner() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // a GROUP BY that does not stream delivers its buckets out of order, so the fill sorts them
+            // a GROUP BY that does not stream delivers its buckets out of order, so the fill sorts them; this checks the
+            // rows of each strategy, not its hand-over of the GROUP BY on failure, a second close of which is idempotent
             sqlExecutionContext.setStreamGroupByEnabled(false);
             final String sql = "SELECT ts, s, sum(d) FROM t SAMPLE BY 1h FILL(NULL) ORDER BY ts, s";
             final String[][] strategies = {

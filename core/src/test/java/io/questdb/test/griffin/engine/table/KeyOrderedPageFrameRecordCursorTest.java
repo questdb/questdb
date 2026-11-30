@@ -1445,12 +1445,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
+            PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.set(0);
+            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                 final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
                 Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
                 // a pass of each key would decode each row group once for each of the 25 keys that hold rows in it
                 Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 25 * 80);
+                Assert.assertTrue("the read keeps its windows without the model of the passes",
+                        PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.get() > 0);
+            } finally {
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
             }
         });
     }

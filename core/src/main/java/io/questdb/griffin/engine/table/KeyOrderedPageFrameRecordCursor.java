@@ -1873,6 +1873,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         final long rowLo = getKeyPosition(key) + rank;
         final long windowCount = (long) (Math.max(rowHi - rowLo, 0) / windowIndexRowCount) + 1;
         if (windowCount < passCount && (double) parquetFrameCount * passCount > Math.max(parquetRowCount / 2.0, parquetFrameCount * getDecodeCost(0))) {
+            countWalk(testUnmodelledKeyPassChoices);
             return discardedFrameCount >= parquetRowCount;
         }
         final int frameCapacity = getScatteredFrameCapacity();

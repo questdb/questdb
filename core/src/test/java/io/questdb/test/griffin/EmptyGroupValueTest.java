@@ -337,21 +337,28 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
 
     // 2_700 rows in two partitions of many page frames, a seventh of their nullable values NULL, with a part p of
     // 900 consecutive rows; every key of the decimal columns occurs as often, so their average is exact.
+
+    /**
+     * Creates czw_traits of 2_700 rows over three parts, by p, whose nullable columns hold NULL in every seventh row and
+     * in the first and the last row of each part, so that a first or last row tells first() from first_not_null(). The
+     * rnd_* columns read a seeded, printed random.
+     */
     private static void createTraitRows(SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        context.setRandom(TestUtils.generateRandom(LOG));
         execute(compiler, "CREATE TABLE czw_traits (" + GroupByCallSweep.PRICES_COLUMNS + ", p INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
         execute(compiler, """
                 INSERT INTO czw_traits SELECT
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE 'k' || (x % 5) END, x % 2 = 0, (x % 100)::BYTE, (x % 1000)::SHORT, rnd_char(),
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::INT END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE x * 3 END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::FLOAT END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::DOUBLE END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000 + (x % 100) * 86_400_000)::DATE END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000 + x * 1_000_000)::TIMESTAMP END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000_000 + x * 1_000)::TIMESTAMP_NS END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE 's' || (x % 100) END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE ('v' || (x % 100))::VARCHAR END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::LONG256 END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE 'k' || (x % 5) END, x % 2 = 0, (x % 100)::BYTE, (x % 1000)::SHORT, rnd_char(),
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::INT END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE x * 3 END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::FLOAT END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::DOUBLE END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000 + (x % 100) * 86_400_000)::DATE END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000_000 + x * 1_000_000)::TIMESTAMP END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000_000_000 + x * 1_000)::TIMESTAMP_NS END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE 's' || (x % 100) END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE ('v' || (x % 100))::VARCHAR END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::LONG256 END,
                     rnd_uuid4(), rnd_ipv4(), rnd_geohash(5), rnd_geohash(10), rnd_geohash(20), rnd_geohash(40), rnd_bin(4, 4, 0),
                     ARRAY[x::DOUBLE, 2.0],
                     (x % 9)::DECIMAL(2,1), (x % 9)::DECIMAL(4,1), (x % 9)::DECIMAL(9,2), (x % 9)::DECIMAL(18,2),

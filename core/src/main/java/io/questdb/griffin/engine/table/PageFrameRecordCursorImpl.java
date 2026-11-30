@@ -67,6 +67,10 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     // by keys walks the page frames of a key that has no row there.
     @TestOnly
     public static final AtomicLong testReadFrames = new AtomicLong();
+    // @TestOnly observability for the choices between the windows of a read ordered by keys and the passes of its keys
+    // that the read makes without the model of those passes, see KeyOrderedPageFrameRecordCursor.isKeyPassCheaper().
+    @TestOnly
+    public static final AtomicLong testUnmodelledKeyPassChoices = new AtomicLong();
     // @TestOnly observability for the rows the cursor walks one at a time when it sizes itself or skips rows without
     // page frame arithmetic, which no row it returns reflects. A plain static boolean guards both counters, as in
     // BitmapIndexFwdReader.
