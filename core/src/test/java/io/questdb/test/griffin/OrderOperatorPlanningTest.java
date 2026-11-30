@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -41,6 +42,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -504,6 +506,32 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 2024-01-01T02:00:00.000000Z\tS\t3
                                 2024-01-01T02:00:00.000000Z\tT\t2
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testHashJoinOfEmptiedCursorColumnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT a.x, s.x sx, s.r FROM t a LEFT JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x AND false";
+            final String expected = """
+                    x\tsx\tr
+                    1\tnull\t
+                    2\tnull\t
+                    3\tnull\t
+                    4\tnull\t
+                    """;
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    compiler.setFullFatJoins(isFullFat);
+                    try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        final JoinInput step = PlanShape.find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getQuick(1);
+                        Assert.assertTrue(PlanToFactoryRules.isSlaveEmptied(step));
+                        Assert.assertEquals(isFullFat ? JoinInput.Algorithm.HASH : JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
+                    }
+                }
+                assertQuery(sql).noLeakCheck().noRandomAccess().fullFatJoins(isFullFat).returns(expected);
             }
         });
     }
