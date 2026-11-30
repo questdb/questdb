@@ -53,6 +53,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
@@ -621,7 +622,11 @@ public class SymbolMapTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue(hasSymbolCount(ff, path, "y", COLUMN_NAME_TXN_NONE, symbolCount, tempMem8b));
                     writer.truncate();
-                    Assert.assertTrue(offsetFileLength(path, "y") < keyToOffset(symbolCount) + Long.BYTES);
+                    // Windows does not cut a file below the length a view of it was mapped at while the writer
+                    // keeps a view: there the writer zeroes the tail, and cuts the file when it closes
+                    if (!Os.isWindows()) {
+                        Assert.assertTrue(offsetFileLength(path, "y") < keyToOffset(symbolCount) + Long.BYTES);
+                    }
                     Assert.assertFalse(hasSymbolCount(ff, path, "y", COLUMN_NAME_TXN_NONE, symbolCount, tempMem8b));
                 }
                 Assert.assertTrue(offsetFileLength(path, "y") < keyToOffset(symbolCount) + Long.BYTES);
