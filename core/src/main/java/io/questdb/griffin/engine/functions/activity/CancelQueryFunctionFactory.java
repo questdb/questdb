@@ -44,6 +44,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = NAME + "(L)";
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

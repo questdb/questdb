@@ -41,6 +41,11 @@ import io.questdb.std.Rnd;
 
 public class TimestampShuffleFunctionFactory implements FunctionFactory {
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.getImplicitTimestampType(argTypes.getQuick(0), argTypes.getQuick(1));
     }

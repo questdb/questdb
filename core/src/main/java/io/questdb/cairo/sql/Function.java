@@ -352,7 +352,7 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * {@link io.questdb.griffin.TemporalReading#CEIL CEIL} reading and the last one not after it otherwise, and this
      * reads the first value not before it, whatever the reading. A comparison that reads both reads this through
      * {@link io.questdb.cairo.TimestampDriver#ceilOf} after one call of {@link #getTimestamp}, whose instant this
-     * reads.
+     * reads, and on every row only of a function that has a ceiling, see {@link #hasCeil}.
      */
     default long getTimestampCeil(long timestamp) {
         return timestamp;
@@ -373,6 +373,17 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * @return size of the varchar value or {@link TableUtils#NULL_LEN} in case of NULL
      */
     int getVarcharSize(Record rec);
+
+    /**
+     * Whether the ceiling of the function, see {@link #getTimestampCeil} and {@link #getDateCeil}, may differ from the
+     * value it reads: only the conversion of text a comparison reads other than at its ceiling may spell an instant
+     * between two values of its type, see {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}. A
+     * comparison that reads ceilings decides where it is built which functions it reads one of on every row, so a
+     * column or any other function that has no ceiling costs it no call per row.
+     */
+    default boolean hasCeil() {
+        return false;
+    }
 
     /**
      * Returns true if function is constant, i.e. its value does not require

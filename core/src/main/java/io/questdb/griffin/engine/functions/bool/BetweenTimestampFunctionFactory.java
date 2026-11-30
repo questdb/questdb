@@ -126,8 +126,15 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                     Math.max(driver.floorFrom(fromTimestamp, fromType), driver.floorFrom(toTimestamp, toType))
             );
         }
+        // a bound read on every row reads its ceiling only when it has one, see Function.hasCeil
+        if (isRowCeil(fromFn) || isRowCeil(toFn)) {
+            return new RowCeilBoundFunction(arg, fromFn, toFn, driver, fromType, toType);
+        }
         if (isFixed(fromFn) || isFixed(toFn)) {
             return new FixedBoundFunction(arg, fromFn, toFn, driver, fromType, toType);
+        }
+        if (fromType == argType && toType == argType) {
+            return new VarBetweenFunction(arg, fromFn, toFn);
         }
         return new ConvertFunction(arg, fromFn, toFn, driver, fromType, toType);
     }
@@ -135,6 +142,11 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
     // a bound the function reads once per cursor
     private static boolean isFixed(Function bound) {
         return bound.isConstant() || bound.isRuntimeConstant();
+    }
+
+    // a bound the function reads on every row together with its ceiling
+    private static boolean isRowCeil(Function bound) {
+        return !isFixed(bound) && bound.hasCeil();
     }
 
     private static class ConstFunc extends BooleanFunction implements UnaryFunction {
@@ -168,9 +180,8 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Compares with bounds it reads on every row at the argument's precision, each rounded inward from its ceiling to
-     * its value, see {@link TimestampDriver#ceilOf}: a bound of a finer precision, and text a column holds, which reads
-     * as a bound BETWEEN takes in either order.
+     * Compares with bounds it reads on every row at the argument's precision, of which at least one is of a finer
+     * precision and none has a ceiling, see {@link Function#hasCeil}: it rounds each inward.
      */
     private static class ConvertFunction extends VarBetweenFunction {
         protected final TimestampDriver driver;
@@ -198,22 +209,23 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             if (toTs == Numbers.LONG_NULL) {
                 return false;
             }
-            return Math.min(driver.ceilOf(from, fromTs, fromType), driver.ceilOf(to, toTs, toType)) <= value
+            return Math.min(driver.ceilFrom(fromTs, fromType), driver.ceilFrom(toTs, toType)) <= value
                     && value <= Math.max(driver.floorFrom(fromTs, fromType), driver.floorFrom(toTs, toType));
         }
     }
 
     /**
-     * Compares with bounds of which at least one is constant or runtime constant, which it reads once per cursor, and
-     * the other on every row, each as {@link ConvertFunction} reads it.
+     * Compares with bounds of which at least one is constant or runtime constant, which it reads once per cursor, from
+     * its ceiling to its value, see {@link TimestampDriver#ceilOf}, so that runtime-constant text reads as a bound
+     * BETWEEN takes in either order, and the other on every row as {@link ConvertFunction} reads it.
      */
     private static class FixedBoundFunction extends ConvertFunction {
-        private final boolean isFromFixed;
-        private final boolean isToFixed;
-        private long fromCeil;
-        private long fromFloor;
-        private long toCeil;
-        private long toFloor;
+        protected final boolean isFromFixed;
+        protected final boolean isToFixed;
+        protected long fromCeil;
+        protected long fromFloor;
+        protected long toCeil;
+        protected long toFloor;
 
         public FixedBoundFunction(Function left, Function from, Function to, TimestampDriver driver, int fromType, int toType) {
             super(left, from, to, driver, fromType, toType);
@@ -231,14 +243,14 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             long hi = fromFloor;
             if (!isFromFixed) {
                 final long fromTs = from.getTimestamp(rec);
-                lo = driver.ceilOf(from, fromTs, fromType);
+                lo = driver.ceilFrom(fromTs, fromType);
                 hi = driver.floorFrom(fromTs, fromType);
             }
             long toLo = toCeil;
             long toHi = toFloor;
             if (!isToFixed) {
                 final long toTs = to.getTimestamp(rec);
-                toLo = driver.ceilOf(to, toTs, toType);
+                toLo = driver.ceilFrom(toTs, toType);
                 toHi = driver.floorFrom(toTs, toType);
             }
             if (lo == Numbers.LONG_NULL || toLo == Numbers.LONG_NULL) {
@@ -264,7 +276,49 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Compares an argument of no TIMESTAMP type with bounds it reads on every row.
+     * {@link FixedBoundFunction} over a bound it reads on every row that has a ceiling: text a column holds, which reads
+     * from its ceiling to its value as a bound BETWEEN takes in either order. Any bound may be fixed.
+     */
+    private static class RowCeilBoundFunction extends FixedBoundFunction {
+        private final boolean isFromCeil;
+        private final boolean isToCeil;
+
+        public RowCeilBoundFunction(Function left, Function from, Function to, TimestampDriver driver, int fromType, int toType) {
+            super(left, from, to, driver, fromType, toType);
+            this.isFromCeil = from.hasCeil();
+            this.isToCeil = to.hasCeil();
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long value = arg.getTimestamp(rec);
+            if (value == Numbers.LONG_NULL) {
+                return false;
+            }
+            long lo = fromCeil;
+            long hi = fromFloor;
+            if (!isFromFixed) {
+                final long fromTs = from.getTimestamp(rec);
+                lo = isFromCeil ? driver.ceilOf(from, fromTs, fromType) : driver.ceilFrom(fromTs, fromType);
+                hi = driver.floorFrom(fromTs, fromType);
+            }
+            long toLo = toCeil;
+            long toHi = toFloor;
+            if (!isToFixed) {
+                final long toTs = to.getTimestamp(rec);
+                toLo = isToCeil ? driver.ceilOf(to, toTs, toType) : driver.ceilFrom(toTs, toType);
+                toHi = driver.floorFrom(toTs, toType);
+            }
+            if (lo == Numbers.LONG_NULL || toLo == Numbers.LONG_NULL) {
+                return false;
+            }
+            return Math.min(lo, toLo) <= value && value <= Math.max(hi, toHi);
+        }
+    }
+
+    /**
+     * Compares with bounds it reads on every row as they are: bounds of an argument of no TIMESTAMP type, and bounds of
+     * the argument's precision that have no ceiling.
      */
     private static class VarBetweenFunction extends BooleanFunction implements TernaryFunction {
         protected final Function arg;

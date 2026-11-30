@@ -66,10 +66,13 @@ public class EqDateFunctionFactory implements FunctionFactory {
         if (left.isRuntimeConstant() && right.isRuntimeConstant()) {
             return new BothRuntimeConstFunction(left, right);
         }
+        // A side read on every row reads its ceiling only when it has one, see Function.hasCeil: an ordinary column
+        // compares as a plain value.
         if (left.isRuntimeConstant() || right.isRuntimeConstant()) {
-            return new RuntimeConstSideFunction(left, right);
+            final Function operand = left.isRuntimeConstant() ? right : left;
+            return operand.hasCeil() ? new RuntimeConstSideCeilFunction(left, right) : new RuntimeConstSideFunction(left, right);
         }
-        return new EqDateFunction(left, right);
+        return left.hasCeil() || right.hasCeil() ? new CeilFunction(left, right) : new EqDateFunction(left, right);
     }
 
     /**
@@ -98,8 +101,32 @@ public class EqDateFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Compares two dates it reads on every row, each as the dates from its ceiling to its value, see
-     * {@link Function#getDateCeil}: text, which a column may hold, that spells an instant no DATE holds equals none.
+     * Compares two dates it reads on every row, of which text a column holds may spell either, each as the dates from
+     * its ceiling to its value, see {@link Function#getDateCeil}: text that spells an instant no DATE holds equals
+     * none. It reads the ceiling only of a side that has one.
+     */
+    private static class CeilFunction extends AbstractEqBinaryFunction {
+        private final boolean isLeftCeil;
+        private final boolean isRightCeil;
+
+        public CeilFunction(Function left, Function right) {
+            super(left, right);
+            this.isLeftCeil = left.hasCeil();
+            this.isRightCeil = right.hasCeil();
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long leftValue = left.getDate(rec);
+            final long rightValue = right.getDate(rec);
+            final long leftCeil = isLeftCeil ? left.getDateCeil(leftValue) : leftValue;
+            final long rightCeil = isRightCeil ? right.getDateCeil(rightValue) : rightValue;
+            return negated != (Math.max(leftCeil, rightCeil) <= Math.min(leftValue, rightValue));
+        }
+    }
+
+    /**
+     * Compares two dates it reads on every row, neither of which has a ceiling.
      */
     private static class EqDateFunction extends AbstractEqBinaryFunction {
         public EqDateFunction(Function left, Function right) {
@@ -108,21 +135,36 @@ public class EqDateFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            final long leftValue = left.getDate(rec);
-            final long rightValue = right.getDate(rec);
-            return negated != (Math.max(left.getDateCeil(leftValue), right.getDateCeil(rightValue)) <= Math.min(leftValue, rightValue));
+            return negated != (left.getDate(rec) == right.getDate(rec));
         }
     }
 
     /**
-     * Compares an operand with a runtime constant, read once per cursor as the dates from its ceiling to its value, see
-     * {@link Function#getDateCeil}: runtime-constant text the operand cannot hold equals none of them.
+     * {@link RuntimeConstSideFunction} over an operand that has a ceiling: text a column holds, which it reads on every
+     * row as the dates from its ceiling to its value.
+     */
+    private static class RuntimeConstSideCeilFunction extends RuntimeConstSideFunction {
+        public RuntimeConstSideCeilFunction(Function left, Function right) {
+            super(left, right);
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long date = operand.getDate(rec);
+            return negated != (Math.max(ceil, operand.getDateCeil(date)) <= Math.min(value, date));
+        }
+    }
+
+    /**
+     * Compares an operand that has no ceiling with a runtime constant, read once per cursor as the dates from its
+     * ceiling to its value, see {@link Function#getDateCeil}: runtime-constant text the operand cannot hold equals none
+     * of them.
      */
     private static class RuntimeConstSideFunction extends AbstractEqBinaryFunction {
+        protected final Function operand;
         private final Function constant;
-        private final Function operand;
-        private long ceil;
-        private long value;
+        protected long ceil;
+        protected long value;
 
         public RuntimeConstSideFunction(Function left, Function right) {
             super(left, right);

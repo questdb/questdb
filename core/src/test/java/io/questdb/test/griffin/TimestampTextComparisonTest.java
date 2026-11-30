@@ -103,7 +103,6 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 assertError(table, "ts != 'a;b'::symbol", 11, "Not a date, use IN keyword with intervals");
                 assertError(table, "ts != '2024-01;' || '1d'", 17, "Not a date, use IN keyword with intervals");
                 assertError(table, "ts != 'abc'", 6, "invalid timestamp");
-                assertError(table, "ts <> '1583077401000000'", 6, "invalid timestamp");
                 assertError(table, "ts IN ('2024-01;1d', 'abc')", 21, "Invalid date");
                 assertError(table, "ts IN ('abc', 'def')", 7, "Invalid date");
                 assertError(table, "ts IN ('$today', '2024')", 7, "date variables are not supported in an element of an IN list, use them in IN with a single interval text: $today");
@@ -115,7 +114,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     @Test
     public void testColumnTextFailsAtTheColumn() throws Exception {
         // text a column holds that spells no instant the operand holds fails where the comparison reads the row, at the
-        // column, naming the operand's type; a DATE reads epoch and zone forms that a TIMESTAMP rejects
+        // column, naming the operand's type
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING, vc VARCHAR, k SYMBOL, v INT)");
             execute("INSERT INTO t VALUES ('2024-01-02', '2024-01-02', '2024-01-02', 'abc', 'äbc', 'abc', 1)");
@@ -130,20 +129,12 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                     }
                 }
             }
-            // {text, the DATE, TIMESTAMP and TIMESTAMP_NS it equals, or the type it fails at}
-            final String[][] cases = {
-                    {"1704844800000", "2024-01-10", "TIMESTAMP"}, {"2024-01-02 UTC", "2024-01-02", "TIMESTAMP"},
-                    {"1677-01-01", "1677-01-01", "TIMESTAMP_NS"}
-            };
-            for (String[] c : cases) {
-                execute("CREATE TABLE e (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING)");
-                execute("INSERT INTO e VALUES ('" + c[1] + "', '" + c[1] + "', NULL, '" + c[0] + "')");
-                assertQuery("SELECT d FROM e WHERE d = s").noLeakCheck().returns("d\n" + c[1] + "T00:00:00.000Z\n");
-                final String column = c[2].equals("TIMESTAMP") ? "t2" : "tn";
-                final String sql = "SELECT d FROM e WHERE " + column + " = s";
-                assertQuery(sql).noLeakCheck().fails(sql.length() - 1, "inconvertible value: `" + c[0] + "` [STRING -> " + c[2] + "]");
-                execute("DROP TABLE e");
-            }
+            // an instant a DATE and a TIMESTAMP hold and a TIMESTAMP_NS does not
+            execute("CREATE TABLE e (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, s STRING)");
+            execute("INSERT INTO e VALUES ('1677-01-01', '1677-01-01', NULL, '1677-01-01')");
+            assertQuery("SELECT d FROM e WHERE d = s AND t2 = s").noLeakCheck().returns("d\n1677-01-01T00:00:00.000Z\n");
+            final String sql = "SELECT d FROM e WHERE tn = s";
+            assertQuery(sql).noLeakCheck().fails(sql.length() - 1, "inconvertible value: `1677-01-01` [STRING -> TIMESTAMP_NS]");
         });
     }
 
@@ -208,6 +199,87 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                             .returns(expected.toString());
                                 }
                             }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testTextReadsTheImplicitFormsOfTheOperand() throws Exception {
+        // text no timestamp literal spells reads as the implicit conversion to the operand's type reads it: an epoch
+        // number in the operand's own unit, or a PostgreSQL date with a zone name; a literal, a bind variable and the
+        // text of a column read alike, and a year still reads as the year
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE x2 (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, sd STRING, st VARCHAR, sn SYMBOL, v INT)");
+            // the epoch numbers of each row's instant, in milliseconds, microseconds and nanoseconds
+            final String[][] rows = {
+                    {"2024-01-10T00:00:00.000000Z", "1704844800000", "1704844800000000", "1704844800000000000"},
+                    {"2024-01-02T00:00:00.000000Z", "2024-01-02 UTC", "2024-01-02 UTC", "2024-01-02 UTC"},
+                    {"2024-01-02T00:00:00.000000Z", "2024-01-02 Europe/Berlin", "2024-01-02 Europe/Berlin", "2024-01-02 Europe/Berlin"},
+                    {"2024-01-01T00:00:00.000000Z", "2024", "2024", "2024"},
+                    {"1970-01-01T00:00:00.012345Z", "12", "12345", "12345000"}
+            };
+            final StringBuilder insert = new StringBuilder("INSERT INTO x2 VALUES ");
+            for (int i = 0; i < rows.length; i++) {
+                final String instant = "'" + rows[i][0] + "'";
+                insert.append(i == 0 ? "" : ", ").append('(').append(instant).append("::DATE, ").append(instant).append("::TIMESTAMP, ")
+                        .append(instant).append("::TIMESTAMP_NS, '").append(rows[i][1]).append("', '").append(rows[i][2]).append("', '")
+                        .append(rows[i][3]).append("', ").append(i).append(')');
+            }
+            execute(insert.toString());
+            final String[][] filters = {
+                    {"d = sd", "v\n0\n1\n3\n4\n"}, {"t2 = st", "v\n0\n1\n3\n4\n"}, {"tn = sn", "v\n0\n1\n3\n4\n"},
+                    {"d > sd", "v\n2\n"}, {"t2 > st", "v\n2\n"}, {"tn > sn", "v\n2\n"}, {"st < t2", "v\n2\n"},
+                    {"t2 BETWEEN st AND '2030'", "v\n0\n1\n2\n3\n4\n"},
+                    // an epoch number reads in the unit of the operand it is compared with
+                    {"t2 = sd", "v\n1\n3\n"}, {"tn = st", "v\n1\n3\n"}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] filter : filters) {
+                        assertQuery("SELECT v FROM x2 WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+                    }
+                    final String[][] literals = {
+                            {"d = '1704844800000'", "v\n0\n"}, {"t2 = '1704844800000000'", "v\n0\n"}, {"tn = '1704844800000000000'", "v\n0\n"},
+                            {"t2 = '12345'", "v\n4\n"}, {"tn = '12345000'", "v\n4\n"}, {"d = '12'", "v\n4\n"},
+                            {"t2 = '2024-01-02 UTC'", "v\n1\n2\n"}, {"tn < '2024-01-02 Europe/Berlin'", "v\n3\n4\n"}, {"t2 = '2024'", "v\n3\n"},
+                            {"t2 <> '1704844800000000'", "v\n1\n2\n3\n4\n"}
+                    };
+                    for (String[] literal : literals) {
+                        final String sql = "SELECT v FROM x2 WHERE " + literal[0] + " ORDER BY v";
+                        assertQuery(sql).noLeakCheck().returns(literal[1]);
+                        final int quote = literal[0].indexOf('\'');
+                        final String text = literal[0].substring(quote + 1, literal[0].length() - 1);
+                        for (String textType : TEXT_TYPES) {
+                            final ObjList<BindVarTuple> cases = new ObjList<>();
+                            cases.add(BindVarTuple.ok(text, literal[1], texts(textType, text, null)));
+                            assertQuery("SELECT v FROM x2 WHERE " + literal[0].substring(0, quote) + ":s ORDER BY v").noLeakCheck().assertBinds(cases);
+                        }
+                    }
+                    // the designated timestamp, which interval extraction reads
+                    for (String table : TABLES) {
+                        final String epoch = table.equals("x") ? "1704844800000000" : "1704844800000000000";
+                        final String march = table.equals("x") ? "1709251200000000" : "1709251200000000000";
+                        final String[][] designated = {
+                                {"ts = '" + epoch + "'", "v\n1\n"},
+                                {"ts != '" + epoch + "'", "v\n2\n3\n4\n5\n"},
+                                {"ts BETWEEN '" + epoch + "' AND '2024-02-09'", "v\n1\n2\n3\n"},
+                                {"ts BETWEEN '" + epoch + "' AND dateadd('y', 100, now())", "v\n1\n2\n3\n4\n5\n"},
+                                {"ts BETWEEN dateadd('y', -100, now()) AND '" + march + "'", "v\n1\n2\n3\n4\n"},
+                                {"ts NOT BETWEEN '2024-01-31' AND '" + march + "'", "v\n1\n5\n"},
+                                {"ts > '2024-03-01 UTC'", "v\n5\n"},
+                                {"ts <= '2024-01-11 Europe/Berlin'", "v\n1\n"},
+                                {"ts BETWEEN '2024-01-31 Europe/Berlin' AND '2024-02-01 UTC'", "v\n2\n"}
+                        };
+                        for (String[] filter : designated) {
+                            assertQuery("SELECT v FROM " + table + " WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
                         }
                     }
                 }
@@ -457,10 +529,11 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             for (String table : TABLES) {
                 assertError(table, "ts = 'a'", 5, "invalid timestamp");
                 assertError(table, "'a' = ts", 0, "invalid timestamp");
-                assertError(table, "ts != '1'", 6, "invalid timestamp");
+                assertQuery("SELECT v FROM " + table + " WHERE ts != '1'").noLeakCheck().returns("v\n1\n2\n3\n4\n5\n");
                 assertError(table, "ts = ';'", 5, "not a timestamp, use IN keyword with intervals");
                 assertError(table, "ts < 'a'", 5, "Invalid date [str='a']");
-                assertError(table, "ts >= '1'", 6, "Invalid date [str='1']");
+                assertQuery("SELECT v FROM " + table + " WHERE ts >= '1'").noLeakCheck().returns("v\n1\n2\n3\n4\n5\n");
+                assertQuery("SELECT v FROM " + table + " WHERE ts < '1'").noLeakCheck().returns("v\n");
                 assertError(table, "t2 > 'a'", 5, "Invalid date [str='a']");
                 assertError(table, "ts IN ('2024', 'a')", 15, "Invalid date");
                 assertError(table, "ts IN ('a')", 7, "Invalid date");
@@ -904,6 +977,30 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeConstantEqualsNoColumnTextBetweenItsValues() throws Exception {
+        // text a column holds that spells an instant between two values of the operand equals neither, compared with a
+        // runtime constant as with a column
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING, ms STRING, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.0000005Z', '2024-01-01T00:00:00.0005Z', 1),
+                        ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000Z', 2)
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01"));
+            bindVariableService.setDate(1, MillisTimestampDriver.floor("2024-01-01"));
+            final String[][] filters = {
+                    {"$1 = s", "v\n2\n"}, {"s = $1", "v\n2\n"}, {"$1 != s", "v\n1\n"},
+                    {"$2 = ms", "v\n2\n"}, {"ms = $2", "v\n2\n"}, {"ms != $2", "v\n1\n"}
+            };
+            for (String[] filter : filters) {
+                assertQuery("SELECT v FROM t WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+            }
+        });
+    }
+
+    @Test
     public void testRuntimeTextReadsAsLiteralInEveryForm() throws Exception {
         // Text a comparison compares with a DATE, TIMESTAMP or TIMESTAMP_NS reads by one rule whether it is a literal
         // or bound at runtime: bound text keeps the rows the literal keeps, and fails at the bound text where the
@@ -942,8 +1039,9 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                     "2024-01-02T10:11:12.1234567891", "2024-01-02 UTC", "2024-01-02 Europe/London", "2024-01-02 10:11:12 UTC",
                     "2024-01-02 10:11:12.123 UTC"
             };
-            // the rejected texts a DATE reads as epoch milliseconds or as a PostgreSQL date with a zone name
-            final ObjList<String> dateForms = new ObjList<>(
+            // the texts no timestamp literal spells that every operand reads as an epoch number in its own unit or as a
+            // PostgreSQL date with a zone name, as its implicit conversion does
+            final ObjList<String> implicitForms = new ObjList<>(
                     "0", "-1", "123", "12345", "20240102", "1704844800000", "1704844800000000", "1704844800000000000",
                     "2024-01-02 UTC", "2024-01-02 Europe/London"
             );
@@ -966,7 +1064,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 }
                             }
                             for (String text : rejected) {
-                                if (column.equals("d") && dateForms.contains(text)) {
+                                if (implicitForms.contains(text)) {
                                     assertRuntimeTextReadsAsLiteral(sql, text);
                                 } else {
                                     assertLiteralAndRuntimeTextFail(sql, column, text, literalTextError(column, predicate, text));

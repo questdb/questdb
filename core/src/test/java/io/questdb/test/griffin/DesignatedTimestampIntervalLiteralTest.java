@@ -94,7 +94,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts = 'abc'", 27, "invalid timestamp");
             assertError("SELECT * FROM x WHERE 'abc' = ts", 22, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts = ''", 27, "invalid timestamp");
-            assertError("SELECT * FROM x WHERE ts = '1583077401000000'", 27, "invalid timestamp");
+            assertError("SELECT * FROM x WHERE ts = '1583077401000000x'", 27, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts = '2015-02-23T10:00:55.000Z;30m'", 27, "not a timestamp, use IN keyword with intervals");
             assertError("SELECT * FROM x WHERE '2014-03-01T12:30:00.000Z;x' = ts", 22, "not a timestamp, use IN keyword with intervals");
             assertError("SELECT * FROM xn WHERE ts = 'abc'", 28, "invalid timestamp");
