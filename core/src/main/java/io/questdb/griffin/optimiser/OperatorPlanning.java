@@ -1039,7 +1039,7 @@ final class OperatorPlanning implements Mutable {
             validateTimestampAggregates(aggregate.getAggregates(), aggregate.getChild().getOutput(), timestampIndex,
                     baseTimestampIndex == timestampIndex && isAscending);
         } else if (LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates())) {
-            PhysicalProperties.scanDirection(base, proof);
+            scanDirection(base, proof);
         }
         proof.pin();
         aggregate.setAlgorithm(aggregateAlgorithm(aggregate, base));
@@ -1387,10 +1387,10 @@ final class OperatorPlanning implements Mutable {
         validateTimestampAggregates(sample.getAggregates(), sampled.getOutput(), timestampIndex, baseTimestampIndex == timestampIndex);
         proof.pin();
         sample.setAlgorithm(sampleByAlgorithm(sample, base));
-        final OrderProof bucketProof = this.proof.open();
+        proof.open();
         final AggregatePlan.Algorithm preAggregation = sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE
-                ? preAggregation(sample, base, bucketProof) : null;
-        bucketProof.pinIf(preAggregation != null);
+                ? preAggregation(sample, base, proof) : null;
+        proof.pinIf(preAggregation != null);
         sample.setPreAggregation(preAggregation);
     }
 
@@ -1574,13 +1574,9 @@ final class OperatorPlanning implements Mutable {
         return isFillNone(sample) ? SampleByPlan.Algorithm.FILL_NONE : SampleByPlan.Algorithm.FILL_VALUE;
     }
 
-    private PhysicalProperties.ScanDirection scanDirection(LogicalPlan plan) {
-        return validatedDirection(PhysicalProperties.scanDirection(plan));
-    }
-
     /**
-     * The direction a validation reads, see {@link #scanDirection(LogicalPlan)}, adding to {@code pins} the steps it
-     * relies on, see {@link PhysicalProperties#scanDirection(LogicalPlan, OrderProof)}.
+     * The direction a validation reads, which the plan must carry, see {@link #validatedDirection}, adding to
+     * {@code proof} the steps it relies on, see {@link PhysicalProperties#scanDirection(LogicalPlan, OrderProof)}.
      */
     private PhysicalProperties.ScanDirection scanDirection(LogicalPlan plan, OrderProof proof) {
         return validatedDirection(PhysicalProperties.scanDirection(plan, proof));

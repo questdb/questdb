@@ -412,7 +412,7 @@ public final class PhysicalProperties {
      * The order the factory emits the values of the column at {@code columnIndex} in, as the plan proves it, see
      * {@link #orderOf(LogicalPlan, int)}, adding to {@code proof}, when it proves one, the steps the proof relies on: those
      * of each join it passes through, which keeps its master's order only while its master drives it, see
-     * {@link #addPins}. A consumer that acts on the proof fixes their master side.
+     * {@link OrderProof#addSteps}. A consumer that acts on the proof fixes their master side.
      */
     public static ScanDirection orderOf(LogicalPlan plan, int columnIndex, OrderProof proof) {
         final int mark = proof.mark();

@@ -57,6 +57,7 @@ import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -484,6 +485,14 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             Assert.assertTrue(padded.recordCursorSupportsLongTopK(1));
             Assert.assertFalse(padded.recordCursorSupportsLongTopK(2));
         }
+    }
+
+    @Test
+    public void testOrderProofNoneOpensNoProof() {
+        assertNoProof(OrderProof.NONE::open, "OrderProof.NONE records no decision");
+        assertNoProof(OrderProof.NONE::clear, "OrderProof.NONE records no decision");
+        assertNoProof(OrderProof.NONE::pin, "order proof is not open");
+        assertNoProof(OrderProof.NONE::drop, "order proof is not open");
     }
 
     @Test
@@ -1145,6 +1154,17 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             }
         }
         Assert.assertEquals(sql, expectedRowCount, rowCount);
+    }
+
+    private static void assertNoProof(Runnable call, String message) {
+        AssertionError error = null;
+        try {
+            call.run();
+        } catch (AssertionError e) {
+            error = e;
+        }
+        Assert.assertNotNull(message, error);
+        TestUtils.assertContains(error.getMessage(), message);
     }
 
     private static void assertRandomAccess(Capability expected, String sql) throws Exception {
