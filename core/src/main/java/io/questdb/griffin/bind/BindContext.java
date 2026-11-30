@@ -25,6 +25,7 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -300,6 +301,17 @@ final class BindContext implements Mutable {
     static CharSequence unqualified(ExpressionNode literal) {
         final int dot = FunctionBinder.qualifierEnd(literal, null);
         return dot < 0 ? literal.token : literal.token.subSequence(dot + 1, literal.token.length());
+    }
+
+    /**
+     * Rejects, at {@code position}, a key of a type that a map key cannot hold, see
+     * {@link RecordSinkFactory#isSupportedColumnType}: GROUP BY, SAMPLE BY, DISTINCT, PARTITION BY, a hash or temporal
+     * join and a set operation other than UNION ALL key their rows in a map.
+     */
+    static void validateKeyType(int type, int position) throws SqlException {
+        if (!RecordSinkFactory.isSupportedColumnType(type)) {
+            throw SqlException.$(position, "key type is not supported: ").put(ColumnType.nameOf(type));
+        }
     }
 
     /**

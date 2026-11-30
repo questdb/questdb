@@ -325,7 +325,9 @@ final class WindowBinder {
             if (aggregatePosition >= 0) {
                 throw SqlException.$(aggregatePosition, "Aggregate function cannot be passed as an argument");
             }
-            spec.getPartitionBy().add(ctx.functionBinder.bind(partition, windowInputScope(), sourceAlias(source), executionContext));
+            final BoundExpression bound = ctx.functionBinder.bind(partition, windowInputScope(), sourceAlias(source), executionContext);
+            BindContext.validateKeyType(bound.getDataType(), partition.position);
+            spec.getPartitionBy().add(bound);
         }
         ExpressionNode orderViolation = null;
         for (int k = 0, count = syntax.getOrderBy().size(); k < count; k++) {

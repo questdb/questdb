@@ -367,16 +367,22 @@ final class JoinBinder implements Mutable {
     /**
      * Validates the types of the keys an input joins by, unless equalities a later INNER input implies key it, see
      * {@link JoinDependency#hasImpliedKeys}, and the equalities its ON clause states filter it instead. Of the keys
-     * whose columns cannot key the input and that share a column, the error names the last.
+     * whose columns cannot key the input and that share a column, the error names the last; a key that a map key
+     * cannot hold, see {@link BindContext#validateKeyType}, fails at its slave column.
      */
     private static void validateJoinKeys(JoinPlan join, JoinDependency dependency) throws SqlException {
         if (dependency == null || dependency.hasImpliedKeys()) {
             return;
         }
         final ObjList<JoinEquality> keys = dependency.getKeys();
+        final int slave = dependency.getSlave();
+        final OutputSchema slaveOutput = join.getInputs().getQuick(slave).getSourceOutput();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (!JoinGraphBuilder.isKeyable(join, keys.getQuick(i)) && !hasLaterUnkeyableKey(join, keys, i)) {
-                throw SqlException.$(keys.getQuick(i).getPosition(dependency.getSlave()), "join column type mismatch");
+            final JoinEquality key = keys.getQuick(i);
+            if (JoinGraphBuilder.isKeyable(join, key)) {
+                BindContext.validateKeyType(slaveOutput.getColumnType(slaveOutput.getColumnIndexById(key.getColumnId(slave))), key.getPosition(slave));
+            } else if (!hasLaterUnkeyableKey(join, keys, i)) {
+                throw SqlException.$(key.getPosition(slave), "join column type mismatch");
             }
         }
     }

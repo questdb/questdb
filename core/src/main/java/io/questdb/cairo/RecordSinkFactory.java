@@ -445,6 +445,25 @@ public class RecordSinkFactory {
     }
 
     /**
+     * Reports whether the sinks a record sink writes into, map keys and row copies, hold a column of this type: every
+     * type the sink writes but RECORD, which those sinks skip, so two records would compare equal and a copy would
+     * lose the value. Mirrors the switch in getSingleInstanceClass() - keep in sync. A planner keys a map or copies
+     * rows only on types it accepts, rather than hit the switch's throwing default.
+     */
+    public static boolean isSupportedColumnType(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.IPv4, ColumnType.SYMBOL, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY,
+                 ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.LONG128, ColumnType.UUID, ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8,
+                 ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL256, ColumnType.NULL -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Calculates chunk boundaries for splitting columns across multiple methods.
      * Returns an IntList where boundaries[i] to boundaries[i+1] defines chunk i.
      */

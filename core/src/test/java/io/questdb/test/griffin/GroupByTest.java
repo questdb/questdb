@@ -3351,6 +3351,171 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyOfArrayOrIntervalTypeGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG, d DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:10', 1, ARRAY[1.0]), ('2024-01-01T01:10', 2, ARRAY[1.0]), ('2024-01-01T01:20', 3, ARRAY[2.0])");
+            assertQuery("SELECT d, count() n FROM t ORDER BY n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            d\tn
+                            [2.0]\t1
+                            [1.0]\t2
+                            """);
+            assertQuery("SELECT DISTINCT d, d[1] e FROM t ORDER BY e")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            d\te
+                            [1.0]\t1.0
+                            [2.0]\t2.0
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT DISTINCT d, count() c FROM t GROUP BY d)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            2
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT DISTINCT d, row_number() OVER (PARTITION BY d) rn FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            3
+                            """);
+            assertQuery("SELECT x, row_number() OVER (PARTITION BY d) rn FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            x\trn
+                            1\t1
+                            2\t2
+                            3\t1
+                            """);
+            assertQuery("SELECT a.x, b.x bx FROM t a JOIN t b ON a.d = b.d ORDER BY a.x, b.x")
+                    .noLeakCheck()
+                    .returns("""
+                            x\tbx
+                            1\t1
+                            1\t2
+                            2\t1
+                            2\t2
+                            3\t3
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT d FROM t UNION SELECT d FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            2
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT DISTINCT d FROM t UNION SELECT d FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            2
+                            """);
+            assertQuery("SELECT count() n FROM (SHOW COLUMNS FROM t UNION SHOW COLUMNS FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            3
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT current_schemas(true) c FROM t UNION ALL SELECT current_schemas(true) c FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            6
+                            """);
+            assertQuery("SELECT count() n FROM (SELECT DISTINCT interval(ts, ts) iv FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            n
+                            3
+                            """);
+            assertQuery("SELECT array_elem_sum(d, d) k, count() n FROM t ORDER BY n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tn
+                            [4.0]\t1
+                            [2.0]\t2
+                            """);
+            assertQuery("SELECT current_schemas(true) c, count() n FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            c\tn
+                            {public}\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeyOfUnsupportedTypeRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:10', 1), ('2024-01-01T01:10', 2)");
+            final String texts = "(SELECT ts, x, current_schemas(true) c FROM t)";
+            final String records = "(SELECT x, pg_catalog.pg_class() r FROM t)";
+            final String[][] cases = {
+                    {"SELECT ts, current_schemas(true) c, count() n FROM t GROUP BY ts, c", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT current_schemas(true) c, count() n FROM t GROUP BY c", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT x, c, count() n FROM " + texts + " GROUP BY ROLLUP(x, c)", "c,", "key type is not supported: text[]"},
+                    {"SELECT c, count() n FROM " + texts, "c,", "key type is not supported: text[]"},
+                    {"SELECT ts, current_schemas(true) c, count() n FROM t SAMPLE BY 1h", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT ts, c, count() n FROM " + texts + " SAMPLE BY 1h", "c,", "key type is not supported: text[]"},
+                    {"SELECT ts, c, count() n FROM " + texts + " SAMPLE BY 1h FILL(NULL)", "c,", "key type is not supported: text[]"},
+                    {"SELECT DISTINCT current_schemas(true) c FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT DISTINCT current_schemas(true) c, count() n FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT DISTINCT * FROM " + texts, "*", "key type is not supported: text[]"},
+                    {"SELECT DISTINCT x, current_schemas(true) c, count() n FROM t GROUP BY x", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT DISTINCT current_schemas(true) c, row_number() OVER () rn FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT x, row_number() OVER (PARTITION BY current_schemas(true)) rn FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT x, row_number() OVER (PARTITION BY c) rn FROM " + texts, "c)", "unsupported column type text[]"},
+                    {"SELECT a.x, b.x FROM " + texts + " a JOIN " + texts + " b ON a.c = b.c", "b.c", "key type is not supported: text[]"},
+                    {"SELECT a.x, b.x FROM " + texts + " a LEFT JOIN " + texts + " b ON a.c = b.c", "b.c", "key type is not supported: text[]"},
+                    {"SELECT a.x, b.x FROM " + texts + " a ASOF JOIN " + texts + " b ON (c)", "c)", "key type is not supported: text[]"},
+                    {"SELECT a.x FROM t a JOIN " + texts + " b ON a.x = b.c", "b.c", "join column type mismatch"},
+                    {"SELECT current_schemas(true) c FROM t UNION SELECT current_schemas(true) c FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT current_schemas(true) c FROM t EXCEPT SELECT current_schemas(false) c FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT current_schemas(true) c FROM t INTERSECT SELECT current_schemas(true) c FROM t", "current_schemas", "key type is not supported: text[]"},
+                    {"(SELECT current_schemas(true) c FROM t LIMIT 1) UNION SELECT current_schemas(true) c FROM t", "(", "key type is not supported: text[]"},
+                    {"SELECT r, count() n FROM " + records, "r,", "key type is not supported: RECORD"},
+                    {"SELECT DISTINCT r FROM " + records, "r FROM", "key type is not supported: RECORD"},
+                    {"SELECT x, row_number() OVER (PARTITION BY r) rn FROM " + records, "r)", "key type is not supported: RECORD"},
+            };
+            for (String[] c : cases) {
+                assertException(c[0], c[0].indexOf(c[1]), c[2]);
+            }
+            assertQuery("SELECT ts, x, count() n FROM t SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\tn
+                            2024-01-01T00:00:00.000000Z\t1\t1
+                            2024-01-01T01:00:00.000000Z\t2\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testLatestByImplicitGroupBy1() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
