@@ -163,6 +163,7 @@ public class SqlOptimiser implements Mutable {
                     | REWRITE_STATUS_USE_WINDOW_MODEL;
     private static final Log LOG = LogFactory.getLog(SqlOptimiser.class);
     private static final String LONG_MAX_VALUE_STR = "" + Long.MAX_VALUE;
+    private static final int MAX_COLUMN_TYPE_DEPTH = 64;
     // Maximum depth of nested window functions (e.g., sum(sum(row_number() OVER ()) OVER ()) OVER () is 3 levels)
     private static final int MAX_WINDOW_FUNCTION_NESTING_DEPTH = 8;
     private static final int NOT_OP_AND = 2;
@@ -729,6 +730,45 @@ public class SqlOptimiser implements Mutable {
             case IQueryModel.SHOW_CREATE_DATABASE -> "SHOW CREATE DATABASE";
             default -> null;
         };
+    }
+
+    private static QueryColumn getOutputColumn(IQueryModel model, int index) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        if (columns.size() > 0) {
+            return columns.getQuick(index);
+        }
+        return model.getAliasToColumnMap().get(model.getWildcardColumnNames().getQuick(index));
+    }
+
+    private static int getOutputColumnCount(IQueryModel model) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        return columns.size() > 0 ? columns.size() : model.getWildcardColumnNames().size();
+    }
+
+    private static int getOutputColumnIndex(IQueryModel model, QueryColumn column) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        if (columns.size() > 0) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                if (columns.getQuick(i) == column) {
+                    return i;
+                }
+            }
+            final CharSequence name = column.getName();
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(columns.getQuick(i).getName(), name)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        final ObjList<CharSequence> names = model.getWildcardColumnNames();
+        final CharSequence name = column.getName();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            if (Chars.equalsIgnoreCase(names.getQuick(i), name)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static boolean hasLinearFill(ObjList<ExpressionNode> fill) {
@@ -6172,29 +6212,141 @@ public class SqlOptimiser implements Mutable {
     }
 
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        while (column != null && column.getColumnType() < 0) {
-            final ExpressionNode ast = column.getAst();
-            // A later UNION branch can widen the column's type, and a join takes the column from
-            // one of several models, which the lookup below does not tell apart: the type is unknown.
-            if (model.getUnionModel() != null) {
-                return -1;
+        return getQueryColumnType(model, column, 0, true);
+    }
+
+    private int getQueryColumnType(IQueryModel model, QueryColumn column, int depth, boolean followUnion) {
+        if (depth > MAX_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        while (model != null && column != null) {
+            if (followUnion && model.getUnionModel() != null) {
+                return getSetOperationColumnType(model, column, depth);
             }
+            followUnion = true;
             final IQueryModel nested = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || nested == null || nested.getJoinModels().size() > 1) {
-                return -1;
+            if (nested == null) {
+                final int type = column.getColumnType();
+                return type > 0 ? type : -1;
             }
             // NONE and DISTINCT layers pass their nested model's columns through unchanged (NONE's
             // copyColumnsFrom copies the nested QueryColumn with its stale AST), so resolve by output
             // name there and evaluate the alias mapping only on projecting layers.
             final int selectModelType = model.getSelectModelType();
-            model = nested;
             if (selectModelType == SELECT_MODEL_NONE || selectModelType == SELECT_MODEL_DISTINCT) {
+                if (nested.getJoinModels().size() > 1) {
+                    return -1;
+                }
+                model = nested;
                 column = model.getAliasToColumnMap().get(column.getName());
             } else {
-                column = findOutputColumn(model, ast.token);
+                if (column.isWindowExpression()) {
+                    return -1;
+                }
+                final ExpressionNode ast = column.getAst();
+                if (ast == null) {
+                    return -1;
+                }
+                final CharSequence token;
+                final boolean requireTimestamp;
+                if (ast.type == LITERAL) {
+                    token = ast.token;
+                    requireTimestamp = false;
+                } else if (ast.type == FUNCTION
+                        && ast.args.size() == 5
+                        && Chars.equalsIgnoreCase(ast.token, TimestampFloorFromOffsetUtcFunctionFactory.NAME)
+                        && ast.args.getQuick(3).type == LITERAL) {
+                    // Calendar-aligned SAMPLE BY rewrites the designated timestamp column into
+                    // timestamp_floor_utc(stride, ts, from, offset, tz), whose output type matches ts
+                    // whenever ts is TIMESTAMP or TIMESTAMP_NS (args are stored in reverse order).
+                    token = ast.args.getQuick(3).token;
+                    requireTimestamp = true;
+                } else {
+                    return -1;
+                }
+                if (token == null) {
+                    return -1;
+                }
+                if (nested.getJoinModels().size() > 1) {
+                    final int dot = Chars.indexOfLastUnquoted(token, '.');
+                    if (dot > 0) {
+                        final int index = nested.getModelAliasIndex(token, 0, dot);
+                        if (index < 0) {
+                            return -1;
+                        }
+                        model = nested.getJoinModels().getQuick(index);
+                        int colStart = dot + 1;
+                        int colEnd = token.length();
+                        if (colEnd - colStart >= 2 && token.charAt(colStart) == '"' && token.charAt(colEnd - 1) == '"') {
+                            colStart++;
+                            colEnd--;
+                        }
+                        column = model.getAliasToColumnMap().get(token, colStart, colEnd);
+                    } else {
+                        final ObjList<IQueryModel> joinModels = nested.getJoinModels();
+                        IQueryModel matchedModel = null;
+                        QueryColumn matchedColumn = null;
+                        for (int i = 0, n = joinModels.size(); i < n; i++) {
+                            final IQueryModel jm = joinModels.getQuick(i);
+                            final QueryColumn qc = jm.getAliasToColumnMap().get(token);
+                            if (qc != null) {
+                                if (matchedColumn != null) {
+                                    return -1;
+                                }
+                                matchedModel = jm;
+                                matchedColumn = qc;
+                            }
+                        }
+                        model = matchedModel;
+                        column = matchedColumn;
+                    }
+                } else {
+                    model = nested;
+                    column = findOutputColumn(model, token);
+                }
+                if (requireTimestamp) {
+                    final int tsType = getQueryColumnType(model, column, depth + 1, true);
+                    return ColumnType.isTimestamp(tsType) ? tsType : -1;
+                }
             }
         }
-        return column != null ? column.getColumnType() : -1;
+        return -1;
+    }
+
+    private int getSetOperationColumnType(IQueryModel model, QueryColumn column, int depth) {
+        final int columnCount = getOutputColumnCount(model);
+        if (columnCount <= 0) {
+            return -1;
+        }
+        final int columnIndex = getOutputColumnIndex(model, column);
+        if (columnIndex < 0) {
+            return -1;
+        }
+        final int commonType = getQueryColumnType(model, column, depth + 1, false);
+        if (commonType <= 0 || ColumnType.tagOf(commonType) == ColumnType.VARCHAR_SLICE) {
+            return -1;
+        }
+        boolean allUnion = true;
+        for (IQueryModel prev = model, branch = model.getUnionModel(); branch != null; prev = branch, branch = branch.getUnionModel()) {
+            final int setOp = prev.getSetOperationType();
+            if (setOp != SET_OPERATION_UNION && setOp != SET_OPERATION_UNION_ALL) {
+                allUnion = false;
+            }
+            if (getOutputColumnCount(branch) != columnCount) {
+                return -1;
+            }
+            final QueryColumn branchColumn = getOutputColumn(branch, columnIndex);
+            if (getQueryColumnType(branch, branchColumn, depth + 1, false) != commonType) {
+                return -1;
+            }
+        }
+        // UNION and UNION ALL re-symbolise columns that are SYMBOL on every branch back to SYMBOL.
+        // EXCEPT and INTERSECT do not: if any other column requires a cast, widenSetMetadata
+        // widens SYMBOL to STRING without re-symbolising, so leave the type unknown there.
+        if (!allUnion && ColumnType.isSymbol(commonType)) {
+            return -1;
+        }
+        return commonType;
     }
 
     /**
