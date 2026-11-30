@@ -25,6 +25,10 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
@@ -40,6 +44,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -419,6 +424,43 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             2024-01-01T01:00:00.000000Z\tS\tnull
                             2024-01-01T02:00:00.000000Z\tS\t3
                             """);
+        });
+    }
+
+    @Test
+    public void testHashJoinOfCursorColumnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT a.x, s.x sx, s.r FROM t a JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x";
+            assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
+                Assert.assertEquals(BuildSide.MASTER, step.getBuildSide());
+            });
+            final long classCount = rowCount("SELECT * FROM pg_catalog.pg_class()");
+            Assert.assertTrue(classCount > 0);
+            final StringBuilder expected = new StringBuilder("x\tsx\tr\n");
+            for (int x = 1; x <= 4; x++) {
+                for (long i = 0; i < classCount; i++) {
+                    expected.append(x).append('\t').append(x).append("\t\n");
+                }
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expected.toString());
+            assertCursorColumnJoinRejected("SELECT a.x, s.x sx, s.r FROM t a LEFT JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x");
+            assertCursorColumnJoinRejected("SELECT a.x, s.x sx, s.r FROM (SELECT x FROM t UNION ALL SELECT x FROM t) a JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.setFullFatJoins(true);
+                try {
+                    compiler.compile(sql, sqlExecutionContext);
+                    Assert.fail("full-fat join copies a RECORD column");
+                } catch (SqlException e) {
+                    Assert.assertEquals(sql.indexOf("pg_catalog"), e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot join rows with a RECORD column [column=r]");
+                }
+            }
         });
     }
 
@@ -2329,6 +2371,58 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowOfCursorColumnRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT x, row_number() OVER (ORDER BY x DESC) rn FROM (SELECT x FROM t)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\trn
+                            1\t4
+                            2\t3
+                            3\t2
+                            4\t1
+                            """);
+            final String sql = "SELECT x, r, row_number() OVER (ORDER BY x DESC) rn FROM (SELECT x, pg_catalog.pg_class() r FROM t)";
+            assertException(sql, sql.indexOf("pg_catalog"), "cannot cache window rows with a RECORD column [column=r]");
+            final String varSized = "SELECT x, r, first_value(x::varchar) OVER (ORDER BY x DESC) fv FROM (SELECT x, pg_catalog.pg_class() r FROM t)";
+            assertException(varSized, varSized.indexOf("pg_catalog"), "cannot cache window rows with a RECORD column [column=r]");
+        });
+    }
+
+    @Test
+    public void testWindowOfStreamRowsReadsCopyUnderUncopyableColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT s, c, row_number() OVER (ORDER BY s DESC) rn FROM (SELECT ts, sum(x) s, current_schemas(true) c FROM t GROUP BY ts)";
+            assertPlanned(engine, sqlExecutionContext, sql, WindowPlan.class,
+                    window -> Assert.assertEquals(WindowPlan.Algorithm.CACHED_LIGHT, window.getAlgorithm()));
+            assertQuery("SELECT s, row_number() OVER (ORDER BY s DESC) rn FROM (SELECT ts, sum(x) s FROM t GROUP BY ts)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\trn
+                            1\t4
+                            2\t3
+                            3\t2
+                            4\t1
+                            """);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            s\tc\trn
+                            1\t{public}\t4
+                            2\t{public}\t3
+                            3\t{public}\t2
+                            4\t{public}\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testWindowTimestampOrderSorts() throws Exception {
         assertMemoryLeak(() -> {
             createDeclaredTable();
@@ -2535,6 +2629,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         return rows.toString();
     }
 
+    private static void assertCursorColumnJoinRejected(String sql) throws Exception {
+        assertException(sql, sql.indexOf("pg_catalog"), "cannot join rows with a RECORD column [column=r]");
+    }
+
     private static void assertCursorColumnSortRejected(String sql) throws Exception {
         assertException(sql, sql.indexOf("pg_catalog"), "cannot sort rows with a RECORD column [column=r]");
     }
@@ -2615,6 +2713,16 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     ('1970-01-01T00:00:03.500000Z', 2, 5),
                     ('1970-01-01T00:00:03.800000Z', 1, 7)
                 """);
+    }
+
+    private static long rowCount(String sql) throws Exception {
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            long count = 0;
+            while (cursor.hasNext()) {
+                count++;
+            }
+            return count;
+        }
     }
 
     private static String temporalPlan(String join) {

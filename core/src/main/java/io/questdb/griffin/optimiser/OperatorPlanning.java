@@ -160,6 +160,20 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The error for an operator that would {@code action} the rows of {@code input} but can neither keep copies of
+     * them nor read them back by row id: the column at {@code rejectedIndex} holds a value no copy holds, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}, such as the RECORD of a cursor function in the select list, and
+     * no copy gives the input random access under it, see {@link #isRandomAccessCopyable}. It points at the plan the
+     * column comes from, through the left branch of a set operation.
+     */
+    private static SqlException copyRejection(LogicalPlan input, int rejectedIndex, String action) {
+        final OutputSchema output = input.getOutput();
+        return SqlException.position(LogicalPlans.columnSource(input, output.getColumnId(rejectedIndex), true).getPosition())
+                .put("cannot ").put(action).put(" rows with a ").put(ColumnType.nameOf(output.getColumnType(rejectedIndex)))
+                .put(" column [column=").put(output.getColumnName(rejectedIndex)).put(']');
+    }
+
+    /**
      * Has the consumer of {@code input} read the copy {@code copy} of the input's rows, see
      * {@link LogicalPlan#getOutputCopy()}, at the node {@link #copyTarget} finds; returns whether it does.
      */
@@ -1346,6 +1360,15 @@ final class OperatorPlanning implements Mutable {
         }
     }
 
+    /**
+     * Decides how the relational join step at {@code inputIndex} joins: by the markout join, see
+     * {@link PhysicalProperties#isMarkoutEligible}, by a nested loop without keys, else by a light hash join over a
+     * slave it reads back by row id, from a copy where one gives the slave random access, see
+     * {@link #isRandomAccessCopyable}, or by a hash join that keeps copies of the slave rows. A slave with a column no
+     * copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, and no random access is the input an INNER light
+     * hash join streams while it hashes its master, see {@link BuildSide#MASTER}; no other join carries the column, see
+     * {@link #copyRejection}.
+     */
     private void planRelationalStep(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final LogicalPlan slave = step.getInput();
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
@@ -1358,10 +1381,20 @@ final class OperatorPlanning implements Mutable {
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
-            final boolean isSlaveRandomAccess = PlanToFactoryRules.isSlaveEmptied(step) || isRandomAccess(slave) || isRandomAccessCopyable(slave);
-            step.setAlgorithm(isSlaveRandomAccess && !isFullFatJoins ? JoinInput.Algorithm.LIGHT_HASH : JoinInput.Algorithm.HASH);
-            if (step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH) {
+            final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
+            final int rejectedIndex = isSlaveEmptied ? -1 : PlanToFactoryRules.copyRejectedColumn(slave.getOutput());
+            if (!isFullFatJoins && (isSlaveEmptied || isRandomAccess(slave) || isRandomAccessCopyable(slave))) {
+                step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 planLightBuildSide(join, inputIndex, step);
+            } else if (rejectedIndex < 0) {
+                step.setAlgorithm(JoinInput.Algorithm.HASH);
+            } else if (!isFullFatJoins && step.getJoinType() == JoinKind.INNER
+                    && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
+                    || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput()))) {
+                step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
+                step.setBuildSide(BuildSide.MASTER);
+            } else {
+                throw copyRejection(slave, rejectedIndex, "join");
             }
         }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
@@ -1485,9 +1518,10 @@ final class OperatorPlanning implements Mutable {
      * Decides which windows read their order from the input and the window factory: a window whose order the input
      * delivers by the order advice of its scans, see {@link PhysicalProperties#isOrderAdviceDelivered}, or by its
      * designated timestamp, see {@link PhysicalProperties#isTimestampKeyOrdered}, as a window that orders by a single
-     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}.
+     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}. The light
+     * cached window reads its input by row id, from a copy where one gives it random access, see {@link #copyInput}.
      */
-    private void planWindow(WindowPlan window) {
+    private void planWindow(WindowPlan window) throws SqlException {
         final LogicalPlan input = window.getChild();
         final SortKeys queryOrder = window.getQueryOrder();
         final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, OrderProof.NONE);
@@ -1505,6 +1539,7 @@ final class OperatorPlanning implements Mutable {
         }
         proof.pin();
         window.setAlgorithm(windowAlgorithm(window));
+        copyInput(window, 0);
     }
 
     /**
@@ -1618,23 +1653,20 @@ final class OperatorPlanning implements Mutable {
      * {@link PlanToFactoryRules#copyRejectedColumn}, such as the RECORD of a cursor function in the select list, leaves
      * the light sort over a copy that gives the input random access under that column, see
      * {@link #isRandomAccessCopyable}, which the consumer reads, see {@link #copyInput}; where no copy gives it, no
-     * sort carries the column, and the sort is rejected at the plan the column comes from.
+     * sort carries the column, see {@link #copyRejection}.
      */
     private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
         if (isRandomAccess(input)) {
             return SortPlan.Algorithm.LIGHT;
         }
-        final OutputSchema output = input.getOutput();
-        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(output);
+        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
         if (rejectedIndex < 0) {
             return SortPlan.Algorithm.MATERIALIZED;
         }
         if (isRandomAccessCopyable(input)) {
             return SortPlan.Algorithm.LIGHT;
         }
-        throw SqlException.position(LogicalPlans.columnSource(input, output.getColumnId(rejectedIndex), true).getPosition())
-                .put("cannot sort rows with a ").put(ColumnType.nameOf(output.getColumnType(rejectedIndex)))
-                .put(" column [column=").put(output.getColumnName(rejectedIndex)).put(']');
+        throw copyRejection(input, rejectedIndex, "sort");
     }
 
     /**
@@ -1857,14 +1889,28 @@ final class OperatorPlanning implements Mutable {
      * The window factory: the streaming one when every window function evaluates in one pass over rows its input
      * delivers in the window's order; else the light cached one when the configuration enables it and encoded sorts,
      * the input supports random access, every window that orders its own rows sorts by keys that encode and every
-     * window result is fixed-width; else the cached one.
+     * window result is fixed-width; else the cached one, which keeps copies of the input rows. An input with a column
+     * no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, takes the light cached one over a copy that
+     * gives it random access, see {@link #isRandomAccessCopyable}, where the window has its shape; no other window
+     * carries the column, see {@link #copyRejection}.
      */
-    private WindowPlan.Algorithm windowAlgorithm(WindowPlan window) {
+    private WindowPlan.Algorithm windowAlgorithm(WindowPlan window) throws SqlException {
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             if (!isStreamedWindow(window.getSpecs().getQuick(i), window.getFunctions().getQuick(i))) {
-                return configuration.isSqlWindowCachedLightEnabled() && configuration.isSqlOrderBySortEnabled()
-                        && isKnownYes(PhysicalProperties.supportsRandomAccess(window.getChild())) && isCachedLightShape(window)
-                        ? WindowPlan.Algorithm.CACHED_LIGHT : WindowPlan.Algorithm.CACHED;
+                final LogicalPlan input = window.getChild();
+                final boolean isLightShape = configuration.isSqlWindowCachedLightEnabled() && configuration.isSqlOrderBySortEnabled()
+                        && isCachedLightShape(window);
+                if (isLightShape && isKnownYes(PhysicalProperties.supportsRandomAccess(input))) {
+                    return WindowPlan.Algorithm.CACHED_LIGHT;
+                }
+                final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
+                if (rejectedIndex < 0) {
+                    return WindowPlan.Algorithm.CACHED;
+                }
+                if (isLightShape && isRandomAccessCopyable(input)) {
+                    return WindowPlan.Algorithm.CACHED_LIGHT;
+                }
+                throw copyRejection(input, rejectedIndex, "cache window");
             }
         }
         return WindowPlan.Algorithm.STREAMING;

@@ -152,7 +152,9 @@ final class PhysicalChoiceVerifier {
      * {@link PhysicalProperties#rowBoundScan}, and every LIMIT whose count only execution knows that bounds the other
      * input bounds it too, see {@link PhysicalProperties#hasRuntimeLimitsOf}. Where the row counts of tables give the
      * rows of both inputs, see {@link PhysicalProperties#rowCountScan}, one never holds more rows than the other, so it
-     * leaves the choice to execution, {@link BuildSide#SMALLER}, only where such LIMITs differ between them.
+     * leaves the choice to execution, {@link BuildSide#SMALLER}, only where such LIMITs differ between them. A step
+     * whose slave has a column no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, and no random access
+     * hashes its master and streams the slave.
      */
     private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step) {
         if (!step.isAlgorithmDecided()) {
@@ -179,7 +181,9 @@ final class PhysicalChoiceVerifier {
                     || PhysicalProperties.rowCountScan(slave) == null
                     || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
             case SLAVE -> !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
-            case MASTER -> isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave);
+            case MASTER -> isMasterRandomAccess && (isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
+                    || PhysicalProperties.supportsRandomAccess(slave) != PhysicalProperties.Capability.YES
+                    && PlanToFactoryRules.copyRejectedColumn(slave.getOutput()) >= 0);
         };
     }
 
@@ -727,7 +731,9 @@ final class PhysicalChoiceVerifier {
             case SPLICE -> joinType == JoinKind.SPLICE;
             case MARKOUT -> position > 0 && PhysicalProperties.isMarkoutEligible(join, position, step, OrderProof.NONE);
             case NESTED_LOOP -> step.isNestedLoop();
-            case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
+            case HASH -> joinType.isRelational() && step.isKeyed()
+                    && (PlanToFactoryRules.isSlaveEmptied(step) || PlanToFactoryRules.copyRejectedColumn(step.getInput().getOutput()) < 0);
+            case LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
         if (!isValid) {
             return PlanVerifier.JOIN_ALGORITHM;
@@ -966,6 +972,7 @@ final class PhysicalChoiceVerifier {
         }
         return (algorithm == WindowPlan.Algorithm.STREAMING) != isStreamed
                 || algorithm == WindowPlan.Algorithm.CACHED_LIGHT && !OperatorPlanning.isCachedLightShape(window)
+                || algorithm == WindowPlan.Algorithm.CACHED && PlanToFactoryRules.copyRejectedColumn(window.getChild().getOutput()) >= 0
                 ? PlanVerifier.WINDOW_ALGORITHM : null;
     }
 
