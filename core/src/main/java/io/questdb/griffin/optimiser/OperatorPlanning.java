@@ -222,22 +222,6 @@ final class OperatorPlanning implements Mutable {
         return plan.getOutputCopy() == null ? plan : null;
     }
 
-    /**
-     * The algorithm of a single-key sort whose input emits its rows in the order of the key, see
-     * {@link PhysicalProperties#isKeyOrdered}, null for any other sort: the sort keeps the input's order, see
-     * {@link SortPlan.Algorithm#INPUT_ORDER}, when it designates no other timestamp than the input, and declares its own
-     * designated timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}. Adds to
-     * {@code proof} the steps the proof relies on.
-     */
-    private static SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, OrderProof proof) {
-        if (sort.getColumnIds().size() != 1 || !PhysicalProperties.isKeyOrdered(sort, proof)) {
-            return null;
-        }
-        final int sortedIndex = sort.getOutput().getTimestampIndex();
-        return sortedIndex < 0 || sortedIndex == PhysicalProperties.timestampIndex(sort.getChild())
-                ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION;
-    }
-
     private static boolean hasEarlyExit(ObjList<FunctionExpression> aggregates) {
         for (int i = 0, n = aggregates.size(); i < n; i++) {
             if ((aggregates.getQuick(i).getFunctionFlags() & BoundExpression.EARLY_EXIT) == 0) {
@@ -601,6 +585,16 @@ final class OperatorPlanning implements Mutable {
             copyInput(join, 0);
         }
         copyInput(join, index);
+    }
+
+    /**
+     * The algorithm of a sort whose input already delivers its order to a consumer that requires the designated
+     * timestamp when {@code isTimestampRequired}, see {@link PhysicalProperties#deliveredSortAlgorithm}; null for any
+     * other sort and for one whose consumer reads its rows by row id where the input gives none, see
+     * {@link #isRowIdSortRequired}. Adds to {@code proof}, when it returns an algorithm, the steps the answer relies on.
+     */
+    private SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, OrderProof proof) {
+        return isRowIdSortRequired(sort) ? null : PhysicalProperties.deliveredSortAlgorithm(sort, isTimestampRequired, proof);
     }
 
     /**
@@ -1283,17 +1277,18 @@ final class OperatorPlanning implements Mutable {
      * Decides which operator applies the LIMIT and, over a sort, how the sort implements it, and the copy a LIMIT
      * operator that counts its rows reads them again from, see {@link #copyInput}.
      */
-    private void planLimit(LimitPlan limit) {
-        planLimitApplication(limit);
+    private void planLimit(LimitPlan limit, boolean isTimestampRequired) {
+        planLimitApplication(limit, isTimestampRequired);
         copyInput(limit, 0);
     }
 
     /**
-     * Decides which operator applies the LIMIT and how the sort under it implements it. A sort that keeps the order its
-     * input delivers, or stops early by the proven order of its first key, pins the steps that order relies on, see
-     * {@link OrderProof#pin}; a sort that sorts its input whole pins none.
+     * Decides which operator applies the LIMIT and how the sort under it implements it, whose consumer requires the
+     * designated timestamp when {@code isTimestampRequired}. A sort that keeps the order its input delivers, or stops
+     * early by the proven order of its first key, pins the steps that order relies on, see {@link OrderProof#pin}; a
+     * sort that sorts its input whole pins none.
      */
-    private void planLimitApplication(LimitPlan limit) {
+    private void planLimitApplication(LimitPlan limit, boolean isTimestampRequired) {
         final LogicalPlan limited = limit.getChild();
         if (!LogicalPlans.hasSortUnderStableProjects(limited)) {
             if (isInputLimit(limited)) {
@@ -1309,12 +1304,8 @@ final class OperatorPlanning implements Mutable {
         final SortPlan sort = (SortPlan) LogicalPlans.skipProjects(limited);
         final LogicalPlan input = sort.getChild();
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        final boolean isRowIdSortRequired = isRowIdSortRequired(sort);
         final OrderProof proof = this.proof.open();
-        SortPlan.Algorithm deliveredAlgorithm = isRowIdSortRequired ? null : deliveredSortAlgorithm(sort, proof);
-        if (deliveredAlgorithm == null && !isRowIdSortRequired && PhysicalProperties.isOrderAdviceDelivered(input, proof)) {
-            deliveredAlgorithm = SortPlan.Algorithm.INPUT_ORDER;
-        }
+        final SortPlan.Algorithm deliveredAlgorithm = deliveredSortAlgorithm(sort, isTimestampRequired, proof);
         final boolean isInputLimit = isInputLimit(input);
         if (isInputLimit || deliveredAlgorithm != null) {
             limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT : LimitPlan.Application.OPERATOR);
@@ -1359,13 +1350,10 @@ final class OperatorPlanning implements Mutable {
         final LogicalPlan slave = step.getInput();
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
         step.setNullKeyCheck(PlanToFactoryRules.isMasterNullKeyChecked(step) ? nullKeyCheck(step, master) : null);
-        final int markoutIndex = master.getColumnIndexById(step.getMarkoutTimestampColumnId());
         final OrderProof proof = this.proof.open();
-        if (proof.pinIf(markoutIndex >= 0 && markoutIndex == PhysicalProperties.masterTimestampIndex(join, inputIndex)
+        if (proof.pinIf(PhysicalProperties.isMarkoutEligible(join, inputIndex, step, proof)
                 && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
-                || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput()))
-                && PhysicalProperties.isMarkoutOffsetOrdered(step, proof)
-                && PhysicalProperties.masterScanDirection(join, inputIndex, proof) == PhysicalProperties.ScanDirection.FORWARD)) {
+                || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput())))) {
             step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
@@ -1484,24 +1472,10 @@ final class OperatorPlanning implements Mutable {
      * A sort that keeps the order its input delivers pins the steps that order relies on, see {@link OrderProof#pin}.
      */
     private void planSort(SortPlan sort, boolean isTimestampRequired) {
-        final LogicalPlan input = sort.getChild();
         final OrderProof proof = this.proof.open();
-        if (isRowIdSortRequired(sort)) {
-            proof.drop();
-            sort.setAlgorithm(sortAlgorithm(input));
-        } else if (PhysicalProperties.isOrderAdviceDelivered(input, proof)) {
-            proof.pin();
-            sort.setAlgorithm(SortPlan.Algorithm.INPUT_ORDER);
-        } else if (sort.isMarkoutHorizon() && PhysicalProperties.followsOrderAdvice(input, proof) == PhysicalProperties.Capability.YES) {
-            proof.pin();
-            final int sortedIndex = sort.getOutput().getTimestampIndex();
-            sort.setAlgorithm(sortedIndex < 0 || sortedIndex == PhysicalProperties.timestampIndex(input) || !isTimestampRequired
-                    ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION);
-        } else {
-            final SortPlan.Algorithm keyOrderAlgorithm = deliveredSortAlgorithm(sort, proof);
-            proof.pinIf(keyOrderAlgorithm != null);
-            sort.setAlgorithm(keyOrderAlgorithm != null ? keyOrderAlgorithm : sortAlgorithm(input));
-        }
+        final SortPlan.Algorithm deliveredAlgorithm = deliveredSortAlgorithm(sort, isTimestampRequired, proof);
+        proof.pinIf(deliveredAlgorithm != null);
+        sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(sort.getChild()));
     }
 
     /**
@@ -2215,7 +2189,7 @@ final class OperatorPlanning implements Mutable {
             case FilterPlan filter -> planFilter(filter);
             case DistinctPlan distinct -> planDistinct(distinct);
             case SortPlan sort -> planSort(sort, isTimestampRequired);
-            case LimitPlan limit -> planLimit(limit);
+            case LimitPlan limit -> planLimit(limit, isTimestampRequired);
             case WindowPlan window -> planWindow(window);
             case SetOperationPlan operation -> planSetOperation(operation);
             case JoinPlan join -> {

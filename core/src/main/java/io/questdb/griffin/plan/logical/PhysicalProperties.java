@@ -59,6 +59,30 @@ public final class PhysicalProperties {
     }
 
     /**
+     * The algorithm of a sort whose input already delivers the sort's order, null when it does not: the input delivers
+     * the order advice the sort gave its scans, see {@link #isOrderAdviceDelivered}, the markout join the sort's hint
+     * asks for runs, see {@link #isMarkoutHorizonDelivered}, or the input emits its rows in the order of the sort's
+     * only key, see {@link #isKeyOrdered}. The sort keeps the input's order, see {@link SortPlan.Algorithm#INPUT_ORDER},
+     * under the advice and where it designates no other timestamp than the input, and declares its own designated
+     * timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}, unless the markout join
+     * delivers the order to a consumer that does not require the timestamp, {@code isTimestampRequired}. Adds to
+     * {@code proof}, when it returns an algorithm, the steps the answer relies on.
+     */
+    public static @Nullable SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, OrderProof proof) {
+        final LogicalPlan input = sort.getChild();
+        if (isOrderAdviceDelivered(input, proof)) {
+            return SortPlan.Algorithm.INPUT_ORDER;
+        }
+        final boolean isMarkout = isMarkoutHorizonDelivered(sort, proof);
+        if (!isMarkout && (sort.getColumnIds().size() != 1 || !isKeyOrdered(sort, proof))) {
+            return null;
+        }
+        final int sortedIndex = sort.getOutput().getTimestampIndex();
+        return sortedIndex < 0 || sortedIndex == timestampIndex(input) || isMarkout && !isTimestampRequired
+                ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION;
+    }
+
+    /**
      * Whether the factory follows the order advice of the scans under it, so it delivers the order they were asked for.
      */
     public static Capability followsOrderAdvice(LogicalPlan plan) {
@@ -165,6 +189,27 @@ public final class PhysicalProperties {
      */
     public static Capability isLongSequence(LogicalPlan plan) {
         return capability(derive(plan, null), LONG_SEQUENCE);
+    }
+
+    /**
+     * True when the relational join step at {@code inputIndex} may run the markout join, see
+     * {@link JoinInput.Algorithm#MARKOUT}: the master column its {@code markout_horizon} hint names, see
+     * {@link JoinInput#getMarkoutTimestampColumnId}, is the designated timestamp of its master, the first
+     * {@code inputIndex} ordered inputs, which emits it ascending, see {@link #masterScanDirection}, and its slave emits
+     * the offsets ascending, see {@link #isMarkoutOffsetOrdered}. Adds to {@code proof}, when true, the steps the answer
+     * relies on.
+     */
+    public static boolean isMarkoutEligible(JoinPlan join, int inputIndex, JoinInput step, OrderProof proof) {
+        if (!step.getJoinType().isRelational() || step.getMarkoutTimestampColumnId() < 0) {
+            return false;
+        }
+        final int markoutIndex = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput().getColumnIndexById(step.getMarkoutTimestampColumnId());
+        if (markoutIndex < 0 || markoutIndex != masterTimestampIndex(join, inputIndex)) {
+            return false;
+        }
+        final int mark = proof.mark();
+        return proof.holds(isMarkoutOffsetOrdered(step, proof)
+                && masterScanDirection(join, inputIndex, proof) == ScanDirection.FORWARD, mark);
     }
 
     /**
@@ -1023,6 +1068,24 @@ public final class PhysicalProperties {
     private static Capability isLimitPassedThrough(LimitPlan limit) {
         final LimitPlan.Application application = limit.getApplication();
         return application == null ? Capability.UNKNOWN : Capability.of(application == LimitPlan.Application.INPUT);
+    }
+
+    /**
+     * True when the input of a markout horizon sort, see {@link SortPlan#isMarkoutHorizon}, delivers the horizon order:
+     * the step of the join under the projections that compute the sort's key, which the {@code markout_horizon} hint
+     * names, runs the markout join, see {@link JoinInput.Algorithm#MARKOUT}. Any other algorithm emits the rows in no
+     * more than the order of the master. Adds to {@code proof}, when true, the steps of the join.
+     */
+    private static boolean isMarkoutHorizonDelivered(SortPlan sort, OrderProof proof) {
+        if (!sort.isMarkoutHorizon() || !(LogicalPlans.skipProjects(sort.getChild()) instanceof JoinPlan join)) {
+            return false;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        if (ordered.getQuick(ordered.size() - 1).getAlgorithm() != JoinInput.Algorithm.MARKOUT) {
+            return false;
+        }
+        proof.addSteps(join, ordered.size());
+        return true;
     }
 
     private static boolean isRuntimeLimit(LimitPlan limit) {
