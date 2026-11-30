@@ -2462,6 +2462,25 @@ public class BindVariableServiceImplTest {
     }
 
     @Test
+    public void testStrVarNullUuidReplacesValue() throws SqlException {
+        // no clear() between the binds: a caller that compiles once and binds again
+        bindVariableService.setStr(0, "abc");
+        final Function function = bindVariableService.getFunction(0);
+        TestUtils.assertEquals("abc", function.getStrA(null));
+        bindVariableService.setUuid(0, Numbers.LONG_NULL, Numbers.LONG_NULL);
+        Assert.assertNull(function.getStrA(null));
+        Assert.assertNull(function.getStrB(null));
+        Assert.assertEquals(-1, function.getStrLen(null));
+        Assert.assertNull(function.getVarcharA(null));
+        Assert.assertNull(function.getVarcharB(null));
+        Assert.assertEquals(-1, function.getVarcharSize(null));
+        // a later non-NULL UUID replaces the NULL
+        bindVariableService.setUuid(0, 2, 1);
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getStrA(null));
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getVarcharA(null).toString());
+    }
+
+    @Test
     public void testVarcharVarConversionsFollowValue() throws Exception {
         assertMemoryLeak(() -> {
             bindVariableService.setVarchar(0, new Utf8String("abc"));
