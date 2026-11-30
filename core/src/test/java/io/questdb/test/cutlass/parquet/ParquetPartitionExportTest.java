@@ -54,6 +54,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ObjList;
 import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
@@ -127,6 +128,46 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             "an_ip", "a_uuid", "a_long256", "a_date", "a_timestamp", "a_timestamp_ns", "a_decimal8",
             "a_decimal16", "a_decimal32", "a_decimal64", "a_decimal128", "a_decimal256", "an_array", "a_bin", "ts"
     };
+    // Each column of ALL_TYPES_COLUMNS that ALTER COLUMN TYPE takes, then the types that ALTER COLUMN TYPE gives it in
+    // turn. Most columns go to another type and back to their own. The CASEs of a_float and a_symbol give them DOUBLE
+    // and STRING, which ALTER COLUMN TYPE turns into FLOAT and SYMBOL.
+    private static final String[][] ALL_TYPES_RETYPES = {
+            {"id", "LONG", "INT"},
+            {"a_boolean", "BYTE", "BOOLEAN"},
+            {"a_byte", "SHORT", "BYTE"},
+            {"a_short", "INT", "SHORT"},
+            {"a_char", "VARCHAR", "CHAR"},
+            {"an_int", "LONG", "INT"},
+            {"a_long", "DOUBLE", "LONG"},
+            {"a_float", "FLOAT"},
+            {"a_double", "FLOAT", "DOUBLE"},
+            {"a_symbol", "SYMBOL"},
+            {"a_string", "VARCHAR", "STRING"},
+            {"a_varchar", "STRING", "VARCHAR"},
+            {"an_ip", "VARCHAR", "IPv4"},
+            {"a_uuid", "VARCHAR", "UUID"},
+            {"a_date", "TIMESTAMP", "DATE"},
+            {"a_timestamp", "TIMESTAMP_NS", "TIMESTAMP"},
+            {"a_timestamp_ns", "TIMESTAMP", "TIMESTAMP_NS"},
+            {"a_decimal8", "DECIMAL(4, 2)", "DECIMAL(2, 1)"},
+            {"a_decimal16", "DECIMAL(9, 3)", "DECIMAL(4, 2)"},
+            {"a_decimal32", "DECIMAL(18, 3)", "DECIMAL(9, 3)"},
+            {"a_decimal64", "DECIMAL(38, 4)", "DECIMAL(18, 4)"},
+            {"a_decimal128", "DECIMAL(76, 5)", "DECIMAL(38, 5)"},
+            {"a_decimal256", "DECIMAL(38, 10)", "DECIMAL(76, 10)"}
+    };
+    // The rows of a table of createRetypedTable(), as SELECT * returns them. ALTER COLUMN TYPE turns the INT NULL of v
+    // into a LONG NULL.
+    private static final String RETYPED_TABLE_ROWS = """
+            ts\ta\tv
+            2024-01-01T00:00:00.000000Z\t1\t10
+            2024-01-01T08:00:00.000000Z\t2\tnull
+            2024-01-01T12:00:00.000000Z\t6\t5000000000
+            2024-01-01T16:00:00.000000Z\t3\t-2147483647
+            2024-01-02T00:00:00.000000Z\t4\t40
+            2024-01-02T12:00:00.000000Z\t7\t9223372036854775807
+            2024-01-03T00:00:00.000000Z\t5\t50
+            """;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -536,13 +577,17 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // ALTER COLUMN TYPE leaves a Parquet partition with the column's old type, which only a
         // conversion reads right. COPY streams such queries row by row through the cursor, whose
         // accessors convert; the zero-copy reader does not convert, so it refuses a column whose
-        // type changed.
+        // file holds an older type.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE tv (a INT, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO tv SELECT x::INT, (x * 1_000_000)::TIMESTAMP, timestamp_sequence('2024-01-01', 28_800_000_000) FROM long_sequence(6)");
+            execute("CREATE TABLE tv (a INT, t TIMESTAMP, d DECIMAL(10, 2), s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tv SELECT x::INT, (x * 1_000_000)::TIMESTAMP, (x * 1.25)::DECIMAL(10, 2), 's' || x,
+                    timestamp_sequence('2024-01-01', 28_800_000_000) FROM long_sequence(6)""");
             convertFirstDay("tv");
             execute("ALTER TABLE tv ALTER COLUMN a TYPE LONG");
             execute("ALTER TABLE tv ALTER COLUMN t TYPE TIMESTAMP_NS");
+            execute("ALTER TABLE tv ALTER COLUMN d TYPE DECIMAL(12, 4)");
+            execute("ALTER TABLE tv ALTER COLUMN s TYPE VARCHAR");
             assertQuery("SELECT name, isParquet FROM table_partitions('tv')")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -567,6 +612,41 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             assertExportDirectlyFails("SELECT ts, a FROM tv", null, "parquet export cannot convert column type [column=a, fileType=INT, columnType=LONG]");
             // The type tag stays TIMESTAMP, but the values change unit.
             assertExportDirectlyFails("SELECT t FROM tv", null, "parquet export cannot convert column type [column=t, fileType=TIMESTAMP, columnType=TIMESTAMP_NS]");
+            // The type tag stays DECIMAL64, but the values change scale.
+            assertExportDirectlyFails("SELECT d FROM tv", null, "parquet export cannot convert column type [column=d, fileType=DECIMAL(10,2), columnType=DECIMAL(12,4)]");
+            // Only read_parquet() reads a SYMBOL file column as VARCHAR.
+            assertExportDirectlyFails("SELECT s FROM tv", null, "parquet export cannot convert column type [column=s, fileType=SYMBOL, columnType=VARCHAR]");
+        });
+    }
+
+    @Test
+    public void testCopyOfRetypedColumnAfterParquetPartitionConvertedBack() throws Exception {
+        // ALTER COLUMN TYPE turns v of createRetypedTable() into a LONG, then day 1 turns into a Parquet partition
+        // and back to native, and day 2 into a Parquet partition, whose file holds v as a LONG under v's original
+        // writer index. CONVERT TO NATIVE of a table's only Parquet partition, then CONVERT TO PARQUET of another,
+        // can leave the metadata cache reporting the table without Parquet partitions, so COPY may export it in a
+        // zero-copy mode that reads that file, rather than through the cursor. The test pins no mode: in any of
+        // them, the file holds the rows of the query.
+        assertMemoryLeak(() -> {
+            for (boolean isWal : new boolean[]{false, true}) {
+                final String tableName = isWal ? "tcb_wal" : "tcb";
+                createRetypedTable(engine, sqlExecutionContext, tableName, isWal);
+                execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue();
+                execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+                drainWalQueue();
+                convertToParquet(engine, sqlExecutionContext, tableName, "2024-01-02");
+
+                final String query = "SELECT * FROM " + tableName;
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    runCopy(engine, sqlExecutionContext, job, query, tableName, "");
+                }
+                assertExportFinished(engine, sqlExecutionContext);
+                assertParquetFile(tableName, "ts", RETYPED_TABLE_ROWS);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(tableName));
+                }
+            }
         });
     }
 
@@ -932,6 +1012,234 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQueuedCopyAfterInsertIntoConvertedPartitionNonWal() throws Exception {
+        assertMemoryLeak(() -> assertQueuedCopyAfterInsertIntoConvertedPartition("tio", false));
+    }
+
+    @Test
+    public void testQueuedCopyAfterInsertIntoConvertedPartitionWal() throws Exception {
+        assertMemoryLeak(() -> assertQueuedCopyAfterInsertIntoConvertedPartition("tio_wal", true));
+    }
+
+    @Test
+    public void testQueuedCopyOfColumnRetypedBeforeFirstConversionNonWal() throws Exception {
+        assertMemoryLeak(() -> assertQueuedCopyOfColumnRetypedBeforeFirstConversion(engine, sqlExecutionContext, "tq", false));
+    }
+
+    @Test
+    public void testQueuedCopyOfColumnRetypedBeforeFirstConversionUnmappedFile() throws Exception {
+        final CairoConfiguration configuration = newUnmappedFileConfiguration();
+        assertMemoryLeak(() -> TestUtils.execute(
+                null,
+                (engine, compiler, sqlExecutionContext) -> assertQueuedCopyOfColumnRetypedBeforeFirstConversion(engine, sqlExecutionContext, "tq_unmapped", false),
+                configuration,
+                LOG
+        ));
+    }
+
+    @Test
+    public void testQueuedCopyOfColumnRetypedBeforeFirstConversionWal() throws Exception {
+        assertMemoryLeak(() -> assertQueuedCopyOfColumnRetypedBeforeFirstConversion(engine, sqlExecutionContext, "tq_wal", true));
+    }
+
+    @Test
+    public void testQueuedCopyOfEveryRetypedTypeConvertedAfterAlter() throws Exception {
+        // A column of each type that ALTER COLUMN TYPE gives, which the files of days 1 and 2 hold in that type
+        // under the column's original writer index, next to the types that it does not change. Once the table has
+        // Parquet partitions, its BINARY column, which the cursor cannot write, takes a temp table.
+        assertMemoryLeak(() -> {
+            createTableOfEveryRetypedType("te_direct");
+            assertQueuedCopy(
+                    engine,
+                    sqlExecutionContext,
+                    "(SELECT * FROM te_direct)",
+                    "SELECT * FROM te_direct",
+                    "SELECT * FROM te_direct",
+                    DIRECT_PAGE_FRAME,
+                    ParquetExportMode.TEMP_TABLE,
+                    "every_type_direct",
+                    "",
+                    "te_direct",
+                    "2024-01-01", "2024-01-02"
+            );
+            // The hybrid path passes the BINARY column through, and computes from a retyped column.
+            createTableOfEveryRetypedType("te_computed");
+            final String computedQuery = "SELECT *, i * 2 computed FROM te_computed";
+            assertQueuedCopy(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + computedQuery + ")",
+                    computedQuery,
+                    computedQuery,
+                    PAGE_FRAME_BACKED,
+                    ParquetExportMode.TEMP_TABLE,
+                    "every_type_computed",
+                    "",
+                    "te_computed",
+                    "2024-01-01", "2024-01-02"
+            );
+        });
+    }
+
+    @Test
+    public void testQueuedCopyOfRetypedColumnInQueryShapes() throws Exception {
+        // The query shapes whose export reads page frames, each over a table of createRetypedTable() of its own.
+        assertMemoryLeak(() -> {
+            final String[] directQueries = {
+                    "WITH c AS (SELECT * FROM %s) SELECT * FROM c",
+                    "SELECT * FROM (SELECT v, ts FROM %s)",
+                    "SELECT * FROM %s WHERE ts IN '2024-01-01'",
+                    "SELECT * FROM %s ORDER BY ts",
+                    // The same file column for two query columns.
+                    "SELECT v, v v2, ts FROM %s"
+            };
+            for (int i = 0; i < directQueries.length; i++) {
+                final String tableName = "tsh" + i;
+                createRetypedTable(engine, sqlExecutionContext, tableName, false);
+                assertQueuedCopy(engine, sqlExecutionContext, tableName, directQueries[i].formatted(tableName), DIRECT_PAGE_FRAME, "shape_" + i);
+            }
+            createRetypedTable(engine, sqlExecutionContext, "tsh_cast", false);
+            assertQueuedCopy(engine, sqlExecutionContext, "tsh_cast", "SELECT ts, v::DOUBLE vd FROM tsh_cast", PAGE_FRAME_BACKED, "shape_cast");
+
+            // A view, selected from, and named as the source of the COPY.
+            for (String copySourceKind : new String[]{"select", "name"}) {
+                final String tableName = "tsh_view_" + copySourceKind;
+                final String viewName = tableName + "_v";
+                createRetypedTable(engine, sqlExecutionContext, tableName, false);
+                execute("CREATE VIEW " + viewName + " AS (SELECT ts, v FROM " + tableName + ")");
+                final String query = "SELECT * FROM " + viewName;
+                assertQueuedCopy(
+                        engine,
+                        sqlExecutionContext,
+                        copySourceKind.equals("name") ? viewName : "(" + query + ")",
+                        query,
+                        query,
+                        DIRECT_PAGE_FRAME,
+                        ParquetExportMode.CURSOR_BASED,
+                        "shape_view_" + copySourceKind,
+                        "",
+                        tableName,
+                        "2024-01-01", "2024-01-02"
+                );
+            }
+
+            // A WINDOW JOIN whose ON clause folds to false pages through its master table and pads the aggregate
+            // with NULL. Its timestamp is no table scan's, so the table with Parquet partitions takes a temp table.
+            createRetypedTable(engine, sqlExecutionContext, "tsh_join", false);
+            final String joinQuery = "SELECT t.v, t.ts, sum(p.a) s FROM tsh_join t WINDOW JOIN tsh_join p ON (1 = 0) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING";
+            assertQueuedCopy(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + joinQuery + ")",
+                    joinQuery,
+                    joinQuery,
+                    DIRECT_PAGE_FRAME,
+                    ParquetExportMode.TEMP_TABLE,
+                    "shape_window_join",
+                    "",
+                    "tsh_join",
+                    "2024-01-01", "2024-01-02"
+            );
+            assertParquetFile("shape_window_join", "ts", """
+                    v\tts\ts
+                    10\t2024-01-01T00:00:00.000000Z\tnull
+                    null\t2024-01-01T08:00:00.000000Z\tnull
+                    5000000000\t2024-01-01T12:00:00.000000Z\tnull
+                    -2147483647\t2024-01-01T16:00:00.000000Z\tnull
+                    40\t2024-01-02T00:00:00.000000Z\tnull
+                    9223372036854775807\t2024-01-02T12:00:00.000000Z\tnull
+                    50\t2024-01-03T00:00:00.000000Z\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testQueuedCopyOfRetypedColumnsAcrossRowGroups() throws Exception {
+        // Days 1 and 2 turn into Parquet partitions of 10 row groups, which the export reads as 10 frames each,
+        // and writes in row groups of 7 rows. c, added after the first 50 rows of day 1, holds NULL in them: a
+        // column top inside a Parquet partition. e, added after the rows of days 1 and 2, holds NULL in all of
+        // them, and the files hold it as a column of NULLs. ALTER COLUMN TYPE turns both from INT to LONG before
+        // the conversion, and day 3 and the single row of day 4 stay native.
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+            final String[] queries = {"SELECT * FROM %s", "SELECT ts, c * 2 c2, e, a FROM %s"};
+            final ParquetExportMode[] modes = {DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED};
+            for (int i = 0; i < queries.length; i++) {
+                final String tableName = "tg" + i;
+                // 100 rows a day, 864 seconds apart; a holds the number of the row.
+                execute("CREATE TABLE " + tableName + " (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + tableName + " SELECT x::INT, timestamp_sequence('2024-01-01', 864_000_000) FROM long_sequence(50)");
+                execute("ALTER TABLE " + tableName + " ADD COLUMN c INT");
+                execute("""
+                        INSERT INTO %s SELECT (x + 50)::INT, timestamp_sequence('2024-01-01T12:00', 864_000_000), ((x + 50) * 100)::INT
+                        FROM long_sequence(150)""".formatted(tableName));
+                execute("ALTER TABLE " + tableName + " ADD COLUMN e INT");
+                execute("""
+                        INSERT INTO %s SELECT (x + 200)::INT, timestamp_sequence('2024-01-03', 864_000_000), ((x + 200) * 100)::INT,
+                        ((x + 200) * 1_000)::INT
+                        FROM long_sequence(100)""".formatted(tableName));
+                execute("INSERT INTO " + tableName + " VALUES (301, '2024-01-04T00:00:00.000000Z', 30_100, 301_000)");
+                execute("ALTER TABLE " + tableName + " ALTER COLUMN c TYPE LONG");
+                execute("ALTER TABLE " + tableName + " ALTER COLUMN e TYPE LONG");
+                final String query = queries[i].formatted(tableName);
+                assertQueuedCopy(
+                        engine,
+                        sqlExecutionContext,
+                        "(" + query + ")",
+                        query,
+                        query,
+                        modes[i],
+                        ParquetExportMode.CURSOR_BASED,
+                        "row_groups_" + i,
+                        " ROW_GROUP_SIZE 7",
+                        tableName,
+                        "2024-01-01", "2024-01-02"
+                );
+                assertRowGroupCount(tableName, 10);
+            }
+            // The rows of each day, and how many of them hold c and e.
+            assertQuery("SELECT timestamp_floor('d', ts) day, count() n, count(c) c_n, count(e) e_n FROM " + readParquet("row_groups_0") + " ORDER BY day")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("day")
+                    .returns("""
+                            day\tn\tc_n\te_n
+                            2024-01-01T00:00:00.000000Z\t100\t50\t0
+                            2024-01-02T00:00:00.000000Z\t100\t100\t0
+                            2024-01-03T00:00:00.000000Z\t100\t100\t100
+                            2024-01-04T00:00:00.000000Z\t1\t1\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testQueuedCopyRecompilesWhenColumnRetypedAgainAfterConversion() throws Exception {
+        // Day 1 turns into a Parquet partition while the COPY waits, its file holding v as a LONG, and ALTER COLUMN
+        // TYPE then turns v into a DOUBLE before the job runs. The ALTER changes the table's metadata, so the job
+        // compiles the select again and exports the new plan in the mode the table gets now: it streams the rows
+        // through the cursor, whose accessors convert the LONG values of the file.
+        assertMemoryLeak(() -> {
+            createRetypedTable(engine, sqlExecutionContext, "tra", false);
+            final String query = "SELECT * FROM tra";
+            assertExportMode(engine, sqlExecutionContext, query, DIRECT_PAGE_FRAME);
+            try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                queueCopy(engine, sqlExecutionContext, "(" + query + ")", "retyped_again", "");
+                convertToParquet(engine, sqlExecutionContext, "tra", "2024-01-01");
+                execute("ALTER TABLE tra ALTER COLUMN v TYPE DOUBLE");
+                // The ALTER keeps day 1 in Parquet.
+                assertParquetPartitions(engine, sqlExecutionContext, "tra", "2024-01-01");
+                assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED);
+                Assert.assertTrue("the queued export must run", job.run());
+            }
+            assertExportFinished(engine, sqlExecutionContext);
+            assertColumnType("SELECT * FROM " + readParquet("retyped_again"), "v", "DOUBLE");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("retyped_again"));
+            }
+        });
+    }
+
+    @Test
     public void testRandomProjections() throws Exception {
         // Random column subsets and orders, with computed columns mixed in, over every type. About
         // half of the queries take an interval at whole hours within days 1 to 4, whose bounds may
@@ -946,53 +1254,67 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             createAllTypesTable("tr", rnd.nextBoolean());
             final StringSink sink = new StringSink();
             for (int i = 0; i < 16; i++) {
-                sink.clear();
-                final boolean isShortComputed = i >= 12;
-                final boolean isComputed = !isShortComputed && rnd.nextBoolean();
-                final int columnCount = 1 + rnd.nextInt(8);
-                // The NULL CASE goes before column nullCaseColumn, or after the last one when that
-                // is columnCount; -1 for none.
-                final int nullCaseColumn = !isShortComputed && rnd.nextInt(3) == 0 ? rnd.nextInt(columnCount + 1) : -1;
-                for (int c = 0; c < columnCount; c++) {
-                    if (c > 0) {
-                        sink.put(", ");
-                    }
-                    if (c == nullCaseColumn) {
-                        putNullCase(sink, rnd);
-                        sink.put(", ");
-                    }
-                    sink.put(ALL_TYPES_COLUMN_NAMES[rnd.nextInt(ALL_TYPES_COLUMN_NAMES.length)]).put(" c").put(c);
-                }
-                if (nullCaseColumn == columnCount) {
-                    sink.put(", ");
-                    putNullCase(sink, rnd);
-                }
-                if (isComputed) {
-                    sink.put(", id * ").put(rnd.nextInt(100)).put(" computed");
-                } else if (isShortComputed) {
-                    putShortComputed(sink, rnd);
-                }
-                sink.put(" FROM tr");
-                if (rnd.nextBoolean()) {
-                    // Hours since 2024-01-01T00:00, the lower bound before the upper one.
-                    final int loHour = rnd.nextInt(95);
-                    final int hiHour = loHour + 1 + rnd.nextInt(95 - loHour);
-                    sink.put(" WHERE ts >= ");
-                    putHourTimestamp(sink, loHour);
-                    sink.put(" AND ts < ");
-                    putHourTimestamp(sink, hiHour);
-                }
-                final String query = "SELECT " + sink;
-                LOG.info().$("exporting [query=").$(query).I$();
+                final RandomProjection projection = nextRandomProjection(rnd, sink, "tr", i >= 12);
+                LOG.info().$("exporting [query=").$(projection.query()).I$();
                 assertExportMatchesQuery(
                         engine,
                         sqlExecutionContext,
-                        query,
-                        query.replace("THEN NULL END", "THEN NULL::STRING END"),
-                        isComputed || isShortComputed || nullCaseColumn >= 0 ? PAGE_FRAME_BACKED : DIRECT_PAGE_FRAME,
+                        projection.query(),
+                        projection.oracleQuery(),
+                        projection.mode(),
                         "random_" + i,
                         " ROW_GROUP_SIZE " + (1 + rnd.nextInt(60))
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testRandomProjectionsOfQueuedCopyAfterRetype() throws Exception {
+        // The projections of testRandomProjections(), over tables whose every column that ALTER COLUMN TYPE takes went
+        // through it while every partition was native, see ALL_TYPES_RETYPES. COPY queues each projection in the
+        // zero-copy mode it gets then, and days 1, 2 and 4 turn into Parquet partitions before the job runs it, whose
+        // files hold the columns' current types under their original writer indexes. Every fourth query computes a
+        // single column of short values. A local run takes a larger budget of queries through
+        // -Dquestdb.fuzz.parquet.export.retyped.queries.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int queryCount = Integer.getInteger("questdb.fuzz.parquet.export.retyped.queries", 8);
+        // The ALTERs of a table take most of the time, so COPY queues up to 8 projections of each table.
+        final int tableQueryCount = 8;
+        assertMemoryLeak(() -> {
+            final StringSink sink = new StringSink();
+            final ObjList<RandomProjection> projections = new ObjList<>();
+            for (int queryIndex = 0; queryIndex < queryCount; queryIndex += projections.size()) {
+                final String tableName = "trr" + queryIndex;
+                createRetypedAllTypesTable(tableName, rnd.nextBoolean());
+                projections.clear();
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    for (int i = queryIndex, n = Math.min(queryCount, queryIndex + tableQueryCount); i < n; i++) {
+                        // COPY refuses a select that another queued export holds, so the projections of a table differ.
+                        RandomProjection projection;
+                        do {
+                            projection = nextRandomProjection(rnd, sink, tableName, i % 4 == 3);
+                        } while (projections.indexOf(projection) > -1);
+                        LOG.info().$("exporting [query=").$(projection.query()).I$();
+                        assertExportMode(engine, sqlExecutionContext, projection.query(), projection.mode());
+                        queueCopy(engine, sqlExecutionContext, "(" + projection.query() + ")", "random_retyped_" + i, " ROW_GROUP_SIZE " + (1 + rnd.nextInt(60)));
+                        projections.add(projection);
+                    }
+                    convertToParquet(engine, sqlExecutionContext, tableName, "2024-01-01", "2024-01-02", "2024-01-04");
+                    for (int i = 0, n = projections.size(); i < n; i++) {
+                        final RandomProjection projection = projections.getQuick(i);
+                        // A BINARY column, which the cursor cannot write, takes a temp table.
+                        final ParquetExportMode convertedMode = projection.query().contains("a_bin") ? ParquetExportMode.TEMP_TABLE : ParquetExportMode.CURSOR_BASED;
+                        assertExportMode(engine, sqlExecutionContext, projection.query(), convertedMode);
+                        // The job runs the exports in the order COPY queued them.
+                        Assert.assertTrue("the queued export must run", job.run());
+                        drainWalQueue();
+                        assertExportFinished(engine, sqlExecutionContext);
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, projection.oracleQuery(), readParquet("random_retyped_" + (queryIndex + i)));
+                        }
+                    }
+                }
             }
         });
     }
@@ -1350,6 +1672,65 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStringAndVarcharRetypedBackAfterConversion() throws Exception {
+        // ALTER COLUMN TYPE turns v from VARCHAR to STRING and back, and s from STRING to VARCHAR and back, after day 1
+        // turned into a Parquet partition. Both types store UTF-8 in a Parquet file, so the ALTERs leave the file as it
+        // was, which holds each column in its current type under its original writer index. The zero-copy export
+        // reads such a column as the query engine does, as it reads a column under its current writer index.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tv (v VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tv VALUES
+                        ('', '', '2024-01-01T00:00:00.000000Z'),
+                        (NULL, NULL, '2024-01-01T06:00:00.000000Z'),
+                        ('ü😀1', 'ü😀1', '2024-01-01T12:00:00.000000Z'),
+                        ('a long varchar value that is not inlined, ганьба 😀', 'a long string value, ганьба 😀', '2024-01-01T18:00:00.000000Z'),
+                        ('v', 's', '2024-01-02T00:00:00.000000Z')
+                    """);
+            convertFirstDay("tv");
+            execute("ALTER TABLE tv ALTER COLUMN v TYPE STRING");
+            execute("ALTER TABLE tv ALTER COLUMN v TYPE VARCHAR");
+            execute("ALTER TABLE tv ALTER COLUMN s TYPE VARCHAR");
+            execute("ALTER TABLE tv ALTER COLUMN s TYPE STRING");
+            assertParquetPartitions(engine, sqlExecutionContext, "tv", "2024-01-01");
+            // The writer indexes of v, s and ts are 4, 6 and 2, and the original writer indexes of v and s are 0
+            // and 1.
+            Assert.assertEquals("[0,1,2]", parquetColumnIds(engine, "tv"));
+
+            exportDirectly("SELECT v, ts FROM tv", "varchar_round_trip", null);
+            assertQuery("SELECT v, v IS NULL is_null, ts FROM " + readParquet("varchar_round_trip"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tis_null\tts
+                            \tfalse\t2024-01-01T00:00:00.000000Z
+                            \ttrue\t2024-01-01T06:00:00.000000Z
+                            ü😀1\tfalse\t2024-01-01T12:00:00.000000Z
+                            a long varchar value that is not inlined, ганьба 😀\tfalse\t2024-01-01T18:00:00.000000Z
+                            v\tfalse\t2024-01-02T00:00:00.000000Z
+                            """);
+            exportDirectly("SELECT s, ts FROM tv", "string_round_trip", null);
+            assertQuery("SELECT s, s IS NULL is_null, ts FROM " + readParquet("string_round_trip"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            s\tis_null\tts
+                            \tfalse\t2024-01-01T00:00:00.000000Z
+                            \ttrue\t2024-01-01T06:00:00.000000Z
+                            ü😀1\tfalse\t2024-01-01T12:00:00.000000Z
+                            a long string value, ганьба 😀\tfalse\t2024-01-01T18:00:00.000000Z
+                            s\tfalse\t2024-01-02T00:00:00.000000Z
+                            """);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, "SELECT v, ts FROM tv", readParquet("varchar_round_trip"));
+                TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, "SELECT s, ts FROM tv", readParquet("string_round_trip"));
+            }
+        });
+    }
+
+    @Test
     public void testUnmappedParquetFile() throws Exception {
         // A Parquet partition whose file is not mapped locally reports a zero file address,
         // and the export decodes its row groups through the partition decoder instead.
@@ -1526,6 +1907,86 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         return "read_parquet('" + fileName + "')";
     }
 
+    // A table of ALL_TYPES_COLUMNS, every partition native, whose every column that ALTER COLUMN TYPE takes went
+    // through it, see ALL_TYPES_RETYPES.
+    private static void createRetypedAllTypesTable(String tableName, boolean isWal) throws Exception {
+        execute("CREATE TABLE " + tableName + " AS (SELECT " + ALL_TYPES_COLUMNS + " FROM long_sequence(120)) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : ""));
+        for (String[] retypes : ALL_TYPES_RETYPES) {
+            for (int i = 1; i < retypes.length; i++) {
+                execute("ALTER TABLE " + tableName + " ALTER COLUMN " + retypes[0] + " TYPE " + retypes[i]);
+            }
+        }
+        drainWalQueue();
+    }
+
+    // A table of RETYPED_TABLE_ROWS, every partition native, three days of them: ALTER COLUMN TYPE turns v from INT
+    // into LONG between the rows whose v an INT holds and those of 2024-01-01T12:00 and 2024-01-02T12:00, whose v
+    // only a LONG holds.
+    private static void createRetypedTable(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String tableName, boolean isWal) throws Exception {
+        engine.execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, a INT, v INT) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : ""), sqlExecutionContext);
+        engine.execute("""
+                INSERT INTO %s VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1, 10),
+                    ('2024-01-01T08:00:00.000000Z', 2, NULL),
+                    ('2024-01-01T16:00:00.000000Z', 3, -2_147_483_647),
+                    ('2024-01-02T00:00:00.000000Z', 4, 40),
+                    ('2024-01-03T00:00:00.000000Z', 5, 50)
+                """.formatted(tableName), sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+        engine.execute("ALTER TABLE " + tableName + " ALTER COLUMN v TYPE LONG", sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+        engine.execute("""
+                INSERT INTO %s VALUES
+                    ('2024-01-01T12:00:00.000000Z', 6, 5_000_000_000),
+                    ('2024-01-02T12:00:00.000000Z', 7, 9_223_372_036_854_775_807)
+                """.formatted(tableName), sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+    }
+
+    // A table with a column of each type that ALTER COLUMN TYPE gives, each changed from another type while every
+    // partition is native, twice for column twice, next to columns of the types that ALTER COLUMN TYPE does not change:
+    // GEOHASH, an array, BINARY and LONG256. Rows on days 1 to 3 hold values of the old types, and rows on days 1 and 2,
+    // inserted after the ALTERs, a NULL of each column and values that only the new types hold.
+    private static void createTableOfEveryRetypedType(String tableName) throws Exception {
+        execute("""
+                CREATE TABLE %s (
+                    id INT, b INT, sh INT, i LONG, l INT, f INT, d INT, tm LONG, tn TIMESTAMP, bo INT, dt LONG, st INT,
+                    vc INT, sy VARCHAR, sy2 STRING, d8 INT, d16 INT, d32 INT, d64 INT, d128 LONG, d256 LONG,
+                    d64b DECIMAL(10, 2), ip VARCHAR, u VARCHAR, c VARCHAR, twice INT, g GEOHASH(4c), arr DOUBLE[],
+                    bin BINARY, l256 LONG256, ts TIMESTAMP
+                ) TIMESTAMP(ts) PARTITION BY DAY""".formatted(tableName));
+        execute("""
+                INSERT INTO %s SELECT
+                    x::INT, x::INT, (x * 100)::INT, x * 1_000, x::INT, x::INT, x::INT, x * 1_000_000,
+                    (x * 1_000_000)::TIMESTAMP, (x %% 2)::INT, x * 86_400_000, x::INT, x::INT, 'sy' || (x %% 3),
+                    'sy2' || (x %% 3), (x %% 9)::INT, x::INT, x::INT, x::INT, x, x, (x * 1.25)::DECIMAL(10, 2),
+                    '10.0.0.' || x, '11111111-1111-1111-1111-11111111111' || (x %% 10), substring('ABCDEFGHIJ', x::INT, 1),
+                    x::INT, rnd_geohash(20), ARRAY[x / 2.0], rnd_bin(1, 8, 0), rnd_long256(),
+                    timestamp_sequence('2024-01-01', 28_800_000_000)
+                FROM long_sequence(9)""".formatted(tableName));
+        final String[] alters = {
+                "b TYPE BYTE", "sh TYPE SHORT", "i TYPE INT", "l TYPE LONG", "f TYPE FLOAT", "d TYPE DOUBLE",
+                "tm TYPE TIMESTAMP", "tn TYPE TIMESTAMP_NS", "bo TYPE BOOLEAN", "dt TYPE DATE", "st TYPE STRING",
+                "vc TYPE VARCHAR", "sy TYPE SYMBOL", "sy2 TYPE SYMBOL", "d8 TYPE DECIMAL(2, 0)", "d16 TYPE DECIMAL(4, 1)",
+                "d32 TYPE DECIMAL(9, 2)", "d64 TYPE DECIMAL(18, 3)", "d128 TYPE DECIMAL(38, 4)", "d256 TYPE DECIMAL(76, 5)",
+                "d64b TYPE DECIMAL(12, 4)", "ip TYPE IPv4", "u TYPE UUID", "c TYPE CHAR", "twice TYPE LONG", "twice TYPE DOUBLE"
+        };
+        for (String alter : alters) {
+            execute("ALTER TABLE " + tableName + " ALTER COLUMN " + alter);
+        }
+        execute("INSERT INTO " + tableName + " (id, ts) VALUES (10, '2024-01-01T04:00:00.000000Z')");
+        // DECIMAL literals take no digit separators.
+        execute("""
+                INSERT INTO %s VALUES (
+                    11, 127, 32_767, 2_147_483_647, -9_223_372_036_854_775_807, 1.5, 0.1, '2024-01-02T10:00:00.123456Z',
+                    '2024-01-02T10:00:00.000000123Z', true, '2024-01-02T10:00:00.123Z', 'ü😀 string',
+                    'a long varchar value that is not inlined, ганьба 😀', 'sy_new', 'sy2_new', 99m, 999.9m, 9999999.99m,
+                    999999999999999.999m, 12345678901234567890.1234m, 123456789012345678901234567890123456789012.12345m,
+                    12345678.1234m, '192.168.1.1', '22222222-2222-2222-2222-222222222222', 'Z', 0.5, #sp05, ARRAY[1.5],
+                    NULL, NULL, '2024-01-02T04:00:00.000000Z'
+                )""".formatted(tableName));
+    }
+
     // Two rows a day over three days. The INT columns c, d and e differ in value, so an export
     // that reads one of them for another shows it, and b is the column the tests drop.
     private static void createTableWithColumnToDrop(
@@ -1561,6 +2022,54 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 };
             }
         };
+    }
+
+    // A query over table tableName of ALL_TYPES_COLUMNS: one to eight columns picked at random, each under an alias of
+    // its own, which may pick a column twice. Unless isShortComputed, it may hold a CASE whose branches are all NULL,
+    // and may compute id times a number; with isShortComputed, it computes a column of short values, see
+    // putShortComputed(). About half of the queries take an interval at whole hours within days 1 to 4.
+    private static RandomProjection nextRandomProjection(Rnd rnd, StringSink sink, String tableName, boolean isShortComputed) {
+        sink.clear();
+        final boolean isComputed = !isShortComputed && rnd.nextBoolean();
+        final int columnCount = 1 + rnd.nextInt(8);
+        // The NULL CASE goes before column nullCaseColumn, or after the last one when that
+        // is columnCount; -1 for none.
+        final int nullCaseColumn = !isShortComputed && rnd.nextInt(3) == 0 ? rnd.nextInt(columnCount + 1) : -1;
+        for (int c = 0; c < columnCount; c++) {
+            if (c > 0) {
+                sink.put(", ");
+            }
+            if (c == nullCaseColumn) {
+                putNullCase(sink, rnd);
+                sink.put(", ");
+            }
+            sink.put(ALL_TYPES_COLUMN_NAMES[rnd.nextInt(ALL_TYPES_COLUMN_NAMES.length)]).put(" c").put(c);
+        }
+        if (nullCaseColumn == columnCount) {
+            sink.put(", ");
+            putNullCase(sink, rnd);
+        }
+        if (isComputed) {
+            sink.put(", id * ").put(rnd.nextInt(100)).put(" computed");
+        } else if (isShortComputed) {
+            putShortComputed(sink, rnd);
+        }
+        sink.put(" FROM ").put(tableName);
+        if (rnd.nextBoolean()) {
+            // Hours since 2024-01-01T00:00, the lower bound before the upper one.
+            final int loHour = rnd.nextInt(95);
+            final int hiHour = loHour + 1 + rnd.nextInt(95 - loHour);
+            sink.put(" WHERE ts >= ");
+            putHourTimestamp(sink, loHour);
+            sink.put(" AND ts < ");
+            putHourTimestamp(sink, hiHour);
+        }
+        final String query = "SELECT " + sink;
+        return new RandomProjection(
+                query,
+                query.replace("THEN NULL END", "THEN NULL::STRING END"),
+                isComputed || isShortComputed || nullCaseColumn >= 0 ? PAGE_FRAME_BACKED : DIRECT_PAGE_FRAME
+        );
     }
 
     // The column ids of each Parquet partition's file in file column order, such as [0,2][0,1]
@@ -1659,6 +2168,22 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         }
     }
 
+    // Queues the export of COPY copySource, a select in parentheses or the name of a table or view, for an export job.
+    private static void queueCopy(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String copySource,
+            String fileName,
+            String options
+    ) throws Exception {
+        try (
+                RecordCursorFactory factory = engine.select("COPY " + copySource + " TO '" + fileName + "' WITH FORMAT PARQUET" + options, sqlExecutionContext);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+        }
+    }
+
     private static String readParquet(String fileName) {
         return "read_parquet('" + exportRoot + File.separator + fileName + ".parquet')";
     }
@@ -1671,12 +2196,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             String fileName,
             String options
     ) throws Exception {
-        try (
-                RecordCursorFactory factory = engine.select("COPY (" + query + ") TO '" + fileName + "' WITH FORMAT PARQUET" + options, sqlExecutionContext);
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-        }
+        queueCopy(engine, sqlExecutionContext, "(" + query + ")", fileName, options);
         Assert.assertTrue("the queued export must run", job.run());
         TestUtils.drainWalQueue(engine);
     }
@@ -2016,6 +2536,164 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         assertParquetFile(engine, sqlExecutionContext, fileName, timestamp, expected);
     }
 
+    // Asserts that the partitions of table tableName in Parquet format are partitions.
+    private void assertParquetPartitions(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String tableName,
+            String... partitions
+    ) throws Exception {
+        final StringSink expected = new StringSink();
+        expected.put("name\n");
+        for (String partition : partitions) {
+            expected.put(partition).put('\n');
+        }
+        assertQuery("SELECT name FROM table_partitions('" + tableName + "') WHERE isParquet")
+                .withEngine(engine)
+                .withContext(sqlExecutionContext)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(expected);
+    }
+
+    // Queues COPY copySource while table tableName has no Parquet partition, so that COPY gives the export of query
+    // the zero-copy mode expectedMode, then converts partitions of the table to Parquet before the export job runs.
+    // CONVERT leaves the table's metadata as it was, so the job runs the plan that COPY queued, in a mode that the
+    // table no longer gets, convertedMode: its Parquet files hold a column that ALTER COLUMN TYPE gave a new writer
+    // index under its original writer index. The file must hold the rows of oracleQuery, run by the query engine.
+    // The tests convert a partition to Parquet once and never back to native: CONVERT TO NATIVE of a table's only
+    // Parquet partition, then CONVERT TO PARQUET of another, can leave the metadata cache reporting the table
+    // without Parquet partitions, which changes the modes that the tests pin, see
+    // testCopyOfRetypedColumnAfterParquetPartitionConvertedBack().
+    private void assertQueuedCopy(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String copySource,
+            String query,
+            String oracleQuery,
+            ParquetExportMode expectedMode,
+            ParquetExportMode convertedMode,
+            String fileName,
+            String options,
+            String tableName,
+            String... partitions
+    ) throws Exception {
+        assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+        try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+            queueCopy(engine, sqlExecutionContext, copySource, fileName, options);
+            convertToParquet(engine, sqlExecutionContext, tableName, partitions);
+            assertExportMode(engine, sqlExecutionContext, query, convertedMode);
+            Assert.assertTrue("the queued export must run", job.run());
+            TestUtils.drainWalQueue(engine);
+        }
+        assertExportFinished(engine, sqlExecutionContext);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, oracleQuery, readParquet(fileName));
+        }
+    }
+
+    // Queues COPY (query) of table tableName and converts days 1 and 2 to Parquet before the job runs, see the
+    // method above. The table then streams the rows of query through the cursor.
+    private void assertQueuedCopy(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String tableName,
+            String query,
+            ParquetExportMode expectedMode,
+            String fileName
+    ) throws Exception {
+        assertQueuedCopy(
+                engine,
+                sqlExecutionContext,
+                "(" + query + ")",
+                query,
+                query,
+                expectedMode,
+                ParquetExportMode.CURSOR_BASED,
+                fileName,
+                "",
+                tableName,
+                "2024-01-01", "2024-01-02"
+        );
+    }
+
+    // Days 1 and 2 of a table of createRetypedTable() turn into Parquet partitions while COPY (SELECT *) waits, then a
+    // row lands in day 1: the merge writes day 1's file again, with v as a LONG under its original writer index.
+    private void assertQueuedCopyAfterInsertIntoConvertedPartition(String tableName, boolean isWal) throws Exception {
+        createRetypedTable(engine, sqlExecutionContext, tableName, isWal);
+        final String query = "SELECT * FROM " + tableName;
+        assertExportMode(engine, sqlExecutionContext, query, DIRECT_PAGE_FRAME);
+        try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+            queueCopy(engine, sqlExecutionContext, "(" + query + ")", tableName, "");
+            convertToParquet(engine, sqlExecutionContext, tableName, "2024-01-01", "2024-01-02");
+            execute("INSERT INTO " + tableName + " VALUES ('2024-01-01T20:00:00.000000Z', 8, 8_000_000_000)");
+            drainWalQueue();
+            assertParquetPartitions(engine, sqlExecutionContext, tableName, "2024-01-01", "2024-01-02");
+            // The writer indexes of ts, a and v are 0, 1 and 3, and v's original writer index is 2.
+            Assert.assertEquals("[0,1,2][0,1,2]", parquetColumnIds(engine, tableName));
+            assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED);
+            Assert.assertTrue("the queued export must run", job.run());
+            drainWalQueue();
+        }
+        assertExportFinished(engine, sqlExecutionContext);
+        assertParquetFile(tableName, "ts", """
+                ts\ta\tv
+                2024-01-01T00:00:00.000000Z\t1\t10
+                2024-01-01T08:00:00.000000Z\t2\tnull
+                2024-01-01T12:00:00.000000Z\t6\t5000000000
+                2024-01-01T16:00:00.000000Z\t3\t-2147483647
+                2024-01-01T20:00:00.000000Z\t8\t8000000000
+                2024-01-02T00:00:00.000000Z\t4\t40
+                2024-01-02T12:00:00.000000Z\t7\t9223372036854775807
+                2024-01-03T00:00:00.000000Z\t5\t50
+                """);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(tableName));
+        }
+    }
+
+    // Exports three queries, each over a table of createRetypedTable() of its own, through COPY queued before days 1
+    // and 2 turn into Parquet partitions, whose files hold v as a LONG under its original writer index.
+    private void assertQueuedCopyOfColumnRetypedBeforeFirstConversion(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String prefix,
+            boolean isWal
+    ) throws Exception {
+        final String[] queries = {"SELECT * FROM %s", "SELECT v, ts FROM %s", "SELECT ts, v - 1 v1, v FROM %s"};
+        final ParquetExportMode[] modes = {DIRECT_PAGE_FRAME, DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED};
+        final String[] expectedRows = {
+                RETYPED_TABLE_ROWS,
+                """
+                v\tts
+                10\t2024-01-01T00:00:00.000000Z
+                null\t2024-01-01T08:00:00.000000Z
+                5000000000\t2024-01-01T12:00:00.000000Z
+                -2147483647\t2024-01-01T16:00:00.000000Z
+                40\t2024-01-02T00:00:00.000000Z
+                9223372036854775807\t2024-01-02T12:00:00.000000Z
+                50\t2024-01-03T00:00:00.000000Z
+                """,
+                """
+                ts\tv1\tv
+                2024-01-01T00:00:00.000000Z\t9\t10
+                2024-01-01T08:00:00.000000Z\tnull\tnull
+                2024-01-01T12:00:00.000000Z\t4999999999\t5000000000
+                2024-01-01T16:00:00.000000Z\t-2147483648\t-2147483647
+                2024-01-02T00:00:00.000000Z\t39\t40
+                2024-01-02T12:00:00.000000Z\t9223372036854775806\t9223372036854775807
+                2024-01-03T00:00:00.000000Z\t49\t50
+                """
+        };
+        for (int i = 0; i < queries.length; i++) {
+            final String tableName = prefix + i;
+            createRetypedTable(engine, sqlExecutionContext, tableName, isWal);
+            final String fileName = prefix + "_" + i;
+            assertQueuedCopy(engine, sqlExecutionContext, tableName, queries[i].formatted(tableName), modes[i], fileName);
+            assertParquetFile(engine, sqlExecutionContext, fileName, "ts", expectedRows[i]);
+        }
+    }
+
     private void assertRowGroupCount(String tableName, int expected) {
         try (TableReader reader = engine.getReader(tableName)) {
             int parquetPartitionCount = 0;
@@ -2132,6 +2810,22 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         assertShortVarcharExport("SELECT ts, x * 2 x2, sym::VARCHAR s FROM t", "s", "VARCHAR", PAGE_FRAME_BACKED, prefix + "_with_long");
         // A join exports row-wise, in batches of one row group.
         assertShortVarcharExport("SELECT t.sym::VARCHAR s FROM t CROSS JOIN long_sequence(1)", "s", "VARCHAR", ParquetExportMode.CURSOR_BASED, prefix + "_cursor");
+    }
+
+    // Converts partitions of table tableName to Parquet, which leaves the table's metadata as it was.
+    private void convertToParquet(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String tableName,
+            String... partitions
+    ) throws Exception {
+        final StringSink list = new StringSink();
+        for (int i = 0; i < partitions.length; i++) {
+            list.put(i > 0 ? ", '" : "'").put(partitions[i]).put('\'');
+        }
+        engine.execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET LIST " + list, sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+        assertParquetPartitions(engine, sqlExecutionContext, tableName, partitions);
     }
 
     private void copyToParquet(
@@ -2263,6 +2957,11 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         runCopy(job, query, PAGE_FRAME_BACKED, fileName, options);
         assertExportFinished(engine, sqlExecutionContext);
         return HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCount;
+    }
+
+    // A query, the query that returns its rows in the column types of the file of its export, and the mode that COPY
+    // exports it in.
+    private record RandomProjection(String query, String oracleQuery, ParquetExportMode mode) {
     }
 
     // Reports another writer index for the first column of its base cursor.

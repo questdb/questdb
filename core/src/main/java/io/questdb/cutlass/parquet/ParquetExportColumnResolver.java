@@ -36,10 +36,10 @@ import io.questdb.std.IntIntHashMap;
 /**
  * Resolves the columns of an exported Parquet page frame to the columns of the frame's Parquet
  * file. The file keeps the columns its table had when the file was written, in their order then,
- * and tags each with the column's writer index as its column id. The exported query reads its
- * own columns in its own order, so the file's i-th column is the query's i-th column only by
- * chance: a projection, a reordering or a DROP COLUMN after the file was written breaks it.
- * The columns of a read_parquet() file are identified by their positions: the field ids of an
+ * and tags each with the column's original writer index as its column id. The exported query
+ * reads its own columns in its own order, so the file's i-th column is the query's i-th column
+ * only by chance: a projection, a reordering or a DROP COLUMN after the file was written breaks
+ * it. The columns of a read_parquet() file are identified by their positions: the field ids of an
  * external file may be set on some columns only, or repeat.
  * {@link io.questdb.cairo.sql.PageFrameMemoryPool} resolves query columns the same way.
  */
@@ -99,15 +99,23 @@ final class ParquetExportColumnResolver {
         final int parquetIndex = columnIdToParquetIndex.get(writerIndex);
         if (parquetIndex == ABSENT) {
             // ALTER COLUMN TYPE gives the column a new writer index, while the file keeps the
-            // column's data, in its old type, under the original one. The column needs the
-            // conversion PageFrameMemoryPool applies to queries, so
-            // ParquetExportMode.determineExportMode() routes it through a temp table instead.
+            // column's data under the original one, in the type the column had when the file was
+            // written. The export reads a file column of the column's current type as it is, such
+            // as that of a file written after the ALTER. A file column of an older type needs the
+            // conversion that PageFrameMemoryPool applies to queries, so the export refuses it;
+            // ParquetExportMode.determineExportMode() routes the exports of such tables through
+            // the cursor or a temp table. Compare whole types: TIMESTAMP and TIMESTAMP_NS share a
+            // tag, not a unit.
             final int originalWriterIndex = columnMapping.getOriginalWriterIndex(columnIndex);
             final int originalParquetIndex = originalWriterIndex != writerIndex
                     ? columnIdToParquetIndex.get(originalWriterIndex)
                     : ABSENT;
             if (originalParquetIndex != ABSENT) {
-                throw conversionError(metadata, columnIndex, decoder.getColumnType(originalParquetIndex));
+                final int fileColumnType = decoder.getColumnType(originalParquetIndex);
+                if (fileColumnType != metadata.getColumnType(columnIndex)) {
+                    throw conversionError(metadata, columnIndex, fileColumnType);
+                }
+                return originalParquetIndex;
             }
             return ABSENT;
         }

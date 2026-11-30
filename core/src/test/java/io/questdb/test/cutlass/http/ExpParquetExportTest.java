@@ -2723,6 +2723,71 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testParquetExportOfRetypedColumnAfterParquetPartitionConvertedBack() throws Exception {
+        // ALTER COLUMN TYPE turns v into a LONG, then day 1 turns into a Parquet partition and back to native, and day
+        // 2 into a Parquet partition, whose file holds v as a LONG under v's original writer index. CONVERT TO NATIVE
+        // of a table's only Parquet partition, then CONVERT TO PARQUET of another, can leave the metadata cache
+        // reporting the table without Parquet partitions, so /exp may export it in a zero-copy mode that reads that
+        // file, rather than through the cursor. The test pins no mode: in any of them, the file holds the rows of the
+        // query.
+        getExportTester()
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute("CREATE TABLE t (ts TIMESTAMP, a INT, v INT) TIMESTAMP(ts) PARTITION BY DAY", sqlExecutionContext);
+                    engine.execute("""
+                            INSERT INTO t VALUES
+                                ('2024-01-01T00:00:00.000000Z', 1, 10),
+                                ('2024-01-01T08:00:00.000000Z', 2, NULL),
+                                ('2024-01-02T00:00:00.000000Z', 3, 30),
+                                ('2024-01-03T00:00:00.000000Z', 4, 40)
+                            """, sqlExecutionContext);
+                    engine.execute("ALTER TABLE t ALTER COLUMN v TYPE LONG", sqlExecutionContext);
+                    engine.execute("""
+                            INSERT INTO t VALUES
+                                ('2024-01-01T12:00:00.000000Z', 5, 5_000_000_000),
+                                ('2024-01-02T12:00:00.000000Z', 6, 9_223_372_036_854_775_807)
+                            """, sqlExecutionContext);
+                    engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'", sqlExecutionContext);
+                    engine.execute("ALTER TABLE t CONVERT PARTITION TO NATIVE LIST '2024-01-01'", sqlExecutionContext);
+                    engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-02'", sqlExecutionContext);
+                    assertQuery("SELECT name FROM table_partitions('t') WHERE isParquet")
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("name\n2024-01-02\n");
+
+                    final String query = "SELECT * FROM t";
+                    try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
+                        Assert.assertEquals(query, "200", requestParquetExport(httpClient, sink, query, 1000));
+                        // The queries that check the export run once the server has ended it and freed what it held.
+                        awaitEndedRequests(httpClient);
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "retyped_converted_back.parquet");
+                    }
+                    assertExportLog(engine, sqlExecutionContext, """
+                            phase\tstatus\tmessage
+                            stream_sending_data\tstarted\t
+                            stream_sending_data\tfinished\t
+                            success\tfinished\t
+                            """);
+                    assertQuery("SELECT * FROM read_parquet('retyped_converted_back.parquet')")
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\ta\tv
+                                    2024-01-01T00:00:00.000000Z\t1\t10
+                                    2024-01-01T08:00:00.000000Z\t2\tnull
+                                    2024-01-01T12:00:00.000000Z\t5\t5000000000
+                                    2024-01-02T00:00:00.000000Z\t3\t30
+                                    2024-01-02T12:00:00.000000Z\t6\t9223372036854775807
+                                    2024-01-03T00:00:00.000000Z\t4\t40
+                                    """);
+                });
+    }
+
+    @Test
     public void testParquetExportOfRetypedTableKeepsTempTableForOtherPlans() throws Exception {
         // A plan whose timestamp no table scan guarantees keeps the temp table for a retyped column, and so does a plan
         // with a BINARY column, which the cursor exporter cannot write. The multi-key ORDER BY with a negative LIMIT
