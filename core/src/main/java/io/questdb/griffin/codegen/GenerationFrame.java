@@ -52,12 +52,10 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
-import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
@@ -161,13 +159,11 @@ final class GenerationFrame implements Closeable, Mutable {
 
     GenerationFrame(
             CairoConfiguration configuration,
-            StringSink tmpSink,
-            LongList tmpLongs,
             IntList symbolKeyFlags,
             IntList masterSymbolColumns,
             IntList slaveSymbolColumns
     ) {
-        this.intervals = new IntervalExtractor(configuration, tmpSink, tmpLongs);
+        this.intervals = new IntervalExtractor(configuration);
         this.joinKeys = new JoinKeyLayout(listColumnFilterA, listColumnFilterB, keyTypes, intListA, intListB, symbolAsString,
                 symbolKeyFlags, masterSymbolColumns, slaveSymbolColumns);
     }

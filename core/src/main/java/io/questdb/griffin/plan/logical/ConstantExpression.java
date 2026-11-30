@@ -240,6 +240,21 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
+     * A literal spelled in SQL as itself rather than folded from an expression.
+     */
+    public boolean isQuotedLiteral() {
+        return isLiteral && getSource() == null;
+    }
+
+    /**
+     * A string literal spelled in SQL as itself rather than folded from an expression, which interval text over a
+     * TIMESTAMP key reads by the epoch rule of {@link IntervalSearch#isEpochAllowed}.
+     */
+    public boolean isStringLiteral() {
+        return isQuotedLiteral() && getDataType() == ColumnType.STRING;
+    }
+
+    /**
      * Whether the constant holds the NULL of its type, as {@link io.questdb.cairo.sql.Function#isNullConstant()} of the
      * constant function the generator builds for it answers: BOOLEAN, BYTE, SHORT and CHAR have no NULL, and DOUBLE and
      * FLOAT read NaN and the infinities as NULL.

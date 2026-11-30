@@ -39,13 +39,16 @@ import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
@@ -92,6 +95,54 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     TestUtils.assertEquals("1970-01-01 00:00:01.000000001", secondA);
                     Assert.assertNull(first.getStrA(timestampRecord(0, Numbers.LONG_NULL)));
                     Assert.assertEquals(-1, second.getStrLen(timestampRecord(1, Numbers.LONG_NULL)));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInListIntervalElementsCarryTheSearchTheBinderParsed() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(72, "ts", ColumnType.TIMESTAMP_MICRO, true)
+                    .add(74, "d", ColumnType.DATE, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(literal("ts"));
+                arguments.add(constant("'2024-01-15T00:00:00.000000Z;1h'", 6));
+                arguments.add(constant("'2024-03-01'", 17));
+                arguments.add(cast(constant("'1704844800000000'", 31), "symbol"));
+                final FunctionExpression in = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                // the hour from 2024-01-15T00:00
+                assertElementIntervals(in.argumentAt(1), ColumnType.TIMESTAMP_MICRO, 1_705_276_800_000_000L, 1_705_280_399_999_999L);
+                // a timestamp is a point, which the list compares as a value
+                Assert.assertNull(((ConstantExpression) in.argumentAt(2)).getIntervalSearch());
+                // folded text over a TIMESTAMP key reads a number as epoch microseconds
+                assertElementIntervals(in.argumentAt(3), ColumnType.TIMESTAMP_MICRO, 1_704_844_800_000_000L, 1_704_844_800_000_000L);
+
+                // a string literal over a TIMESTAMP key reads a number as no interval, and fails at the element
+                arguments.setQuick(3, constant("'1704844800000000'", 31));
+                try {
+                    binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(31, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
+                }
+
+                // text over a DATE key reads a number as epoch milliseconds, at the microseconds a DATE widens to
+                arguments.setQuick(0, literal("d"));
+                arguments.setQuick(3, constant("'1707523200000'", 31));
+                final FunctionExpression dates = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                // 2024-02-10
+                assertElementIntervals(dates.argumentAt(3), ColumnType.TIMESTAMP_MICRO, 1_707_523_200_000_000L, 1_707_523_200_000_000L);
+                try (Function function = binder.instantiate(dates, input, sqlExecutionContext)) {
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertTrue(function.getBool(dateRecord(1, 1_705_280_399_999L)));
+                    Assert.assertFalse(function.getBool(dateRecord(1, 1_705_280_400_000L)));
+                    Assert.assertTrue(function.getBool(dateRecord(1, 1_707_523_200_000L)));
+                    Assert.assertFalse(function.getBool(dateRecord(1, 1_707_523_200_001L)));
+                    Assert.assertTrue(function.getBool(dateRecord(1, 1_709_251_200_000L)));
                 }
             }
         });
@@ -386,6 +437,28 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
         Assert.assertEquals(timestampIndex, call.getTimestampArgumentIndex());
         Assert.assertEquals(orderIndex, call.getOrderArgumentIndex());
         Assert.assertEquals(isIdentity, call.isOrderIdentity());
+    }
+
+    private static void assertElementIntervals(BoundExpression element, int timestampType, long lo, long hi) {
+        final IntervalSearch search = ((ConstantExpression) element).getIntervalSearch();
+        Assert.assertNotNull(search);
+        Assert.assertEquals(timestampType, search.getTimestampType());
+        Assert.assertNull(search.getCompiledExpr());
+        final LongList intervals = search.getIntervals();
+        Assert.assertNotNull(intervals);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(lo, intervals.getQuick(0));
+        Assert.assertEquals(hi, intervals.getQuick(1));
+    }
+
+    private static Record dateRecord(int expectedIndex, long value) {
+        return new Record() {
+            @Override
+            public long getDate(int columnIndex) {
+                Assert.assertEquals(expectedIndex, columnIndex);
+                return value;
+            }
+        };
     }
 
     private static boolean isConversion(BoundExpression expression) {

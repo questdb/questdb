@@ -39,7 +39,6 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
-import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -57,13 +56,13 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
-import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.IntervalStrConstant;
+import io.questdb.griffin.engine.functions.constants.IntervalSymbolConstant;
 import io.questdb.griffin.engine.functions.constants.IntervalVarcharConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
@@ -102,7 +101,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -151,8 +149,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return TreeWalk.CONTINUE;
     };
     private final ObjList<Function> functionStack = new ObjList<>();
-    private final StringSink intervalSink = new StringSink();
-    private final LongList parsedIntervals;
     private final IntList positionStack = new IntList();
     private final FunctionResolver resolver;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
@@ -179,7 +175,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         this.callFunctions = temporaries.functions;
         this.callPositions = temporaries.functionPositions;
         this.callArguments = temporaries.expressions;
-        this.parsedIntervals = temporaries.longs;
     }
 
     /**
@@ -605,7 +600,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 || arguments.getQuick(isBetween ? 0 : 1 - index).getDataType() == ColumnType.DATE) {
             return SqlException.invalidDate(text, position);
         }
-        final boolean isLiteral = arguments.getQuick(index) instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant);
+        final boolean isLiteral = arguments.getQuick(index) instanceof ConstantExpression constant && constant.isStringLiteral();
         if (isBetween) {
             return isLiteral ? SqlException.invalidDate(position) : SqlException.invalidDate(text, position);
         }
@@ -806,14 +801,18 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Records the intervals of an interval IN on its bound text, for the JIT, and hands them to the factory through the
+     * Records the intervals of the text at {@code index} of an interval IN, or of an IN list element that spells
+     * intervals, on its bound text, for the JIT and interval extraction, and hands them to the factory through the
      * text's constant, which the generator adopts or builds again from the bound text.
      */
-    private void attachIntervalSearch(ObjList<Function> args, IntervalSearch search) {
-        ((ConstantExpression) arguments.getQuick(1)).withIntervalSearch(search);
-        final Function text = args.getQuick(1);
-        args.setQuick(1, ColumnType.tagOf(text.getType()) == ColumnType.STRING ? new IntervalStrConstant(text.getStrA(null), search)
-                : new IntervalVarcharConstant(text.getVarcharA(null), search));
+    private void attachIntervalSearch(ObjList<Function> args, int index, IntervalSearch search) {
+        ((ConstantExpression) arguments.getQuick(index)).withIntervalSearch(search);
+        final Function text = args.getQuick(index);
+        args.setQuick(index, switch (ColumnType.tagOf(text.getType())) {
+            case ColumnType.STRING -> new IntervalStrConstant(text.getStrA(null), search);
+            case ColumnType.VARCHAR -> new IntervalVarcharConstant(text.getVarcharA(null), search);
+            default -> new IntervalSymbolConstant(text.getSymbol(null), search);
+        });
         Misc.free(text);
     }
 
@@ -1397,9 +1396,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             IntervalSearch intervalSearch = null;
             if (folded == null && isIntervalSearch(overload, args)) {
                 assert arguments.getQuick(1) instanceof ConstantExpression : "constant text bound to a non-constant";
-                final int keyType = args.getQuick(0).getType();
-                intervalSearch = IntervalSearch.parse(ColumnType.getTimestampType(keyType), sqlExecutionContext.getCairoEngine().getConfiguration(),
-                        args.getQuick(1).getStrA(null), IntervalExtractor.isEpochAllowed(keyType, arguments.getQuick(1)), positions.getQuick(1));
+                intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                        args.getQuick(1).getStrA(null), ((ConstantExpression) arguments.getQuick(1)).isStringLiteral(), positions.getQuick(1));
                 if (intervalSearch == null) {
                     folded = BooleanConstant.FALSE;
                 }
@@ -1435,7 +1433,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
             }
             if (intervalSearch != null) {
-                attachIntervalSearch(args, intervalSearch);
+                attachIntervalSearch(args, 1, intervalSearch);
             }
             if (count == 2 && scope.keySubqueryColumnIds.size() > 0 && SqlKeywords.isInKeyword(name)) {
                 validateKeySubquery();
@@ -2178,7 +2176,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     private void typeQuotedCharAsText(ObjList<Function> args, int index) {
         if (arguments.getQuick(index) instanceof ConstantExpression constant && constant.getDataType() == ColumnType.CHAR
-                && IntervalExtractor.isQuotedLiteral(constant)) {
+                && constant.isQuotedLiteral()) {
             final Function text = StrConstant.fromValue(String.valueOf(args.getQuick(index).getChar(null)));
             Misc.free(args.getQuick(index));
             args.setQuick(index, text);
@@ -2358,9 +2356,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Raises, where the call binds, the error of TIMESTAMP text that converts neither to a timestamp nor, where
-     * the call reads intervals, to an interval: a SYMBOL constant compared with a TIMESTAMP, and a text element of a
-     * TIMESTAMP IN list, last to first. {@link #createFunction} parses the text of a single-interval IN once, and
-     * {@link IntervalSearch#parse} raises its error.
+     * the call reads intervals, to an interval: a SYMBOL constant compared with a TIMESTAMP, and a text element of an
+     * IN list over a TIMESTAMP or DATE key, last to first. It parses a text element that spells intervals once and
+     * attaches the intervals to it, see {@link #attachIntervalSearch}, so the factory and interval extraction read
+     * them. {@link #createFunction} parses the text of a single-interval IN once, and {@link IntervalSearch#parse}
+     * raises its error.
      */
     private void validateTimestampText(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
                                        SqlExecutionContext executionContext) throws SqlException {
@@ -2380,23 +2380,29 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             }
             return;
         }
+        final int keyType = count < 2 ? ColumnType.UNDEFINED : args.getQuick(0).getType();
         if (!overload.getFactory().isIntervalSearch() || count < 2
-                || ColumnType.tagOf(args.getQuick(0).getType()) != ColumnType.TIMESTAMP) {
+                || ColumnType.tagOf(keyType) != ColumnType.TIMESTAMP && keyType != ColumnType.DATE) {
             return;
         }
         if (count == 2 && ColumnType.isVarcharOrString(args.getQuick(1).getType())) {
             return;
         }
-        final TimestampDriver driver = ColumnType.getTimestampDriver(args.getQuick(0).getType());
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(keyType));
         for (int i = count - 1; i > 0; i--) {
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;
-            if (text != null && !IntervalUtils.isTimestampText(driver, text)
-                    && !InTimestampTimestampFunctionFactory.parseIntervalElement(driver, executionContext.getCairoEngine().getConfiguration(),
-                    text, parsedIntervals, intervalSink, IntervalExtractor.isEpochAllowed(args.getQuick(0).getType(), argument))) {
-                throw argument instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant)
-                        ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
+            if (text != null && !IntervalUtils.isTimestampText(driver, text)) {
+                final boolean isStringLiteral = ((ConstantExpression) argument).isStringLiteral();
+                final IntervalSearch search = IntervalSearch.parseElement(keyType, executionContext.getCairoEngine().getConfiguration(),
+                        text, isStringLiteral);
+                if (search == null) {
+                    // a DATE key, which interval extraction never reads, reports the text as every DATE comparison does
+                    throw isStringLiteral && keyType != ColumnType.DATE
+                            ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
+                }
+                attachIntervalSearch(args, i, search);
             }
         }
     }

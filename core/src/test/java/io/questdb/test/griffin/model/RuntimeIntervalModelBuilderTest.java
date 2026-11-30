@@ -1342,7 +1342,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private static RuntimeException extractBetweenFailure(BoundExpression lo, BoundExpression hi, Function... functions) throws Exception {
         final OutputSchema input = new OutputSchema().add(TIMESTAMP_COLUMN_ID, "ts", ColumnType.TIMESTAMP, true);
         final FunctionsBoundSource bounds = new FunctionsBoundSource(functions);
-        final IntervalExtractor extractor = new IntervalExtractor(configuration, new StringSink(), new LongList());
+        final IntervalExtractor extractor = new IntervalExtractor(configuration);
         RuntimeException failure = null;
         try {
             extractor.extract(timestampBetween(lo, hi), TIMESTAMP_COLUMN_ID, input, bounds, null, 0, sqlExecutionContext);

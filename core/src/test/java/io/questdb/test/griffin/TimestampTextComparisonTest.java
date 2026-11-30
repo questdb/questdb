@@ -157,9 +157,26 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                         assertQuery("SELECT v FROM " + table + " WHERE t2 IN $1").noLeakCheck().returns("v\n1\n");
                         bindVariableService.clear();
                     }
-                    assertQuery("SELECT v FROM xd WHERE d IN '1704844800000000'").noLeakCheck().returns("v\n1\n");
-                    assertQuery("SELECT v FROM xd WHERE d IN ('1704844800000000')").noLeakCheck().returns("v\n1\n");
-                    assertQuery("SELECT v FROM xd WHERE d NOT IN '1704844800000000'").noLeakCheck().returns("v\n2\n3\n");
+                    // epoch text over a DATE key reads milliseconds, as a DATE reads a number: 2024-01-10
+                    assertQuery("SELECT v FROM xd WHERE d IN '1704844800000'").noLeakCheck().returns("v\n1\n");
+                    assertQuery("SELECT v FROM xd WHERE d IN ('1704844800000')").noLeakCheck().returns("v\n1\n");
+                    assertQuery("SELECT v FROM xd WHERE d NOT IN '1704844800000'").noLeakCheck().returns("v\n2\n3\n");
+                    assertQuery("SELECT v FROM xd WHERE d IN ('1704844800000', '2024-01-11')").noLeakCheck().returns("v\n1\n2\n");
+                    assertQuery("SELECT v FROM xd WHERE d IN ('1704844800000', '2024-01-11;1d')").noLeakCheck().returns("v\n1\n2\n");
+                    assertQuery("SELECT v FROM xd WHERE d NOT IN ('1704844800000', '2024-01-11;1d')").noLeakCheck().returns("v\n3\n");
+                    assertQuery("SELECT v FROM xd WHERE d IN '1704844800000'::SYMBOL").noLeakCheck().returns("v\n1\n");
+                    assertQuery("SELECT v FROM xd WHERE d = 1704844800000").noLeakCheck().returns("v\n1\n");
+                    // microseconds read as milliseconds spell a date some fifty thousand years later
+                    assertQuery("SELECT v FROM xd WHERE d IN '1704844800000000'").noLeakCheck().returns("v\n");
+                    assertQuery("SELECT v FROM xd WHERE d IN ('1704844800000000', '2024-01-11')").noLeakCheck().returns("v\n2\n");
+                    for (String textType : TEXT_TYPES) {
+                        final ObjList<BindVarTuple> cases = new ObjList<>();
+                        cases.add(BindVarTuple.ok("epoch milliseconds", "v\n1\n", bindVariableService -> bindText(bindVariableService, textType, 0, "1704844800000")));
+                        cases.add(BindVarTuple.ok("epoch microseconds", "v\n", bindVariableService -> bindText(bindVariableService, textType, 0, "1704844800000000")));
+                        cases.add(BindVarTuple.ok("date", "v\n2\n", bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01-11")));
+                        assertQuery("SELECT v FROM xd WHERE d IN $1").noLeakCheck().assertBinds(cases);
+                        assertQuery("SELECT v FROM xd WHERE d = $1").noLeakCheck().assertBinds(cases);
+                    }
                     assertQuery("SELECT v FROM xd WHERE d IN NULL::VARCHAR").noLeakCheck().returns("v\n3\n");
                     assertQuery("SELECT v FROM xd WHERE d NOT IN NULL::VARCHAR").noLeakCheck().returns("v\n1\n2\n");
                     for (String text : new String[]{"' 1704844800000000'", "'1704844800000000@+01:00'"}) {
