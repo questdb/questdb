@@ -1,0 +1,1513 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Objects;
+
+public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
+
+    @Test
+    public void testAllColumnTypesLightAndFullFat() throws Exception {
+        // Exercises all 13 ColumnTypes accepted by SqlOptimiser.isFilterEqualToKeyMatch() and
+        // HashOuterJoinFilteredLightRecordCursorFactory.isNullKey(), across LEFT, RIGHT, and FULL
+        // outer joins in both light and full-fat execution modes.
+        //
+        // Every type populates:
+        //   a: (x=1, w=val1), (x=10, w=nullOrSentinel), (x=0, w=nullOrSentinel)
+        //   b: (x=2, k=val1, u=0), (x=2, k=nullOrSentinel, u=5), (x=0, k=nullOrSentinel, u=20)
+        //   c: (k=val1), (k=nullOrSentinel)
+        //
+        // Under correlated ON a.x > b.u:
+        //   - LEFT:
+        //       a=(1, val1) matches b=(2, val1, 0) [1>0] -> (1, 2)
+        //       a=(10, null) matches b=(2, null, 5) [10>5] -> (10, 2)
+        //       a=(0, null) matches NO b row (0 > 0,5,20 all false) -> NULL-extended -> (0, null)
+        //   - RIGHT:
+        //       matched: (1, 2), (10, 2)
+        //       b=(0, null, 20) matches NO a row (1,10,0 > 20 all false) -> NULL-extended -> (null, 0)
+        //   - FULL:
+        //       matched: (1, 2), (10, 2)
+        //       unmatched master: (0, null)
+        //       unmatched slave: (null, 0)
+        final String[][] typeSpecs = {
+                {"BOOLEAN", "true", "false"},
+                {"BYTE", "1::BYTE", "0::BYTE"},
+                {"SHORT", "1::SHORT", "0::SHORT"},
+                {"CHAR", "'a'", "0::CHAR"},
+                {"INT", "1", "null"},
+                {"LONG", "1L", "null"},
+                {"DATE", "'2025-01-01T00:00:00.000Z'::DATE", "null"},
+                {"TIMESTAMP", "'2025-01-01T00:00:00.000001Z'::TIMESTAMP", "null"},
+                {"TIMESTAMP_NS", "'2025-01-01T00:00:00.000000001Z'::TIMESTAMP_NS", "null"},
+                {"SYMBOL", "'alpha'", "null"},
+                {"STRING", "'β-🚀'", "null"},
+                {"VARCHAR", "'β-🚀'", "null"},
+                {"UUID", "'123e4567-e89b-12d3-a456-426614174000'::UUID", "null"},
+                {"IPv4", "'10.0.0.1'::IPv4", "null"},
+        };
+
+        final String expectedLeft = """
+                ax\tbx
+                0\tnull
+                1\t2
+                10\t2
+                """;
+        final String expectedRight = """
+                ax\tbx
+                null\t0
+                1\t2
+                10\t2
+                """;
+        final String expectedFull = """
+                ax\tbx
+                null\t0
+                0\tnull
+                1\t2
+                10\t2
+                """;
+
+        assertMemoryLeak(() -> {
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                for (String[] spec : typeSpecs) {
+                    final String type = spec[0];
+                    final String v1 = spec[1];
+                    final String vNull = spec[2];
+                    execute("DROP TABLE IF EXISTS ta");
+                    execute("DROP TABLE IF EXISTS tb");
+                    execute("DROP TABLE IF EXISTS tc");
+                    execute("CREATE TABLE ta (x INT, w " + type + ")");
+                    execute("INSERT INTO ta VALUES (1, " + v1 + "), (10, " + vNull + "), (0, " + vNull + ")");
+                    execute("CREATE TABLE tb (x INT, k " + type + ", u INT)");
+                    execute("INSERT INTO tb VALUES (2, " + v1 + ", 0), (2, " + vNull + ", 5), (0, " + vNull + ", 20)");
+                    execute("CREATE TABLE tc (k " + type + ")");
+                    execute("INSERT INTO tc VALUES (" + v1 + "), (" + vNull + ")");
+
+                    assertQuery("SELECT ta.x ax, tb.x bx FROM ta LEFT JOIN tb ON ta.x > tb.u JOIN tc ON ta.w = tc.k AND tb.k = tc.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(expectedLeft);
+
+                    assertQuery("SELECT ta.x ax, tb.x bx FROM ta RIGHT JOIN tb ON ta.x > tb.u JOIN tc ON ta.w = tc.k AND tb.k = tc.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(expectedRight);
+
+                    assertQuery("SELECT ta.x ax, tb.x bx FROM ta FULL JOIN tb ON ta.x > tb.u JOIN tc ON ta.w = tc.k AND tb.k = tc.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Full Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(expectedFull);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBindVariablesAndCompiledQueryReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (1, 1), (5, null), (10, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 6), (0, null, 20)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (null)");
+
+            final String[][] queries = {
+                    // slave-only bind variable
+                    {
+                            "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON b.x > $1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2",
+                            // $1 = 1 -> b=(2,1,0) and b=(3,null,6) pass; b=(0,null,20) fails -> unmatched slave (null, 0)
+                            "ax\tbx\nnull\t0\n1\t2\n5\t3\n10\t3\n",
+                            // $1 = 10 -> no b passes -> all NULL-key master and NULL-key slave emit NULL-extended
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                            // $1 = NULL -> b.x > NULL is false for all rows
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    // master-only bind variable
+                    {
+                            "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > $1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2",
+                            // $1 = 6 -> only a=(10, null) passes; a=(5, null) unmatched master; all b rows match a=(10, null)
+                            "ax\tbx\n5\tnull\n10\t0\n10\t3\n",
+                            // $1 = 100 -> no a passes -> a=(5,null), (10,null) unmatched master; b=(0,null), (3,null) unmatched slave
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                            // $1 = NULL -> false for all rows
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    // correlated bind variable
+                    {
+                            "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u + $1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2",
+                            // $1 = 0 -> a=(1,1) matches b=(2,1,0); a=(5,null) matches b=(2,1,0) so NOT NULL-extended; a=(10,null) matches b=(3,null,6); b=(0,null,20) unmatched
+                            "ax\tbx\nnull\t0\n1\t2\n10\t3\n",
+                            // $1 = 10 -> a.x > b.u + 10 false for all -> a=(5,null),(10,null) and b=(0,null),(3,null) unmatched
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                            // $1 = NULL -> false for all
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    // bind-only ON clause
+                    {
+                            "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON $1 > 0 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2",
+                            // $1 = 1 -> true for all pairs
+                            "ax\tbx\n1\t2\n5\t0\n5\t3\n10\t0\n10\t3\n",
+                            // $1 = -1 -> false for all pairs
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                            // $1 = NULL -> false for all pairs
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+            };
+
+            final int[][] bindArgs = {
+                    {1, 10, Numbers.INT_NULL},
+                    {6, 100, Numbers.INT_NULL},
+                    {0, 10, Numbers.INT_NULL},
+                    {1, -1, Numbers.INT_NULL},
+            };
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q][0];
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, bindArgs[q][0]);
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        for (int run = 0; run < 3; run++) {
+                            bindVariableService.clear();
+                            bindVariableService.setInt(0, bindArgs[q][run]);
+                            final String actual = fetchAll(factory);
+                            TestUtils.assertEquals("fullFat=" + isFullFat + " q=" + q + " run=" + run, queries[q][run + 1], actual);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testComputedSymbolKeyAndStaticSymbolKey() throws Exception {
+        // Stored SYMBOL columns use symbolKeyJoin (SymbolTranslatingRecord); computed SymbolFunction
+        // columns do not support static symbol tables and fall back to string-key hashing.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w SYMBOL)");
+            execute("INSERT INTO a VALUES (1, 's1'), (10, null), (0, null)");
+            execute("CREATE TABLE b (x INT, k SYMBOL, u INT)");
+            execute("INSERT INTO b VALUES (2, 's1', 0), (2, null, 5), (0, null, 20)");
+            execute("CREATE TABLE c (k SYMBOL)");
+            execute("INSERT INTO c VALUES ('s1'), (null)");
+
+            final String expected = """
+                    ax\tbx
+                    null\t0
+                    0\tnull
+                    1\t2
+                    10\t2
+                    """;
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                // Static symbol table path (symbolKeyJoin: true)
+                assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true", "symbolKeyJoin: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns(expected);
+
+                // Non-static symbol table path via UNION ALL (no symbolKeyJoin, still known SYMBOL type)
+                assertQuery("""
+                        SELECT a.x ax, b.x bx
+                        FROM (SELECT x, w FROM a UNION ALL SELECT x, w FROM a WHERE false) a
+                        FULL JOIN (SELECT x, k, u FROM b UNION ALL SELECT x, k, u FROM b WHERE false) b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                        ORDER BY 1, 2
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true")
+                        .withPlanNotContaining("Nested Loop", "symbolKeyJoin")
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectWhereImpliedKeyAndOperandOrder() throws Exception {
+        // Tests direct WHERE a.w = b.k and reversed WHERE b.k = a.w without a third table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (1, 1), (10, null), (0, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (0, null, 20)");
+
+            final String expected = """
+                    ax\tbx
+                    null\t0
+                    0\tnull
+                    1\t2
+                    10\t3
+                    """;
+
+            for (String pred : new String[]{"a.w = b.k", "b.k = a.w"}) {
+                assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u WHERE " + pred + " ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyTablesAllNullKeysAndFactoryReuseAfterDml() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (null)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String leftSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+                final String rightSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+                final String fullSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+
+                try (
+                        RecordCursorFactory leftFactory = compile(leftSql, isFullFat);
+                        RecordCursorFactory rightFactory = compile(rightSql, isFullFat);
+                        RecordCursorFactory fullFactory = compile(fullSql, isFullFat)
+                ) {
+                    assertPlanContains(leftFactory, "impliedKey: true");
+                    assertPlanContains(rightFactory, "impliedKey: true");
+                    assertPlanContains(fullFactory, "impliedKey: true");
+
+                    // 1. Both empty (exercises isKnownEmpty on LEFT and empty map/master on RIGHT/FULL)
+                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(fullFactory));
+
+                    // 2. Empty master, non-empty slave (exercises !hasAnyMasterRow in Phase 3)
+                    execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (4, null, 10)");
+                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\nnull\t4\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\nnull\t4\n", fetchAllWithToTop(fullFactory));
+
+                    // 3. Non-empty master, empty slave (exercises isSlaveEmpty in hasAnySlaveMatchForCurrentMaster)
+                    execute("TRUNCATE TABLE b");
+                    execute("INSERT INTO a VALUES (1, 1), (2, null), (3, null)");
+                    TestUtils.assertEquals("ax\tbx\n2\tnull\n3\tnull\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\n2\tnull\n3\tnull\n", fetchAllWithToTop(fullFactory));
+
+                    // 4. All-NULL keys on both sides
+                    execute("TRUNCATE TABLE a");
+                    execute("INSERT INTO a VALUES (1, null), (10, null)");
+                    execute("INSERT INTO b VALUES (2, null, 5), (3, null, 20)");
+                    TestUtils.assertEquals("ax\tbx\n1\tnull\n10\t2\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n10\t2\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n1\tnull\n10\t2\n", fetchAllWithToTop(fullFactory));
+
+                    execute("TRUNCATE TABLE a");
+                    execute("TRUNCATE TABLE b");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testGuardsStayingNestedLoop() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, wd DOUBLE, wf FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES (5, 1, -0.0, -0.0f, '2025-01-01T00:01:00Z'), (7, 2, 0.0, 0.0f, '2025-01-01T00:02:00Z')");
+            execute("CREATE TABLE b (x INT, k INT, kd DOUBLE, kf FLOAT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO b VALUES (2, 1, 0.0, 0.0f, 3, '2025-01-01T00:01:00Z'), (2, 2, -0.0, -0.0f, 4, '2025-01-01T00:02:00Z')");
+            execute("CREATE TABLE c (k INT, kd DOUBLE, kf FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO c VALUES (1, 0.0, 0.0f, '2025-01-01T00:01:00Z'), (2, -0.0, -0.0f, '2025-01-01T00:02:00Z')");
+            execute("CREATE TABLE d (y INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO d VALUES (1, 10, '2025-01-01T00:01:00Z'), (2, 20, '2025-01-01T00:02:00Z')");
+
+            // DOUBLE keys: -0.0 = 0.0 in filter but different bit patterns in hash key.
+            // JOIN c hashes on a.wd = c.kd (1 c row per a row) and filters b.kd = c.kd (true for
+            // -0.0 = 0.0), so all 4 pairs survive; keying LEFT JOIN b on DOUBLE would drop 2 pairs.
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wd = c.kd AND b.kd = c.kd ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu
+                            5\t3
+                            5\t4
+                            7\t3
+                            7\t4
+                            """);
+
+            // FLOAT keys: same -0.0 vs 0.0 rule
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wf = c.kf AND b.kf = c.kf ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu
+                            5\t3
+                            5\t4
+                            7\t3
+                            7\t4
+                            """);
+
+            // Function in WHERE equality (not bare column = column)
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u WHERE a.w + 0 = b.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu
+                            5\t3
+                            7\t4
+                            """);
+
+            // Same-table equality in WHERE (lhi == rhi)
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u WHERE a.w = a.w ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu
+                            5\t3
+                            5\t4
+                            7\t3
+                            7\t4
+                            """);
+
+            // SPLICE JOIN downstream blocks outer join key promotion so SPLICE can run right after a.
+            assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a LEFT JOIN b ON a.x > b.u SPLICE JOIN d WHERE a.w = b.k ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join", "Splice Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu\tdv
+                            5\t3\t10
+                            7\t4\t20
+                            """);
+
+            // ASOF JOIN downstream of RIGHT JOIN blocks RIGHT JOIN key promotion
+            assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ASOF JOIN d ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbu\tdv
+                            5\t3\t10
+                            7\t4\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testMemoryTrackerLimitAndCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+            setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16 * 1024);
+            executeWithoutQueryMemoryLimit("CREATE TABLE big_a AS (SELECT (x % 500)::INT x, CASE WHEN x % 7 = 0 THEN null ELSE (x % 40_000)::INT END w FROM long_sequence(40_000))");
+            executeWithoutQueryMemoryLimit("CREATE TABLE big_b AS (SELECT (x % 500)::INT x, CASE WHEN x % 7 = 0 THEN null ELSE (x % 40_000)::INT END k, (x % 100)::INT u FROM long_sequence(40_000))");
+            executeWithoutQueryMemoryLimit("CREATE TABLE big_c AS (SELECT CASE WHEN x = 1 THEN null ELSE x::INT END k FROM long_sequence(40_000))");
+            executeWithoutQueryMemoryLimit("CREATE TABLE small_a (x INT, w INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO small_a VALUES (5, 1), (0, null)");
+            executeWithoutQueryMemoryLimit("CREATE TABLE small_b (x INT, k INT, u INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO small_b VALUES (2, 1, 1), (0, null, 9)");
+            executeWithoutQueryMemoryLimit("CREATE TABLE small_c (k INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO small_c VALUES (1), (null)");
+
+            final String[] joinKeywords = {"LEFT", "RIGHT", "FULL"};
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String kw : joinKeywords) {
+                    final String bigSql = "SELECT big_a.x, big_b.x FROM big_a " + kw + " JOIN big_b ON big_b.x > 1 JOIN big_c ON big_a.w = big_c.k AND big_b.k = big_c.k";
+                    try (RecordCursorFactory factory = compile(bigSql, isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // consume until query memory limit trips
+                            }
+                            Assert.fail("Expected CairoException memory limit breach for fullFat=" + isFullFat + " join=" + kw);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "memory");
+                        }
+                    }
+
+                    // Verify engine stays healthy and small query succeeds cleanly afterward.
+                    final String smallSql = "SELECT small_a.x ax, small_b.x bx FROM small_a " + kw + " JOIN small_b ON small_a.x > small_b.u JOIN small_c ON small_a.w = small_c.k AND small_b.k = small_c.k ORDER BY 1, 2";
+                    assertQuery(smallSql)
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("impliedKey: true")
+                            .returns(switch (kw) {
+                                case "LEFT" -> "ax\tbx\n0\tnull\n5\t2\n";
+                                case "RIGHT" -> "ax\tbx\nnull\t0\n5\t2\n";
+                                default -> "ax\tbx\nnull\t0\n0\tnull\n5\t2\n";
+                            });
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMultiColumnImpliedKeysAndSharedColumnAliasing() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w1 INT, w2 INT)");
+            execute("INSERT INTO a VALUES (10, 1, 2), (0, 1, null), (0, null, 2), (0, null, null), (10, null, null)");
+            execute("CREATE TABLE b (x INT, k1 INT, k2 INT, u INT)");
+            execute("INSERT INTO b VALUES (1, 1, 2, 5), (2, null, null, 5), (3, null, null, 20), (4, 1, null, 20)");
+            execute("CREATE TABLE c (k1 INT, k2 INT)");
+            execute("INSERT INTO c VALUES (1, 2), (1, null), (null, 2), (null, null)");
+
+            // Two-column implied key: partial-NULL rows (1, null) and (null, 2) must NOT emit
+            // NULL-extended rows because (1, null) != (null, null).
+            final String multiKeySql = """
+                    SELECT a.x ax, a.w1 aw1, a.w2 aw2, b.x bx, b.k1 bk1, b.k2 bk2
+                    FROM a
+                    FULL JOIN b ON a.x > b.u
+                    JOIN c ON a.w1 = c.k1 AND b.k1 = c.k1 AND a.w2 = c.k2 AND b.k2 = c.k2
+                    ORDER BY 1, 2, 3, 4, 5, 6
+                    """;
+            final String expectedMulti = """
+                    ax\taw1\taw2\tbx\tbk1\tbk2
+                    null\tnull\tnull\t3\tnull\tnull
+                    0\tnull\tnull\tnull\tnull\tnull
+                    10\tnull\tnull\t2\tnull\tnull
+                    10\t1\t2\t1\t1\t2
+                    """;
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery(multiKeySql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns(expectedMulti);
+            }
+
+            // Shared-column duplicate equalities: a.w1 = b.k1 AND a.w2 = b.k1 -> second stays filter.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    WHERE a.w1 = b.k1 AND a.w2 = b.k1
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx
+                            0\tnull
+                            10\t2
+                            """);
+
+            // Shared master column with two slave columns: a.w1 = b.k1 AND a.w1 = b.k2 -> second stays filter.
+            // Both a=(0, null, 2) and a=(0, null, null) fail a.x > b.u, NULL-extend b to (null, null),
+            // and satisfy a.w1 = null AND a.w1 = null.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    WHERE a.w1 = b.k1 AND a.w1 = b.k2
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx
+                            0\tnull
+                            0\tnull
+                            10\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testMultipleRowsInNullKeyBucketAndPartialToTop() throws Exception {
+        // Stresses slaveChainCursor / useSlaveCursor continuation across multiple rows in the NULL
+        // bucket (some matched by NULL-key master rows, some matched only by non-NULL master rows,
+        // some unmatched) and verifies toTop() mid-stream resets all cursor state cleanly.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (10, 1), (10, 1), (6, null), (0, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (1, 1, 2), (2, 1, 20), (3, 1, 4), (4, null, 5), (5, null, 8), (6, null, 20), (7, null, 25), (8, null, 3)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (null)");
+
+            final String expectedFull = """
+                    ax\tbx
+                    null\t6
+                    null\t7
+                    0\tnull
+                    6\t4
+                    6\t8
+                    10\t1
+                    10\t1
+                    10\t3
+                    10\t3
+                    """;
+
+            final String sql = """
+                    SELECT a.x ax, b.x bx
+                    FROM a
+                    FULL JOIN b ON a.x > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2
+                    """;
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns(expectedFull);
+
+                // Partial read stopping inside Phase 2 (after 1 row) and inside Phase 3 (after 7 rows),
+                // then toTop() and full read.
+                final String unorderedSql = """
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        FULL JOIN b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                        """;
+                try (RecordCursorFactory factory = compile(unorderedSql, isFullFat)) {
+                    assertPlanContains(factory, "impliedKey: true");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int stopAt : new int[]{1, 3, 7}) {
+                            int count = 0;
+                            while (count < stopAt && cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(stopAt, count);
+                            cursor.toTop();
+                        }
+                        int fullCount = 0;
+                        while (cursor.hasNext()) {
+                            fullCount++;
+                        }
+                        Assert.assertEquals(9, fullCount);
+                        // Extra hasNext() after Phase 3 exhaustion must remain idempotently false.
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOnFilterModesLightAndFullFat() throws Exception {
+        // Exercises slave-only, master-only, correlated, constant true, constant false, and
+        // random/non-deterministic ON clauses across LEFT, RIGHT, and FULL in Light and Full-fat.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (1, 1), (5, null), (10, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 6), (0, null, 20)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (null)");
+
+            final String[][] cases = {
+                    // {onClause, expectedLeft, expectedRight, expectedFull}
+                    {
+                            "b.x > 1",
+                            "ax\tbx\n1\t2\n5\t3\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n5\t3\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n5\t3\n10\t3\n",
+                    },
+                    {
+                            "b.x > 100",
+                            "ax\tbx\n5\tnull\n10\tnull\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    {
+                            "a.x > 6",
+                            "ax\tbx\n5\tnull\n10\t0\n10\t3\n",
+                            "ax\tbx\n10\t0\n10\t3\n",
+                            "ax\tbx\n5\tnull\n10\t0\n10\t3\n",
+                    },
+                    {
+                            "a.x > 100",
+                            "ax\tbx\n5\tnull\n10\tnull\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    {
+                            "a.x > b.u",
+                            "ax\tbx\n1\t2\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n10\t3\n",
+                    },
+                    {
+                            "true",
+                            "ax\tbx\n1\t2\n5\t0\n5\t3\n10\t0\n10\t3\n",
+                            "ax\tbx\n1\t2\n5\t0\n5\t3\n10\t0\n10\t3\n",
+                            "ax\tbx\n1\t2\n5\t0\n5\t3\n10\t0\n10\t3\n",
+                    },
+                    {
+                            "false",
+                            "ax\tbx\n5\tnull\n10\tnull\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n",
+                            "ax\tbx\nnull\t0\nnull\t3\n5\tnull\n10\tnull\n",
+                    },
+                    {
+                            // non-deterministic (rnd_int(0, 1, 0) * 0 always returns 0, disabling master/slave-only shortcuts)
+                            "a.x > b.u + rnd_int(0, 1, 0) * 0",
+                            "ax\tbx\n1\t2\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n10\t3\n",
+                            "ax\tbx\nnull\t0\n1\t2\n10\t3\n",
+                    },
+            };
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String[] tc : cases) {
+                    final String on = tc[0];
+                    assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON " + on + " JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(tc[1]);
+                    assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON " + on + " JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(tc[2]);
+                    assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON " + on + " JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(tc[3]);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOptimiserEdgeBranchesAndCursorShortcuts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, w2 INT, wd DOUBLE)");
+            execute("INSERT INTO a VALUES (10, 1, 2, -0.0), (5, 5, 2, 0.0), (0, null, null, 0.0)");
+            execute("CREATE TABLE b (x INT, k INT, k2 INT, kd DOUBLE, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 2, 0.0, 1), (0, null, null, -0.0, 20)");
+            execute("CREATE TABLE b2 (x INT, kd DOUBLE, u INT)");
+            execute("INSERT INTO b2 VALUES (2, 0.0, 1)");
+            execute("CREATE TABLE c (k INT, k2 INT, kd DOUBLE)");
+            execute("INSERT INTO c VALUES (1, 2, 0.0), (5, 2, -0.0), (null, null, 0.0)");
+            execute("CREATE TABLE d (y INT, v INT)");
+            execute("INSERT INTO d VALUES (10, 1), (5, 2), (99, 3)");
+            execute("CREATE TABLE e (z INT, w INT)");
+            execute("INSERT INTO e VALUES (10, 1), (5, 5)");
+
+            // 1. Master-only ON where a non-NULL-key master row (10, 1) passes a.x > 6 while
+            //    unmatched NULL-key slave row b=(0, null) is NOT in matchIdsMap: Phase 3 checks
+            //    !masterHasAnyFilterMatch and suppresses NULL-extension for b=(0, null).
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery("""
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        RIGHT JOIN b ON a.x > 6
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                        ORDER BY 1, 2
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("""
+                                ax\tbx
+                                10\t2
+                                """);
+
+                // 2. isKnownEmpty master (WHERE false -> EmptyTableRecordCursorFactory) skips slave map build.
+                assertQuery("""
+                        SELECT m.x ax, b.x bx
+                        FROM (SELECT x, w FROM a WHERE false) m
+                        LEFT JOIN b ON m.x > b.u
+                        JOIN c ON m.w = c.k AND b.k = c.k
+                        ORDER BY 1, 2
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\n");
+
+                // 3. Regular (non-implied-key) FULL JOIN with filter in Light & Full-fat still works cleanly.
+                assertQuery("""
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        FULL JOIN b ON a.w = b.k AND a.x > b.u
+                        ORDER BY 1, 2
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .withPlanNotContaining("impliedKey", "Nested Loop")
+                        .returns("""
+                                ax\tbx
+                                null\t0
+                                0\tnull
+                                5\tnull
+                                10\t2
+                                """);
+            }
+
+            // 4. 3-arg functions in ON clause (coalesce(x, y, z)) exercise isSideOnlyExpression's args loop
+            //    for master-only, slave-only, and correlated filters.
+            assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON coalesce(a.x, a.w, 0) > 6 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("ax\tbx\n0\tnull\n10\t2\n");
+            assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON coalesce(b.x, b.u, 0) > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("ax\tbx\nnull\t0\n10\t2\n");
+            assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON coalesce(a.x, b.u, 0) > 6 AND a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("ax\tbx\nnull\t0\n0\tnull\n10\t2\n");
+
+            // 5. UUID with lo == Numbers.LONG_NULL and hi != Numbers.LONG_NULL is NOT NULL.
+            execute("CREATE TABLE ua (x INT, w UUID)");
+            execute("INSERT INTO ua VALUES (0, '00000000-0000-0000-8000-000000000000'::UUID), (0, null)");
+            execute("CREATE TABLE ub (x INT, k UUID, u INT)");
+            execute("INSERT INTO ub VALUES (1, '00000000-0000-0000-8000-000000000000'::UUID, 5), (2, null, 5)");
+            execute("CREATE TABLE uc (k UUID)");
+            execute("INSERT INTO uc VALUES ('00000000-0000-0000-8000-000000000000'::UUID), (null)");
+            assertQuery("SELECT ua.x ax, ub.x bx FROM ua FULL JOIN ub ON ua.x > ub.u JOIN uc ON ua.w = uc.k AND ub.k = uc.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("""
+                            ax\tbx
+                            null\t2
+                            0\tnull
+                            """);
+
+            // 6. Multi-column implied keys emitted across a NULL-rejected RIGHT JOIN d: exercises
+            //    tempExprs swap-removal for both tempExprIdx != last and tempExprIdx == last.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx, d.y dy
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    RIGHT JOIN d ON d.y = a.x
+                    JOIN c ON a.w = c.k AND b.k = c.k AND a.w2 = c.k2 AND b.k2 = c.k2
+                    WHERE a.x > 0
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx\tdy
+                            10\t2\t10
+                            """);
+
+            // 7. Same-table equality a.x = a.w in parsedWhere behind RIGHT JOIN d (exercises lhi == rhi).
+            assertQuery("""
+                    SELECT a.x ax, b.x bx, d.y dy
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    RIGHT JOIN d ON d.y = a.x
+                    WHERE a.x = a.w AND a.w = b.k AND a.x > 0
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .returns("ax\tbx\tdy\n");
+
+            // 8. Promoted outer join b alongside un-promoted DOUBLE-keyed outer join b2 in the same level:
+            //    keeps b2 in deferredInnerKeyEdges and loneDeferredEmittedKeySlaves while removing b.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx, b2.x b2x
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    LEFT JOIN b2 ON a.x > b2.u
+                    JOIN c ON a.w = c.k AND b.k = c.k AND a.wd = c.kd AND b2.kd = c.kd
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "Nested Loop Left Join")
+                    .returns("""
+                            ax\tbx\tb2x
+                            10\t2\t2
+                            """);
+
+            // 9. Promoted LEFT JOIN b written after RIGHT JOIN d with an intervening JOIN e (so d is not
+            //    b-1) and ON referencing a (not b's key partner e): exercises onRefs.contains(p) and
+            //    isLeft && isMasterNullingJoinType(prior).
+            assertQuery("""
+                    SELECT a.x ax, d.y dy, e.w ew, b.x bx
+                    FROM a
+                    RIGHT JOIN d ON d.y = a.x
+                    JOIN e ON e.z = a.x
+                    LEFT JOIN b ON a.x > b.u
+                    JOIN c ON e.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tdy\tew\tbx
+                            10\t10\t1\t2
+                            """);
+
+            // 10. LATERAL subquery with outer reference and implied-key outer join inside the lateral body
+            //     (exercises hasLateralOuterRef = true).
+            assertQuery("""
+                    SELECT d.y dy, lat.ax, lat.bx
+                    FROM d
+                    CROSS JOIN LATERAL (
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        LEFT JOIN b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                        WHERE a.x = d.y
+                    ) lat
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("""
+                            dy\tax\tbx
+                            10\t10\t2
+                            """);
+
+            // 11. Forward-referencing outer join ON (onRefs > slaveIdx) and forward-referencing earlier
+            //     RIGHT JOIN before LEFT JOIN (isForwardReferencingOuterJoin(parent, p)) must skip promotion
+            //     and report the normal compilation error rather than cycling or misordering.
+            assertQuery("""
+                    SELECT a.x, b.x
+                    FROM a
+                    LEFT JOIN b ON b.u < c.k
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    """)
+                    .noLeakCheck()
+                    .failsWith("Invalid column: c.k");
+
+            assertQuery("""
+                    SELECT a.x, d.y, b.x
+                    FROM a
+                    RIGHT JOIN d ON d.y = c.k
+                    LEFT JOIN b ON a.x > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    """)
+                    .noLeakCheck()
+                    .failsWith("Invalid column: c.k");
+        });
+    }
+
+    @Test
+    public void testOrderingAndBarrierEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (4, 1), (5, 2), (0, null)");
+            execute("CREATE TABLE d (y INT, v INT, w INT)");
+            execute("INSERT INTO d VALUES (4, 3, 1), (9, 1, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 2), (0, null, 8), (3, null, 1)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (2), (null)");
+
+            // 1. Promoted LEFT JOIN written AFTER RIGHT JOIN d: d must stay ahead of b.
+            assertQuery("""
+                    SELECT a.x ax, d.y dy, b.x bx, c.k ck
+                    FROM a
+                    RIGHT JOIN d ON d.y = a.x
+                    LEFT JOIN b ON b.x > 1
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tdy\tbx\tck
+                            null\t9\t3\tnull
+                            4\t4\t2\t1
+                            """);
+
+            // 2. Promoted LEFT JOIN whose ON filter reads table d (not the implied-key partner a),
+            // and vice versa (implied-key partner d, ON reads a).
+            assertQuery("""
+                    SELECT a.x ax, d.v dv, b.x bx
+                    FROM a
+                    JOIN d ON d.y = a.x
+                    LEFT JOIN b ON d.v > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tdv\tbx
+                            4\t3\t2
+                            """);
+
+            assertQuery("""
+                    SELECT a.x ax, d.w dw, b.x bx
+                    FROM a
+                    JOIN d ON d.y = a.x
+                    LEFT JOIN b ON a.x > b.u
+                    JOIN c ON d.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tdw\tbx
+                            4\t1\t2
+                            """);
+
+            // 3. LEFT JOIN before a NULL-rejected RIGHT JOIN d: promoted with impliedKey: true.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx, d.y dy
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    RIGHT JOIN d ON d.y = a.x
+                    WHERE a.w = b.k AND a.x > 0
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx\tdy
+                            4\t2\t4
+                            """);
+
+            // 4. LEFT JOIN before an UN-REJECTED RIGHT JOIN d with direct WHERE a.w = b.k: stays Nested Loop.
+            assertQuery("""
+                    SELECT a.x ax, b.x bx, d.y dy
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    RIGHT JOIN d ON d.y = a.x
+                    WHERE a.w = b.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("""
+                            ax\tbx\tdy
+                            null\tnull\t9
+                            4\t2\t4
+                            """);
+
+            // 5. Implied-key RIGHT/FULL JOIN with isRewindRecomputing() master (StreamGroupBy over
+            // designated timestamp) and correlated ON clause, plus a movable keyless LEFT JOIN before it.
+            execute("CREATE TABLE a_ts (x INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_ts VALUES (4, 1, '2025-01-01T00:01:00Z'), (5, 2, '2025-01-01T00:02:00Z'), (0, null, '2025-01-01T00:03:00Z')");
+            execute("CREATE TABLE e (z INT)");
+            execute("INSERT INTO e VALUES (1), (2)");
+            assertQuery("""
+                    SELECT m.mx, e.z, b.x bx
+                    FROM (SELECT ts, x mx, w mw FROM a_ts GROUP BY ts, x, w) m
+                    LEFT JOIN e ON e.z > 0
+                    RIGHT JOIN b ON m.mx > b.u
+                    JOIN c ON m.mw = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
+                    .returns("""
+                            mx\tz\tbx
+                            null\tnull\t0
+                            4\t1\t2
+                            4\t2\t2
+                            """);
+
+            assertQuery("""
+                    SELECT m.mx, b.x bx
+                    FROM (SELECT ts, x mx, w mw FROM a_ts GROUP BY ts, x, w) m
+                    FULL JOIN b ON m.mx > b.u
+                    JOIN c ON m.mw = c.k AND b.k = c.k
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            mx\tbx
+                            null\t0
+                            0\tnull
+                            4\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testRandomizedAgainstBruteForceOracle() throws Exception {
+        final long seed0 = 0x5EED_8097L;
+        final long seed1 = 0xCAFE_BABEL;
+        final Rnd rnd = new Rnd(seed0, seed1);
+        final String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
+        final String[] keyTypes = {"INT", "SHORT", "SYMBOL", "VARCHAR"};
+
+        assertMemoryLeak(() -> {
+            for (int iter = 0; iter < 120; iter++) {
+                final String joinType = joinTypes[rnd.nextInt(joinTypes.length)];
+                final String keyType = keyTypes[rnd.nextInt(keyTypes.length)];
+                final boolean isFullFat = rnd.nextBoolean();
+                final int onKind = rnd.nextInt(5); // 0=slave-only, 1=master-only, 2=correlated, 3=true, 4=false
+                final int whereKind = rnd.nextInt(4); // 0=none, 1=a.x > 2, 2=b.u > 2, 3=key == sentinel
+
+                final int na = rnd.nextInt(10);
+                final int nb = rnd.nextInt(10);
+                final int nc = 1 + rnd.nextInt(6);
+
+                final List<RowA> rowsA = new ArrayList<>(na);
+                final List<RowB> rowsB = new ArrayList<>(nb);
+                final List<String> rowsC = new ArrayList<>(nc);
+
+                execute("DROP TABLE IF EXISTS fa");
+                execute("DROP TABLE IF EXISTS fb");
+                execute("DROP TABLE IF EXISTS fc");
+                execute("CREATE TABLE fa (id INT, x INT, w " + keyType + ")");
+                execute("CREATE TABLE fb (id INT, x INT, k " + keyType + ", u INT)");
+                execute("CREATE TABLE fc (id INT, k " + keyType + ")");
+
+                if (na > 0) {
+                    final StringBuilder sb = new StringBuilder("INSERT INTO fa VALUES ");
+                    for (int i = 0; i < na; i++) {
+                        final int x = rnd.nextInt(8);
+                        final String k = randomKey(rnd, keyType);
+                        rowsA.add(new RowA(i, x, k));
+                        if (i > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append('(').append(i).append(", ").append(x).append(", ").append(toSqlLiteral(k, keyType)).append(')');
+                    }
+                    execute(sb.toString());
+                }
+
+                if (nb > 0) {
+                    final StringBuilder sb = new StringBuilder("INSERT INTO fb VALUES ");
+                    for (int i = 0; i < nb; i++) {
+                        final int x = rnd.nextInt(8);
+                        final int u = rnd.nextInt(8);
+                        final String k = randomKey(rnd, keyType);
+                        rowsB.add(new RowB(i, x, k, u));
+                        if (i > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append('(').append(i).append(", ").append(x).append(", ").append(toSqlLiteral(k, keyType)).append(", ").append(u).append(')');
+                    }
+                    execute(sb.toString());
+                }
+
+                {
+                    final StringBuilder sb = new StringBuilder("INSERT INTO fc VALUES ");
+                    for (int i = 0; i < nc; i++) {
+                        final String k = (i == 0) ? nullSentinel(keyType) : randomKey(rnd, keyType);
+                        rowsC.add(k);
+                        if (i > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append('(').append(i).append(", ").append(toSqlLiteral(k, keyType)).append(')');
+                    }
+                    execute(sb.toString());
+                }
+
+                final String onClause = switch (onKind) {
+                    case 0 -> "fb.x > 3";
+                    case 1 -> "fa.x > 3";
+                    case 2 -> "fa.x > fb.u";
+                    case 3 -> "true";
+                    default -> "false";
+                };
+                final String whereClause = switch (whereKind) {
+                    case 1 -> " WHERE fa.x > 2";
+                    case 2 -> " WHERE fb.u > 2";
+                    case 3 -> keyType.equals("SHORT") ? " WHERE fa.w = 0::SHORT" : " WHERE fa.w IS NULL";
+                    default -> "";
+                };
+
+                final String sql = "SELECT fa.id aid, fb.id bid, fc.id cid FROM fa " + joinType + " JOIN fb ON " + onClause
+                        + " JOIN fc ON fa.w = fc.k AND fb.k = fc.k" + whereClause + " ORDER BY 1, 2, 3";
+
+                final String expected = bruteForceOracle(rowsA, rowsB, rowsC, joinType, keyType, onKind, whereKind);
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(expected);
+                } catch (Throwable t) {
+                    throw new AssertionError(
+                            "Mismatch at iter=" + iter + " seed0=" + seed0 + " seed1=" + seed1
+                                    + " joinType=" + joinType + " keyType=" + keyType + " fullFat=" + isFullFat
+                                    + " onKind=" + onKind + " whereKind=" + whereKind + " sql=" + sql,
+                            t
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSqlContextsSubqueryCteUnionLimitAndWal() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO a VALUES (10, null, '2025-01-01T00:02:00Z'), (1, 1, '2025-01-01T00:01:00Z'), (0, null, '2025-01-01T00:03:00Z')");
+            execute("CREATE TABLE b (x INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO b VALUES (0, null, 20, '2025-01-01T00:02:00Z'), (2, 1, 0, '2025-01-01T00:01:00Z'), (3, null, 5, '2025-01-01T00:03:00Z')");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (null)");
+            drainWalQueue();
+
+            // CTE + UNION ALL + negative LIMIT
+            assertQuery("""
+                    WITH j AS (
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        FULL JOIN b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                    )
+                    SELECT ax, bx FROM (
+                        SELECT ax, bx FROM j
+                        UNION ALL
+                        SELECT ax, bx FROM j WHERE ax = 1
+                    )
+                    ORDER BY 1, 2
+                    LIMIT -3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx
+                            1\t2
+                            1\t2
+                            10\t3
+                            """);
+
+            // GROUP BY over implied-key outer join
+            assertQuery("""
+                    SELECT c.k ck, count() cnt
+                    FROM a
+                    FULL JOIN b ON a.x > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    GROUP BY c.k
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ck\tcnt
+                            null\t3
+                            1\t1
+                            """);
+
+            // Subquery wrapper + LATERAL join in same query
+            assertQuery("""
+                    SELECT sub.ax, sub.bx, lat.v
+                    FROM (
+                        SELECT a.x ax, b.x bx
+                        FROM a
+                        LEFT JOIN b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                    ) sub
+                    CROSS JOIN LATERAL (SELECT coalesce(sub.ax, -1) + coalesce(sub.bx, -1) v) lat
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbx\tv
+                            0\tnull\t-1
+                            1\t2\t3
+                            10\t3\t13
+                            """);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterGuardOnShortAndIntKeys() throws Exception {
+        // Verifies SqlOptimiser.addTransitiveFilters() skips implied-key outer joins.
+        // If WHERE a.w = 0::SHORT pushed b.k = 0::SHORT onto b, b=(1, 5::SHORT) would be pruned,
+        // making LEFT JOIN b NULL-extend a=(10, 0::SHORT) into (10, 0, null, 0), which would pass
+        // a.w = b.k (0 = 0) and return a spurious row!
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w SHORT)");
+            execute("INSERT INTO a VALUES (10, 0::SHORT)");
+            execute("CREATE TABLE b (u INT, k SHORT)");
+            execute("INSERT INTO b VALUES (1, 5::SHORT)");
+            execute("CREATE TABLE c (k SHORT)");
+            execute("INSERT INTO c VALUES (0::SHORT)");
+
+            assertQuery("""
+                    SELECT a.x ax, a.w aw, b.u bu, b.k bk
+                    FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    WHERE a.w = 0::SHORT
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("ax\taw\tbu\tbk\n");
+
+            // Same guard for INT keys with WHERE a.w IS NULL / non-null constant
+            execute("CREATE TABLE ai (x INT, w INT)");
+            execute("INSERT INTO ai VALUES (10, 1)");
+            execute("CREATE TABLE bi (u INT, k INT)");
+            execute("INSERT INTO bi VALUES (1, 2), (20, null)");
+            execute("CREATE TABLE ci (k INT)");
+            execute("INSERT INTO ci VALUES (1), (null)");
+
+            // ai=(10,1) matches bi=(1,2) so ai is NOT NULL-extended; bi=(20,null) matches no ai so it IS NULL-extended.
+            // WHERE bi.k IS NULL / WHERE ai.w = 1 must not push into bi or ai in a way that alters existence.
+            assertQuery("""
+                    SELECT ai.x ax, bi.u bu
+                    FROM ai
+                    FULL JOIN bi ON ai.x > bi.u
+                    JOIN ci ON ai.w = ci.k AND bi.k = ci.k
+                    WHERE ai.w = 1
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("ax\tbu\n");
+        });
+    }
+
+    private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
+        planSink.of(factory, sqlExecutionContext);
+        TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+    }
+
+    private static String bruteForceOracle(
+            List<RowA> rowsA,
+            List<RowB> rowsB,
+            List<String> rowsC,
+            String joinType,
+            String keyType,
+            int onKind,
+            int whereKind
+    ) {
+        final String nullKey = nullSentinel(keyType);
+        final boolean preserveMaster = joinType.equals("LEFT") || joinType.equals("FULL");
+        final boolean preserveSlave = joinType.equals("RIGHT") || joinType.equals("FULL");
+
+        // Step 1: exact outer join A <joinType> JOIN B ON <onClause>
+        final List<OuterRow> outerRows = new ArrayList<>();
+        final boolean[] bMatched = new boolean[rowsB.size()];
+        for (RowA a : rowsA) {
+            boolean aMatched = false;
+            for (int j = 0; j < rowsB.size(); j++) {
+                final RowB b = rowsB.get(j);
+                final boolean onPass = switch (onKind) {
+                    case 0 -> b.x > 3;
+                    case 1 -> a.x > 3;
+                    case 2 -> a.x > b.u;
+                    case 3 -> true;
+                    default -> false;
+                };
+                if (onPass) {
+                    aMatched = true;
+                    bMatched[j] = true;
+                    outerRows.add(new OuterRow(a.id, a.x, a.w, b.id, b.x, b.k, b.u));
+                }
+            }
+            if (preserveMaster && !aMatched) {
+                outerRows.add(new OuterRow(a.id, a.x, a.w, Numbers.INT_NULL, Numbers.INT_NULL, nullKey, Numbers.INT_NULL));
+            }
+        }
+        if (preserveSlave) {
+            for (int j = 0; j < rowsB.size(); j++) {
+                if (!bMatched[j]) {
+                    final RowB b = rowsB.get(j);
+                    outerRows.add(new OuterRow(Numbers.INT_NULL, Numbers.INT_NULL, nullKey, b.id, b.x, b.k, b.u));
+                }
+            }
+        }
+
+        // Step 2: INNER JOIN C ON fa.w = fc.k AND fb.k = fc.k + WHERE
+        final ObjList<int[]> out = new ObjList<>();
+        for (OuterRow r : outerRows) {
+            for (int cid = 0; cid < rowsC.size(); cid++) {
+                final String ck = rowsC.get(cid);
+                if (Objects.equals(r.aw, ck) && Objects.equals(r.bk, ck)) {
+                    final boolean wherePass = switch (whereKind) {
+                        case 1 -> r.ax != Numbers.INT_NULL && r.ax > 2;
+                        case 2 -> r.bu != Numbers.INT_NULL && r.bu > 2;
+                        case 3 -> Objects.equals(r.aw, nullKey);
+                        default -> true;
+                    };
+                    if (wherePass) {
+                        out.add(new int[]{r.aid, r.bid, cid});
+                    }
+                }
+            }
+        }
+
+        out.sort(Comparator
+                .comparingInt((int[] r) -> r[0])
+                .thenComparingInt(r -> r[1])
+                .thenComparingInt(r -> r[2]));
+
+        final StringBuilder sb = new StringBuilder("aid\tbid\tcid\n");
+        for (int i = 0, n = out.size(); i < n; i++) {
+            final int[] row = out.getQuick(i);
+            appendInt(sb, row[0]);
+            sb.append('\t');
+            appendInt(sb, row[1]);
+            sb.append('\t');
+            appendInt(sb, row[2]);
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static void appendInt(StringBuilder sb, int v) {
+        if (v == Numbers.INT_NULL) {
+            sb.append("null");
+        } else {
+            sb.append(v);
+        }
+    }
+
+    private static String nullSentinel(String keyType) {
+        return keyType.equals("SHORT") ? "0" : null;
+    }
+
+    private static String randomKey(Rnd rnd, String keyType) {
+        final int bucket = rnd.nextInt(4);
+        if (bucket == 0) {
+            return nullSentinel(keyType);
+        }
+        return switch (keyType) {
+            case "INT", "SHORT" -> Integer.toString(bucket);
+            default -> "k" + bucket;
+        };
+    }
+
+    private static String toSqlLiteral(String val, String keyType) {
+        if (val == null) {
+            return "null";
+        }
+        return switch (keyType) {
+            case "INT" -> val;
+            case "SHORT" -> val + "::SHORT";
+            default -> "'" + val + "'";
+        };
+    }
+
+    private RecordCursorFactory compile(String sql, boolean isFullFat) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            return select(compiler, sql, sqlExecutionContext);
+        }
+    }
+
+    private String fetchAll(RecordCursorFactory factory) throws SqlException {
+        final StringSink sink = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+        }
+        return sink.toString();
+    }
+
+    private String fetchAllWithToTop(RecordCursorFactory factory) throws SqlException {
+        final StringSink sink1 = new StringSink();
+        final StringSink sink2 = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), sink1);
+            cursor.toTop();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink2);
+        }
+        TestUtils.assertEquals("toTop() mismatch", sink1.toString(), sink2.toString());
+        return sink1.toString();
+    }
+
+    private void executeWithoutQueryMemoryLimit(String sql) throws SqlException {
+        final long savedLimit = configuration.getQueryMemoryLimitBytes();
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+        try {
+            execute(sql);
+        } finally {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+        }
+    }
+
+    private record OuterRow(int aid, int ax, String aw, int bid, int bx, String bk, int bu) {
+    }
+
+    private record RowA(int id, int x, String w) {
+    }
+
+    private record RowB(int id, int x, String k, int u) {
+    }
+}

@@ -3052,7 +3052,7 @@ public class SqlOptimiser implements Mutable {
             // here (rather than at the const registration in analyseEquals) also covers join chains
             // where the const is registered against a non-SPLICE nulling join but a separate SPLICE
             // join in the same level shares the key.
-            if (joinModel.getJoinType() == IQueryModel.JOIN_SPLICE) {
+            if (joinModel.getJoinType() == IQueryModel.JOIN_SPLICE || joinModel.isImpliedKeyOuterJoin()) {
                 continue;
             }
             JoinContext jc = joinModel.getJoinContext();
@@ -3745,6 +3745,300 @@ public class SqlOptimiser implements Mutable {
             } while (true);
         }
         return model;
+    }
+
+    private static boolean hasSafeDownstreamJoinsForOuterKey(ObjList<IQueryModel> joinModels, int slaveIndex) {
+        final int slaveJoinType = joinModels.getQuick(slaveIndex).getJoinType();
+        for (int i = slaveIndex + 1, n = joinModels.size(); i < n; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            // runs before homogenizeCrossJoins(), the only code that sets these types
+            assert joinType != IQueryModel.JOIN_CROSS_LEFT && joinType != IQueryModel.JOIN_CROSS_RIGHT
+                    && joinType != IQueryModel.JOIN_CROSS_FULL;
+            switch (joinType) {
+                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_LEFT_OUTER,
+                     IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER -> {
+                }
+                case IQueryModel.JOIN_SPLICE -> {
+                    return false;
+                }
+                default -> {
+                    if (slaveJoinType != IQueryModel.JOIN_LEFT_OUTER) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isKeylessOuterJoinCandidate(IQueryModel model) {
+        final int joinType = model.getJoinType();
+        if (joinType != IQueryModel.JOIN_LEFT_OUTER
+                && joinType != IQueryModel.JOIN_RIGHT_OUTER
+                && joinType != IQueryModel.JOIN_FULL_OUTER) {
+            return false;
+        }
+        if (model.getOuterJoinExpressionClause() == null) {
+            return false;
+        }
+        final JoinContext jc = model.getJoinContext();
+        return jc == null || jc.isEmpty() || model.isImpliedKeyOuterJoin();
+    }
+
+    private boolean areInterveningMasterNullingJoinsRejected(IQueryModel parent, int slaveIndex, int originIndex) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = slaveIndex + 1; i < originIndex; i++) {
+            if (isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())
+                    && !isNullRejectedAfter(parent, 0, i - 1, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Promotes plain cross-table equalities in parsedWhere onto otherwise-keyless LEFT, RIGHT, and FULL
+    // outer joins as implied hash join keys. Unlike written ON keys, implied keys do not decide NULL
+    // extension: the hash outer join cursor matches pairs on those keys and emits a NULL-extended row
+    // only when that row satisfies the implied keys and the written ON clause finds no match on the
+    // opposite side. Runs after processEmittedJoinClauses() so mergeContexts() never merges an implied
+    // key with written keys or emits table filters ahead of a master-nulling join.
+    private void attachImpliedOuterJoinKeys(IQueryModel parent) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        boolean hasCandidate = false;
+        for (int i = 1; i < n; i++) {
+            if (isKeylessOuterJoinCandidate(joinModels.getQuick(i))) {
+                hasCandidate = true;
+                break;
+            }
+        }
+        if (!hasCandidate) {
+            return;
+        }
+
+        final ObjList<ExpressionNode> parsedWhere = parent.getParsedWhere();
+        final int whereCount = parsedWhere.size();
+        if (whereCount == 0) {
+            return;
+        }
+
+        assert tempIntList.size() == 2 * tempExprs.size();
+
+        boolean hasLateralOuterRef = false;
+        for (int i = 0; i < n; i++) {
+            if (isLateralOuterRefJoin(joinModels.getQuick(i))) {
+                hasLateralOuterRef = true;
+                break;
+            }
+        }
+
+        final IntHashSet onRefs = intHashSetPool.next();
+        boolean promotedAny = false;
+        int kept = 0;
+        for (int w = 0; w < whereCount; w++) {
+            final ExpressionNode node = parsedWhere.getQuick(w);
+            if (node.type != OPERATION
+                    || node.paramCount != 2
+                    || node.token == null
+                    || joinOps.get(node.token) != JOIN_OP_EQUAL
+                    || node.lhs == null || node.lhs.type != LITERAL
+                    || node.rhs == null || node.rhs.type != LITERAL) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            traverseNamesAndIndices(parent, node);
+            if (literalCollectorAIndexes.size() != 1
+                    || literalCollectorBIndexes.size() != 1
+                    || literalCollector.functionCount > 0) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            final int lhi = literalCollectorAIndexes.get(0);
+            final int rhi = literalCollectorBIndexes.get(0);
+            if (lhi == rhi) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            final int masterIdx;
+            final int slaveIdx;
+            final CharSequence masterName;
+            final CharSequence slaveName;
+            final ExpressionNode masterNode;
+            final ExpressionNode slaveNode;
+            if (lhi < rhi) {
+                masterIdx = lhi;
+                slaveIdx = rhi;
+                masterName = literalCollectorANames.getQuick(0);
+                slaveName = literalCollectorBNames.getQuick(0);
+                masterNode = node.lhs;
+                slaveNode = node.rhs;
+            } else {
+                masterIdx = rhi;
+                slaveIdx = lhi;
+                masterName = literalCollectorBNames.getQuick(0);
+                slaveName = literalCollectorANames.getQuick(0);
+                masterNode = node.rhs;
+                slaveNode = node.lhs;
+            }
+
+            final IQueryModel slaveModel = joinModels.getQuick(slaveIdx);
+            if (!isKeylessOuterJoinCandidate(slaveModel)
+                    || !isFilterEqualToKeyMatch(joinModels.getQuick(masterIdx), masterName, slaveModel, slaveName)
+                    || !hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIdx)) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            // Avoid shared-column key aliasing when attaching more than one implied key to the same join.
+            JoinContext jc = slaveModel.getJoinContext();
+            if (jc != null && !jc.isEmpty()) {
+                boolean hasSharedColumn = false;
+                for (int k = 0, kc = jc.aNames.size(); k < kc; k++) {
+                    if (Chars.equals(jc.aNames.getQuick(k), slaveName)
+                            || (jc.bIndexes.getQuick(k) == masterIdx && Chars.equals(jc.bNames.getQuick(k), masterName))) {
+                        hasSharedColumn = true;
+                        break;
+                    }
+                }
+                if (hasSharedColumn) {
+                    parsedWhere.setQuick(kept++, node);
+                    continue;
+                }
+            }
+
+            int tempExprIdx = -1;
+            for (int t = 0, tn = tempExprs.size(); t < tn; t++) {
+                if (tempExprs.getQuick(t) == node) {
+                    tempExprIdx = t;
+                    break;
+                }
+            }
+            final int originIndex;
+            if (tempExprIdx >= 0) {
+                originIndex = tempIntList.getQuick(2 * tempExprIdx + 1);
+            } else if (!node.innerPredicate || hasLateralOuterRef) {
+                originIndex = n;
+            } else {
+                // addModelOnPredicateBehindNullingJoin() omitted node from tempExprs only when no
+                // master-nulling join sits between slaveIdx and node's INNER join origin.
+                originIndex = slaveIdx + 1;
+            }
+
+            onRefs.clear();
+            if (!areInterveningMasterNullingJoinsRejected(parent, slaveIdx, originIndex)
+                    || !collectReferencedJoinModels(parent, slaveModel.getOuterJoinExpressionClause(), onRefs)) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            boolean hasForwardRef = false;
+            for (int r = 0, rn = onRefs.size(); r < rn; r++) {
+                if (onRefs.get(r) > slaveIdx) {
+                    hasForwardRef = true;
+                    break;
+                }
+            }
+            if (!hasForwardRef) {
+                final boolean isLeft = slaveModel.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
+                for (int p = 1; p < slaveIdx; p++) {
+                    final IQueryModel prior = joinModels.getQuick(p);
+                    if (prior.getDependencies().contains(slaveIdx)
+                            || onRefs.contains(p)
+                            || (isLeft && isMasterNullingJoinType(prior.getJoinType()))) {
+                        if (isForwardReferencingOuterJoin(parent, p)) {
+                            hasForwardRef = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasForwardRef) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            if (jc == null) {
+                jc = contextPool.next();
+                jc.slaveIndex = slaveIdx;
+                slaveModel.setContext(jc);
+            }
+            jc.aIndexes.add(slaveIdx);
+            jc.aNames.add(slaveName);
+            jc.aNodes.add(slaveNode);
+            jc.bIndexes.add(masterIdx);
+            jc.bNames.add(masterName);
+            jc.bNodes.add(masterNode);
+            jc.parents.add(masterIdx);
+            linkDependencies(parent, masterIdx, slaveIdx);
+            slaveModel.setImpliedKeyOuterJoin(true);
+            promotedAny = true;
+
+            if (tempExprIdx >= 0) {
+                final int last = tempExprs.size() - 1;
+                if (tempExprIdx != last) {
+                    tempExprs.setQuick(tempExprIdx, tempExprs.getQuick(last));
+                    tempIntList.setQuick(2 * tempExprIdx, tempIntList.getQuick(2 * last));
+                    tempIntList.setQuick(2 * tempExprIdx + 1, tempIntList.getQuick(2 * last + 1));
+                }
+                tempExprs.setPos(last);
+                tempIntList.setPos(2 * last);
+            }
+        }
+
+        if (!promotedAny) {
+            return;
+        }
+        parsedWhere.setPos(kept);
+
+        // Clean promoted models from deferred edge lists now that their JoinContext carries the edges.
+        int keptEdges = 0;
+        for (int i = 0, en = deferredInnerKeyEdges.size(); i < en; i += 2) {
+            final int p = deferredInnerKeyEdges.getQuick(i);
+            final int c = deferredInnerKeyEdges.getQuick(i + 1);
+            if (joinModels.getQuick(c).isImpliedKeyOuterJoin()
+                    && joinModels.getQuick(c).getJoinContext().parents.contains(p)) {
+                continue;
+            }
+            deferredInnerKeyEdges.setQuick(keptEdges++, p);
+            deferredInnerKeyEdges.setQuick(keptEdges++, c);
+        }
+        deferredInnerKeyEdges.setPos(keptEdges);
+
+        int keptLone = 0;
+        for (int i = 0, ln = loneDeferredEmittedKeySlaves.size(); i < ln; i++) {
+            final int idx = loneDeferredEmittedKeySlaves.getQuick(i);
+            if (!joinModels.getQuick(idx).isImpliedKeyOuterJoin()) {
+                loneDeferredEmittedKeySlaves.setQuick(keptLone++, idx);
+            }
+        }
+        loneDeferredEmittedKeySlaves.setPos(keptLone);
+
+        // Record ordering constraints for every promoted outer join so doReorderTables() keeps
+        // every earlier dependency (e.g. from addOuterJoinExpression()), every table its ON filter
+        // reads, and (for LEFT joins) every earlier RIGHT/FULL join ahead of it, and so its
+        // inCount matches every incoming dependency edge.
+        for (int i = 1; i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            if (m.isImpliedKeyOuterJoin()) {
+                onRefs.clear();
+                final boolean resolved = collectReferencedJoinModels(parent, m.getOuterJoinExpressionClause(), onRefs);
+                assert resolved;
+                final JoinContext jc = m.getJoinContext();
+                final boolean isLeft = m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
+                for (int p = 0; p < i; p++) {
+                    final IQueryModel prior = joinModels.getQuick(p);
+                    if (jc.parents.excludes(p)
+                            && (prior.getDependencies().contains(i)
+                            || onRefs.contains(p)
+                            || (isLeft && isMasterNullingJoinType(prior.getJoinType())))) {
+                        recordOrderingConstraint(parent, p, i);
+                    }
+                }
+            }
+        }
     }
 
     // pushing predicates to sample by model is only allowed for sample by fill none align to calendar and expressions on non-timestamp columns
@@ -4590,14 +4884,16 @@ public class SqlOptimiser implements Mutable {
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         boolean hasOuterJoin = false;
         boolean hasInnerJoinAfterOuterJoin = false;
+        boolean hasNullingJoinAfterOuterJoin = false;
         for (int i = 1, n = joinModels.size(); i < n && !hasInnerJoinAfterOuterJoin; i++) {
             final int joinType = joinModels.getQuick(i).getJoinType();
             hasInnerJoinAfterOuterJoin = hasOuterJoin && (joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS);
+            hasNullingJoinAfterOuterJoin |= hasOuterJoin && isMasterNullingJoinType(joinType);
             hasOuterJoin |= joinType == IQueryModel.JOIN_LEFT_OUTER
                     || joinType == IQueryModel.JOIN_RIGHT_OUTER
                     || joinType == IQueryModel.JOIN_FULL_OUTER;
         }
-        if (!hasInnerJoinAfterOuterJoin) {
+        if (!hasInnerJoinAfterOuterJoin && !(hasNullingJoinAfterOuterJoin && where != null)) {
             return;
         }
         collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE);
@@ -5195,9 +5491,10 @@ public class SqlOptimiser implements Mutable {
                 if (joinModelMaxRefs.getQuick(prefixIndex) > lastReadableIndex
                         || (isLeftJoin(joinModels.getQuick(prefixIndex).getJoinType()) && isReadByLaterModelItReads(prefixIndex, laterReaders))) {
                     unpinned.add(prefixIndex);
-                } else if (!isNonEqui && movableLeftJoins.contains(prefixIndex)) {
+                } else if (!isNonEqui && !boundaryModel.isImpliedKeyOuterJoin() && movableLeftJoins.contains(prefixIndex)) {
                     // runs after the outer join, where doReorderTables appends it as master does, see
-                    // collectKeylessLeftJoinsMovableAfterOuterJoins
+                    // collectKeylessLeftJoinsMovableAfterOuterJoins. Implied-key outer joins keep
+                    // movable LEFT joins pinned ahead because a correlated ON may materialize master.
                     unpinned.add(prefixIndex);
                     joinModels.getQuick(prefixIndex).setMovableAfterOuterJoins(true);
                 }
@@ -9166,24 +9463,8 @@ public class SqlOptimiser implements Mutable {
         }
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         final int slaveJoinType = joinModels.getQuick(slaveIndex).getJoinType();
-        for (int i = slaveIndex + 1, n = joinModels.size(); i < n; i++) {
-            final int joinType = joinModels.getQuick(i).getJoinType();
-            // addFilterOrEmitJoin() runs before homogenizeCrossJoins(), the only code that sets these types
-            assert joinType != IQueryModel.JOIN_CROSS_LEFT && joinType != IQueryModel.JOIN_CROSS_RIGHT
-                    && joinType != IQueryModel.JOIN_CROSS_FULL;
-            switch (joinType) {
-                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_LEFT_OUTER,
-                     IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER -> {
-                }
-                case IQueryModel.JOIN_SPLICE -> {
-                    return false;
-                }
-                default -> {
-                    if (slaveJoinType != IQueryModel.JOIN_LEFT_OUTER) {
-                        return false;
-                    }
-                }
-            }
+        if (!hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIndex)) {
+            return false;
         }
         switch (slaveJoinType) {
             case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS -> {
@@ -9210,13 +9491,7 @@ public class SqlOptimiser implements Mutable {
                 return false;
             }
         }
-        for (int i = slaveIndex + 1; i < contextSlaveIndex; i++) {
-            if (isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())
-                    && !isNullRejectedAfter(parent, 0, i - 1, i)) {
-                return false;
-            }
-        }
-        return true;
+        return areInterveningMasterNullingJoinsRejected(parent, slaveIndex, contextSlaveIndex);
     }
 
     // Returns true when a join that executes after the master-nulling join at execution position nullingExecPos,
@@ -11394,6 +11669,7 @@ public class SqlOptimiser implements Mutable {
                 }
 
                 processEmittedJoinClauses(model);
+                attachImpliedOuterJoinKeys(model);
             } finally {
                 nullRejectionContext = null;
             }

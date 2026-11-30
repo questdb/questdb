@@ -167,6 +167,7 @@ public class QueryModel implements IQueryModel {
     private boolean isExpiryKeepFilter;
     private boolean isExpiryStructuralPolicy;
     private boolean isExpiryWindowBarrier;
+    private boolean isImpliedKeyOuterJoin;
     private boolean isLateralCountCoalesceRequired;
     // see IQueryModel.isOuterRefJoinChecked()
     private boolean isOuterRefJoinChecked;
@@ -507,6 +508,7 @@ public class QueryModel implements IQueryModel {
         isExpiryKeepFilter = false;
         isExpiryStructuralPolicy = false;
         isExpiryWindowBarrier = false;
+        isImpliedKeyOuterJoin = false;
         expiryViewNameExpr = null;
         isLateralCountCoalesceRequired = false;
         lateralCountCoalesceGuard = null;
@@ -1448,6 +1450,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return isImpliedKeyOuterJoin;
+    }
+
+    @Override
     public ExpressionNode getLateralCountCoalesceGuard() {
         return lateralCountCoalesceGuard;
     }
@@ -1933,6 +1940,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
+    }
+
+    @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
+        this.isImpliedKeyOuterJoin = impliedKeyOuterJoin;
     }
 
     @Override

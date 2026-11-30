@@ -2546,22 +2546,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // Returns true when every column the expression reads resolves, as the function parser resolves it,
-    // to a master column of the join metadata, whose master columns precede columnSplit. A sub-query or
-    // an unresolved name fails it. Constants and bind variables read no column.
-    private static boolean isMasterOnlyExpression(ExpressionNode node, RecordMetadata joinMetadata, int columnSplit) {
+    // to the chosen side of the join metadata (master: columnIndex < columnSplit; slave: columnIndex >= columnSplit).
+    // A sub-query or an unresolved name fails it. Constants and bind variables read no column.
+    private static boolean isSideOnlyExpression(ExpressionNode node, RecordMetadata joinMetadata, int columnSplit, boolean isMasterSide) {
         return switch (node.type) {
             case ExpressionNode.CONSTANT, ExpressionNode.BIND_VARIABLE -> true;
             case ExpressionNode.LITERAL -> {
                 final int columnIndex = SqlUtil.getColumnIndexQuiet(joinMetadata, node.token);
-                yield columnIndex > -1 && columnIndex < columnSplit;
+                yield isMasterSide ? (columnIndex > -1 && columnIndex < columnSplit) : columnIndex >= columnSplit;
             }
             case ExpressionNode.FUNCTION, ExpressionNode.OPERATION -> {
                 if (node.paramCount < 3) {
-                    yield (node.lhs == null || isMasterOnlyExpression(node.lhs, joinMetadata, columnSplit))
-                            && (node.rhs == null || isMasterOnlyExpression(node.rhs, joinMetadata, columnSplit));
+                    yield (node.lhs == null || isSideOnlyExpression(node.lhs, joinMetadata, columnSplit, isMasterSide))
+                            && (node.rhs == null || isSideOnlyExpression(node.rhs, joinMetadata, columnSplit, isMasterSide));
                 }
                 for (int i = 0, n = node.args.size(); i < n; i++) {
-                    if (!isMasterOnlyExpression(node.args.getQuick(i), joinMetadata, columnSplit)) {
+                    if (!isSideOnlyExpression(node.args.getQuick(i), joinMetadata, columnSplit, isMasterSide)) {
                         yield false;
                     }
                 }
@@ -4594,6 +4594,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             int joinType,
             Function filter,
             boolean isMasterOnlyFilter,
+            boolean isSlaveOnlyFilter,
+            boolean isImpliedKey,
             JoinContext context
     ) {
         /*
@@ -4609,6 +4611,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
          */
         final RecordMetadata masterMetadata = master.getMetadata();
         final RecordMetadata slaveMetadata = slave.getMetadata();
+        int[] masterNullKeyColIndices = null;
+        int[] masterNullKeyColTypes = null;
+        if (isImpliedKey) {
+            assert filter != null;
+            final int keyCount = listColumnFilterB.getColumnCount();
+            masterNullKeyColIndices = new int[keyCount];
+            masterNullKeyColTypes = new int[keyCount];
+            for (int k = 0; k < keyCount; k++) {
+                final int col = listColumnFilterB.getColumnIndexFactored(k);
+                masterNullKeyColIndices[k] = col;
+                masterNullKeyColTypes[k] = masterMetadata.getColumnType(col);
+            }
+        }
         final int[][] symbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, true);
         final RecordSink masterKeyCopier = createRecordCopierMaster(masterMetadata);
         final RecordSink slaveKeyCopier = createRecordCopierSlave(slaveMetadata);
@@ -4655,6 +4670,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         masterMetadata.getColumnCount(),
                         filter,
                         isMasterOnlyFilter,
+                        isSlaveOnlyFilter,
+                        masterNullKeyColIndices,
+                        masterNullKeyColTypes,
                         context,
                         joinType,
                         masterSymbolKeyCols,
@@ -4722,6 +4740,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     masterMetadata.getColumnCount(),
                     filter,
                     isMasterOnlyFilter,
+                    isSlaveOnlyFilter,
+                    masterNullKeyColIndices,
+                    masterNullKeyColTypes,
                     context,
                     joinType,
                     masterSymbolKeyCols,
@@ -9951,15 +9972,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             default:
                                 processJoinContext(masterAlias != null, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex());
+                                final boolean isImpliedKeyOuterJoin = slaveModel.isImpliedKeyOuterJoin();
                                 boolean isMasterOnlyJoinFilter = false;
+                                boolean isSlaveOnlyJoinFilter = false;
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
-                                    // A LEFT JOIN filter that reads no slave column has one value per master row,
-                                    // so the cursor evaluates it once per master row instead of once per entry of
-                                    // the row's hash chain. A random or non-deterministic filter must run per entry.
-                                    isMasterOnlyJoinFilter = joinType == IQueryModel.JOIN_LEFT_OUTER
-                                            && isMasterOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount());
+                                    // A LEFT JOIN filter (or implied-key outer join filter) that reads no slave column
+                                    // has one value per master row, so the cursor evaluates it once per master row
+                                    // instead of once per entry of the row's hash chain. Likewise, a slave-only filter
+                                    // on an implied-key outer join lets the cursor check slave existence once during
+                                    // build. A random or non-deterministic filter must run per entry.
+                                    isMasterOnlyJoinFilter = (joinType == IQueryModel.JOIN_LEFT_OUTER || isImpliedKeyOuterJoin)
+                                            && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), true);
+                                    isSlaveOnlyJoinFilter = isImpliedKeyOuterJoin
+                                            && !isMasterOnlyJoinFilter
+                                            && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), false);
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
-                                    isMasterOnlyJoinFilter &= !joinFilter.isRandom() && !joinFilter.isNonDeterministic();
+                                    final boolean isDeterministic = !joinFilter.isRandom() && !joinFilter.isNonDeterministic();
+                                    isMasterOnlyJoinFilter &= isDeterministic;
+                                    isSlaveOnlyJoinFilter &= isDeterministic;
                                 }
 
                                 if (joinFilter != null && joinFilter.isConstant() && !joinFilter.getBool(null)) {
@@ -9997,6 +10027,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveToFree = materialize(slaveToMaterialize, true, true);
                                 }
 
+                                // A correlated ON clause on an implied-key RIGHT/FULL join may rewind master
+                                // during Phase 3 if the NULL-key slave bucket has an unmatched row.
+                                if (isImpliedKeyOuterJoin
+                                        && !isMasterOnlyJoinFilter
+                                        && !isSlaveOnlyJoinFilter
+                                        && (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER)
+                                        && master.isRewindRecomputing()) {
+                                    final RecordCursorFactory masterToMaterialize = master;
+                                    master = null;
+                                    master = materialize(masterToMaterialize, true);
+                                }
+
                                 // An INNER join right after a CROSS or nested loop LEFT join, whose keys all read
                                 // that join's master side, drops every row of a master row whose key it cannot
                                 // match. The CROSS or LEFT join then skips such a master row instead of joining it
@@ -10012,6 +10054,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         joinType,
                                         joinFilter,
                                         isMasterOnlyJoinFilter,
+                                        isSlaveOnlyJoinFilter,
+                                        isImpliedKeyOuterJoin,
                                         slaveModel.getJoinContext()
                                 );
                                 if (keyFilteredJoin != null) {

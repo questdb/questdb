@@ -16350,10 +16350,11 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testOuterJoinInnerDerivedKeyMergeKeysEarlierOuterJoinOnlyIfNullRejected() throws Exception {
         // WHERE b.u > 2 drops the rows that LEFT JOIN b NULL-extends, so b keys on c's implied key
-        // a.w = b.k. Merged with b's own key b.k = d.y, it implies a.w = d.y. As a key of LEFT JOIN d,
-        // that equality would NULL-extend the a rows that only it fails, which WHERE keeps, so it filters
-        // after d. Keyed on it, d NULL-extended the row (5, 2), which then matched b's row (2, 2, 3)
-        // and returned an extra row. With d.v > 0, WHERE drops such rows, and d keys on it too.
+        // a.w = b.k. Merged with b's own key b.k = d.y, it implies a.w = d.y. As a regular key of
+        // LEFT JOIN d, that equality would NULL-extend the a row (5, 2) that fails only a.w = d.y,
+        // which b's row (2, 2, 3) then matches and returns an extra row. SqlOptimiser promotes d.y = a.w
+        // only as an implied key of d (impliedKey: true), so d still decides NULL extension from a.x > d.v.
+        // With d.v > 0, WHERE drops d's NULL-extended rows, so d takes d.y = a.w as a regular key.
         assertMemoryLeak(() -> {
             createTablesForOuterJoinInnerDerivedKeyNullRejection();
             final String expected = """
@@ -16371,7 +16372,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, dy, dv, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "Filter filter: d.y=a.w", "Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "condition: d.y=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns(expected);
             assertQuery("""
                     SELECT a.x ax, a.w aw, d.y dy, d.v dv, b.x bx, b.k bk, b.u bu, c.k ck
@@ -16384,7 +16386,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("condition: b.k=a.w", "condition: d.y=a.w")
-                    .withPlanNotContaining("Nested Loop")
+                    .withPlanNotContaining("Nested Loop", "impliedKey")
                     .returns(expected);
         });
     }
@@ -16484,10 +16486,12 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query.formatted("b.u > c.x"))
                     .noLeakCheck()
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
+                    .withPlanNotContaining("impliedKey")
                     .returns(expected);
             assertQuery(query.formatted("b.sh > c.x"))
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns(expected);
         });
     }
@@ -17181,7 +17185,8 @@ public class JoinTest extends AbstractCairoTest {
                             ORDER BY ax, aw, bx, bk, bu, ck
                             """.formatted(testCase[0]))
                             .noLeakCheck()
-                            .withPlanContaining("Nested Loop Left Join")
+                            .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
                             .returns("ax\taw\tbx\tbk\tbu\tck\n" + testCase[1]);
                 } catch (Throwable e) {
                     throw new AssertionError("WHERE " + testCase[0], e);
@@ -17217,14 +17222,14 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testOuterJoinInnerDerivedKeyStaysFilterWhenNullExtendedRowsSurvive() throws Exception {
         // c's keys imply a.w = b.k. Unless a later conjunct drops the rows that the outer join b
-        // NULL-extends, the key would change them, so b keeps matching without it: with no such conjunct,
-        // with a conjunct on the side that b preserves, with one on only the a side or only the b side of
-        // a FULL JOIN, with b.f = false, which the NULL-extended BOOLEAN false passes, and with a conjunct
-        // of an INNER join that runs before RIGHT JOIN b. With only b.u > 2, a.w = c.k does not drop the
-        // rows that the FULL JOIN NULL-extends on the a side, because NULL = NULL matches the c row whose k
-        // is NULL. In the last query, c2's keys imply a.w = b.k across RIGHT JOIN d, which runs between b
-        // and c2, and the conjunct b.u > 2 runs before d, so it keeps the rows that d NULL-extends. Keyed
-        // on a.w = b.k, each query returns other rows.
+        // NULL-extends, b cannot take a.w = b.k as a regular ON key because it would alter NULL
+        // extension: with no such conjunct, with a conjunct on the preserved side, with one on only
+        // the a side or only the b side of a FULL JOIN, with b.f = false (which NULL-extended BOOLEAN
+        // false passes), and with an INNER conjunct before RIGHT JOIN b. SqlOptimiser promotes
+        // a.w = b.k only as an implied key (impliedKey: true), so the hash join decides NULL extension
+        // solely from the written ON clause. In the last query, c2's keys imply a.w = b.k across
+        // RIGHT JOIN d, which runs between b and c2 while b.u > 2 runs before d and keeps d's
+        // NULL-extended rows, so b stays a nested loop without impliedKey.
         assertMemoryLeak(() -> {
             createTablesForOuterJoinInnerDerivedKeyNullRejection();
             assertQuery("""
@@ -17235,7 +17240,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             0\t1\t5\t1\t4\t1
@@ -17253,7 +17259,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             2\t1\t-1\t1\t1\t1
@@ -17271,7 +17278,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Full Join")
+                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             2\t1\t5\t1\t4\t1
@@ -17288,7 +17296,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Full Join")
+                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             0\t1\t5\t1\t4\t1
@@ -17306,7 +17315,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             -1\tnull\tnull\tnull\tnull\tnull
@@ -17321,7 +17331,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             2\t1\t5\t1\t4\t1
@@ -17340,6 +17351,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tdy\tck
                             null\tnull\tnull\tnull\tnull\tnull\tnull
@@ -17353,8 +17365,9 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testOuterJoinInnerDerivedKeyStaysFilterWithoutNullRejection() throws Exception {
         // Without a conjunct that drops the NULL-extended rows of the LEFT JOIN, the INNER-derived
-        // a.w = b.k must not decide its matching: a row of a would come back NULL-extended. The LEFT JOIN
-        // keeps the equality as a filter and runs as a nested loop. b.u IS NULL keeps NULL b rows.
+        // a.w = b.k must not decide its NULL extension: as a regular key, an a row would come back
+        // NULL-extended. SqlOptimiser promotes it as an implied key (impliedKey: true) instead, so the
+        // hash outer join keeps NULL extension tied to a.x > b.u alone. b.u IS NULL keeps NULL b rows.
         assertMemoryLeak(() -> {
             createTablesForOuterJoinInnerDerivedKey();
             final String query = """
@@ -17365,7 +17378,8 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query + "ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbk\tbu\tck
                             5\t1\t1\t3\t1
@@ -17374,7 +17388,8 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(query + "WHERE b.u IS NULL ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("ax\taw\tbk\tbu\tck\n");
         });
     }
@@ -17382,8 +17397,9 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testOuterJoinInnerDerivedKeyStaysFilterOnRightJoinWithSlaveOnlyRejection() throws Exception {
         // WHERE b.u > 0 rejects only the RIGHT join's preserved slave, so it drops no NULL-master row.
-        // The INNER-derived a.w = b.k must stay a filter: as a key, it would NULL-extend b (2, null, 5)
-        // and the INNER join would match that row to c.k = NULL, adding a spurious row.
+        // As a regular key, a.w = b.k would NULL-extend b (2, null, 5) and the INNER join would match
+        // that row to c.k = NULL, adding a spurious row. SqlOptimiser promotes a.w = b.k as an implied
+        // key (impliedKey: true), so the hash right outer join decides NULL extension from b.x > 1 alone.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w INT)");
             execute("INSERT INTO a VALUES (5, 1), (7, 3)");
@@ -17400,7 +17416,8 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5, 6
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
                             null\tnull\t0\tnull\t6\tnull

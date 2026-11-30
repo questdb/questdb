@@ -534,6 +534,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isForceBackwardScan();
 
+    // True for a LEFT, RIGHT or FULL outer join whose JoinContext holds only implied equalities promoted
+    // from a later INNER join or WHERE predicate, see SqlOptimiser.attachImpliedOuterJoinKeys(). The hash
+    // outer join cursor matches pairs on those keys and decides NULL extension from the written ON clause
+    // alone, emitting a NULL-extended row only when it also satisfies the implied keys.
+    boolean isImpliedKeyOuterJoin();
+
     boolean isLateralCountCoalesceRequired();
 
     /**
@@ -676,6 +682,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setForceBackwardScan(boolean forceBackwardScan);
 
     void setGroupByPosition(int groupByPosition);
+
+    void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin);
 
     void setIsCteModel(boolean isCteModel);
 

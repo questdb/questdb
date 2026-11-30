@@ -918,6 +918,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return delegate.isImpliedKeyOuterJoin();
+    }
+
+    @Override
     public ExpressionNode getLateralCountCoalesceGuard() {
         return delegate.getLateralCountCoalesceGuard();
     }
@@ -1284,6 +1289,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setGroupByPosition(int groupByPosition) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
         throw new UnsupportedOperationException();
     }
 
