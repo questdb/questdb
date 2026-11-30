@@ -53,6 +53,100 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
 
     @Test
+    public void testPreparedAndSimpleMonotonicChainFollowsDayChangeAndRejectsMalformed() throws Exception {
+        // Across both PG extended prepared statements and the PG simple-protocol select cache,
+        // monotonic g(ts) IN parser-accepted date-variable literals (.000Z, Z, +01:00, #XNYS)
+        // follow each run's day instead of freezing Friday's rows for Monday, while rejected
+        // date-variable literals such as '$now - 1h ', trailing empty time-list slots, and
+        // shadowed invalid timezones fail at compile time instead of falling back to static parse.
+        final long friday = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+        final long monday = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+        final String[][] dynamicCases = {
+                {
+                        "dateadd('h', 1, ts) IN '$todayT15:00:00Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 14:00:00.0,2025-01-24 14:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 14:00:00.0,2025-01-27 14:59:00.0\n"
+                },
+                {
+                        "dateadd('h', 1, ts) IN '$todayT15:00:00.000Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 14:00:00.0,2025-01-24 14:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 14:00:00.0,2025-01-27 14:59:00.0\n"
+                },
+                {
+                        "dateadd('h', 1, ts) IN '$todayT15:00:00+01:00;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 13:00:00.0,2025-01-24 13:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 13:00:00.0,2025-01-27 13:59:00.0\n"
+                },
+                {
+                        "dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n61,2025-01-24 14:00:00.0,2025-01-24 15:00:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n61,2025-01-27 14:00:00.0,2025-01-27 15:00:00.0\n"
+                },
+                {
+                        "ts + 3600000000L IN '$todayT15:00:00Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 14:00:00.0,2025-01-24 14:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 14:00:00.0,2025-01-27 14:59:00.0\n"
+                },
+                {
+                        "timestamp_floor('m', ts) IN '$todayT15:00:00Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 15:00:00.0,2025-01-24 15:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 15:00:00.0,2025-01-27 15:59:00.0\n"
+                },
+                {
+                        "to_timezone(ts, 'UTC') IN '$todayT15:00:00Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 15:00:00.0,2025-01-24 15:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 15:00:00.0,2025-01-27 15:59:00.0\n"
+                },
+                {
+                        "ts::timestamp_ns IN '$todayT15:00:00Z;1h'",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 15:00:00.0,2025-01-24 15:59:00.0\n",
+                        "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 15:00:00.0,2025-01-27 15:59:00.0\n"
+                }
+        };
+        final String[][] malformedCases = {
+                {"dateadd('h', 1, ts)", "$now - 1h ", "Unexpected characters after unit", "10"},
+                {"ts + 3600000000L", "$now - 1h ", "Unexpected characters after unit", "10"},
+                {"timestamp_floor('m', ts)", "$now - 1h ", "Unexpected characters after unit", "10"},
+                {"to_timezone(ts, 'UTC')", "$now - 1h ", "Unexpected characters after unit", "10"},
+                {"ts::timestamp_ns", "$now - 1h ", "Unexpected characters after unit", "10"},
+                {"dateadd('h', 1, ts)", "$todayT[15:00,];1h", "Empty element in time list", "1"},
+                {"dateadd('h', 1, ts)", "$todayT[15:00@UTC]@Bogus;1h", "invalid timezone: Bogus", "1"}
+        };
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            setCurrentMicros(friday);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                statement.execute("INSERT INTO base SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 60_000_000L), 1 FROM long_sequence(5_760)");
+            }
+            drainWalQueue();
+            for (String[] tc : dynamicCases) {
+                final String sql = "SELECT count(), min(ts), max(ts) FROM base WHERE " + tc[0];
+                try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                    for (int i = 0; i < 2; i++) {
+                        currentMicros = friday;
+                        assertRows(ps, tc[1]);
+                        currentMicros = monday;
+                        assertRows(ps, tc[2]);
+                    }
+                }
+            }
+            currentMicros = friday;
+            for (String[] tc : malformedCases) {
+                final String sql = "SELECT count(), min(ts), max(ts) FROM base WHERE " + tc[0] + " IN '" + tc[1] + "'";
+                final int errorPos = sql.indexOf("'$") + Integer.parseInt(tc[3]);
+                try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                    assertFails(ps, tc[2], errorPos);
+                }
+            }
+        }, () -> factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        });
+    }
+
+    @Test
     public void testPreparedBareDateVariableTickCalendarDurationFollowsNowOfEachRun() throws Exception {
         // A statement prepared once with a bind variable that holds a bare date variable expression
         // with a tick calendar and a duration selects, on the day of each run, the minutes at 15:00

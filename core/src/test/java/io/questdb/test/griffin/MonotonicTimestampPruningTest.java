@@ -1265,6 +1265,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 // literal, first timestamp, last timestamp, row count (unshifted)
                 final String[][] cases = {
                         {"$todayT15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
+                        {"$todayT15:00:00.000Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
                         {"$todayT15:00:00UTC#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
                         // 16:00:00+01:00 = 15:00:00Z (in XNYS session)
                         {"$todayT16:00:00+01:00#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
@@ -1278,6 +1279,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                         {"$today..$today+2dT15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
                         // without a tick calendar, as a date list, without a duration, and with a day filter
                         {"$todayT15:00:00Z;1h", "2025-01-24T15:00", "2025-01-24T15:59", "60"},
+                        {"$todayT15:00:00.000Z;1h", "2025-01-24T15:00", "2025-01-24T15:59", "60"},
                         {"$todayT15:00:00+01:00;1h", "2025-01-24T14:00", "2025-01-24T14:59", "60"},
                         {"[$today]T15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
                         {"$todayT15:00:00Z#XNYS", "2025-01-24T15:00", "2025-01-24T15:00", "1"},
@@ -1434,6 +1436,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     assertExceptionNoLeakCheck(nanoSql, nanoSql.indexOf("'" + c[0]), c[1]);
                     assertMinuteRows(healthy, friday);
                 }
+                // trailing whitespace after an offset unit fails across every wrapper instead of freezing
+                final String trailingSpace = "$now - 1h ";
+                for (String wrapper : wrappers) {
+                    final String sql = select + wrapper + " IN '" + trailingSpace + "'";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf("'" + trailingSpace) + 9, "Unexpected characters after unit");
+                }
+                final String trailingSpaceNano = "SELECT count(), min(ts), max(ts) FROM mn WHERE dateadd('h', 1, ts) IN '" + trailingSpace + "'";
+                assertExceptionNoLeakCheck(trailingSpaceNano, trailingSpaceNano.indexOf("'" + trailingSpace) + 9, "Unexpected characters after unit");
+                assertMinuteRows(healthy, friday);
                 // Saturday 2025-01-25 has no XNYS session, so the valid ISO 'Z' literal returns 0 rows
                 setCurrentMicros(parseMicros("2025-01-25T12:00:00.000000Z"));
                 assertMinuteRows(healthy, "count\tmin\tmax\n0\t\t\n");
@@ -1497,34 +1508,41 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try (
                     RecordCursorFactory isoZ = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
+                    RecordCursorFactory isoMillisZ = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00.000Z;1h'");
+                    RecordCursorFactory isoOffset = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00+01:00;1h'");
                     RecordCursorFactory isoZList = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00:00Z,17:00:00Z]#XNYS;1h'");
                     RecordCursorFactory slotTz = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]#XNYS;1h'");
                     RecordCursorFactory repeating = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00;1h;1d;1'")
             ) {
                 final String[][] days = {
-                        // now, isoZ / slotTz, isoZList, repeating
+                        // now, isoZ / slotTz, isoZList, repeating / isoMillisZ, isoOffset
                         {
                                 "2025-01-24T12:00:00.000000Z",
                                 "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n",
                                 "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T17:00:00.000000Z\n",
-                                "count\tmin\tmax\n60\t2025-01-24T14:00:00.000000Z\t2025-01-24T14:59:00.000000Z\n"
+                                "count\tmin\tmax\n60\t2025-01-24T14:00:00.000000Z\t2025-01-24T14:59:00.000000Z\n",
+                                "count\tmin\tmax\n60\t2025-01-24T13:00:00.000000Z\t2025-01-24T13:59:00.000000Z\n"
                         },
                         {
                                 "2025-01-25T12:00:00.000000Z",
                                 "count\tmin\tmax\n0\t\t\n",
                                 "count\tmin\tmax\n0\t\t\n",
-                                "count\tmin\tmax\n60\t2025-01-25T14:00:00.000000Z\t2025-01-25T14:59:00.000000Z\n"
+                                "count\tmin\tmax\n60\t2025-01-25T14:00:00.000000Z\t2025-01-25T14:59:00.000000Z\n",
+                                "count\tmin\tmax\n60\t2025-01-25T13:00:00.000000Z\t2025-01-25T13:59:00.000000Z\n"
                         },
                         {
                                 "2025-01-27T12:00:00.000000Z",
                                 "count\tmin\tmax\n61\t2025-01-27T14:00:00.000000Z\t2025-01-27T15:00:00.000000Z\n",
                                 "count\tmin\tmax\n122\t2025-01-27T14:00:00.000000Z\t2025-01-27T17:00:00.000000Z\n",
-                                "count\tmin\tmax\n60\t2025-01-27T14:00:00.000000Z\t2025-01-27T14:59:00.000000Z\n"
+                                "count\tmin\tmax\n60\t2025-01-27T14:00:00.000000Z\t2025-01-27T14:59:00.000000Z\n",
+                                "count\tmin\tmax\n60\t2025-01-27T13:00:00.000000Z\t2025-01-27T13:59:00.000000Z\n"
                         }
                 };
                 for (String[] day : days) {
                     setCurrentMicros(parseMicros(day[0]));
                     assertFactory(isoZ).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[1]);
+                    assertFactory(isoMillisZ).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[3]);
+                    assertFactory(isoOffset).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[4]);
                     assertFactory(isoZList).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[2]);
                     assertFactory(slotTz).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[1]);
                     assertFactory(repeating).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[3]);
