@@ -735,6 +735,23 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaxCopyUnderUnlimitedTrackerReplays() throws Exception {
+        // No allocation can pass a limit, so the copy is no reclaimer: it copies every row and replays them.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 100, 1);
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            Assert.assertTrue(tracker.getUsed() > 0);
+            assertLaxRows(cursor, 900, 101);
+            Assert.assertFalse(cursor.hasNext());
+            cursor.toTop();
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+    }
+
+    @Test
     public void testLaxCopyWithoutTrackerReplays() throws Exception {
         // In a context without a memory tracker, as SqlExecutionContext has by default, nothing can free the copy, and
         // a rewind replays it.

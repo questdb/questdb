@@ -493,6 +493,15 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testUnlimitedTrackerTakesNoReclaimer() throws Exception {
+        // No allocation passes a limit, so the tracker would never ask a reclaimer.
+        assertWithReclaimers(0, (tracker, reclaimers) -> {
+            Assert.assertFalse(tracker.addReclaimer(new BlockReclaimer(tracker, 0)));
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+        });
+    }
+
+    @Test
     public void testUnlimitedTrackerNeverBreaches() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {

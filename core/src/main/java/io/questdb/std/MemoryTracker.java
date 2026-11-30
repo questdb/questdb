@@ -88,9 +88,13 @@ public abstract class MemoryTracker implements Closeable {
      * Registers memory that the workload holds only to save work and could free, such as a copy of rows it can
      * compute again. Once an allocation would pass a limit, the tracker asks every reclaimer to free its memory and
      * tries once more before it fails, so such memory never fails an allocation the workload needs. Returns false when
-     * the tracker holds {@link #MAX_RECLAIMER_COUNT} reclaimers; the caller's memory then counts as any other.
+     * no allocation can pass a limit, so the tracker never asks reclaimers, or when the tracker holds
+     * {@link #MAX_RECLAIMER_COUNT} reclaimers; the caller's memory then counts as any other.
      */
     public final boolean addReclaimer(Reclaimer reclaimer) {
+        if (!hasLimit()) {
+            return false;
+        }
         for (int i = 0; i < MAX_RECLAIMER_COUNT; i++) {
             if (reclaimers.compareAndSet(i, null, reclaimer)) {
                 return true;
@@ -329,6 +333,11 @@ public abstract class MemoryTracker implements Closeable {
                 nativeAllocators[i] = 0;
             }
         }
+    }
+
+    // Whether an allocation can pass a limit. A Resource Group tracker's limits may change at any time.
+    private boolean hasLimit() {
+        return Unsafe.getLongVolatile(nativeAddress + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC || getLimit() > 0;
     }
 
     // Asks every reclaimer to free its memory, see addReclaimer().

@@ -245,7 +245,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private boolean isOwnerCopying;
         // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyLock.
         // A thread that took the cursor from the tracker before stopReclaims() removed it may call reclaim() later, and
-        // finds it off.
+        // finds it off. While it is off, the owner copies without the lock.
         private volatile boolean isReclaimable;
         private @Nullable MemoryTracker memoryTracker;
         // A thread that frees the copy writes it under copyLock, as the owner does while the cursor is a reclaimer.
@@ -410,22 +410,32 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 stopReclaims();
                 return false;
             }
-            synchronized (copyLock) {
-                isOwnerCopying = true;
-                try {
-                    if (state == STATE_COPYING) {
-                        rows.put(baseRecord);
+            if (isReclaimable) {
+                synchronized (copyLock) {
+                    isOwnerCopying = true;
+                    try {
+                        copyRow();
+                    } finally {
+                        isOwnerCopying = false;
                     }
-                } catch (CacheLimitException e) {
-                    freeCopy();
-                } finally {
-                    isOwnerCopying = false;
                 }
+            } else {
+                copyRow();
             }
             if (state == STATE_STREAMING) {
                 stopReclaims();
             }
             return true;
+        }
+
+        private void copyRow() {
+            try {
+                if (state == STATE_COPYING) {
+                    rows.put(baseRecord);
+                }
+            } catch (CacheLimitException e) {
+                freeCopy();
+            }
         }
 
         // Frees the copy under copyLock. A thread that waits for the lock to free the copy itself then tries its

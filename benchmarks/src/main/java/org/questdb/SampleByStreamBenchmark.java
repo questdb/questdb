@@ -81,6 +81,12 @@ public class SampleByStreamBenchmark {
     public int frameRows;
     @Param({"0"})
     public int gapEvery;
+    // The LIMIT of the query, 0 for none. A negative LIMIT reads the SAMPLE BY twice, through a copy of its rows.
+    @Param({"0"})
+    public int limit;
+    // The query memory limit, 0 for none, as the server sets by default.
+    @Param({"0"})
+    public long memoryLimit;
     @Param({"0"})
     public int nullEvery;
     @Param({"2000000"})
@@ -142,6 +148,11 @@ public class SampleByStreamBenchmark {
                 @Override
                 public int getSqlPageFrameMinRows() {
                     return frameRows;
+                }
+
+                @Override
+                public long getQueryMemoryLimitBytes() {
+                    return memoryLimit;
                 }
 
                 @Override
@@ -212,7 +223,8 @@ public class SampleByStreamBenchmark {
             factory = compiler.compile("select " + (isHashControl ? "" : "ts, ") + select + " from trades "
                     + (isFiltered ? "where v % " + filterModulo + ("filtered_gaps".equals(workload) ? " <> 0 " : " = 0 ") : "")
                     + (isHashControl ? "" : "sample by " + bucket + " fill(" + fill + ") align to calendar time zone '" + timeZone + "'")
-                    + ("filtered_desc".equals(workload) ? " order by ts desc limit 10" : ""), context).getRecordCursorFactory();
+                    + ("filtered_desc".equals(workload) ? " order by ts desc limit 10" : "")
+                    + (limit != 0 ? " limit " + limit : ""), context).getRecordCursorFactory();
             columnTypes = new int[factory.getMetadata().getColumnCount()];
             for (int i = 0; i < columnTypes.length; i++) {
                 columnTypes[i] = ColumnType.tagOf(factory.getMetadata().getColumnType(i));
