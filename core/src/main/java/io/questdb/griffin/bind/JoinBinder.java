@@ -367,10 +367,10 @@ final class JoinBinder implements Mutable {
     /**
      * Validates the types of the keys an input joins by, unless equalities a later INNER input implies key it, see
      * {@link JoinDependency#hasImpliedKeys}, and the equalities its ON clause states filter it instead. Of the keys
-     * whose columns cannot key the input and that share a column, the error names the last; a key that a map key
-     * cannot hold, see {@link BindContext#validateKeyType}, fails at its slave column.
+     * whose columns cannot key the input and that share a column, the error names the last; each key that can, it
+     * records at its slave column, see {@link BindContext#addKey}.
      */
-    private static void validateJoinKeys(JoinPlan join, JoinDependency dependency) throws SqlException {
+    private static void validateJoinKeys(BindContext ctx, JoinPlan join, JoinDependency dependency) throws SqlException {
         if (dependency == null || dependency.hasImpliedKeys()) {
             return;
         }
@@ -380,7 +380,7 @@ final class JoinBinder implements Mutable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
             if (JoinGraphBuilder.isKeyable(join, key)) {
-                BindContext.validateKeyType(slaveOutput.getColumnType(slaveOutput.getColumnIndexById(key.getColumnId(slave))), key.getPosition(slave));
+                ctx.addKey(slaveOutput.getColumnType(slaveOutput.getColumnIndexById(key.getColumnId(slave))), key.getPosition(slave));
             } else if (!hasLaterUnkeyableKey(join, keys, i)) {
                 throw SqlException.$(key.getPosition(slave), "join column type mismatch");
             }
@@ -582,7 +582,7 @@ final class JoinBinder implements Mutable {
                 if (step.getJoinType().isTemporal()) {
                     validateTimeSeriesTimestamps(step.getPosition(), timestampId, step.getInput());
                 }
-                validateJoinKeys(join, dependency);
+                validateJoinKeys(ctx, join, dependency);
                 validateTemporalKeys(step, dependency, timestampId);
                 if (step.getJoinType().isBarrier()) {
                     bindJoinOnResidual(scope.joinOnNodes.getQuick(i), join, step, source, i, executionContext);

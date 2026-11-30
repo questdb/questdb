@@ -203,17 +203,6 @@ final class AggregateBinder implements Mutable {
         return !(expression instanceof CursorExpression);
     }
 
-    /**
-     * Rejects a column of the tuple a DISTINCT keys its rows by, see {@link BindContext#validateKeyType}, at the
-     * expression that computes it.
-     */
-    private static void validateDistinctKeys(ProjectPlan tuple) throws SqlException {
-        final OutputSchema output = tuple.getOutput();
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            BindContext.validateKeyType(output.getColumnType(i), tuple.getExpressions().getQuick(i).getPosition());
-        }
-    }
-
     private void addAggregateInputColumns(BoundExpression expression, ProjectPlan project) {
         if (expression instanceof ColumnExpression column) {
             if (project.getOutput().getColumnIndexById(column.getColumnId()) < 0) {
@@ -241,6 +230,17 @@ final class AggregateBinder implements Mutable {
         }
     }
 
+    /**
+     * Records each column of the tuple a DISTINCT keys its rows by, see {@link BindContext#addKey}, at the expression
+     * that computes it.
+     */
+    private void addDistinctKeys(ProjectPlan tuple) {
+        final OutputSchema output = tuple.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            ctx.addKey(output.getColumnType(i), tuple.getExpressions().getQuick(i).getPosition());
+        }
+    }
+
     private void addGroupingExpression(ExpressionNode expression, QueryModel model, QueryModel source, GroupingPlan aggregate, SqlExecutionContext context) throws SqlException {
         addGroupingExpression(expression, null, false, model, source, aggregate, context);
     }
@@ -259,7 +259,7 @@ final class AggregateBinder implements Mutable {
                     continue;
                 }
                 if (LogicalPlans.groupingColumnIndex(aggregate, input.getColumnId(i)) < 0) {
-                    BindContext.validateKeyType(input.getColumnType(i), expression.position);
+                    ctx.addKey(input.getColumnType(i), expression.position);
                     scope.groupingNodes.add(null);
                     aggregate.getGroupingExpressions().add(ctx.planNodes.columns.next().of(input.getColumnId(i), input.getColumnType(i), expression.position));
                     aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(input.getColumnName(i)), input.getColumnType(i), input.getMetadata(i), false);
@@ -288,7 +288,7 @@ final class AggregateBinder implements Mutable {
             scope.aggregateProjectionExpressions.put(expression, bound);
             return;
         }
-        BindContext.validateKeyType(bound.getDataType(), expression.position);
+        ctx.addKey(bound.getDataType(), expression.position);
         scope.groupingNodes.add(expression);
         aggregate.getGroupingExpressions().add(bound);
         final int index = bound instanceof ColumnExpression ref ? input.getColumnIndexById(ref.getColumnId()) : -1;
@@ -621,7 +621,7 @@ final class AggregateBinder implements Mutable {
                 scope.orderOutputIndexes.add(index);
             }
         }
-        validateDistinctKeys(tuple);
+        addDistinctKeys(tuple);
         final DistinctPlan distinct = ctx.planNodes.distincts.next().of(tuple, model.getModelPosition());
         distinct.deriveOutput();
         ctx.stopTimestampIntrinsics(distinct.getOutput());
@@ -1859,7 +1859,7 @@ final class AggregateBinder implements Mutable {
                 if (isGroupingExplicit) {
                     throw SqlException.$(model.getModelPosition(), "not enough columns in group by");
                 }
-                BindContext.validateKeyType(bound.getDataType(), expression.position);
+                ctx.addKey(bound.getDataType(), expression.position);
                 scope.groupingNodes.add(expression);
                 aggregate.getGroupingExpressions().add(bound);
                 aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(aggregateOutputName(expression, model)), bound.getDataType(), false);
@@ -2004,7 +2004,7 @@ final class AggregateBinder implements Mutable {
                 scope.orderOutputIndexes.add(index);
             }
         }
-        validateDistinctKeys(original);
+        addDistinctKeys(original);
         final DistinctPlan distinct = ctx.planNodes.distincts.next().of(original, model.getModelPosition());
         distinct.deriveOutput();
         ctx.stopTimestampIntrinsics(distinct.getOutput());
