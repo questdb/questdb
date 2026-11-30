@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FunctionArray;
 import io.questdb.cairo.sql.BindVariableService;
@@ -125,6 +126,7 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.RequirementFact;
@@ -168,6 +170,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final IntList argTypes = new IntList();
     // two slots per open capture, see beginRequirementCapture(): its administrative fact, then its non-deterministic one
     private final ObjList<RequirementFact> capturedFacts = new ObjList<>();
+    private final ComparedInstant comparedInstant = new ComparedInstant();
     private final CairoConfiguration configuration;
     private final ObjList<Function> equalityArgs = new ObjList<>();
     private final IntList equalityPositions = new IntList();
@@ -1785,9 +1788,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return ex;
     }
 
-    private static long parseDate(CharSequence str, int position) throws SqlException {
+    /**
+     * The DATE constant text reads as: the last DATE not after the instant it spells, by the rule a comparison reads text
+     * by, see {@link ComparedInstant#ofText}.
+     */
+    private long parseDate(CharSequence str, int position) throws SqlException {
+        final TimestampDriver driver = MillisTimestampDriver.INSTANCE;
         try {
-            return MillisTimestampDriver.floor(str);
+            return comparedInstant.ofText(driver, str).getFloor(driver);
         } catch (NumericException e) {
             throw SqlException.invalidDate(str, position);
         }

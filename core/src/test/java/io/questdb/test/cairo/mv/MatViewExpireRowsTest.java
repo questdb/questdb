@@ -1457,12 +1457,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         // TIMESTAMP reads '2026' as the year, and a function's TIMESTAMP parameter as an epoch number. Row 1 holds
         // values that convert, row 2 NULL, row 3 values that do not convert.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, k INT, v DOUBLE, i INT, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base (ts TIMESTAMP, k INT, v DOUBLE, i INT, s STRING, vc VARCHAR, sym SYMBOL, d DATE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
                     INSERT INTO base VALUES
-                    ('2024-01-01T00:00:00.000000Z', 1, 1.0, 1, '2', '2', '2024-01-01T00:00:00.000000Z'),
-                    ('2024-01-02T00:00:00.000000Z', 2, 1.0, 1, NULL, NULL, NULL),
-                    ('2024-01-03T00:00:00.000000Z', 3, 1.0, 1, 'abc', 'abc', 'abc')
+                    ('2024-01-01T00:00:00.000000Z', 1, 1.0, 1, '2', '2', '2024-01-01T00:00:00.000000Z', '2024-01-01'),
+                    ('2024-01-02T00:00:00.000000Z', 2, 1.0, 1, NULL, NULL, NULL, NULL),
+                    ('2024-01-03T00:00:00.000000Z', 3, 1.0, 1, 'abc', 'abc', 'abc', '2024-01-03')
                     """);
             drainWalAndMatViewQueues();
             final String[][] policies = {
@@ -1485,6 +1485,10 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     {"ts < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"i < to_str(now(), 'yyyy')", ""},
                     {"ts < to_str(now(), 'yyyy')", ""},
+                    // a comparison with a DATE reads '2026' as the year too, and rejected text as NULL
+                    {"d < to_str(now(), 'yyyy')", "2\n"},
+                    {"d < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
+                    {"d BETWEEN to_str(now(), 'yyyy') AND '2025'", "1\n2\n3\n"},
                     {"dateadd('d', 1, to_str(now(), 'yyyy')) > ts", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'yyyy')", "1\n2\n3\n"},
@@ -1511,6 +1515,9 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }
             assertQuery("SELECT k FROM base WHERE sym::timestamp < '2025-01-01'").noLeakCheck().returns("k\n1\n");
             assertQuery("SELECT k FROM base WHERE ts < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n2\n3\n");
+            assertQuery("SELECT k FROM base WHERE d < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n3\n");
+            final String dateText = "SELECT k FROM base WHERE d < to_str(now(), 'dd/MM/yyyy')";
+            assertExceptionNoLeakCheck(dateText, dateText.indexOf("to_str"), "inconvertible value: `");
             assertQuery("SELECT k FROM base WHERE dateadd('d', 1, to_str(now(), 'yyyy')) > ts").noLeakCheck().returns("k\n");
             final String inText = "SELECT k FROM base WHERE ts IN to_str(now(), 'dd/MM/yyyy')";
             assertExceptionNoLeakCheck(inText, inText.indexOf("to_str"), "Invalid date");
