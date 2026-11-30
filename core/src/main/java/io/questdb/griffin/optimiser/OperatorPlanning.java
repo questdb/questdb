@@ -160,6 +160,25 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The algorithm of a consumer of {@code input} that keeps copies of its rows unless they have a value no copy
+     * holds: {@code copied} when a copy holds every column of the input, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}; else {@code byRowId}, when the consumer has one, which reads the
+     * rows back by row id, where the input finds random access, of its own or from a copy under the column no copy
+     * holds, see {@link #isRandomAccessible}; else no algorithm of the consumer carries the column, see
+     * {@link #copyRejection}.
+     */
+    private static <T> T copyFallback(LogicalPlan input, T copied, @Nullable T byRowId, String action) throws SqlException {
+        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
+        if (rejectedIndex < 0) {
+            return copied;
+        }
+        if (byRowId != null && isRandomAccessible(input)) {
+            return byRowId;
+        }
+        throw copyRejection(input, rejectedIndex, action);
+    }
+
+    /**
      * The error for an operator that would {@code action} the rows of {@code input} but can neither keep copies of
      * them nor read them back by row id: the column at {@code rejectedIndex} holds a value no copy holds, see
      * {@link PlanToFactoryRules#copyRejectedColumn}, such as the RECORD of a cursor function in the select list, and
@@ -481,7 +500,7 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Rejects the full-fat temporal join step whose slave has a column the join cannot carry, see
+     * Rejects the full-fat temporal join step whose map value cannot hold a slave column, see
      * {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}.
      */
     private static void validateFullFatTemporalSlave(JoinInput step) throws SqlException {
@@ -647,7 +666,7 @@ final class OperatorPlanning implements Mutable {
      */
     private HorizonJoinPlan.Algorithm horizonAlgorithm(HorizonJoinPlan horizon, boolean hasParallelFunctions) throws SqlException {
         final LogicalPlan master = horizon.getMaster();
-        final boolean isRandomAccess = isRandomAccess(master) || isRandomAccessCopyable(master);
+        final boolean isRandomAccess = isRandomAccessible(master);
         HorizonJoinPlan.Algorithm algorithm = HorizonJoinPlan.Algorithm.SERIAL;
         if (isParallelHorizon(horizon, hasParallelFunctions, isRandomAccess)) {
             if (isPageFrameSource(master)) {
@@ -682,13 +701,11 @@ final class OperatorPlanning implements Mutable {
      * Whether the fill reads its input in the order the input delivers: ascending by the bucket, see
      * {@link PhysicalProperties#isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
      * {@link PlanToFactoryRules#isPrevRowRead}, needs an input with random access as well, or a copy that gives it, see
-     * {@link #copyInput}. Adds to {@code proof} the steps the order relies on.
+     * {@link #isRandomAccessible}. Adds to {@code proof} the steps the order relies on.
      */
     static boolean isFillInputOrdered(FillPlan fill, OrderProof proof) {
-        final LogicalPlan input = fill.getChild();
         return PhysicalProperties.isFillBucketOrdered(fill, proof)
-                && (!PlanToFactoryRules.isPrevRowRead(fill) || PhysicalProperties.supportsRandomAccess(input) == PhysicalProperties.Capability.YES
-                || isRandomAccessCopyable(input));
+                && (!PlanToFactoryRules.isPrevRowRead(fill) || isRandomAccessible(fill.getChild()));
     }
 
     /**
@@ -1362,39 +1379,31 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Decides how the relational join step at {@code inputIndex} joins: by the markout join, see
-     * {@link PhysicalProperties#isMarkoutEligible}, by a nested loop without keys, else by a light hash join over a
-     * slave it reads back by row id, from a copy where one gives the slave random access, see
-     * {@link #isRandomAccessCopyable}, or by a hash join that keeps copies of the slave rows. A slave with a column no
-     * copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, and no random access is the input an INNER light
-     * hash join streams while it hashes its master, see {@link BuildSide#MASTER}; no other join carries the column, see
-     * {@link #copyRejection}.
+     * {@link PhysicalProperties#isMarkoutEligible}, over a master that finds random access, see
+     * {@link #isMasterRandomAccessible}, by a nested loop without keys, else by a light hash join over a slave it reads
+     * back by row id, see {@link #isRandomAccessible}, or one that hashes its master and streams a slave nothing else
+     * carries, see {@link #isMasterBuildForced}, or by a hash join that keeps copies of the slave rows, see
+     * {@link #copyFallback}.
      */
     private void planRelationalStep(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final LogicalPlan slave = step.getInput();
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
         step.setNullKeyCheck(PlanToFactoryRules.isMasterNullKeyChecked(step) ? nullKeyCheck(step, master) : null);
         final OrderProof proof = this.proof.open();
-        if (proof.pinIf(PhysicalProperties.isMarkoutEligible(join, inputIndex, step, proof)
-                && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
-                || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput())))) {
+        if (proof.pinIf(PhysicalProperties.isMarkoutEligible(join, inputIndex, step, proof) && isMasterRandomAccessible(join, inputIndex))) {
             step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
             final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
-            final int rejectedIndex = isSlaveEmptied ? -1 : PlanToFactoryRules.copyRejectedColumn(slave.getOutput());
-            if (!isFullFatJoins && (isSlaveEmptied || isRandomAccess(slave) || isRandomAccessCopyable(slave))) {
+            if (!isFullFatJoins && (isSlaveEmptied || isRandomAccessible(slave))) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 planLightBuildSide(join, inputIndex, step);
-            } else if (rejectedIndex < 0) {
-                step.setAlgorithm(JoinInput.Algorithm.HASH);
-            } else if (!isFullFatJoins && step.getJoinType() == JoinKind.INNER
-                    && (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
-                    || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput()))) {
+            } else if (!isFullFatJoins && isMasterBuildForced(join, inputIndex, step)) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 step.setBuildSide(BuildSide.MASTER);
             } else {
-                throw copyRejection(slave, rejectedIndex, "join");
+                step.setAlgorithm(isSlaveEmptied ? JoinInput.Algorithm.HASH : copyFallback(slave, JoinInput.Algorithm.HASH, null, "join"));
             }
         }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
@@ -1649,24 +1658,12 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The sort of an input that does not deliver the sort's order: the light sort, which reads the rows back by row id,
-     * over an input with random access, else the sort of copies of the rows. A column no copy holds, see
-     * {@link PlanToFactoryRules#copyRejectedColumn}, such as the RECORD of a cursor function in the select list, leaves
-     * the light sort over a copy that gives the input random access under that column, see
-     * {@link #isRandomAccessCopyable}, which the consumer reads, see {@link #copyInput}; where no copy gives it, no
-     * sort carries the column, see {@link #copyRejection}.
+     * over an input with random access, else the sort of copies of the rows, or the light sort over a copy that gives
+     * the input random access under a column no copy holds, see {@link #copyFallback}, which the consumer reads, see
+     * {@link #copyInput}.
      */
     private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
-        if (isRandomAccess(input)) {
-            return SortPlan.Algorithm.LIGHT;
-        }
-        final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
-        if (rejectedIndex < 0) {
-            return SortPlan.Algorithm.MATERIALIZED;
-        }
-        if (isRandomAccessCopyable(input)) {
-            return SortPlan.Algorithm.LIGHT;
-        }
-        throw copyRejection(input, rejectedIndex, "sort");
+        return isRandomAccess(input) ? SortPlan.Algorithm.LIGHT : copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
     }
 
     /**
@@ -1716,24 +1713,27 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * The ASOF or LT join the generator builds: full-fat when full-fat joins are asked for. Over a slave without random
-     * access, a linear scan of a copy of the slave, see {@link #copyInput}, in place of a full-fat join that cannot
-     * carry a slave column, see {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}, or, over the rows of a stream
-     * GROUP BY, would expose slave keys of another type than the master's in the master's type; full-fat otherwise.
-     * Over a slave with random access, one that steals the filter of its slave, one that reads the time frames of its
-     * slave unless the {@code asof_linear} hint asks for a linear scan or an LT join is keyed, and a linear scan of the
-     * slave otherwise.
+     * access, a linear scan of a copy of the slave, see {@link #copyInput}, in place of a full-fat join whose map value
+     * cannot hold a slave column, see {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}, or, over the rows of a
+     * stream GROUP BY, would expose slave keys of another type than the master's in the master's type; full-fat
+     * otherwise. Both keep copies of the slave rows, so a slave column no copy holds leaves the linear scan over a copy
+     * that gives the slave random access under that column, see {@link #copyFallback}. Over a slave with random
+     * access, one that steals the filter of its slave, one that reads the time frames of its slave unless the
+     * {@code asof_linear} hint asks for a linear scan or an LT join is keyed, and a linear scan of the slave otherwise.
      */
-    private JoinInput.Algorithm temporalAlgorithm(JoinPlan join, int inputIndex, JoinInput step) {
+    private JoinInput.Algorithm temporalAlgorithm(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final LogicalPlan slave = step.getInput();
         if (isFullFatJoins) {
-            return JoinInput.Algorithm.FULL_FAT_TEMPORAL;
+            return copyFallback(slave, JoinInput.Algorithm.FULL_FAT_TEMPORAL, null, "join");
         }
         if (!isRandomAccess(slave)) {
-            final boolean isRejected = PlanToFactoryRules.fullFatTemporalRejectedColumn(step) >= 0;
-            final boolean isStreamCopied = isRandomAccessCopyable(slave)
-                    && (isRejected || hasMixedKeyTypes(join.getOrderedInputs().getQuick(inputIndex - 1).getOutput(), step));
-            return isStreamCopied || isRejected && PlanToFactoryRules.copyRejectedColumn(slave.getOutput()) < 0
-                    ? JoinInput.Algorithm.TEMPORAL : JoinInput.Algorithm.FULL_FAT_TEMPORAL;
+            final boolean isValueRejected = PlanToFactoryRules.fullFatTemporalRejectedColumn(step) >= 0;
+            if ((isValueRejected || hasMixedKeyTypes(join.getOrderedInputs().getQuick(inputIndex - 1).getOutput(), step))
+                    && isRandomAccessCopyable(slave)) {
+                return JoinInput.Algorithm.TEMPORAL;
+            }
+            return copyFallback(slave, isValueRejected ? JoinInput.Algorithm.TEMPORAL : JoinInput.Algorithm.FULL_FAT_TEMPORAL,
+                    JoinInput.Algorithm.TEMPORAL, "join");
         }
         if ((step.getHints() & JoinInput.HINT_ASOF_LINEAR) != 0) {
             return JoinInput.Algorithm.TEMPORAL;
@@ -1889,10 +1889,9 @@ final class OperatorPlanning implements Mutable {
      * The window factory: the streaming one when every window function evaluates in one pass over rows its input
      * delivers in the window's order; else the light cached one when the configuration enables it and encoded sorts,
      * the input supports random access, every window that orders its own rows sorts by keys that encode and every
-     * window result is fixed-width; else the cached one, which keeps copies of the input rows. An input with a column
-     * no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, takes the light cached one over a copy that
-     * gives it random access, see {@link #isRandomAccessCopyable}, where the window has its shape; no other window
-     * carries the column, see {@link #copyRejection}.
+     * window result is fixed-width; else the cached one, which keeps copies of the input rows, or, where the window has
+     * the light shape, the light cached one over a copy that gives the input random access under a column no copy
+     * holds, see {@link #copyFallback}.
      */
     private WindowPlan.Algorithm windowAlgorithm(WindowPlan window) throws SqlException {
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
@@ -1903,14 +1902,7 @@ final class OperatorPlanning implements Mutable {
                 if (isLightShape && isKnownYes(PhysicalProperties.supportsRandomAccess(input))) {
                     return WindowPlan.Algorithm.CACHED_LIGHT;
                 }
-                final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input.getOutput());
-                if (rejectedIndex < 0) {
-                    return WindowPlan.Algorithm.CACHED;
-                }
-                if (isLightShape && isRandomAccessCopyable(input)) {
-                    return WindowPlan.Algorithm.CACHED_LIGHT;
-                }
-                throw copyRejection(input, rejectedIndex, "cache window");
+                return copyFallback(input, WindowPlan.Algorithm.CACHED, isLightShape ? WindowPlan.Algorithm.CACHED_LIGHT : null, "cache window");
             }
         }
         return WindowPlan.Algorithm.STREAMING;
@@ -2035,6 +2027,28 @@ final class OperatorPlanning implements Mutable {
         return fill.size() == 1 && fill.getQuick(0) == FillMode.LINEAR;
     }
 
+    /**
+     * True when the INNER hash join step at {@code inputIndex} hashes its master and streams its slave, see
+     * {@link BuildSide#MASTER}, as no other hash join carries the slave: the slave has a column no copy holds, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}, and finds no random access, see {@link #isRandomAccessible},
+     * while its master does, see {@link #isMasterRandomAccessible}.
+     */
+    static boolean isMasterBuildForced(JoinPlan join, int inputIndex, JoinInput step) {
+        final LogicalPlan slave = step.getInput();
+        return step.getJoinType() == JoinKind.INNER && PlanToFactoryRules.copyRejectedColumn(slave.getOutput()) >= 0
+                && !isRandomAccessible(slave) && isMasterRandomAccessible(join, inputIndex);
+    }
+
+    /**
+     * True when a join step at {@code inputIndex} that reads its master, the first {@code inputIndex} ordered inputs,
+     * by row id finds random access: the master has it, or, for the first step, a copy gives it to the first input,
+     * see {@link #copyStepInputs}.
+     */
+    static boolean isMasterRandomAccessible(JoinPlan join, int inputIndex) {
+        return PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES
+                || inputIndex == 1 && isRandomAccessCopyable(join.getOrderedInputs().getQuick(0).getInput());
+    }
+
     static boolean isPageFrameSource(LogicalPlan plan) {
         return PhysicalProperties.supportsPageFrameCursor(plan) == PhysicalProperties.Capability.YES;
     }
@@ -2054,6 +2068,14 @@ final class OperatorPlanning implements Mutable {
      */
     static boolean isParallelWindowJoinStep(WindowJoinStep step) {
         return !hasNoParallelism(step.getAggregates()) && isKnownYes(PhysicalProperties.supportsConcurrentTimeFrameCursor(step.getSlave()));
+    }
+
+    /**
+     * True when a consumer that reads the rows of the plan by row id finds random access: the plan has it, or a copy
+     * gives it, see {@link #isRandomAccessCopyable}.
+     */
+    static boolean isRandomAccessible(LogicalPlan plan) {
+        return PhysicalProperties.supportsRandomAccess(plan) == PhysicalProperties.Capability.YES || isRandomAccessCopyable(plan);
     }
 
     /**

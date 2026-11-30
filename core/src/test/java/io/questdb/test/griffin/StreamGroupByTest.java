@@ -2141,7 +2141,8 @@ public class StreamGroupByTest extends AbstractCairoTest {
                 try (RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
                     Assert.fail();
                 } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "right side column 'r' is of unsupported type");
+                    Assert.assertEquals(sql.indexOf("pg_catalog"), e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot join rows with a RECORD column [column=r]");
                 }
             }
             context.setStreamGroupByEnabled(true);
@@ -2222,10 +2223,12 @@ public class StreamGroupByTest extends AbstractCairoTest {
                         2024-01-01T01:20:00.000000Z\t2
                         """);
                 // Neither a copy nor the full-fat join can hold the RECORD of a slave without random access.
-                try (RecordCursorFactory ignored = compiler.compile("SELECT a.ts, (b.r).oid o FROM t a ASOF JOIN ((SELECT ts, v, pg_catalog.pg_database() r FROM t) TIMESTAMP(ts)) b ON (v)", context).getRecordCursorFactory()) {
+                final String recordSlave = "SELECT a.ts, (b.r).oid o FROM t a ASOF JOIN ((SELECT ts, v, pg_catalog.pg_database() r FROM t) TIMESTAMP(ts)) b ON (v)";
+                try (RecordCursorFactory ignored = compiler.compile(recordSlave, context).getRecordCursorFactory()) {
                     Assert.fail();
                 } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "right side column 'r' is of unsupported type");
+                    Assert.assertEquals(recordSlave.indexOf("pg_catalog"), e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot join rows with a RECORD column [column=r]");
                 }
                 final String streamMaster = "SELECT a.c FROM (SELECT x, count() c FROM long_sequence(2) GROUP BY x) a JOIN long_sequence(2) b ON a.x = b.x LIMIT -1";
                 assertRows(compiler, context, streamMaster, """

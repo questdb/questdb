@@ -465,6 +465,45 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTemporalJoinOfCursorColumnSlaveRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String joinType : new String[]{"ASOF", "LT"}) {
+                for (String on : new String[]{"", " ON (x)"}) {
+                    for (String slave : new String[]{"(SELECT ts, x, pg_catalog.pg_class() r FROM t)", "((SELECT ts, x, pg_catalog.pg_class() r FROM t) TIMESTAMP(ts))"}) {
+                        final String sql = "SELECT * FROM t a " + joinType + " JOIN " + slave + " b" + on;
+                        assertCursorColumnJoinRejected(sql);
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            compiler.setFullFatJoins(true);
+                            try {
+                                compiler.compile(sql, sqlExecutionContext);
+                                Assert.fail("full-fat temporal join copies a RECORD column");
+                            } catch (SqlException e) {
+                                Assert.assertEquals(sql.indexOf("pg_catalog"), e.getPosition());
+                                TestUtils.assertContains(e.getFlyweightMessage(), "cannot join rows with a RECORD column [column=r]");
+                            }
+                        }
+                    }
+                }
+            }
+            final String masterRecord = "SELECT a.x, a.r, b.x bx FROM (SELECT ts, x, pg_catalog.pg_class() r FROM t) a ASOF JOIN t b";
+            assertPlanned(engine, sqlExecutionContext, masterRecord, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.TEMPORAL_TIME_FRAME, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            final long classCount = rowCount("SELECT * FROM pg_catalog.pg_class()");
+            final StringBuilder expected = new StringBuilder("x\tr\tbx\n");
+            for (int x = 1; x <= 4; x++) {
+                for (long i = 0; i < classCount; i++) {
+                    expected.append(x).append("\t\t").append(x).append('\n');
+                }
+            }
+            assertQuery(masterRecord)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expected.toString());
+        });
+    }
+
+    @Test
     public void testInsertAsSelectSwappableJoin() throws Exception {
         assertMemoryLeak(() -> {
             createSwappableJoinTables();
