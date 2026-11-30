@@ -99,8 +99,9 @@ import java.util.regex.Pattern;
  * The {@code testSetOperation*} pins cover {@link SetOperationClause}: set
  * operations whose branches give one column different types -- SYMBOL beside
  * TIMESTAMP among them, which the set unifies to STRING -- under a WHERE or
- * JOIN ON over that column, and the fenced form QueryRunner compares each of
- * them with.
+ * JOIN ON over that column, the fenced form QueryRunner compares each of
+ * them with, and the bind form, whose time constants bind as timestamps and as
+ * STRING or VARCHAR text.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -161,8 +162,18 @@ public class FilterShapeCoverageTest {
     private static final String SET_BRANCH_REST = " v\\d?, k id\\d? FROM \\w+(?:(?! (?:UNION|EXCEPT|INTERSECT) ).)*";
     private static final long SET_OPERATION_SEED0 = 0x5eed;
     private static final long SET_OPERATION_SEED1 = 0x5e7;
+    // The bind form of every query of SET_OPERATION_CORPUS, each line followed by
+    // " --" and its " bN=value" bindings.
+    private static final String SET_OPERATION_BIND_CORPUS = generateSetOperationBindCorpus();
     private static final String SET_OPERATION_CORPUS = generateSetOperationCorpus();
     private static final String SET_OPERATOR = " (?:UNION|EXCEPT|INTERSECT)(?: ALL)? ";
+    // The start of a bind-corpus line whose set selects nothing but times and
+    // NULL in every branch.
+    private static final String TEMPORAL_SET = "^(?!.*SELECT (?!(?:ts|ts::DATE|ts::TIMESTAMP_NS|c_date|null) v)\\S+ v\\d?, k id)";
+    // A filter over the set's column against a STRING or VARCHAR parameter,
+    // whose number it captures.
+    private static final String TEXT_PARAMETER_FILTER =
+            "\\bv (?:(?:=|!=|<|<=|>|>=) |BETWEEN |(?:NOT )?IN \\((?:[^()\\n]*, )?):b(\\d+)::(?:STRING|VARCHAR)\\b";
     // Spellings the fuzz table factory must be able to deal out. Kept in sync
     // with FuzzColumnTypes.SINGLETONS by the deck test below.
     private static final String[] SINGLETON_DDLS = {
@@ -557,6 +568,51 @@ public class FilterShapeCoverageTest {
     }
 
     @Test
+    public void testSetOperationBindFormDrawsTheSameRandomSequence() {
+        // QueryFuzzDriver regenerates a query with a BindContext from the same
+        // rnd state and needs the same query back, so building the bind form
+        // must not draw anything extra, whichever spelling a time constant takes.
+        Rnd literalRnd = new Rnd(SET_OPERATION_SEED0, SET_OPERATION_SEED1);
+        Rnd bindRnd = new Rnd(SET_OPERATION_SEED0, SET_OPERATION_SEED1);
+        ObjList<FuzzTable> tables = setOperationTables();
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            GeneratedQuery literal = SetOperationClause.generate(literalRnd, tables, null, false);
+            SetOperationClause.generate(bindRnd, tables, new BindContext(new Rnd(i, i), 50), false);
+            String message = "query " + i + " [seeds=" + SET_OPERATION_SEED0 + ", " + SET_OPERATION_SEED1 + "]: " + literal.sql();
+            Assert.assertEquals(message, literalRnd.getSeed0(), bindRnd.getSeed0());
+            Assert.assertEquals(message, literalRnd.getSeed1(), bindRnd.getSeed1());
+        }
+    }
+
+    @Test
+    public void testSetOperationBindsTimeAsText() {
+        // A comparison reads text at the precision it spells in a DATE branch as
+        // over the set's column, so the optimiser pushes a filter over a STRING or
+        // VARCHAR parameter into every branch; the bind form must reach that with
+        // each operator, over sets that mix DATE with both timestamp precisions,
+        // and with text at and finer than a DATE's precision.
+        for (String type : new String[]{"STRING", "VARCHAR"}) {
+            assertSetOperationBindCorpusMatches("ordering against a " + type + " parameter",
+                    "\\bv (?:=|!=|<|<=|>|>=) :b\\d+::" + type + "\\b");
+            assertSetOperationBindCorpusMatches("BETWEEN a " + type + " parameter", "\\bv BETWEEN :b\\d+::" + type + " AND ");
+            assertSetOperationBindCorpusMatches("IN list of a " + type + " parameter",
+                    "\\bv (?:NOT )?IN \\((?:[^()\\n]*, )?:b\\d+::" + type + "\\b");
+        }
+        final String date = "(?=.*SELECT (?:ts::DATE|c_date) v\\d?, k id)";
+        final String micros = "(?=.*SELECT ts v\\d?, k id)";
+        final String nanos = "(?=.*SELECT ts::TIMESTAMP_NS v\\d?, k id)";
+        assertSetOperationBindCorpusMatches("text parameter over DATE beside TIMESTAMP", TEMPORAL_SET + date + micros + ".*" + TEXT_PARAMETER_FILTER);
+        assertSetOperationBindCorpusMatches("text parameter over DATE beside TIMESTAMP_NS", TEMPORAL_SET + date + nanos + ".*" + TEXT_PARAMETER_FILTER);
+        assertSetOperationBindCorpusMatches("text parameter over DATE, TIMESTAMP and TIMESTAMP_NS",
+                TEMPORAL_SET + date + micros + nanos + ".*" + TEXT_PARAMETER_FILTER);
+        // text spelled in milliseconds, microseconds and nanoseconds, bound against a set with a DATE branch
+        for (int digits : new int[]{3, 6, 9}) {
+            assertSetOperationBindCorpusMatches("text parameter of " + digits + " fraction digits over a DATE branch",
+                    TEMPORAL_SET + date + ".*" + TEXT_PARAMETER_FILTER + ".* --.* b\\1=2024-01-0\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{" + digits + "}Z(?: |$)");
+        }
+    }
+
+    @Test
     public void testSetOperationBranchesSelectEveryType() {
         String[] terms = {
                 "sym", "sym::STRING", "vk", "c_str", "c_char", "c_uuid", "c_ip",
@@ -614,12 +670,21 @@ public class FilterShapeCoverageTest {
                 Pattern.compile("\\bv (?:=|!=|<|<=|>|>=) '2024-01-0\\d(?:T\\d\\d)?'"));
         assertSetOperationCorpusMatches("ordering against a full timestamp",
                 Pattern.compile("\\bv (?:<|<=|>|>=) '2024-01-0\\dT\\d\\d:\\d\\d:00\\.000000Z'"));
-        // a branch of a coarser precision rounds a time a nanosecond, microsecond or millisecond off the tables' grid
-        for (String time : new String[]{":00:00.000000001Z", ":29:59.999999999Z", ":30:00.000001Z", ":59:59.999999Z", ":30:00.001Z", ":29:59.999Z"}) {
+        // a branch of a coarser precision rounds a time a nanosecond, microsecond or millisecond off the tables' grid,
+        // and reads a time on the grid spelled at a DATE's or a TIMESTAMP_NS's precision
+        for (String time : new String[]{
+                ":00:00.000000001Z", ":29:59.999999999Z", ":30:00.000001Z", ":59:59.999999Z", ":30:00.001Z", ":29:59.999Z",
+                ":15:00.000Z", ":00:00.000000000Z"
+        }) {
             assertSetOperationCorpusMatches("comparison against " + time,
                     Pattern.compile("\\bv (?:=|!=|<|<=|>|>=) '2024-01-0\\dT\\d\\d" + Pattern.quote(time) + '\''));
             assertSetOperationCorpusMatches("BETWEEN bound " + time, Pattern.compile("\\bv BETWEEN '2024-01-0\\dT\\d\\d" + Pattern.quote(time) + '\''));
         }
+        assertSetOperationCorpusMatches("ordering against a VARCHAR time",
+                Pattern.compile("\\bv (?:=|!=|<|<=|>|>=) '2024-01-0\\dT[^']+'::VARCHAR"));
+        assertSetOperationCorpusMatches("BETWEEN a VARCHAR time", Pattern.compile("\\bv BETWEEN '2024-01-0\\dT[^']+'::VARCHAR AND "));
+        assertSetOperationCorpusMatches("IN list of a VARCHAR time",
+                Pattern.compile("\\bv (?:NOT )?IN \\((?:[^()\\n]*, )?'2024-01-0\\dT[^']+'::VARCHAR"));
         assertSetOperationCorpusMatches("IN list", Pattern.compile("\\bv (?:NOT )?IN \\("));
         assertSetOperationCorpusMatches("LIKE", Pattern.compile("\\bv (?:NOT )?LIKE '"));
         assertSetOperationCorpusMatches("IS NULL", Pattern.compile("\\bv IS (?:NOT )?NULL"));
@@ -691,6 +756,14 @@ public class FilterShapeCoverageTest {
         Assert.assertTrue(
                 "the generator produced no " + what + " in " + CORPUS_SIZE + " predicates",
                 pattern.matcher(corpus).find()
+        );
+    }
+
+    private static void assertSetOperationBindCorpusMatches(String what, String regex) {
+        Assert.assertTrue(
+                "the set-operation generator's bind form produced no " + what + " in " + CORPUS_SIZE
+                        + " queries [seeds=" + SET_OPERATION_SEED0 + ", " + SET_OPERATION_SEED1 + ']',
+                Pattern.compile(regex, Pattern.MULTILINE).matcher(SET_OPERATION_BIND_CORPUS).find()
         );
     }
 
@@ -828,6 +901,21 @@ public class FilterShapeCoverageTest {
         StringSink corpus = new StringSink();
         for (int i = 0; i < CORPUS_SIZE; i++) {
             corpus.put(new PredicateGenerator(rnd, 2).generate(columns, null, null)).put('\n');
+        }
+        return corpus.toString();
+    }
+
+    private static String generateSetOperationBindCorpus() {
+        ObjList<FuzzTable> tables = setOperationTables();
+        Rnd rnd = new Rnd(SET_OPERATION_SEED0, SET_OPERATION_SEED1);
+        StringSink corpus = new StringSink();
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            BindContext ctx = new BindContext(new Rnd(i, i), 50);
+            corpus.put(SetOperationClause.generate(rnd, tables, ctx, false).sql()).put(" --");
+            for (int j = 0, n = ctx.getBindNames().size(); j < n; j++) {
+                corpus.put(' ').put(ctx.getBindNames().getQuick(j)).put('=').put(ctx.getBindValues().getQuick(j));
+            }
+            corpus.put('\n');
         }
         return corpus.toString();
     }

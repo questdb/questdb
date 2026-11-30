@@ -73,13 +73,15 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * The filter reads v the way its family unifies: text against timestamp texts and SYMBOL values,
  * with IN and LIKE; time against timestamps, with IN, BETWEEN, {@code timestamp_floor} and
  * {@code hour}, and through {@code ::LONG} and {@code ::STRING}, whose values depend on the
- * precision; numbers against numbers. Text constants bind as STRING; time constants, quoted
- * texts in the literal form, bind as TIMESTAMP, or as TIMESTAMP_NS when they spell nanoseconds,
- * and fall on the tables' 30-minute grid or a nanosecond, microsecond or millisecond off it,
- * which a branch of a coarser precision rounds, see {@link #TEMPORAL_TIMES}. A join keys on the
- * branches' {@code k} with the filter over {@code u.v} in its ON clause, or, when v is text, on v
- * itself against {@code sym} or {@code vk}; a time or number key would have to match v's unified
- * type exactly.
+ * precision; numbers against numbers. Text constants bind as STRING. Time constants are quoted
+ * texts in the literal form. Half of them bind as TIMESTAMP, or as TIMESTAMP_NS when they spell
+ * nanoseconds; the rest stay text, which every branch reads at the precision it spells: a quarter
+ * bind as STRING and a quarter are VARCHAR, which the literal form spells with a cast. They fall
+ * on the tables' 30-minute grid, spelled in milliseconds, microseconds or nanoseconds, or a
+ * nanosecond, microsecond or millisecond off it, which a branch of a coarser precision rounds, see
+ * {@link #TEMPORAL_TIMES}. A join keys on the branches' {@code k} with the filter over
+ * {@code u.v} in its ON clause, or, when v is text, on v itself against {@code sym} or
+ * {@code vk}; a time or number key would have to match v's unified type exactly.
  * <p>
  * Each query carries a fenced variant, see {@link #fence}, which keeps the filter above the set.
  * The planner may push the filter into the branches only where it means there what it means over
@@ -101,11 +103,15 @@ public final class SetOperationClause {
     };
     private static final String[] SYMBOL_LEAD = {"sym", "sym"};
     private static final String[] TEMPORAL_CASTS = {"ts::TIMESTAMP_NS", "ts::DATE"};
-    // The minutes and fraction of a time constant: on the fuzz tables' 30-minute grid, or a nanosecond, microsecond or
-    // millisecond before or after a point of it, which a TIMESTAMP or DATE branch rounds to its own precision.
+    // How a time constant reaches the filter, see temporalConstant: half as a timestamp, a quarter as STRING text and a
+    // quarter as VARCHAR text.
+    private static final int TEMPORAL_SPELLINGS = 4;
+    // The minutes and fraction of a time constant: on the fuzz tables' 30-minute grid, spelled at the precision of a
+    // TIMESTAMP, a DATE or a TIMESTAMP_NS, or a nanosecond, microsecond or millisecond before or after a point of it,
+    // which a TIMESTAMP or DATE branch rounds to its own precision.
     private static final String[] TEMPORAL_TIMES = {
-            ":00:00.000000Z", ":15:00.000000Z", ":30:00.000000Z", ":00:00.000000001Z", ":29:59.999999999Z",
-            ":30:00.000001Z", ":59:59.999999Z", ":30:00.001Z", ":29:59.999Z"
+            ":00:00.000000Z", ":15:00.000000Z", ":30:00.000000Z", ":15:00.000Z", ":00:00.000000000Z", ":00:00.000000001Z",
+            ":29:59.999999999Z", ":30:00.000001Z", ":59:59.999999Z", ":30:00.001Z", ":29:59.999Z"
     };
     private static final String[] TEXT_CASTS = {"sym::STRING"};
     private static final String[] TEXT_JOIN_KEYS = {"sym", "vk"};
@@ -288,10 +294,7 @@ public final class SetOperationClause {
             return new ConstantExpr(family, new FuzzConstant(value, "INT", value));
         }
         if (family == ColumnKind.TEMPORAL) {
-            final String value = temporalText(rnd);
-            // a TIMESTAMP cast truncates nanoseconds, which the literal compares exactly
-            final boolean isNanos = value.length() - value.indexOf('.') - 2 > 6;
-            return new ConstantExpr(family, new FuzzConstant('\'' + value + '\'', isNanos ? "TIMESTAMP_NS" : "TIMESTAMP", value));
+            return new ConstantExpr(family, temporalConstant(rnd));
         }
         final String value = rnd.nextBoolean()
                 ? SymbolType.DOMAIN[rnd.nextInt(SymbolType.DOMAIN.length)]
@@ -326,13 +329,25 @@ public final class SetOperationClause {
         return terms.getQuick(rnd.nextInt(terms.size()));
     }
 
-    // A time constant of the fuzz tables' days, see TEMPORAL_TIMES, drawn with as many draws as timestampText(rnd, 2).
-    private static String temporalText(Rnd rnd) {
+    // A time constant of the fuzz tables' days, see TEMPORAL_TIMES, in one of TEMPORAL_SPELLINGS, drawn with as many
+    // draws as timestampText(rnd, 2).
+    private static FuzzConstant temporalConstant(Rnd rnd) {
         final StringSink text = new StringSink();
         text.put("2024-01-0").put(1 + rnd.nextInt(4));
         final int hour = rnd.nextInt(24);
-        text.put('T').put(hour < 10 ? "0" : "").put(hour).put(TEMPORAL_TIMES[rnd.nextInt(TEMPORAL_TIMES.length)]);
-        return text.toString();
+        final int pick = rnd.nextInt(TEMPORAL_TIMES.length * TEMPORAL_SPELLINGS);
+        final String time = TEMPORAL_TIMES[pick % TEMPORAL_TIMES.length];
+        text.put('T').put(hour < 10 ? "0" : "").put(hour).put(time);
+        final String value = text.toString();
+        return switch (pick / TEMPORAL_TIMES.length) {
+            case 0, 1 -> {
+                // a TIMESTAMP cast truncates nanoseconds, which the literal compares exactly
+                final boolean isNanos = time.length() - time.indexOf('.') - 2 > 6;
+                yield new FuzzConstant('\'' + value + '\'', isNanos ? "TIMESTAMP_NS" : "TIMESTAMP", value);
+            }
+            case 2 -> new FuzzConstant('\'' + value + '\'', "STRING", value);
+            default -> new FuzzConstant('\'' + value + "'::VARCHAR", "VARCHAR", value);
+        };
     }
 
     // Day, hour or microsecond precision; the fuzz tables hold 2024-01-01 to 2024-01-04 at 30-minute steps.
