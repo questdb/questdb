@@ -15884,6 +15884,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
 
+            // A residual that workers cannot share, such as a comparison, LIKE or regex over a STRING,
+            // VARCHAR, SYMBOL or CHAR value, takes the ordinary scan path, which compiles a filter per
+            // worker. Without a covering delegate the adaptive factory loses to that path on common
+            // shapes: its index route runs these costly residuals on one thread, and under
+            // ORDER BY ts DESC LIMIT a parallel top-K steals the filter and reads the whole table, where
+            // the ordinary path reads backward and stops. On 20M rows with 4 and 16 workers, the adaptive
+            // factory ran 2-3x slower for a regex residual on a pattern matching 2% of the rows, and 2-6x
+            // slower for ORDER BY ts DESC LIMIT 10, a gap that grows with the table. The price is the
+            // index route for very selective patterns: on 0.01% of the rows it ran 14-78x faster.
+            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && !preparedFilter.isThreadSafe()) {
+                Misc.free(indexDelegate);
+                Misc.free(patternFilter);
+                return null;
+            }
+
             scanDelegate = new PageFrameRecordCursorFactory(
                     configuration,
                     queryMeta,
@@ -15905,21 +15920,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // page-frame filter away on every broad pattern to keep a route only selective patterns take.
             // Instead, filter the scan delegate here and let the adaptive factory filter the index route
             // itself, so the per-open estimate picks between a serial index plan and a parallel scan plan.
-            // The index route and the query thread of the scan route evaluate the very same filter
-            // instance, so they cannot diverge on a re-bound bind variable, and exactly one owner (the
-            // async factory) closes it. When the residual is not thread-safe, the workers of the scan
-            // route evaluate their own clones, which take the prepared key set from that instance.
+            // Both routes evaluate the very same filter instance, so they cannot diverge on a re-bound
+            // bind variable, and exactly one owner (the async factory) closes it. The workers share that
+            // instance too, which the return above for an unshareable residual makes safe.
             boolean isSelfFiltering = false;
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled()) {
+                assert preparedFilter.isThreadSafe();
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
-                final ObjList<Function> perWorkerFilters = compileWorkerFiltersConditionally(
-                        executionContext,
-                        preparedFilter,
-                        executionContext.getSharedQueryWorkerCount(),
-                        intrinsicModel.filter,
-                        queryMeta
-                );
                 // Until this constructor returns, patternFilter and the unwrapped scanDelegate are both
                 // still held by this method's catch, so a throw strands neither and double-frees neither.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(
@@ -15930,7 +15938,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         preparedFilter,
                         filterUsedColumnIndexes,
                         reduceTaskFactory,
-                        perWorkerFilters,
+                        null,
                         deepClone(expressionNodePool, intrinsicModel.filter),
                         null,
                         0,
