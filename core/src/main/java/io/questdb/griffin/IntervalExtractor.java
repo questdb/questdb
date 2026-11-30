@@ -787,13 +787,13 @@ public final class IntervalExtractor implements Mutable {
                     : intersectMonotonicRange(predicate, predicate.argumentAt(0), element, element, (short) 0, (short) 0,
                     false, false, timestampColumnId, input, executionContext);
         }
-        if (!(element instanceof ConstantExpression constant) || constant.getDataType() != ColumnType.STRING
-                || constant.getStrValue() == null) {
+        if (!(element instanceof ConstantExpression constant)) {
             return predicate;
         }
         final IntervalSearch search = constant.getIntervalSearch();
         final LongList searched = search != null ? search.getIntervals() : null;
-        if (searched == null || searched.size() != 2) {
+        // a monotonic function of the designated timestamp is never NULL, which NULL text searches
+        if (searched == null || searched.size() != 2 || searched.getQuick(0) == Numbers.LONG_NULL) {
             return predicate;
         }
         final Function head = bounds.instantiate(predicate.argumentAt(0), input, executionContext);
