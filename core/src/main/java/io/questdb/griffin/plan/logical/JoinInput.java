@@ -54,6 +54,7 @@ public final class JoinInput implements PlanFactSource {
     private Algorithm algorithm;
     private CharSequence bindingAlias;
     private BuildSide buildSide;
+    private BuildSideRule buildSideRule;
     private FilterPlan.Algorithm filterAlgorithm;
     private int hints;
     private LogicalPlan input;
@@ -99,6 +100,7 @@ public final class JoinInput implements PlanFactSource {
         algorithm = null;
         bindingAlias = null;
         buildSide = null;
+        buildSideRule = null;
         filterAlgorithm = null;
         hints = 0;
         input = null;
@@ -143,6 +145,16 @@ public final class JoinInput implements PlanFactSource {
     public BuildSide getBuildSide() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.buildSide");
         return buildSide;
+    }
+
+    /**
+     * The rule that chose the input the light INNER hash join step hashes from the row counts of the tables that bound
+     * its two inputs, and that the join applies again at each cursor open, see {@link BuildSideRule}; null for a step
+     * whose choice no row count decides. Read only once operator planning settled it, see {@link #isAlgorithmDecided}.
+     */
+    public BuildSideRule getBuildSideRule() {
+        PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.buildSideRule");
+        return buildSideRule;
     }
 
     /**
@@ -393,10 +405,21 @@ public final class JoinInput implements PlanFactSource {
     public void setAlgorithm(Algorithm algorithm) {
         this.algorithm = algorithm;
         buildSide = null;
+        buildSideRule = null;
     }
 
     public void setBuildSide(BuildSide buildSide) {
         this.buildSide = buildSide;
+        buildSideRule = null;
+    }
+
+    /**
+     * Records the input the light INNER hash join step hashes, as {@code rule} chose it from the row counts of the
+     * tables that bound its inputs, and the rule the join applies again at each cursor open.
+     */
+    public void setBuildSide(BuildSide buildSide, BuildSideRule rule) {
+        this.buildSide = buildSide;
+        buildSideRule = rule;
     }
 
     public void setDependent(boolean isDependent) {
@@ -471,6 +494,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("algorithm", algorithm);
         visitor.fact("bindingAlias", bindingAlias);
         visitor.fact("buildSide", buildSide);
+        visitor.fact("buildSideRule", buildSideRule);
         visitor.fact("filterAlgorithm", filterAlgorithm);
         visitor.fact("hints", hints);
         visitor.fact("isDependent", isDependent);

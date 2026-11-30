@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
@@ -409,16 +410,6 @@ final class OperatorPlanning implements Mutable {
             throw new IllegalStateException("physical capability is unknown at planning");
         }
         return capability == PhysicalProperties.Capability.YES;
-    }
-
-    /**
-     * True when the plan, of {@code rows} row bound, see {@link OptimiserContext#rowBound}, never holds more rows than
-     * {@code other}, which holds at least {@code otherRows}, see {@link OptimiserContext#rowFloor}: its bound is no
-     * larger, and every LIMIT whose count only execution knows that bounds {@code other} bounds the plan too, see
-     * {@link PhysicalProperties#hasRuntimeLimitsOf}.
-     */
-    private static boolean isNeverLarger(LogicalPlan plan, long rows, LogicalPlan other, long otherRows) {
-        return rows <= otherRows && PhysicalProperties.hasRuntimeLimitsOf(plan, other);
     }
 
     /**
@@ -1122,12 +1113,12 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Records the input the light INNER hash join step at {@code inputIndex} that the smaller input drives hashes: the
-     * slave when its master, the first {@code inputIndex} ordered inputs, lacks the random access a hashed master needs
-     * or when the slave never holds more rows than the master, see {@link #isNeverLarger}, else the master when it never
-     * holds more rows than the slave, and keeps the row counts the choice holds for, see {@link #keepBuildSide}. Any
-     * other step leaves the choice to execution, {@link BuildSide#SMALLER}: one over a master of several
-     * inputs, one with an input without a bound, and one where neither input is proven never to hold more rows than the
-     * other, such as one whose filter, interval or GROUP BY leaves an unknown part of its table.
+     * slave when its master, the first {@code inputIndex} ordered inputs, lacks the random access a hashed master needs;
+     * the execution's choice, {@link BuildSide#SMALLER}, over a master of several inputs or when an input has no row
+     * bound; else the input the {@link BuildSideRule} of the two inputs picks from the row counts of their tables, with
+     * the rule, which the join applies again at each cursor open. The rule picks the input proven never to hold more
+     * rows than the other, and leaves the choice to execution where neither is, such as where a filter, an interval or
+     * a GROUP BY leaves an unknown part of the table of each input.
      */
     private void planBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
         if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
@@ -1140,25 +1131,25 @@ final class OperatorPlanning implements Mutable {
         }
         final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
         final LogicalPlan slave = step.getInput();
-        final long masterRows = context.rowBound(master);
-        final long slaveRows = context.rowBound(slave);
-        if (masterRows == -1 || slaveRows == -1) {
+        final ScanPlan masterScan = PhysicalProperties.rowBoundScan(master);
+        final ScanPlan slaveScan = PhysicalProperties.rowBoundScan(slave);
+        final long masterLimit = PhysicalProperties.rowBoundLimit(master);
+        final long slaveLimit = PhysicalProperties.rowBoundLimit(slave);
+        if (masterScan == null && masterLimit == Long.MAX_VALUE || slaveScan == null && slaveLimit == Long.MAX_VALUE) {
             step.setBuildSide(BuildSide.SMALLER);
             return;
         }
-        final ScanPlan masterScan = PhysicalProperties.rowCountScan(master);
-        final ScanPlan slaveScan = PhysicalProperties.rowCountScan(slave);
-        final long masterFloor = context.rowFloor(master, masterScan);
-        final long slaveFloor = context.rowFloor(slave, slaveScan);
-        if (isNeverLarger(slave, slaveRows, master, masterFloor)) {
-            step.setBuildSide(BuildSide.SLAVE);
-            keepBuildSide(slave, slaveRows, master, masterScan, masterFloor);
-        } else if (isNeverLarger(master, masterRows, slave, slaveFloor)) {
-            step.setBuildSide(BuildSide.MASTER);
-            keepBuildSide(master, masterRows, slave, slaveScan, slaveFloor);
-        } else {
-            step.setBuildSide(BuildSide.SMALLER);
-        }
+        final BuildSideRule rule = new BuildSideRule(
+                masterScan != null ? masterScan.observeRowCount() : null,
+                masterLimit,
+                PhysicalProperties.rowCountScan(master) != null,
+                PhysicalProperties.hasRuntimeLimitsOf(master, slave),
+                slaveScan != null ? slaveScan.observeRowCount() : null,
+                slaveLimit,
+                PhysicalProperties.rowCountScan(slave) != null,
+                PhysicalProperties.hasRuntimeLimitsOf(slave, master)
+        );
+        step.setBuildSide(rule.choose(tableRowCount(masterScan), tableRowCount(slaveScan)), rule);
     }
 
     /**
@@ -1759,6 +1750,13 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The row count the compile read of the table the scan reads, 0 for no scan.
+     */
+    private long tableRowCount(@Nullable ScanPlan scan) {
+        return scan != null ? context.getTableAccessInfo(scan).getRowCount() : 0;
+    }
+
+    /**
      * The ASOF or LT join the generator builds: full-fat when full-fat joins are asked for. Over a slave without random
      * access, a linear scan of a copy of the slave, see {@link #copyInput}, in place of a full-fat join whose map value
      * cannot hold a slave column, see {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}, or, over the rows of a
@@ -2227,7 +2225,9 @@ final class OperatorPlanning implements Mutable {
      * square root of half the product of the two, and the hashed one at most twice that, so it may grow to at least the
      * rows of the probed one. A cursor open past them compiles the statement again, and a compile at the same row
      * counts keeps them. Inputs whose rows one table gives record none when the LIMITs of the hashed one allow no more
-     * rows than those of the other, as its row bound then never exceeds the other's.
+     * rows than those of the other, as its row bound then never exceeds the other's. A fused GROUP BY over a hash join
+     * keeps its choice this way, as its choice shapes the factory; a light hash join makes its choice again at each
+     * cursor open, see {@link BuildSideRule}.
      */
     static void keepBuildSide(LogicalPlan built, long builtRows, LogicalPlan probe, @Nullable ScanPlan probeScan, long probeRows) {
         final ScanPlan builtScan = PhysicalProperties.rowBoundScan(built);

@@ -28,22 +28,23 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
-import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Arrays;
 
 
 public class HashJoinTest extends AbstractCairoTest {
@@ -742,9 +743,19 @@ public class HashJoinTest extends AbstractCairoTest {
                             1\t9
                             """);
             try (RecordCursorFactory factory = select(sql)) {
-                // the plan keeps the choice while o holds at most 10 rows
+                // once o holds more rows than a, no row count proves which input holds fewer rows, and only the LIMIT
+                // bounds the master's rows from a, so each cursor open hashes the input whose cursor reports fewer rows
                 execute("INSERT INTO o SELECT (x + 3)::INT, (x % 3 + 1)::INT FROM long_sequence(8)");
-                assertOutOfDate(factory, "o");
+                assertCursor("""
+                        id\tid1
+                        1\t2
+                        3\t1
+                        4\t2
+                        6\t1
+                        7\t2
+                        9\t1
+                        """, factory);
+                Assert.assertFalse(lightJoin(factory).isMasterHashed());
             }
         });
     }
@@ -1132,13 +1143,200 @@ public class HashJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHashJoinLightRecompilesWhenPartitionDropShrinksProbe() throws Exception {
+    public void testHashJoinLightRederivedBuildSideStaysUnderMemoryLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(3))");
+            execute("CREATE TABLE s AS (SELECT x::INT id FROM long_sequence(9))");
+            final String sql = "SELECT m.id, s.id FROM m JOIN s ON m.id = s.id";
+            final String threeRows = """
+                    id\tid1
+                    1\t1
+                    2\t2
+                    3\t3
+                    """;
+            try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                assertCursor(threeRows, factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // a hash of m would not fit the memory limit once m holds 200_003 rows, so the join hashes s
+                execute("INSERT INTO m SELECT (x + 1_000)::INT FROM long_sequence(200_000)");
+                assertCursor(threeRows, factory);
+                Assert.assertFalse(join.isMasterHashed());
+                // nor would a hash of s once s holds 200_009 rows and m 3 again
+                execute("TRUNCATE TABLE m");
+                execute("INSERT INTO m SELECT x::INT FROM long_sequence(3)");
+                execute("INSERT INTO s SELECT (x + 1_000)::INT FROM long_sequence(200_000)");
+                assertCursor(threeRows, factory);
+                Assert.assertTrue(join.isMasterHashed());
+            }
+        });
+    }
+
+    @Test
+    public void testHashJoinLightRederivesBuildSideOfConstantLimitedInputs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(3))");
+            final String sql = "SELECT m.id, l.id FROM m JOIN (SELECT x::INT id FROM long_sequence(10) LIMIT 2) l ON m.id = l.id";
+            // no table bounds the rows of long_sequence(), but the LIMIT never holds more than its 2 rows, fewer than the
+            // 3 rows of m, so the plan hashes it
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                    Hash
+                                        Limit value: 2 skip-rows: 0 take-rows: 2
+                            """)
+                    .returns("""
+                            id\tid1
+                            1\t1
+                            2\t2
+                            """);
+            try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                assertCursor("""
+                        id\tid1
+                        1\t1
+                        2\t2
+                        """, factory);
+                Assert.assertFalse(join.isMasterHashed());
+                // once m holds a single row, neither input is proven to hold fewer rows, and their cursors report 1 and 2
+                execute("TRUNCATE TABLE m");
+                execute("INSERT INTO m VALUES (2)");
+                assertCursor("""
+                        id\tid1
+                        2\t2
+                        """, factory);
+                Assert.assertTrue(join.isMasterHashed());
+            }
+            // a LIMIT bounds a master the same way: its 2 rows are fewer than the 3 rows m holds after the insert
+            try (RecordCursorFactory factory = select("SELECT l.id, m.id FROM (SELECT x::INT id FROM long_sequence(10) LIMIT 2) l JOIN m ON l.id = m.id")) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                execute("INSERT INTO m VALUES (1), (3)");
+                assertCursor("""
+                        id\tid1
+                        2\t2
+                        1\t1
+                        """, factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // the single row of m is fewer than the 2 rows the LIMIT reports
+                execute("TRUNCATE TABLE m");
+                execute("INSERT INTO m VALUES (2)");
+                assertCursor("""
+                        id\tid1
+                        2\t2
+                        """, factory);
+                Assert.assertFalse(join.isMasterHashed());
+            }
+            // without the LIMIT, nothing bounds the rows of long_sequence(), so execution compares the cursor sizes
+            try (RecordCursorFactory factory = select("SELECT m.id, l.id FROM m JOIN (SELECT x::INT id FROM long_sequence(3)) l ON m.id = l.id")) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                assertCursor("""
+                        id\tid1
+                        2\t2
+                        """, factory);
+                Assert.assertTrue(join.isMasterHashed());
+                execute("INSERT INTO m VALUES (1), (3), (4)");
+                assertCursor("""
+                        id\tid1
+                        2\t2
+                        1\t1
+                        3\t3
+                        """, factory);
+                Assert.assertFalse(join.isMasterHashed());
+            }
+        });
+    }
+
+    @Test
+    public void testHashJoinLightRederivesBuildSideOverCopiedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (ts TIMESTAMP)");
+            execute("CREATE TABLE s AS (SELECT timestamp_sequence('2024-01-01', 86_400_000_000) ts, x::INT v FROM long_sequence(9)) TIMESTAMP(ts) PARTITION BY DAY");
+            // the empty m never holds more rows than the stream GROUP BY over s, so the plan hashes m; the join reads
+            // the GROUP BY back by row id from a copy should it hash the GROUP BY instead
+            final String sql = "SELECT m.ts, s.ts, s.c FROM m JOIN (SELECT ts, count() c FROM s GROUP BY ts) s ON m.ts = s.ts";
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: s.ts=m.ts
+                                    Materialize
+                                        Async Stream Group By workers: 1
+                                          keys: [ts]
+                                          values: [count(*)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: s
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: m
+                            """)
+                    .returns("ts\tts1\tc\n");
+            try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                // the 20 rows of m outnumber the 9 the GROUP BY may hold, so each cursor open hashes the GROUP BY
+                execute("INSERT INTO m SELECT timestamp_sequence('2024-01-05', 86_400_000_000) FROM long_sequence(20)");
+                assertCursor("""
+                        ts\tts1\tc
+                        2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z\t1
+                        2024-01-06T00:00:00.000000Z\t2024-01-06T00:00:00.000000Z\t1
+                        2024-01-07T00:00:00.000000Z\t2024-01-07T00:00:00.000000Z\t1
+                        2024-01-08T00:00:00.000000Z\t2024-01-08T00:00:00.000000Z\t1
+                        2024-01-09T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z\t1
+                        """, factory);
+                Assert.assertFalse(join.isMasterHashed());
+            }
+        });
+    }
+
+    @Test
+    public void testHashJoinLightRederivesBuildSideOverEmptiedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT)");
+            execute("CREATE TABLE s AS (SELECT x::INT id FROM long_sequence(9))");
+            final String sql = "SELECT m.id, s.id FROM m JOIN (SELECT id FROM s WHERE 1 = 2) s ON m.id = s.id";
+            // the empty m never holds more rows than the filtered s may, so the plan hashes m
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: s.id=m.id
+                                    Empty table
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: m
+                            """)
+                    .returns("id\tid1\n");
+            try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                // the empty table in place of s opens no scan of s, so no row count bounds it, and each cursor open
+                // hashes the input whose cursor reports fewer rows, the slave on a tie
+                assertCursor("id\tid1\n", factory);
+                Assert.assertFalse(join.isMasterHashed());
+                execute("INSERT INTO m SELECT x::INT FROM long_sequence(20)");
+                assertCursor("id\tid1\n", factory);
+                Assert.assertFalse(join.isMasterHashed());
+            }
+            // likewise for an emptied master, whose cursor reports fewer rows than s
+            try (RecordCursorFactory factory = select("SELECT m.id, s.id FROM (SELECT id FROM m WHERE 1 = 2) m JOIN s ON m.id = s.id")) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                assertCursor("id\tid1\n", factory);
+                Assert.assertTrue(join.isMasterHashed());
+            }
+        });
+    }
+
+    @Test
+    public void testHashJoinLightRederivesBuildSideWhenPartitionDropShrinksProbe() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ps AS (SELECT x::INT id, x::INT v FROM long_sequence(3))");
             execute("CREATE TABLE pl AS (SELECT x::INT id, timestamp_sequence('2024-01-01', 86_400_000_000) ts FROM long_sequence(9)) TIMESTAMP(ts) PARTITION BY DAY");
             final String sql = "SELECT s.id, l.id FROM ps s JOIN pl l ON s.id = l.id WHERE s.v != 2";
-            // the filtered ps holds no more rows than its 3, fewer than the 9 of pl, so the join hashes it while ps
-            // holds at most 10 rows and pl at least 5
+            // the filtered ps holds no more rows than its 3, fewer than the 9 of pl, so the plan hashes it
             assertQuery(sql)
                     .noRandomAccess()
                     .withPlanContaining("""
@@ -1155,91 +1353,179 @@ public class HashJoinTest extends AbstractCairoTest {
                             3\t3
                             """);
             try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 execute("INSERT INTO pl SELECT (x + 9)::INT, timestamp_sequence('2024-01-10', 86_400_000_000) FROM long_sequence(5)");
                 assertCursor("""
                         id\tid1
                         1\t1
                         3\t3
                         """, factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // the 4 rows pl keeps still outnumber the 3 rows of ps, so each cursor open keeps hashing ps
                 execute("ALTER TABLE pl DROP PARTITION WHERE ts < '2024-01-11'");
-                assertOutOfDate(factory, "pl");
+                assertCursor("id\tid1\n", factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, so the join hashes pl
+                execute("TRUNCATE TABLE pl");
+                execute("INSERT INTO pl VALUES (1, '2024-01-01'), (3, '2024-01-03')");
+                assertCursor("""
+                        id\tid1
+                        1\t1
+                        3\t3
+                        """, factory);
+                Assert.assertFalse(join.isMasterHashed());
             }
+            // neither input is proven to hold fewer rows, so the plan leaves the choice to execution
             try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                // an empty ps never holds more rows than pl
                 execute("TRUNCATE TABLE ps");
                 assertCursor("id\tid1\n", factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // an empty pl never holds more rows than the filtered ps
                 execute("TRUNCATE TABLE pl");
-                assertOutOfDate(factory, "pl");
+                assertCursor("id\tid1\n", factory);
+                Assert.assertFalse(join.isMasterHashed());
             }
         });
     }
 
     @Test
-    public void testHashJoinLightRecompilesWhenSelfJoinLimitCapsProbe() throws Exception {
+    public void testHashJoinLightRederivesBuildSideWhenSelfJoinLimitCapsProbe() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::INT id, (x % 3)::INT k FROM long_sequence(10))");
             final String sql = "SELECT a.id, b.id FROM (SELECT id, k FROM t LIMIT 100) a JOIN t b ON a.k = b.k";
             try (RecordCursorFactory factory = select(sql)) {
-                // both inputs hold the 10 rows of t, so the join hashes b, which grows with t past the LIMIT on a
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                // both inputs hold the 10 rows of t, so the join hashes b
+                Assert.assertEquals(selfJoinPairs(10, 100), countRows(factory));
+                Assert.assertFalse(join.isMasterHashed());
+                // b grows with t past the LIMIT on a, so the join hashes a, which never holds more rows than b
                 execute("INSERT INTO t SELECT (x + 10)::INT, (x % 3)::INT FROM long_sequence(300)");
-                assertOutOfDate(factory, "t");
+                Assert.assertEquals(selfJoinPairs(310, 100), countRows(factory));
+                Assert.assertTrue(join.isMasterHashed());
+                execute("INSERT INTO t SELECT (x + 310)::INT, (x % 3)::INT FROM long_sequence(1_000)");
+                Assert.assertEquals(selfJoinPairs(1_310, 100), countRows(factory));
+                Assert.assertTrue(join.isMasterHashed());
+                execute("TRUNCATE TABLE t");
+                assertCursor("id\tid1\n", factory);
+                Assert.assertFalse(join.isMasterHashed());
             }
-            // a holds 100 rows and b 310, so the join hashes a, which never holds more rows than b
+            // a new compile over the empty t hashes b, which never holds more rows than a then
             assertQuery(sql).assertsPlanContaining("""
                             Hash
-                                Limit value: 100 skip-rows: 0 take-rows: 100
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
                     """);
+        });
+    }
+
+    @Test
+    public void testHashJoinLightRederivesBuildSideWhenTableSizesReverse() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(3))");
+            execute("CREATE TABLE s AS (SELECT x::INT id FROM long_sequence(9))");
+            final String sql = "SELECT m.id, s.id FROM m JOIN s ON m.id = s.id";
+            // m holds 3 rows and s 9, so the plan hashes m
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: m
+                            """)
+                    .returns("""
+                            id\tid1
+                            1\t1
+                            2\t2
+                            3\t3
+                            """);
             try (RecordCursorFactory factory = select(sql)) {
-                execute("INSERT INTO t SELECT (x + 310)::INT, (x % 3)::INT FROM long_sequence(1_000)");
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.drainCursor(cursor);
-                }
-                execute("TRUNCATE TABLE t");
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertFalse(cursor.hasNext());
-                }
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                assertCursor("""
+                        id\tid1
+                        1\t1
+                        2\t2
+                        3\t3
+                        """, factory);
+                Assert.assertTrue(join.isMasterHashed());
+                // as many rows in m as in s: each cursor open hashes s, as a new compile would
+                execute("INSERT INTO m SELECT (x + 3)::INT FROM long_sequence(6)");
+                final String nineRows = """
+                        id\tid1
+                        1\t1
+                        2\t2
+                        3\t3
+                        4\t4
+                        5\t5
+                        6\t6
+                        7\t7
+                        8\t8
+                        9\t9
+                        """;
+                assertCursor(nineRows, factory);
+                Assert.assertFalse(join.isMasterHashed());
+                execute("INSERT INTO m VALUES (10), (11)");
+                assertCursor(nineRows, factory);
+                Assert.assertFalse(join.isMasterHashed());
+                // an emptied m never holds more rows than s, so the join hashes m again
+                execute("TRUNCATE TABLE m");
+                assertCursor("id\tid1\n", factory);
+                Assert.assertTrue(join.isMasterHashed());
+                execute("INSERT INTO m VALUES (5), (6)");
+                assertCursor("""
+                        id\tid1
+                        5\t5
+                        6\t6
+                        """, factory);
+                Assert.assertTrue(join.isMasterHashed());
             }
         });
     }
 
     @Test
-    public void testHashJoinLightRecompilesWhenTableSizesReverseBuildSide() throws Exception {
+    public void testHashJoinLightUnderLatestOnReusedAcrossInserts() throws Exception {
         assertMemoryLeak(() -> {
-            createBuildSideTables();
-            final String sql = "SELECT o.id, a.id FROM o JOIN a ON a.x = o.x";
+            execute("CREATE TABLE entries (ts TIMESTAMP, name VARCHAR, v INT, status CHAR) TIMESTAMP(ts) PARTITION BY MONTH WAL");
+            execute("CREATE TABLE links (ts TIMESTAMP, id INT, target VARCHAR, name VARCHAR, status CHAR) TIMESTAMP(ts) PARTITION BY MONTH WAL");
+            // LATEST ON copies the rows of the join under it, which reads no order of its master, so the row counts of
+            // entries and links decide the input that join hashes
+            final String sql = """
+                    WITH
+                      named AS (
+                        SELECT ts, target, status, v FROM (
+                          SELECT e.ts, l.target, e.status, v FROM entries e JOIN links l ON (name, ts)
+                        ) LATEST ON ts PARTITION BY target
+                      ),
+                      linked AS (
+                        SELECT ts, id, target, name, status FROM links LATEST ON ts PARTITION BY target, name
+                      )
+                    SELECT n.ts, l.id, l.target, n.v FROM named n JOIN linked l ON target
+                    WHERE n.status = 'A' AND l.status = 'A'
+                    """;
+            insertLinkedEntry(1);
+            drainWalQueue();
             try (RecordCursorFactory factory = select(sql)) {
-                // o holds 3 rows and a 9, so the join hashes o while o holds at most 10 rows and a at least 5
-                execute("INSERT INTO o SELECT (x + 3)::INT, (x % 3 + 1)::INT FROM long_sequence(7)");
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.drainCursor(cursor);
+                final StringSink expected = new StringSink();
+                for (int n = 1; n <= 12; n++) {
+                    if (n > 1) {
+                        insertLinkedEntry(n);
+                        if (n % 2 == 0) {
+                            // links outgrows entries: the link of target t1 turns off and on again
+                            execute("INSERT INTO links VALUES ('2024-02-" + (n < 10 ? "0" : "") + n + "T01:00:00.000000Z', 1, 't1', 'e1', 'D'), "
+                                    + "('2024-02-" + (n < 10 ? "0" : "") + n + "T02:00:00.000000Z', 1, 't1', 'e1', 'A')");
+                        }
+                        drainWalQueue();
+                    }
+                    expected.clear();
+                    expected.put("ts\tid\ttarget\tv\n");
+                    for (int i = 1; i <= n; i++) {
+                        expected.put("2024-01-").put(i < 10 ? "0" : "").put(i).put("T00:00:00.000000Z\t").put(i).put("\tt").put(i).put('\t').put(i).put('\n');
+                    }
+                    assertCursorRows(expected, factory);
                 }
-                execute("INSERT INTO o VALUES (11, 1)");
-                assertOutOfDate(factory, "o");
-                // a context that runs the factory it has keeps the choice
-                try (
-                        SqlExecutionContextImpl tolerantContext = new SqlExecutionContextImpl(engine, 1) {
-                            @Override
-                            public boolean isTableRowCountChangeTolerated() {
-                                return true;
-                            }
-                        };
-                        RecordCursor cursor = factory.getCursor(tolerantContext.with(AllowAllSecurityContext.INSTANCE))
-                ) {
-                    TestUtils.drainCursor(cursor);
-                }
-            }
-            // o now holds 11 rows, so the join hashes a while a holds at most 16 rows and o at least 8
-            assertQuery(sql).assertsPlanContaining("""
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
-                    """);
-            try (RecordCursorFactory factory = select(sql)) {
-                execute("TRUNCATE TABLE o");
-                assertOutOfDate(factory, "o");
             }
         });
     }
@@ -2172,12 +2458,61 @@ public class HashJoinTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertOutOfDate(RecordCursorFactory factory, String tableName) throws Exception {
-        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
-            Assert.fail();
-        } catch (TableReferenceOutOfDateException e) {
-            TestUtils.assertContains(e.getFlyweightMessage(), tableName);
+    /**
+     * Asserts the rows of a cursor of the factory, in any order: a hash join emits its rows in the order of the input it
+     * probes, which can change with the input it hashes.
+     */
+    private static void assertCursorRows(CharSequence expected, RecordCursorFactory factory) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            println(factory.getMetadata(), cursor, sink);
         }
+        Assert.assertEquals(sortedLines(expected), sortedLines(sink));
+    }
+
+    private static long countRows(RecordCursorFactory factory) throws Exception {
+        long count = 0;
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void insertLinkedEntry(int i) throws Exception {
+        final String ts = "2024-01-" + (i < 10 ? "0" : "") + i + "T00:00:00.000000Z";
+        execute("INSERT INTO entries VALUES ('" + ts + "', 'e" + i + "', " + i + ", 'A')");
+        execute("INSERT INTO links VALUES ('" + ts + "', " + i + ", 't" + i + "', 'e" + i + "', 'A')");
+    }
+
+    private static HashJoinLightRecordCursorFactory lightJoin(RecordCursorFactory factory) {
+        while (!(factory instanceof HashJoinLightRecordCursorFactory join)) {
+            factory = factory.getBaseFactory();
+        }
+        return join;
+    }
+
+    /**
+     * The pairs of rows of t with equal keys, where id i of t holds key i % 3 up to id 10 and key (i - 10) % 3 past
+     * it, and the first input reads the first {@code limit} of its {@code rows} rows.
+     */
+    private static long selfJoinPairs(int rows, int limit) {
+        final long[] limited = new long[3];
+        final long[] all = new long[3];
+        for (int id = 1; id <= rows; id++) {
+            final int key = id <= 10 ? id % 3 : (id - 10) % 3;
+            all[key]++;
+            if (id <= limit) {
+                limited[key]++;
+            }
+        }
+        return limited[0] * all[0] + limited[1] * all[1] + limited[2] * all[2];
+    }
+
+    private static String sortedLines(CharSequence text) {
+        final String[] lines = text.toString().split("\n");
+        Arrays.sort(lines, 1, lines.length);
+        return String.join("\n", lines);
     }
 
     private void assertVarcharAggregateKeyJoin(String aggregate, String slave, String expected) throws Exception {

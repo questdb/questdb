@@ -589,6 +589,36 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
     }
 
     @Test
+    public void testSelectJoinPreparedThenTableSizesReverse() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE m AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+                statement.execute("CREATE TABLE s AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(9)) TIMESTAMP(ts) PARTITION BY DAY");
+            }
+            mayDrainWalQueue();
+            // the join hashes the smaller of m and s, which the inserts below reverse and reverse again
+            try (
+                    PreparedStatement select = connection.prepareStatement("SELECT m.id, s.id FROM m JOIN s ON m.id = s.id");
+                    Statement statement = connection.createStatement()
+            ) {
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 3);
+                }
+                statement.executeUpdate("INSERT INTO m SELECT (x + 3)::INT, timestamp_sequence(10_000_000, 1_000_000) FROM long_sequence(20)");
+                mayDrainWalQueue();
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 9);
+                }
+                statement.executeUpdate("INSERT INTO s SELECT (x + 9)::INT, timestamp_sequence(10_000_000, 1_000_000) FROM long_sequence(100)");
+                mayDrainWalQueue();
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 23);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSelectPreparedStatementAfterCoveringIndexReAddedWithoutInclude() throws Exception {
         // The statement compiles to a covering index scan. After DROP INDEX and ADD INDEX of the same
         // type without INCLUDE, the server recompiles it over the reloaded pooled reader, which must
@@ -1478,6 +1508,17 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                                         s.executeUpdate("UPDATE tango SET y = 42");
                                     }
                                 }));
+    }
+
+    private static void assertJoinedIds(PreparedStatement select, int rowCount) throws SQLException {
+        final StringBuilder expected = new StringBuilder("id[INTEGER],id1[INTEGER]\n");
+        for (int id = 1; id <= rowCount; id++) {
+            expected.append(id).append(',').append(id).append('\n');
+        }
+        try (ResultSet rs = select.executeQuery()) {
+            sink.clear();
+            assertResultSet(expected.toString(), sink, rs);
+        }
     }
 
     private void assertFirstLastTimestamp(String expected, ResultSet rs) throws SQLException {

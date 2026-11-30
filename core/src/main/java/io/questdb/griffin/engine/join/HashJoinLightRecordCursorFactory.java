@@ -46,17 +46,21 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final BuildSide buildSide;
+    private final @Nullable BuildSideRule buildSideRule;
     private final RecordSink masterSink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
     private final RecordSink slaveKeySink;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
     private HashJoinRecordCursor cursor;
+    private boolean isMasterHashed;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
 
     public HashJoinLightRecordCursorFactory(
@@ -72,11 +76,16 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             Plannable joinCondition,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
-            BuildSide buildSide
+            BuildSide buildSide,
+            @Nullable BuildSideRule buildSideRule
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
-        assert buildSide != BuildSide.SMALLER || masterFactory.recordCursorSupportsRandomAccess() : "hashed master lacks random access";
+        assert buildSide != BuildSide.SMALLER && buildSideRule == null || masterFactory.recordCursorSupportsRandomAccess()
+                : "hashed master lacks random access";
+        // Operator planning gave the slave random access, of its own or from a copy, while the input to hash was open.
+        assert buildSideRule == null || slaveFactory.recordCursorSupportsRandomAccess() : "hashed slave lacks random access";
         this.buildSide = buildSide;
+        this.buildSideRule = buildSideRule;
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
         try {
@@ -103,12 +112,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         RecordCursor masterCursor = null;
         try {
             masterCursor = masterFactory.getCursor(executionContext);
-            final boolean isMasterBuilt = switch (buildSide) {
-                case MASTER -> true;
-                case FIXED_MASTER, SLAVE -> false;
-                case SMALLER ->
-                        BuildSide.smaller(masterCursor.size(), slaveCursor.size(), BuildSide.SLAVE) == BuildSide.MASTER;
-            };
+            final boolean isMasterBuilt = isMasterHashedAtOpen(masterCursor, slaveCursor);
+            isMasterHashed = isMasterBuilt;
             if (isMasterBuilt) {
                 final RecordCursor temp = masterCursor;
                 masterCursor = slaveCursor;
@@ -131,6 +136,14 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     @Override
     public int getScanDirection() {
         return buildSide == BuildSide.FIXED_MASTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+    }
+
+    /**
+     * Whether the last cursor the factory opened hashes the master rather than the slave.
+     */
+    @TestOnly
+    public boolean isMasterHashed() {
+        return isMasterHashed;
     }
 
     @Override
@@ -194,6 +207,22 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         failure = Misc.freeBestEffort(failure, cursor);
         failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Whether the cursor the factory opens hashes its master: the input the compile chose, see {@link BuildSide}, or,
+     * where the row counts of the tables that bound the two inputs decide, the input the rule picks from the row
+     * counts the scans opened with, see {@link BuildSideRule#chooseAtExecution}, so that the factory hashes the input a
+     * new compile would. Where neither input is proven never to hold more rows than the other, the input whose cursor
+     * reports fewer rows, and the slave when either cursor cannot tell or both report as many.
+     */
+    private boolean isMasterHashedAtOpen(RecordCursor masterCursor, RecordCursor slaveCursor) {
+        return switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
+            case MASTER -> true;
+            case FIXED_MASTER, SLAVE -> false;
+            case SMALLER ->
+                    BuildSide.smaller(masterCursor.size(), slaveCursor.size(), BuildSide.SLAVE) == BuildSide.MASTER;
+        };
     }
 
     private class HashJoinRecordCursor extends AbstractJoinCursor {

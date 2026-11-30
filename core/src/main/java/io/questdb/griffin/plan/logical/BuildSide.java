@@ -26,7 +26,8 @@ package io.questdb.griffin.plan.logical;
 
 /**
  * Which input of a hash join, its master or its slave, the operator hashes; it probes the hash with the other one.
- * An outer join hashes the input it NULL-extends.
+ * An outer join hashes the input it NULL-extends. Where the row counts of the tables that bound its two inputs decide
+ * the input a light INNER hash join hashes, the join picks it again at each cursor open, see {@link BuildSideRule}.
  */
 public enum BuildSide {
     /**

@@ -757,6 +757,7 @@ final class ScanFactoryGenerator {
                 descriptor, order, scan.getViewName(), scan.getViewPosition(), scan.isUpdate());
         try {
             frames.setAuthorizedColumnIndexes(scan.getAuthorizedColumnIndexes());
+            frames.setRowCountProbe(scan.getRowCountProbe());
             frames.setRowCountRange(scan.getMinRowCount(), scan.getMaxRowCount());
         } catch (Throwable th) {
             Misc.free(frames, th);

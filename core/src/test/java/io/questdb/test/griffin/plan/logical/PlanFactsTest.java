@@ -26,8 +26,10 @@ package io.questdb.test.griffin.plan.logical;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -109,18 +111,47 @@ public class PlanFactsTest extends AbstractCairoTest {
         assertUndecided(step::getSlaveNullKeyCheck, "JoinInput.slaveNullKeyCheck");
         assertUndecided(step::getTimeFrameScan, "JoinInput.timeFrameScan");
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
+        assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
         assertUndecided(step::getFilterAlgorithm, "JoinInput.filterAlgorithm");
         step.setAlgorithm(JoinInput.Algorithm.HASH);
         Assert.assertNull(step.getKeyCheck());
         Assert.assertNull(step.getFilterAlgorithm());
         Assert.assertNull(step.getTimeFrameScan());
         Assert.assertNull(step.getBuildSide());
+        Assert.assertNull(step.getBuildSideRule());
         step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
+        assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
         step.setBuildSide(BuildSide.SMALLER);
         Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
+        Assert.assertNull(step.getBuildSideRule());
+        final BuildSideRule rule = new BuildSideRule(new TableRowCountProbe(), Long.MAX_VALUE, true, true, null, 2, false, true);
+        step.setBuildSide(BuildSide.SLAVE, rule);
+        Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
+        Assert.assertSame(rule, step.getBuildSideRule());
+        // a decision that pins the master side drops the rule, so execution keeps the master's order
+        step.setBuildSide(BuildSide.FIXED_MASTER);
+        Assert.assertNull(step.getBuildSideRule());
+        step.setBuildSide(BuildSide.MASTER, rule);
+        step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
+        assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+        step.setBuildSide(BuildSide.SLAVE, rule);
         step.clear();
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
+        assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+    }
+
+    @Test
+    public void testScanRowCountProbe() {
+        final ScanPlan scan = new ScanPlan().of(tableToken(), 2, 0);
+        Assert.assertNull(scan.getRowCountProbe());
+        final TableRowCountProbe probe = scan.observeRowCount();
+        Assert.assertSame(probe, scan.getRowCountProbe());
+        // every choice made from the table's row count reads the one probe
+        Assert.assertSame(probe, scan.observeRowCount());
+        Assert.assertEquals(-1, probe.getRowCount());
+        scan.clear();
+        Assert.assertNull(scan.getRowCountProbe());
     }
 
     @Test

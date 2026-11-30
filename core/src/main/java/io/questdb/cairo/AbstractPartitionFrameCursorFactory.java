@@ -27,6 +27,7 @@ package io.questdb.cairo;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -58,6 +59,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private long minRowCount;
     private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
     private long pushdownPartitionTableVersion = -1;
+    private @Nullable TableRowCountProbe rowCountProbe;
 
     AbstractPartitionFrameCursorFactory(
             TableToken tableToken,
@@ -118,6 +120,11 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     ) {
         this.pushdownPartitionTableVersion = partitionTableVersion;
         this.pushdownFilterConditions = pushdownFilterConditions;
+    }
+
+    @Override
+    public void setRowCountProbe(@Nullable TableRowCountProbe rowCountProbe) {
+        this.rowCountProbe = rowCountProbe;
     }
 
     @Override
@@ -217,6 +224,9 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             }
         }
         final long rowCount = reader.size();
+        if (rowCountProbe != null) {
+            rowCountProbe.setRowCount(rowCount);
+        }
         if ((rowCount < minRowCount || rowCount > maxRowCount) && !executionContext.isTableRowCountChangeTolerated()) {
             Misc.free(reader);
             throw TableReferenceOutOfDateException.ofRowCountChange(tableToken);
