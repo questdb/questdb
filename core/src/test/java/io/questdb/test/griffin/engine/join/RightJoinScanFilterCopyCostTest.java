@@ -354,11 +354,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                                 + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0 AND sub.c = 1 AND sub.v >= 100 AND md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k",
                 };
                 for (String sql : workerQueries) {
-                    assertSql(
-                            "id\tk\n"
-                                    + "1\t1\n",
-                            sql
-                    );
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .returns("id\tk\n1\t1\n");
                     final String below = planFrom(sql, "Hash Join Light");
                     Assert.assertFalse(below, below.contains("md5("));
                     Assert.assertTrue(below, below.contains("s ~ ^alpha") && below.contains("0<id"));
@@ -461,7 +459,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\tt1_four\t4\n", postJoinSql);
+            assertQuery(postJoinSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\tt1_four\t4\n");
             assertMatchesReference(postJoinSql);
             final String postJoinBelow = planFrom(postJoinSql, "Hash Join Light");
             Assert.assertTrue(postJoinBelow, postJoinBelow.contains("10<v"));
@@ -478,7 +478,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE o.note ~ '^BUY'
                     ORDER BY o.id, b.k
                     """;
-            assertSql("id\tk\n1\t1\n", cteSql);
+            assertQuery(cteSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n1\t1\n");
             assertMatchesReference(cteSql);
             final String cteBelow = planFrom(cteSql, "Hash Left Outer Join Light");
             Assert.assertTrue(cteBelow, cteBelow.contains("filter: active"));
@@ -490,7 +492,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE o.note ~ '^BUY'
                     ORDER BY o.id, b.k
                     """;
-            assertSql("id\tk\n1\t1\n", viewSql);
+            assertQuery(viewSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n1\t1\n");
             assertMatchesReference(viewSql);
 
             // Also verify CTE under JIT=DISABLED and parallelFilter=false
@@ -499,7 +503,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             try {
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                 sqlExecutionContext.setParallelFilterEnabled(false);
-                assertSql("id\tk\n1\t1\n", cteSql);
+                assertQuery(cteSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n1\t1\n");
             } finally {
                 sqlExecutionContext.setJitMode(origJit);
                 sqlExecutionContext.setParallelFilterEnabled(origParallel);
@@ -516,7 +522,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnSubqSql);
+            assertQuery(latestOnSubqSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\ta_four\t4\n");
             assertMatchesReference(latestOnSubqSql);
             final String latestOnBelow = planFrom(latestOnSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnBelow, latestOnBelow.contains("LatestBy"));
@@ -533,7 +541,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\ta_four\t4\n", latestOnWhereSubqSql);
+            assertQuery(latestOnWhereSubqSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\ta_four\t4\n");
             assertMatchesReference(latestOnWhereSubqSql);
             final String latestOnWhereBelow = planFrom(latestOnWhereSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnWhereBelow, latestOnWhereBelow.contains("LatestBy") && latestOnWhereBelow.contains("10<v"));
@@ -550,7 +560,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\ta_four\t4\n", intervalSubqSql);
+            assertQuery(intervalSubqSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\ta_four\t4\n");
             assertMatchesReference(intervalSubqSql);
             final String intervalSubqBelow = planFrom(intervalSubqSql, "Hash Join Light");
             Assert.assertTrue(intervalSubqBelow, intervalSubqBelow.contains("Interval forward scan on: c"));
@@ -567,7 +579,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\tsym\tk\n2\ts2\t2\n4\ts2\t4\n", distinctSubqSql);
+            assertQuery(distinctSubqSql)
+                    .noLeakCheck()
+                    .returns("id\tsym\tk\n2\ts2\t2\n4\ts2\t4\n");
             assertMatchesReference(distinctSubqSql);
             final String distinctBelow = planFrom(distinctSubqSql, "Hash Join Light");
             Assert.assertTrue(distinctBelow, distinctBelow.contains("Interval forward scan on: c2"));
@@ -584,7 +598,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\tk\n", boolSubqFalseSql);
+            assertQuery(boolSubqFalseSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n");
             assertMatchesReference(boolSubqFalseSql);
 
             final String boolSubqTrueSql = """
@@ -597,7 +613,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\tk\n4\t4\n", boolSubqTrueSql);
+            assertQuery(boolSubqTrueSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n4\t4\n");
             assertMatchesReference(boolSubqTrueSql);
 
             // 8) Shared CTE referenced in sibling subquery alongside expensive DIRECT copy
@@ -615,7 +633,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\tk\n4\t4\n", sharedCteSql);
+            assertQuery(sharedCteSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n4\t4\n");
             assertMatchesReference(sharedCteSql);
 
             // 9) Nested re-entrant RIGHT JOIN + md5 inside sibling subquery
@@ -632,7 +652,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\tk\n2\t2\n3\t3\n4\t4\n", reentrantSubqSql);
+            assertQuery(reentrantSubqSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n2\t2\n3\t3\n4\t4\n");
             assertMatchesReference(reentrantSubqSql);
             final String reentrantPlan = explainPlan(reentrantSubqSql);
             Assert.assertEquals(reentrantPlan, 2, countOccurrences(reentrantPlan, "md5("));
@@ -649,7 +671,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\ta_four\t4\n", intrinsicSql);
+            assertQuery(intrinsicSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\ta_four\t4\n");
             assertMatchesReference(intrinsicSql);
             final String intrinsicBelow = planFrom(intrinsicSql, "Hash Join Light");
             Assert.assertTrue(intrinsicBelow, intrinsicBelow.contains("Index forward scan on: idx_sym") && intrinsicBelow.contains("10<v"));
@@ -666,7 +690,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE md5(sub.s) IS NOT NULL
                     ORDER BY b.k, sub.id
                     """;
-            assertSql("id\ts\tk\n4\ta_four\t4\n", adaptiveSql);
+            assertQuery(adaptiveSql)
+                    .noLeakCheck()
+                    .returns("id\ts\tk\n4\ta_four\t4\n");
             assertMatchesReference(adaptiveSql);
             final String adaptiveBelow = planFrom(adaptiveSql, "Hash Join Light");
             Assert.assertTrue(adaptiveBelow, adaptiveBelow.contains("AdaptiveSymbolPattern") && adaptiveBelow.contains("10<v"));
@@ -1243,36 +1269,40 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     Assert.assertTrue(belowJoin, belowJoin.contains(expectedScan));
                     Assert.assertFalse(belowJoin, belowJoin.contains("Filter filter:"));
 
-                    ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, pqSql);
-                    // 4 skipped row groups * 4 right rows = 16 skipped row groups in a single pass.
-                    Assert.assertEquals(16, ParquetRowGroupFilter.getRowGroupsSkipped());
-
                     assertQuery(pqSql)
                             .noLeakCheck()
                             .returns(expected);
+                    // 4 skipped row groups * 4 right rows = 16 skipped row groups in a single pass.
+                    Assert.assertEquals(16, countRowGroupsSkippedInSinglePass(pqSql));
 
                     // Non-pushable RESCANNED predicate extracts null pushdown conditions and matches native oracle.
                     final String regexSql = "SELECT p.id, b.k FROM read_parquet('pq_src.parquet') p"
                             + " RIGHT JOIN pq_right b ON p.v > b.v WHERE p.s ~ '^str_250$' ORDER BY p.id, b.k";
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, regexSql);
+                    assertQuery(regexSql)
+                            .noLeakCheck()
+                            .returns(expected);
                     Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
 
                     // Mixed NONE + RESCANNED: RESCANNED extraction runs once and skips non-matching row groups
                     // even though the surviving NONE filter (v > 0) matches all 5 row groups.
                     final String mixedSql = "SELECT sub.id, b.k FROM (SELECT * FROM read_parquet('pq_src.parquet') WHERE v > 0) sub"
                             + " RIGHT JOIN pq_right b ON sub.v > b.v WHERE sub.id = 250 ORDER BY sub.id, b.k";
-                    ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, mixedSql);
-                    Assert.assertEquals(parallel ? 4 : 16, ParquetRowGroupFilter.getRowGroupsSkipped());
+                    assertQuery(mixedSql)
+                            .noLeakCheck()
+                            .returns(expected);
+                    Assert.assertEquals(parallel ? 4 : 16, countRowGroupsSkippedInSinglePass(mixedSql));
 
                     // Pruning disabled skips zero row groups and produces identical rows on both pure RESCANNED
                     // and mixed NONE + RESCANNED queries.
                     sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, pqSql);
-                    assertSql(expected, mixedSql);
+                    assertQuery(pqSql)
+                            .noLeakCheck()
+                            .returns(expected);
+                    assertQuery(mixedSql)
+                            .noLeakCheck()
+                            .returns(expected);
                     Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
                     sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
 
@@ -1281,9 +1311,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     final String nestedNonDetSql = "SELECT t.id, b.k FROM ("
                             + "SELECT * FROM (SELECT * FROM read_parquet('pq_src.parquet')) s WHERE rnd_int(0, 10, 0) >= 0"
                             + ") t RIGHT JOIN pq_right b ON t.v > b.v WHERE t.id = 250 ORDER BY t.id, b.k";
-                    ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, nestedNonDetSql);
-                    Assert.assertEquals(parallel ? 4 : 16, ParquetRowGroupFilter.getRowGroupsSkipped());
+                    assertQuery(nestedNonDetSql)
+                            .noLeakCheck()
+                            .returns(expected);
+                    Assert.assertEquals(parallel ? 4 : 16, countRowGroupsSkippedInSinglePass(nestedNonDetSql));
 
                     bindVariableService.clear();
                     bindVariableService.setStr("j", "{\"k\":\"vc_250\"}");
@@ -1291,9 +1322,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + "SELECT * FROM (SELECT * FROM read_parquet('pq_src.parquet')) s WHERE rnd_int(0, 10, 0) >= 0"
                             + ") t RIGHT JOIN pq_right b ON t.v > b.v"
                             + " WHERE t.id IS NOT NULL AND t.vc = json_extract(:j, '$.k') ORDER BY t.id, b.k";
-                    ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    assertSql(expected, nestedJsonSql);
-                    Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() >= (parallel ? 3 : 12));
+                    assertQuery(nestedJsonSql)
+                            .noLeakCheck()
+                            .returns(expected);
+                    Assert.assertTrue(countRowGroupsSkippedInSinglePass(nestedJsonSql) >= (parallel ? 3 : 12));
 
                     // Compile failure inside RESCANNED pushdown extraction frees factory cleanly with zero leak.
                     final String badSql = "SELECT sub.id, b.k FROM (SELECT * FROM read_parquet('pq_src.parquet') WHERE v = no_such_func(1)) sub"
@@ -1502,12 +1534,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertSql(String expected, String sql) throws SqlException {
-        sink.clear();
-        printSql(sql);
-        Assert.assertEquals(sql, expected, sink.toString());
-    }
-
     private static int countOccurrences(String haystack, String needle) {
         int count = 0;
         int from = 0;
@@ -1516,6 +1542,19 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             from += needle.length();
         }
         return count;
+    }
+
+    private static int countRowGroupsSkippedInSinglePass(String sql) throws SqlException {
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            while (cursor.hasNext()) {
+                // drain a single cursor pass to measure exact row-group pruning count
+            }
+        }
+        return ParquetRowGroupFilter.getRowGroupsSkipped();
     }
 
     private static void createRichTables() throws SqlException {
