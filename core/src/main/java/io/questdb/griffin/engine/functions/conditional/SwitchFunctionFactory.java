@@ -364,7 +364,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             if (ColumnType.isNull(constantType) || isIntegral(ColumnType.tagOf(constantType)) || isTemporal(constantType)) {
                 return getIntegralKey(keyType, constantType, ColumnType.isNull(constantType) ? Numbers.LONG_NULL : constant.getLong(null));
             }
-            if (isTemporal(keyType) && (ColumnType.isVarcharOrString(constantType) || ColumnType.isSymbol(constantType))) {
+            if (isTemporal(keyType) && ColumnType.isVarcharOrString(constantType)) {
                 final CharSequence text = constant.getStrA(null);
                 final ComparedInstant instant;
                 try {

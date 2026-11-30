@@ -284,15 +284,10 @@ public final class FunctionExpression extends BoundExpression {
     /**
      * The conversion of {@code argument} to the type of {@code type}, which the resolver inserted for an argument of
      * the call above it, see {@link #isConversion}: the call of {@code conversion} over the argument and the type,
-     * both at {@code position}. The function of a conversion reports the flags of the argument it converts as its own,
-     * except that a conversion whose factory builds a runtime-constant function, see
-     * {@link io.questdb.griffin.FunctionFactory#isRuntimeConstant}, reads a constant argument once per cursor, as a
-     * runtime constant.
+     * both at {@code position}. The function of a conversion reports the flags of the argument it converts as its own.
      */
     public FunctionExpression ofConversion(FunctionFactoryDescriptor conversion, BoundExpression argument, TypeExpression type, int position) {
-        final int flags = argument.getFunctionFlags();
-        configure(type.getDataType(), position, conversion.getFactory().isRuntimeConstant() && (flags & CONSTANT) != 0
-                ? flags & ~CONSTANT | RUNTIME_CONSTANT : flags);
+        configure(type.getDataType(), position, argument.getFunctionFlags());
         overload = conversion;
         arguments.add(argument);
         arguments.add(type);

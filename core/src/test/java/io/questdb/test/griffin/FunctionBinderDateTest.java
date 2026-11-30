@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -37,18 +38,22 @@ import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.griffin.engine.functions.constants.DateConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
@@ -56,6 +61,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.time.Instant;
 
 import static io.questdb.test.griffin.FunctionBindingHarness.binary;
 import static io.questdb.test.griffin.FunctionBindingHarness.call;
@@ -95,6 +102,95 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     TestUtils.assertEquals("1970-01-01 00:00:01.000000001", secondA);
                     Assert.assertNull(first.getStrA(timestampRecord(0, Numbers.LONG_NULL)));
                     Assert.assertEquals(-1, second.getStrLen(timestampRecord(1, Numbers.LONG_NULL)));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDateParameterReadsTextAsItsComparisonDoes() throws Exception {
+        // a DATE parameter no comparison reads receives constant text as a timestamp literal at millisecond precision,
+        // as master reads it: no epoch, zone or ISO week form, a finer fraction truncated; text a comparison reads stays text,
+        // which the binder or the conversion reads by the comparison's rule
+        assertMemoryLeak(() -> {
+            final FunctionResolver resolver = new FunctionResolver(configuration, engine.getFunctionFactoryCache());
+            final FunctionFactoryDescriptor toStr = overload("to_str", "to_str(Ms)");
+            final String[][] texts = {
+                    {"2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00Z"}, {"2024-01-02T10:11:12.123456789Z", "2024-01-02T10:11:12.123Z"},
+                    {"2024", "2024-01-01T00:00:00Z"}, {"1969-12-31T23:59:59.9999Z", "1969-12-31T23:59:59.999Z"}
+            };
+            for (String[] text : texts) {
+                final ObjList<Function> args = textArguments(text[0]);
+                resolver.coerceArguments(toStr, 0, "to_str", args, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+                Assert.assertEquals(text[0], ColumnType.DATE, args.getQuick(0).getType());
+                Assert.assertEquals(text[0], Instant.parse(text[1]).toEpochMilli(), args.getQuick(0).getDate(null));
+                Misc.freeObjList(args);
+            }
+            for (String text : new String[]{"1704844800000", "2024-01-02 UTC", "2024-W01-2", "abc"}) {
+                try {
+                    resolver.coerceArguments(toStr, 0, "to_str", textArguments(text), positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+                    Assert.fail(text);
+                } catch (SqlException e) {
+                    Assert.assertEquals(7, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date [str=" + text + "]");
+                }
+            }
+            final FunctionFactoryDescriptor lt = overload("<", "<(MM)");
+            final ObjList<Function> compared = textArguments("1704844800000");
+            compared.setQuick(1, compared.getQuick(0));
+            compared.setQuick(0, DateConstant.newInstance(0));
+            resolver.coerceArguments(lt, 0, "<", compared, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+            Assert.assertEquals(ColumnType.STRING, compared.getQuick(1).getType());
+            resolver.convertTemporalText(lt, compared, positions());
+            Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.DATE, TemporalReading.CEIL), resolver.getImplicitConversion(1));
+            Assert.assertEquals(1_704_844_800_000L, compared.getQuick(1).getDate(null));
+            Misc.freeObjList(compared);
+        });
+    }
+
+    @Test
+    public void testPolicySubstitutionConvertsLeniently() throws Exception {
+        // runtime-constant text a substitution places in a parameter of a call an EXPIRE ROWS policy states converts
+        // through the policy variant, which reads text that spells no value as NULL text, where a query's conversion
+        // fails
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(72, "ts", ColumnType.TIMESTAMP_MICRO, true).add(75, "s", ColumnType.STRING, true);
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "abc");
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(constant("'h'"));
+                arguments.add(constant("1"));
+                arguments.add(literal("s", 3));
+                for (boolean isPolicy : new boolean[]{false, true}) {
+                    final FunctionExpression shift = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                    Assert.assertFalse(isConversion(shift.argumentAt(2)));
+                    if (isPolicy) {
+                        shift.markPolicyPredicate();
+                    }
+                    final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumn(shift, 75,
+                            binder.bind(parameter(":s", 7), input, null, sqlExecutionContext));
+                    final FunctionExpression conversion = (FunctionExpression) substituted.argumentAt(2);
+                    Assert.assertTrue(conversion.isConversion());
+                    Assert.assertEquals(isPolicy, conversion.isPolicyPredicate());
+                    final FunctionFactory factory = conversion.getOverload().getFactory();
+                    Assert.assertEquals(isPolicy, factory.getPolicyVariant() == factory);
+                    try (Function function = binder.instantiate(substituted, input, sqlExecutionContext)) {
+                        if (isPolicy) {
+                            function.init(null, sqlExecutionContext);
+                            Assert.assertEquals(Numbers.LONG_NULL, function.getTimestamp(null));
+                        } else {
+                            try {
+                                function.init(null, sqlExecutionContext);
+                                function.getTimestamp(null);
+                                Assert.fail();
+                            } catch (ImplicitCastException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `abc` [STRING -> TIMESTAMP_NS]");
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -348,26 +444,31 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 // An hour added to a nanosecond timestamp may pass the largest one, so the call keeps no order.
                 assertOrderFacts(dateadd, 2, -1, false);
 
-                final FunctionExpression column = (FunctionExpression) binder.bind(binary("<", literal("ts"), literal("s")), input, null, sqlExecutionContext);
-                Assert.assertFalse(isConversion(column.argumentAt(1)));
+                // the text of a column converts on every row, with the comparison's reading, where the comparison binds
+                final FunctionExpression column = (FunctionExpression) binder.bind(binary("<", literal("ts"), literal("s", 9)), input, null, sqlExecutionContext);
+                final FunctionExpression columnText = (FunctionExpression) column.argumentAt(1);
+                Assert.assertTrue(columnText.isConversion());
+                Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, TemporalReading.CEIL),
+                        columnText.getOverload());
+                Assert.assertTrue(columnText.argumentAt(0) instanceof ColumnExpression);
+                Assert.assertEquals(columnText.argumentAt(0).getFunctionFlags(), columnText.getFunctionFlags());
+                Assert.assertEquals(9, columnText.getPosition());
+                // a substitution lands inside that conversion, which reads the bind variable once per cursor
                 final BoundExpressionRewriter rewriter = binder.getRewriter();
                 final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumn(column, 75,
                         binder.bind(parameter(":s", 7), input, null, sqlExecutionContext));
-                assertConversion(substituted.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 0);
+                assertConversion(substituted.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 9);
                 final FunctionExpression copied = (FunctionExpression) rewriter.copy(substituted);
-                assertConversion(copied.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 0);
-                // constant text a substitution places in the comparison converts as runtime text does, once per cursor,
-                // and reads as the literal: '2024-01' is its first instant
+                assertConversion(copied.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 9);
+                // and the constant once, where it is built, as the literal reads: '2024-01' is its first instant
                 final BoundExpression month = binder.bind(constant("'2024-01'"), input, null, sqlExecutionContext);
                 final FunctionExpression constantText = (FunctionExpression) rewriter.substituteColumn(column, 75, month);
                 final FunctionExpression textConversion = (FunctionExpression) constantText.argumentAt(1);
                 Assert.assertTrue(textConversion.isConversion());
-                Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, TemporalReading.CEIL),
-                        textConversion.getOverload());
+                Assert.assertSame(columnText.getOverload(), textConversion.getOverload());
                 Assert.assertTrue(textConversion.argumentAt(0) instanceof ConstantExpression);
                 Assert.assertEquals(BoundExpression.CONSTANT, month.getFunctionFlags() & BoundExpression.CONSTANT);
-                Assert.assertEquals(month.getFunctionFlags() & ~BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT,
-                        textConversion.getFunctionFlags());
+                Assert.assertEquals(month.getFunctionFlags(), textConversion.getFunctionFlags());
                 try (Function function = binder.instantiate(constantText, input, sqlExecutionContext)) {
                     function.init(null, sqlExecutionContext);
                     Assert.assertTrue(function.getBool(timestampRecord(1, 1_704_067_199_999_999L)));
@@ -427,6 +528,30 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
     /**
      * The overload of the name whose last argument has the type's tag, among those with the argument count.
      */
+    private static FunctionFactoryDescriptor overload(String name, String signature) {
+        final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(name);
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            if (signature.equals(overloads.getQuick(i).getFactory().getSignature())) {
+                return overloads.getQuick(i);
+            }
+        }
+        throw new AssertionError("no overload " + signature);
+    }
+
+    private static IntList positions() {
+        final IntList positions = new IntList();
+        positions.add(7);
+        positions.add(10);
+        return positions;
+    }
+
+    private static ObjList<Function> textArguments(String text) {
+        final ObjList<Function> args = new ObjList<>();
+        args.add(new StrConstant(text));
+        args.add(new StrConstant("yyyy"));
+        return args;
+    }
+
     private static FunctionFactory comparisonFactory(String name, int type, int argCount) {
         final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(name);
         for (int i = 0, n = overloads.size(); i < n; i++) {

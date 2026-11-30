@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
-import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FunctionArray;
 import io.questdb.cairo.sql.BindVariableService;
@@ -153,8 +152,8 @@ import static io.questdb.griffin.SqlKeywords.*;
  * Resolves and constructs functions for every consumer that builds them: literal constants, bind variables and
  * calls. A call resolves in phases over its already-built and folded ({@link #foldArgument}) arguments -
  * {@link #resolveCast}, then {@link #selectOverload}, both driven by {@link #resolveCastOrOverload}, then
- * {@link #coerceArguments} - and is then constructed by {@link #createFunction}, which converts its runtime-constant
- * text, see {@link #convertTemporalText}, or admitted unconstructed by {@link #admitUnconstructed}. Arguments are
+ * {@link #coerceArguments}, then {@link #convertTemporalText} - and is then constructed by {@link #createFunction}, or
+ * admitted unconstructed by {@link #admitUnconstructed}. Arguments are
  * functions: constants, columns, and the placeholders of calls left unconstructed. Every phase but
  * {@link #resolveCast} releases the arguments when it fails.
  */
@@ -169,9 +168,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final IntList argTypes = new IntList();
     // two slots per open capture, see beginRequirementCapture(): its administrative fact, then its non-deterministic one
     private final ObjList<RequirementFact> capturedFacts = new ObjList<>();
-    private final ComparedInstant comparedInstant = new ComparedInstant();
     private final CairoConfiguration configuration;
     private final ObjList<Function> equalityArgs = new ObjList<>();
+    private final FunctionArguments functionArguments = new FunctionArguments();
     private final IntList equalityPositions = new IntList();
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
@@ -283,28 +282,28 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * The conversion of argument {@code index} of a call of the overload, the one decision of the conversion of
-     * temporal text, see {@link #convertTemporalText}: runtime-constant STRING or VARCHAR text that a TIMESTAMP or DATE
-     * parameter receives converts, unless the overload takes a cursor, which receives its arguments as they are, see
-     * {@link #coerceArguments}. Text a comparison compares with a TIMESTAMP or DATE operand, see
-     * {@link FunctionFactory#getComparedTimestampIndex}, converts to the operand's type and reads as the comparison
-     * declares, see {@link FunctionFactory#getTemporalReading}, and so does constant text there, which reads as the same
-     * text written as a literal in the comparison: the binder brings a literal to the operand's precision before it
-     * converts, so only a rewrite that substitutes constant text into a bound comparison leaves constant text there, see
-     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}. Any other text converts to a TIMESTAMP or a DATE,
-     * as its parameter says.
+     * temporal text, see {@link #convertTemporalText(FunctionFactoryDescriptor, TemporalTextArguments, boolean)}: text
+     * that a TIMESTAMP or DATE parameter receives converts, unless the overload takes a cursor, which receives its
+     * arguments as they are, see {@link #coerceArguments}. STRING, VARCHAR or SYMBOL text a comparison compares with a
+     * TIMESTAMP or DATE operand, see {@link FunctionFactory#getComparedTimestampIndex}, converts to the operand's type
+     * and reads as the comparison declares, see {@link FunctionFactory#getTemporalReading}, whether constant, runtime
+     * constant or read on every row: the binder reads a constant in the comparison where it binds it, see
+     * {@code FunctionBinder}, so a constant there is one a rewrite substitutes or a caller that records no conversion
+     * passes. Runtime-constant STRING or VARCHAR text that no comparison reads converts to a TIMESTAMP or a DATE, as its
+     * parameter says; such constant text converts where the call resolves, see {@link #coerceArguments}, and other text
+     * through its getter.
      *
-     * @param argumentType      the type of the argument
-     * @param isConstant        whether the argument is constant
-     * @param isRuntimeConstant whether the argument is runtime constant
-     * @param comparedType      the type of the argument the comparison compares it with, or
-     *                          {@link ColumnType#UNDEFINED} when it compares none
+     * @param argumentType  the type of the argument
+     * @param argumentFlags the flags of the argument, of which {@link BoundExpression#CONSTANT} and
+     *                      {@link BoundExpression#RUNTIME_CONSTANT} decide
+     * @param comparedType  the type of the argument the comparison compares it with, or {@link ColumnType#UNDEFINED}
+     *                      when it compares none
      * @return the descriptor of the conversion, see {@link TemporalTextFunctionFactory#of}, or null when the factory
      * receives the argument as it is
      */
     public static @Nullable FunctionFactoryDescriptor conversionOf(FunctionFactoryDescriptor overload, int index, int argumentType,
-                                                                   boolean isConstant, boolean isRuntimeConstant, int comparedType) {
-        if (!isConstant && !isRuntimeConstant || !ColumnType.isVarcharOrString(argumentType) || index >= overload.getSigArgCount()
-                || hasCursorParameter(overload)) {
+                                                                   int argumentFlags, int comparedType) {
+        if (index >= overload.getSigArgCount() || hasCursorParameter(overload)) {
             return null;
         }
         final short parameterTypeTag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(index));
@@ -312,19 +311,46 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             return null;
         }
         if (ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP || comparedType == ColumnType.DATE) {
-            return TemporalTextFunctionFactory.of(argumentType, comparedType, overload.getFactory().getTemporalReading(index));
+            return ColumnType.isVarcharOrString(argumentType) || ColumnType.isSymbol(argumentType)
+                    ? TemporalTextFunctionFactory.of(argumentType, comparedType, overload.getFactory().getTemporalReading(index)) : null;
         }
-        return isRuntimeConstant ? TemporalTextFunctionFactory.of(argumentType, parameterTypeTag, null) : null;
+        return (argumentFlags & BoundExpression.RUNTIME_CONSTANT) != 0 && ColumnType.isVarcharOrString(argumentType)
+                ? TemporalTextFunctionFactory.of(argumentType, parameterTypeTag, null) : null;
+    }
+
+    /**
+     * Converts the temporal text of the arguments of a call of the overload, each as {@link #conversionOf} decides, in
+     * place of each such argument, through the policy variant of the conversion for a call an EXPIRE ROWS policy states,
+     * see {@link FunctionFactory#getPolicyVariant}. The resolver converts the functions of a call it constructs this
+     * way, and {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter} the arguments of a call it describes, so
+     * the two record the same conversions.
+     *
+     * @throws E the error of converting an argument, see {@link TemporalTextArguments#convertArgument}
+     */
+    public static <E extends Exception> void convertTemporalText(FunctionFactoryDescriptor overload, TemporalTextArguments<E> arguments,
+                                                                 boolean isPolicy) throws E {
+        final FunctionFactory factory = overload.getFactory();
+        for (int i = 0, n = arguments.getArgumentCount(); i < n; i++) {
+            final int compared = factory.getComparedTimestampIndex(i);
+            assert compared < n : "comparison declares an operand it does not have";
+            final int comparedType = compared >= 0 ? arguments.getArgumentType(compared) : ColumnType.UNDEFINED;
+            final FunctionFactoryDescriptor conversion = conversionOf(overload, i, arguments.getArgumentType(i),
+                    arguments.getArgumentFlags(i), comparedType);
+            if (conversion != null) {
+                arguments.convertArgument(i, isPolicy ? conversion.getPolicyVariant() : conversion,
+                        TemporalTextFunctionFactory.typeOf(conversion, comparedType));
+            }
+        }
     }
 
     /**
      * Whether the arguments of a call of the overload need no conversion of temporal text, see {@link #conversionOf}: a
      * bound call records each conversion, so the call built from it receives converted text.
      */
-    public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, ObjList<Function> args) {
-        for (int i = 0, n = args.size(); i < n; i++) {
+    public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, @Nullable ObjList<Function> args) {
+        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (conversionOf(overload, i, arg.getType(), arg.isConstant(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != null) {
+            if (conversionOf(overload, i, arg.getType(), BoundExpression.functionFlags(arg), comparedType(overload.getFactory(), args, i)) != null) {
                 return false;
             }
         }
@@ -523,8 +549,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     /**
      * Applies the selected overload's argument coercions in place: the constant variadic check, the types of
      * untyped bind variables (a side effect on the bind variable service, in argument order), NULL substitution,
-     * the conversion of constant text to TIMESTAMP, whose failure the caller's {@code timestampTextError} reports,
-     * and to DATE, and implicit casts, recorded for {@link #getImplicitConversion}. An operand compared with a
+     * the conversion of constant text that a TIMESTAMP or DATE parameter no comparison reads receives, as a timestamp
+     * literal, whose failure the caller's {@code timestampTextError} reports for a TIMESTAMP, and implicit casts,
+     * recorded for {@link #getImplicitConversion}. Text a comparison compares with a TIMESTAMP or DATE operand stays
+     * text: the binder reads a constant there, and {@link #convertTemporalText} converts any other. An operand compared with a
      * scalar sub-query takes no implicit cast. A CASE condition, a BOOLEAN context, reads a scalar BOOLEAN
      * sub-query as BOOLEAN, as an operand of AND does. Releases the arguments on failure.
      */
@@ -631,20 +659,19 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 } else if (argTypeTag == ColumnType.SYMBOL && sigArgTypeTag == ColumnType.INT) {
                     args.setQuick(k, new CastSymbolToIntFunctionFactory.Func(arg));
                     implicitConversions.setQuick(k, castConversion(CastSymbolToIntFunctionFactory.class));
-                } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
+                } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()
+                        && !isTemporal(comparedType(candidate, args, k))) {
                     if (sigArgTypeTag == ColumnType.TIMESTAMP) {
                         final CharSequence timestampStr = arg.getStrA(null);
                         try {
-                            args.set(k, comparedTimestampConstant(timestampStr, sigArgType, comparedType(candidate, args, k)));
+                            args.set(k, timestampConstant(timestampStr, sigArgType));
                         } catch (NumericException e) {
                             assert argPositions != null;
                             throw timestampTextError.timestampTextError(name, k, timestampStr, argPositions.getQuick(k));
                         }
                     } else if (sigArgTypeTag == ColumnType.DATE) {
                         assert argPositions != null;
-                        int pos = argPositions.getQuick(k);
-                        long millis = parseDate(arg.getStrA(null), pos);
-                        args.set(k, DateConstant.newInstance(millis));
+                        args.set(k, DateConstant.newInstance(parseDate(arg.getStrA(null), argPositions.getQuick(k))));
                     }
                 } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
                     args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
@@ -715,14 +742,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * BYTE, SHORT or CHAR reads NULL text as, so the policy reads it as it reads a NULL value. Any other value converts
      * exactly as it does outside a policy, by the same parse.
      * <p>
-     * Runtime-constant text that a TIMESTAMP or DATE parameter receives converts as {@link #convertTemporalText}
-     * converts it, through the policy variant of the conversion, see {@link TemporalTextFunctionFactory}. Other text
-     * that a parameter of another type receives, see {@link #policyTextType}, converts through
-     * {@link PolicyTextFunctionFactory}, which parses it as the getter of the text function does outside a policy. A
-     * constant converts as it does outside a policy, so text that spells no value fails the statement that sets the
-     * policy. Each conversion takes ownership of the argument it replaces.
+     * Temporal text converts as {@link #convertTemporalText} converts it, through the policy variant of the conversion,
+     * see {@link TemporalTextFunctionFactory}. Other text that a parameter of another type receives, see
+     * {@link #policyTextType}, converts through {@link PolicyTextFunctionFactory}, which parses it as the getter of the
+     * text function does outside a policy. A constant converts as it does outside a policy, so text that spells no value
+     * fails the statement that sets the policy. Each conversion takes ownership of the argument it replaces. Releases the
+     * arguments on failure.
      */
-    public void convertPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
+    public void convertPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions)
+            throws SqlException {
         convertTemporalText(overload, args, argPositions, true);
         for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
@@ -735,15 +763,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * Converts each runtime-constant STRING or VARCHAR argument that the overload's TIMESTAMP or DATE parameter
-     * receives, so the factory reads the value the text spells, parsed once per cursor rather than on every row, and
-     * records each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast.
-     * {@link #conversionOf} decides each conversion: text that a comparison compares with a TIMESTAMP or DATE operand
-     * converts at that operand's type, read as the comparison declares. The binder converts it after it has brought the
-     * comparison's constants to the precision of its operand. The conversion takes ownership of the argument it
-     * replaces.
+     * Converts the temporal text of the arguments of a call of the overload, see {@link #conversionOf}, and records
+     * each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast. A caller
+     * that constructs the call from bound arguments converts them before {@link #createFunction}, after
+     * {@link #coerceArguments}; the binder converts after it has read the constants a comparison compares with a
+     * TIMESTAMP or DATE operand. The conversion takes ownership of the argument it replaces. Releases the arguments on
+     * failure.
+     *
+     * @throws SqlException the error of constant text that spells no value, see {@link TemporalTextFunctionFactory}
      */
-    public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
+    public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions)
+            throws SqlException {
         convertTemporalText(overload, args, argPositions, false);
     }
 
@@ -886,18 +916,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         equalityPositions.add(rightPosition);
         resolveCastOrOverload("=", rightPosition, equalityArgs, equalityPositions, null, 0, executionContext);
         coerceArguments(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, TimestampTextError.INVALID_DATE, executionContext);
+        convertTemporalText(selectedOverload, equalityArgs, equalityPositions);
         return createFunction(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, executionContext);
     }
 
     /**
      * Constructs a previously selected overload without parsing or resolving an expression.
      * Argument types, required constants and implicit casts must already have been resolved, see
-     * {@link #coerceArguments}. Runtime-constant text that a TIMESTAMP or DATE parameter receives
-     * reaches the factory converted, see {@link #convertTemporalText}, so every caller gets a call
-     * that parses the text once per cursor; a caller that records the conversion converts first.
-     * The factory may modify both argument lists. Argument ownership is transferred to the
-     * returned function on success, or released here on failure; callers must not close the
-     * arguments separately. The argument list is cleared after a successful transfer.
+     * {@link #coerceArguments}, and temporal text converted, see {@link #convertTemporalText}, which the binder
+     * records in the bound tree and any other caller does first. The factory may modify both argument lists. Argument
+     * ownership is transferred to the returned function on success, or released here on failure; callers must not
+     * close the arguments separately. The argument list is cleared after a successful transfer.
      */
     public Function createFunction(
             FunctionFactoryDescriptor overload,
@@ -910,12 +939,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         final FunctionFactory factory = overload.getFactory();
         try {
             admitRequirements(factory.getExecutionRequirements(), position, name, false, executionContext);
-            convertTemporalText(overload, args, argPositions);
         } catch (Throwable th) {
             Misc.freeObjList(args, th);
             throw th;
         }
 
+        assert args == null || isTemporalTextConverted(overload, args) : "temporal text not converted";
         final int declaredType = ASSERTIONS_ENABLED ? declaredResultType(factory, args) : ColumnType.UNDEFINED;
         Function function;
         try {
@@ -1390,6 +1419,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         throw invalidArgument(name, position, args, argPositions, expectedDescriptor);
     }
 
+    private static boolean isTemporal(int type) {
+        return ColumnType.tagOf(type) == ColumnType.TIMESTAMP || type == ColumnType.DATE;
+    }
+
     private static int comparedType(FunctionFactory factory, ObjList<Function> args, int index) {
         final int compared = factory.getComparedTimestampIndex(index);
         assert compared < args.size() : "comparison declares an operand it does not have";
@@ -1687,31 +1720,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * The DATE constant text reads as: the last DATE not after the instant it spells, by the rule a comparison reads text
-     * by, see {@link ComparedInstant#ofText}.
+     * The DATE constant text that a DATE parameter no comparison reads receives converts to: a timestamp literal at
+     * millisecond precision, its fraction truncated.
      */
-    private long parseDate(CharSequence str, int position) throws SqlException {
-        final TimestampDriver driver = MillisTimestampDriver.INSTANCE;
+    private static long parseDate(CharSequence str, int position) throws SqlException {
         try {
-            return comparedInstant.ofText(driver, str).getFloor(driver);
+            return MillisTimestampDriver.INSTANCE.parseFloorLiteral(str);
         } catch (NumericException e) {
             throw SqlException.invalidDate(str, position);
         }
-    }
-
-    /**
-     * The constant text a TIMESTAMP parameter receives converts to, see {@link #timestampConstant}, but for text the
-     * call compares with a DATE that spells no timestamp literal: the DATE it spells by the rule the comparison reads
-     * text by, see {@link ComparedInstant#ofText}.
-     */
-    private Function comparedTimestampConstant(CharSequence text, int sigArgType, int comparedType) throws NumericException {
-        if (comparedType == ColumnType.DATE) {
-            final ComparedInstant instant = comparedInstant.ofText(MillisTimestampDriver.INSTANCE, text);
-            if (instant.getType() == ColumnType.DATE) {
-                return DateConstant.newInstance(instant.getValue());
-            }
-        }
-        return timestampConstant(text, sigArgType);
     }
 
     private static void putArgType(ObjList<Function> args, int i, SqlException ex) {
@@ -1760,21 +1777,20 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             @Nullable @Transient ObjList<Function> args,
             @Transient IntList argPositions,
             boolean isPolicy
-    ) {
+    ) throws SqlException {
         final int count = args == null ? 0 : args.size();
         implicitConversions.clear();
         implicitConversions.setPos(count);
-        final FunctionFactory factory = overload.getFactory();
-        for (int i = 0; i < count; i++) {
-            final Function arg = args.getQuick(i);
-            final int comparedType = comparedType(factory, args, i);
-            final FunctionFactoryDescriptor temporal = conversionOf(overload, i, arg.getType(), arg.isConstant(), arg.isRuntimeConstant(), comparedType);
-            if (temporal != null) {
-                final FunctionFactoryDescriptor conversion = isPolicy ? temporal.getPolicyVariant() : temporal;
-                final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);
-                args.setQuick(i, TemporalTextFunctionFactory.convert(conversion, arg, type, argPositions.getQuick(i)));
-                implicitConversions.setQuick(i, conversion);
-            }
+        if (count == 0) {
+            return;
+        }
+        try {
+            convertTemporalText(overload, functionArguments.of(args, argPositions), isPolicy);
+        } catch (Throwable th) {
+            Misc.freeObjList(args, th);
+            throw th;
+        } finally {
+            functionArguments.clear();
         }
     }
 
@@ -2075,6 +2091,30 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * The arguments of a call whose temporal text
+     * {@link #convertTemporalText(FunctionFactoryDescriptor, TemporalTextArguments, boolean)} converts: the functions of
+     * a call the resolver constructs, or the bound expressions of a call a rewrite describes.
+     */
+    public interface TemporalTextArguments<E extends Exception> {
+        /**
+         * Replaces argument {@code index} by its conversion to {@code type}.
+         *
+         * @throws E the error of the conversion, which the functions of a call raise for constant text that spells no
+         *           value, see {@link TemporalTextFunctionFactory}
+         */
+        void convertArgument(int index, FunctionFactoryDescriptor conversion, int type) throws E;
+
+        int getArgumentCount();
+
+        /**
+         * The flags of argument {@code index}, see {@link BoundExpression#functionFlags}.
+         */
+        int getArgumentFlags(int index);
+
+        int getArgumentType(int index);
+    }
+
+    /**
      * The error {@link #coerceArguments} reports for the constant text argument at {@code index} of the named call
      * that does not convert to its TIMESTAMP parameter.
      */
@@ -2083,5 +2123,44 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         TimestampTextError INVALID_DATE = (name, index, text, position) -> SqlException.invalidDate(text, position);
 
         SqlException timestampTextError(CharSequence name, int index, CharSequence text, int position);
+    }
+
+    // The functions of a call the resolver converts the temporal text of, which it borrows for one conversion.
+    private final class FunctionArguments implements TemporalTextArguments<SqlException>, Mutable {
+        private IntList positions;
+        private ObjList<Function> args;
+
+        @Override
+        public void clear() {
+            args = null;
+            positions = null;
+        }
+
+        @Override
+        public void convertArgument(int index, FunctionFactoryDescriptor conversion, int type) throws SqlException {
+            args.setQuick(index, TemporalTextFunctionFactory.convert(conversion, args.getQuick(index), type, positions.getQuick(index)));
+            implicitConversions.setQuick(index, conversion);
+        }
+
+        @Override
+        public int getArgumentCount() {
+            return args.size();
+        }
+
+        @Override
+        public int getArgumentFlags(int index) {
+            return BoundExpression.functionFlags(args.getQuick(index));
+        }
+
+        @Override
+        public int getArgumentType(int index) {
+            return args.getQuick(index).getType();
+        }
+
+        private FunctionArguments of(ObjList<Function> args, IntList positions) {
+            this.args = args;
+            this.positions = positions;
+            return this;
+        }
     }
 }

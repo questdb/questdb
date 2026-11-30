@@ -29,8 +29,8 @@ package io.questdb.griffin;
  * argument with, as text or a constant of a finer precision does, which its factory declares for the argument, see
  * {@link FunctionFactory#getTemporalReading}. A value of the operand's type reads as itself every way.
  * <p>
- * The binder rounds a finer constant as the reading says, see {@code FunctionBinder}, the conversion of runtime-constant
- * text converts it as the reading says, see
+ * The binder rounds a finer constant as the reading says, see {@code FunctionBinder}, the conversion of any other text,
+ * runtime constant or read on every row, converts it as the reading says, see
  * {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}, and the comparison reads the converted value as
  * the reading says: the value of a {@link #FLOOR} or {@link #CEIL} argument is the rounded instant, and an {@link #EXACT} or
  * {@link #SYMMETRIC} argument rounds the instant down in its value and up in its ceiling, see

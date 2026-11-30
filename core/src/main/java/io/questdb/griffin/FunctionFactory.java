@@ -50,8 +50,10 @@ public interface FunctionFactory {
      * The argument a comparison of TIMESTAMP or DATE values compares argument {@code index} with, or -1 when the call
      * compares that argument with no such operand, as any call other than a comparison or BETWEEN. Text, and a value
      * finer than the operand, reaches the comparison at the operand's precision, read as {@link #getTemporalReading}
-     * says: {@link FunctionResolver#convertTemporalText} converts runtime-constant text so, and the binder converts
-     * constants so.
+     * says: the binder reads a constant so where it binds the call, and the conversion of any other text, which
+     * {@link FunctionResolver#convertTemporalText} decides for the binder, for a rewrite of a bound call, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and for a caller that builds the call itself,
+     * reads it so, once or on every row.
      */
     default int getComparedTimestampIndex(int index) {
         return -1;
