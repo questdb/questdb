@@ -354,6 +354,7 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
 
     private static void assertConversion(BoundExpression expression, FunctionFactoryDescriptor conversion, int textType, int type, int position) {
         final FunctionExpression call = (FunctionExpression) expression;
+        Assert.assertTrue(call.isConversion());
         Assert.assertSame(conversion, call.getOverload());
         Assert.assertEquals(type, call.getDataType());
         Assert.assertEquals(position, call.getPosition());

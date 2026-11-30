@@ -673,6 +673,44 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeTextBindsAgainOverEachBranch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_sp_dates (d DATE,id INT)");
+            execute("INSERT INTO lp_sp_dates VALUES ('2024-01-01T00:00:00.000Z',1),('2024-01-01T00:00:00.001Z',2),('2024-01-01T00:00:00.002Z',3),(NULL,4)");
+            execute("CREATE TABLE lp_sp_micro (ts TIMESTAMP,id INT) TIMESTAMP(ts)");
+            execute("INSERT INTO lp_sp_micro VALUES ('2024-01-01T00:00:00.000999Z',11),('2024-01-01T00:00:00.001000Z',12),('2024-01-01T00:00:00.001001Z',13)");
+            execute("CREATE TABLE lp_sp_nano (ts TIMESTAMP_NS,id INT) TIMESTAMP(ts)");
+            execute("INSERT INTO lp_sp_nano VALUES ('2024-01-01T00:00:00.000999999Z',21),('2024-01-01T00:00:00.001000000Z',22),('2024-01-01T00:00:00.001000001Z',23)");
+            final String[] sets = {
+                    "(SELECT d c,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_micro)",
+                    "(SELECT d c,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_nano)",
+                    "(SELECT ts c,id FROM lp_sp_micro UNION ALL SELECT ts,id FROM lp_sp_nano)"
+            };
+            final int[][] ids = {{1, 2, 3, 4, 11, 12, 13}, {1, 2, 3, 4, 21, 22, 23}, {11, 12, 13, 21, 22, 23}};
+            // the instants each set returns, in nanoseconds after 2024-01-01, ordered by id
+            final long[][] values = {
+                    {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_000, 1_000_000, 1_001_000},
+                    {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_999, 1_000_000, 1_000_001},
+                    {999_000, 1_000_000, 1_001_000, 999_999, 1_000_000, 1_000_001}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (int i = 0; i < sets.length; i++) {
+                        // text at a millisecond, at a microsecond off it, and between microseconds
+                        for (long c : new long[]{1_000_000, 999_000, 1_001_000, 999_999, 1_000_001, 999_500}) {
+                            assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
     public void testSharedDefinitionsKeepConsumerPredicatesIndependent() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -876,6 +914,49 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 expectedIds(ids, values, v -> Math.min(lo, c) <= v && v <= Math.max(lo, c), false), 0);
         assertMixedFilter(set, column + " NOT BETWEEN " + constant + " AND " + nanos(hi),
                 expectedIds(ids, values, v -> v < Math.min(c, hi) || Math.max(c, hi) < v, true), 0);
+    }
+
+    /**
+     * Every operator against text bound to {@code $1}, which spells {@code c} nanoseconds after 2024-01-01, as STRING
+     * and as VARCHAR, matched against the same comparison of the instants the set returns, {@code values} in
+     * nanoseconds, and against the set filtered above a fence; {@code $2} spells {@code other}, the other BETWEEN bound,
+     * which BETWEEN takes in either order. A NULL value fails every comparison and passes its negation.
+     */
+    private void assertModelBinds(String set, int[] ids, long[] values, long c, long other) throws Exception {
+        final String[] predicates = {
+                "c = $1", "c != $1", "c < $1", "c <= $1", "c > $1", "c >= $1", "$1 < c", "NOT c < $1",
+                "c BETWEEN $1 AND $2", "c BETWEEN $2 AND $1", "c NOT BETWEEN $1 AND $2"
+        };
+        final String[] expected = {
+                expectedIds(ids, values, v -> v == c, false),
+                expectedIds(ids, values, v -> v != c, true),
+                expectedIds(ids, values, v -> v < c, false),
+                expectedIds(ids, values, v -> v <= c, false),
+                expectedIds(ids, values, v -> v > c, false),
+                expectedIds(ids, values, v -> v >= c, false),
+                expectedIds(ids, values, v -> v > c, false),
+                expectedIds(ids, values, v -> v >= c, true),
+                expectedIds(ids, values, v -> Math.min(c, other) <= v && v <= Math.max(c, other), false),
+                expectedIds(ids, values, v -> Math.min(c, other) <= v && v <= Math.max(c, other), false),
+                expectedIds(ids, values, v -> v < Math.min(c, other) || Math.max(c, other) < v, true)
+        };
+        for (int isVarchar = 0; isVarchar < 2; isVarchar++) {
+            for (int i = 0; i < predicates.length; i++) {
+                bindVariableService.clear();
+                final String text = nanos(c);
+                final String otherText = nanos(other);
+                if (isVarchar == 0) {
+                    bindVariableService.setStr(0, text.substring(1, text.length() - 1));
+                    bindVariableService.setStr(1, otherText.substring(1, otherText.length() - 1));
+                } else {
+                    bindVariableService.setVarchar(0, new Utf8String(text.substring(1, text.length() - 1)));
+                    bindVariableService.setVarchar(1, new Utf8String(otherText.substring(1, otherText.length() - 1)));
+                }
+                final String sql = "SELECT id FROM " + set + " WHERE " + predicates[i] + " ORDER BY id";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(expected[i]);
+                assertSqlCursors("SELECT id FROM " + SetOperationClause.fence(set) + " WHERE " + predicates[i] + " ORDER BY id", sql);
+            }
+        }
     }
 
     private void assertNanosecondFloorBinding(String set, String stride, String floor, String expected, int intervalScans, int residuals) throws Exception {

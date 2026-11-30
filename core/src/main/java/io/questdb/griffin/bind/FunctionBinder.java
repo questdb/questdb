@@ -1237,25 +1237,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             arguments.setQuick(index, constant(folded, position).withAdministrativeFact(administrativeFact));
             return folded;
         }
-        ctx.tmpArguments.clear();
-        ctx.tmpPositions.clear();
-        try {
-            ctx.tmpArguments.add(arguments.getQuick(index));
-            ctx.tmpArguments.add(ctx.planNodes.types.next().of(function.getType(), position));
-            ctx.tmpPositions.add(position);
-            ctx.tmpPositions.add(position);
-            final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(
-                    overload, ctx.tmpArguments, ctx.tmpPositions, function.getType(), BoundExpression.functionFlags(function), position
-            ), constantArguments);
-            if (!unconstructedIndex.excludes(arguments.getQuick(index))) {
-                addUnconstructed(conversion);
-            }
-            arguments.setQuick(index, conversion);
-            return function;
-        } finally {
-            ctx.tmpArguments.clear();
-            ctx.tmpPositions.clear();
+        final BoundExpression argument = arguments.getQuick(index);
+        final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next()
+                .ofConversion(overload, argument, ctx.planNodes.types.next().of(function.getType(), position), position), constantArguments);
+        if (!unconstructedIndex.excludes(argument)) {
+            addUnconstructed(conversion);
         }
+        arguments.setQuick(index, conversion);
+        return function;
     }
 
     private void captureImplicitConversions(ObjList<Function> args, IntList positions) throws SqlException {

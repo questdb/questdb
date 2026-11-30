@@ -39,6 +39,7 @@ public final class FunctionExpression extends BoundExpression {
     private final IntList argumentPositions = new IntList();
     private final ObjList<BoundExpression> arguments;
     private RequirementFact administrativeFact;
+    private boolean isConversion;
     private boolean isOrderIdentity;
     private boolean isPolicyPredicate;
     private boolean isProjectedOffset;
@@ -67,6 +68,7 @@ public final class FunctionExpression extends BoundExpression {
         arguments.clear();
         overload = null;
         administrativeFact = null;
+        isConversion = false;
         isPolicyPredicate = false;
         isSetOperation = false;
         isProjectedOffset = false;
@@ -172,6 +174,15 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     /**
+     * A conversion the resolver inserted for an argument of the call above it: an implicit cast or the conversion of
+     * runtime-constant temporal text, see {@link #ofConversion}. The call decided it for the types of its own
+     * arguments, so a call bound again over other arguments decides it again from the argument it converts.
+     */
+    public boolean isConversion() {
+        return isConversion;
+    }
+
+    /**
      * True when the function built for the call is its order argument itself, see {@link #getOrderArgumentIndex}, as
      * the factory declares it.
      */
@@ -263,6 +274,22 @@ public final class FunctionExpression extends BoundExpression {
         return this;
     }
 
+    /**
+     * The conversion of {@code argument} to the type of {@code type}, which the resolver inserted for an argument of
+     * the call above it, see {@link #isConversion}: the call of {@code conversion} over the argument and the type,
+     * both at {@code position}. The function of a conversion reports the flags of the argument it converts as its own.
+     */
+    public FunctionExpression ofConversion(FunctionFactoryDescriptor conversion, BoundExpression argument, TypeExpression type, int position) {
+        configure(type.getDataType(), position, argument.getFunctionFlags());
+        overload = conversion;
+        arguments.add(argument);
+        arguments.add(type);
+        argumentPositions.add(position);
+        argumentPositions.add(position);
+        isConversion = true;
+        return this;
+    }
+
     public FunctionExpression ofProjectedOffset(FunctionExpression expression) {
         of(expression, expression.getPosition());
         isProjectedOffset = true;
@@ -295,6 +322,7 @@ public final class FunctionExpression extends BoundExpression {
 
     private void copyFacts(FunctionExpression expression) {
         administrativeFact = expression.administrativeFact;
+        isConversion = expression.isConversion;
         isPolicyPredicate = expression.isPolicyPredicate;
         isSetOperation = expression.isSetOperation;
         isProjectedOffset = expression.isProjectedOffset;

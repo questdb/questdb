@@ -255,7 +255,6 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
         final FunctionFactoryDescriptor overload = resolver.getSelectedOverload();
         resolver.coerceArguments(overload, node.position, node.token, args, argPositions, FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
-        resolver.convertTemporalText(overload, args, argPositions);
         return resolver.createFunction(overload, node.position, node.token, args, argPositions, sqlExecutionContext);
     }
 
