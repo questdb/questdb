@@ -55,6 +55,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -305,6 +306,55 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             SqlExecutionContext executionContext
     ) throws SqlException {
         return bind(node, BindingRole.CLASSIFYING_ROOT, input, inputAlias, ColumnType.UNDEFINED, null, null, null, executionContext);
+    }
+
+    /**
+     * Reads {@code value} as a comparison that reads it as {@code reading} says reads it when it compares it with a
+     * TIMESTAMP or DATE operand of {@code operandType}: STRING, VARCHAR or SYMBOL text by the rule a comparison reads text
+     * by, see {@link ComparedInstant#ofText}, constant text once, here, as the constant of the operand's type the
+     * comparison reads, and other text as its conversion, see {@link TemporalTextFunctionFactory}; any other value as it
+     * is. The binder reads the text arguments of a comparison so, and a caller that compares values with an operand by a
+     * plan of its own, as PIVOT does, reads its values through it.
+     *
+     * @return the value read, or null for constant text an {@link TemporalReading#EXACT} reading finds equal to no value
+     * of the operand's type
+     * @throws SqlException the error of {@code =} for constant text that spells no instant the operand holds
+     */
+    public @Nullable BoundExpression bindComparedValue(BoundExpression value, int operandType, TemporalReading reading) throws SqlException {
+        final int type = value.getDataType();
+        if (!isCaseText(type)) {
+            return value;
+        }
+        final int position = value.getPosition();
+        if (!(value instanceof ConstantExpression constant)) {
+            return ctx.planNodes.functions.next().ofConversion(TemporalTextFunctionFactory.of(type, operandType, reading), value,
+                    ctx.planNodes.types.next().of(operandType, position), position);
+        }
+        final TimestampDriver driver = ComparedInstant.getDriver(operandType);
+        final CharSequence text = constant.getText();
+        try {
+            comparedInstant.ofText(driver, text);
+        } catch (NumericException e) {
+            throw timestampTextError("=", value, operandType == ColumnType.DATE, text, position);
+        }
+        final long ceil;
+        final long floor;
+        try {
+            ceil = comparedInstant.getCeil(driver);
+            floor = comparedInstant.getFloor(driver);
+        } catch (ImplicitCastException e) {
+            throw SqlException.$(position, e.getFlyweightMessage());
+        }
+        final long instant = switch (reading) {
+            case CEIL -> ceil;
+            case EXACT -> ceil == floor ? floor : Numbers.LONG_NULL;
+            default -> floor;
+        };
+        if (instant == Numbers.LONG_NULL && text != null) {
+            return null;
+        }
+        return constant(operandType == ColumnType.DATE ? DateConstant.newInstance(instant) : TimestampConstant.newInstance(instant, operandType), position)
+                .markLiteral();
     }
 
     public BoundExpression bindGroupByExpression(
@@ -585,21 +635,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     @Override
     public SqlException timestampTextError(CharSequence operator, int index, CharSequence text, int position) {
         final boolean isBetween = SqlKeywords.isBetweenKeyword(operator);
-        if (!isBetween && !FunctionResolver.isTemporalComparisonOperator(operator)
-                || arguments.getQuick(isBetween ? 0 : 1 - index).getDataType() == ColumnType.DATE) {
-            return SqlException.invalidDate(text, position);
-        }
-        final boolean isLiteral = arguments.getQuick(index) instanceof ConstantExpression constant && constant.isStringLiteral();
-        if (isBetween) {
-            return isLiteral ? SqlException.invalidDate(position) : SqlException.invalidDate(text, position);
-        }
-        if (Chars.equals(operator, '=') || FunctionResolver.isNotEqualsOperator(operator)) {
-            if (Chars.indexOf(text, ';') >= 0) {
-                return SqlException.$(position, isLiteral ? "not a timestamp, use IN keyword with intervals" : "Not a date, use IN keyword with intervals");
-            }
-            return isLiteral ? SqlException.$(position, "invalid timestamp") : SqlException.invalidDate(text, position);
-        }
-        return isLiteral ? SqlException.position(position).put("Invalid date [str='").put(text).put("']") : SqlException.invalidDate(text, position);
+        final boolean isDate = (isBetween || FunctionResolver.isTemporalComparisonOperator(operator))
+                && arguments.getQuick(isBetween ? 0 : 1 - index).getDataType() == ColumnType.DATE;
+        return timestampTextError(operator, arguments.getQuick(index), isDate, text, position);
     }
 
     @Override
@@ -730,6 +768,28 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     private static CharSequence literalText(BoundExpression expression) {
         return expression instanceof ConstantExpression constant ? constant.getText() : null;
+    }
+
+    /**
+     * The error of text a comparison compares with a TIMESTAMP or DATE that spells no instant, see
+     * {@link #timestampTextError(CharSequence, int, CharSequence, int)}.
+     */
+    private static SqlException timestampTextError(CharSequence operator, BoundExpression argument, boolean isDate, CharSequence text, int position) {
+        final boolean isBetween = SqlKeywords.isBetweenKeyword(operator);
+        if (!isBetween && !FunctionResolver.isTemporalComparisonOperator(operator) || isDate) {
+            return SqlException.invalidDate(text, position);
+        }
+        final boolean isLiteral = argument instanceof ConstantExpression constant && constant.isStringLiteral();
+        if (isBetween) {
+            return isLiteral ? SqlException.invalidDate(position) : SqlException.invalidDate(text, position);
+        }
+        if (Chars.equals(operator, '=') || FunctionResolver.isNotEqualsOperator(operator)) {
+            if (Chars.indexOf(text, ';') >= 0) {
+                return SqlException.$(position, isLiteral ? "not a timestamp, use IN keyword with intervals" : "Not a date, use IN keyword with intervals");
+            }
+            return isLiteral ? SqlException.$(position, "invalid timestamp") : SqlException.invalidDate(text, position);
+        }
+        return isLiteral ? SqlException.position(position).put("Invalid date [str='").put(text).put("']") : SqlException.invalidDate(text, position);
     }
 
     /**
