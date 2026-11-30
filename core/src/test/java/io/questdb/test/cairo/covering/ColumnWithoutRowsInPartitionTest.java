@@ -68,6 +68,26 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCoveredDataFileEmptyWhenColumnsWereMappedIsRead() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 'a')");
+            execute("ALTER TABLE t ADD COLUMN v VARCHAR");
+            execute("ALTER TABLE t ADD COLUMN arr DOUBLE[]");
+            execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (v, arr)");
+            // a short VARCHAR and a NULL array write no data bytes: both data files are still empty at this commit
+            execute("INSERT INTO t VALUES ('2024-01-01T01:00:00', 'a', 'short', NULL)");
+            execute("INSERT INTO t VALUES ('2024-01-01T02:00:00', 'a', 'a longer value', ARRAY[1.0, 2.0])");
+            assertCoveredRows("SELECT ts, v, arr FROM t WHERE sym = 'a'", """
+                    ts\tv\tarr
+                    2024-01-01T00:00:00.000000Z\t\tnull
+                    2024-01-01T01:00:00.000000Z\tshort\tnull
+                    2024-01-01T02:00:00.000000Z\ta longer value\t[1.0,2.0]
+                    """);
+        });
+    }
+
+    @Test
     public void testDropIndexOfColumnMissingInAttachedPartition() throws Exception {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {

@@ -80,8 +80,8 @@ import static io.questdb.cairo.idx.PostingIndexUtils.*;
  * No symbol table needed — encoding is purely arithmetic.
  */
 public class PostingIndexWriter implements IndexWriter {
-    // In coveredColReadSizes and coveredAuxReadSizes, next to an address of 0: the file did not exist when the
-    // covered columns were mapped.
+    // In coveredColReadSizes and coveredAuxReadSizes, next to an address of 0: the file did not exist or was empty
+    // when the covered columns were mapped.
     private static final long COVERED_FILE_MISSING = -1;
     // Safety ceiling for the batch output buffer when fsst_compress reports
     // produced=0 (a single value didn't fit, grow and retry). 64 MiB is
@@ -4357,6 +4357,10 @@ public class PostingIndexWriter implements IndexWriter {
                 }
                 addrs[idx] = mapped;
                 sizes[idx] = fileSize;
+            } else {
+                // VARCHAR and arrays write no data bytes for short or NULL values, so an empty file can still grow:
+                // the first read that needs its bytes maps it again
+                sizes[idx] = COVERED_FILE_MISSING;
             }
         } catch (Throwable th) {
             // same reset as for the failed open above
