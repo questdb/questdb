@@ -25,11 +25,21 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -909,6 +919,147 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String nonEquiBelow = planFrom(nonEquiIntervalMd5, "Nested Loop Right Join");
             Assert.assertTrue(nonEquiBelow, nonEquiBelow.contains("Interval forward scan on: a"));
             Assert.assertFalse(nonEquiBelow, nonEquiBelow.contains("md5("));
+        });
+    }
+
+    @Test
+    public void testReadParquetWithRescannedJoinPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            final String savedInputRoot = inputRoot;
+            final boolean savedParallel = sqlExecutionContext.isParallelReadParquetEnabled();
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                inputRoot = root;
+                // 500 rows encoded into 5 row groups of 100 rows each (RG0: 1..100, ..., RG4: 401..500).
+                execute("""
+                        CREATE TABLE pq_src AS (
+                            SELECT
+                                CAST(x AS INT) AS id,
+                                CAST(x AS INT) AS v,
+                                CAST('str_' || x AS STRING) AS s,
+                                CAST('vc_' || x AS VARCHAR) AS vc
+                            FROM long_sequence(500)
+                        )
+                        """);
+                execute("CREATE TABLE pq_right (k INT, v INT)");
+                execute("INSERT INTO pq_right VALUES (1, 100), (2, 240), (3, 300), (4, NULL)");
+
+                try (
+                        Path path = new Path();
+                        PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                        TableReader reader = engine.getReader("pq_src");
+                        DirectLongList bloomCols = new DirectLongList(3, MemoryTag.NATIVE_DEFAULT)
+                ) {
+                    path.of(root).concat("pq_src.parquet");
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    bloomCols.add(0);
+                    bloomCols.add(2);
+                    bloomCols.add(3);
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            path,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            true,
+                            false,
+                            100,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            bloomCols.getAddress(),
+                            (int) bloomCols.size(),
+                            0.01,
+                            0.0,
+                            -1,
+                            -1L,
+                            -1L
+                    );
+                    Assert.assertTrue(Files.exists(path.$()));
+                }
+
+                final String nativeSql = "SELECT a.id, b.k FROM pq_src a RIGHT JOIN pq_right b ON a.v > b.v WHERE a.id = 250 ORDER BY a.id, b.k";
+                sink.clear();
+                printSql(nativeSql);
+                final String expected = sink.toString();
+
+                for (boolean parallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelReadParquetEnabled(parallel);
+                    sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+
+                    // Pure RESCANNED non-equi RIGHT JOIN: strip per-row scan filter, keep Parquet row-group pruning.
+                    final String pqSql = "SELECT p.id, b.k FROM read_parquet('pq_src.parquet') p"
+                            + " RIGHT JOIN pq_right b ON p.v > b.v WHERE p.id = 250 ORDER BY p.id, b.k";
+                    final String belowJoin = planFrom(pqSql, "Nested Loop Right Join");
+                    final String expectedScan = parallel ? "parquet page frame scan" : "parquet file sequential scan";
+                    Assert.assertTrue(belowJoin, belowJoin.contains(expectedScan));
+                    Assert.assertFalse(belowJoin, belowJoin.contains("Filter filter:"));
+
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, pqSql);
+                    // 4 skipped row groups * 4 right rows = 16 skipped row groups in a single pass.
+                    Assert.assertEquals(16, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                    assertQuery(pqSql)
+                            .noLeakCheck()
+                            .returns(expected);
+
+                    // Non-pushable RESCANNED predicate extracts null pushdown conditions and matches native oracle.
+                    final String regexSql = "SELECT p.id, b.k FROM read_parquet('pq_src.parquet') p"
+                            + " RIGHT JOIN pq_right b ON p.v > b.v WHERE p.s ~ '^str_250$' ORDER BY p.id, b.k";
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, regexSql);
+                    Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                    // Mixed NONE + RESCANNED: RESCANNED extraction runs once and skips non-matching row groups
+                    // even though the surviving NONE filter (v > 0) matches all 5 row groups.
+                    final String mixedSql = "SELECT sub.id, b.k FROM (SELECT * FROM read_parquet('pq_src.parquet') WHERE v > 0) sub"
+                            + " RIGHT JOIN pq_right b ON sub.v > b.v WHERE sub.id = 250 ORDER BY sub.id, b.k";
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, mixedSql);
+                    Assert.assertEquals(parallel ? 4 : 16, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                    // Pruning disabled skips zero row groups and produces identical rows on both pure RESCANNED
+                    // and mixed NONE + RESCANNED queries.
+                    sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, pqSql);
+                    assertSql(expected, mixedSql);
+                    Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
+                    sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+
+                    // Nested entity SELECT * with zero-column-ref outer WHERE must neither wipe RESCANNED
+                    // Parquet pruning nor overwrite and leak native PushdownFilterCondition functions.
+                    final String nestedNonDetSql = "SELECT t.id, b.k FROM ("
+                            + "SELECT * FROM (SELECT * FROM read_parquet('pq_src.parquet')) s WHERE rnd_int(0, 10, 0) >= 0"
+                            + ") t RIGHT JOIN pq_right b ON t.v > b.v WHERE t.id = 250 ORDER BY t.id, b.k";
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, nestedNonDetSql);
+                    Assert.assertEquals(parallel ? 4 : 16, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr("j", "{\"k\":\"vc_250\"}");
+                    final String nestedJsonSql = "SELECT t.id, b.k FROM ("
+                            + "SELECT * FROM (SELECT * FROM read_parquet('pq_src.parquet')) s WHERE rnd_int(0, 10, 0) >= 0"
+                            + ") t RIGHT JOIN pq_right b ON t.v > b.v"
+                            + " WHERE t.id IS NOT NULL AND t.vc = json_extract(:j, '$.k') ORDER BY t.id, b.k";
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    assertSql(expected, nestedJsonSql);
+                    Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() >= (parallel ? 3 : 12));
+
+                    // Compile failure inside RESCANNED pushdown extraction frees factory cleanly with zero leak.
+                    final String badSql = "SELECT sub.id, b.k FROM (SELECT * FROM read_parquet('pq_src.parquet') WHERE v = no_such_func(1)) sub"
+                            + " RIGHT JOIN pq_right b ON sub.v > b.v WHERE sub.id > 0";
+                    try {
+                        printSql(badSql);
+                        Assert.fail("Expected SqlException");
+                    } catch (SqlException e) {
+                        Assert.assertTrue(e.getMessage(), e.getMessage().contains("unknown function name"));
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setParallelReadParquetEnabled(savedParallel);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
+                inputRoot = savedInputRoot;
+            }
         });
     }
 

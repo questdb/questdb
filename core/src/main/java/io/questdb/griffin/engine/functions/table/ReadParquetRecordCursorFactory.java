@@ -86,6 +86,7 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
 
     @Override
     public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+        assert cursor == null && this.pushdownFilterConditions == null;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
 

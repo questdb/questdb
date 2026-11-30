@@ -4280,6 +4280,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private void configureReadParquetRowGroupPruning(
+            RecordCursorFactory factory,
+            ExpressionNode filterExpr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions =
+                pushdownFilterExtractor.extractAndCompile(
+                        sqlNodeStack,
+                        sqlNodeStack2,
+                        filterExpr,
+                        metadata,
+                        functionParser,
+                        executionContext
+                );
+        if (pushdownFilterConditions != null) {
+            factory.setPushdownFilterCondition(pushdownFilterConditions);
+        }
+    }
+
     /**
      * Converts SYMBOL-SYMBOL join key pairs from string-based comparison to integer-based
      * comparison using SymbolTranslatingRecord. For each SYMBOL-SYMBOL pair where both
@@ -6899,11 +6919,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && factory.mayHaveParquetPartitions(executionContext)
                 && executionContext.isParquetRowGroupPruningEnabled()) {
             try {
-                factory.setPushdownFilterCondition(pushdownFilterExtractor.extractAndCompile(
-                        sqlNodeStack, sqlNodeStack2, filterExpr, filterMetadata, functionParser, executionContext));
+                configureReadParquetRowGroupPruning(factory, filterExpr, filterMetadata, executionContext);
                 parquetPushdownApplied = true;
             } catch (Throwable e) {
-                Misc.free(factory);
+                Misc.free(factory, e);
                 throw e;
             }
         }
@@ -6914,7 +6933,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             filter = compilePrunedScanFilter(filterExpr, filterCompileMetadata, executionContext);
             filterExpr = lastPrunedFilterExpr;
         } catch (Throwable e) {
-            Misc.free(factory);
+            Misc.free(factory, e);
             throw e;
         }
         if (filter == null) {
@@ -6996,8 +7015,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // This path applies only to the read_parquet() table function.
             // For native tables, generateTableQuery0() handles pushdown separately.
             if (!parquetPushdownApplied && factory.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
-                factory.setPushdownFilterCondition(pushdownFilterExtractor.extractAndCompile(
-                        sqlNodeStack, sqlNodeStack2, filterExpr, factory.getMetadata(), functionParser, executionContext));
+                configureReadParquetRowGroupPruning(factory, filterExpr, factory.getMetadata(), executionContext);
             }
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
