@@ -175,6 +175,8 @@ public final class WhereClauseParser implements Mutable {
     private CharSequence preferredKeyColumn;
     private int reentryDepth;
     private long resolvedBoundConst;
+    // whether the bound resolveScalarBound() resolves to a function yields one value within an execution
+    private boolean isResolvedBoundStable;
     private Function resolvedBoundFunc;
     // Nesting depth of speculative scalar sub-query bound compiles that led to this parser, and
     // whether this parser has already spent a speculative compile on the model it is parsing. Each
@@ -1693,6 +1695,8 @@ public final class WhereClauseParser implements Mutable {
         // runtime bound is resolved and no subquery can reach it, so it still reads tempMonotonicChain.
         Function loBound = null;
         Function hiBound = null;
+        boolean isLoStable = true;
+        boolean isHiStable = true;
         try {
             // Bounds are compared in the outermost function's output domain: a timestamp
             // (any precision) or an integer (year() -> int, ts::long -> long).
@@ -1709,6 +1713,7 @@ public final class WhereClauseParser implements Mutable {
                         break;
                     case BOUND_FUNC:
                         loBound = resolvedBoundFunc;
+                        isLoStable = isResolvedBoundStable;
                         break;
                     case BOUND_EMPTY:
                         model.intersectEmpty();
@@ -1728,6 +1733,7 @@ public final class WhereClauseParser implements Mutable {
                         break;
                     case BOUND_FUNC:
                         hiBound = resolvedBoundFunc;
+                        isHiStable = isResolvedBoundStable;
                         break;
                     case BOUND_EMPTY:
                         model.intersectEmpty();
@@ -1767,6 +1773,12 @@ public final class WhereClauseParser implements Mutable {
                 return false;
             }
 
+            // A scalar sub-query bound the two opens of which can yield different values within an execution
+            // leaves pruning to the residual filter, see resolveScalarBound().
+            if (!isLoStable || !isHiStable) {
+                return false;
+            }
+
             // A constant end of a mixed BETWEEN is carried into the inverter (as a point) rather than
             // applied statically, so both ends are resolved and normalized together at scan open.
             final int soundness = foldInvertProbe(head);
@@ -1795,7 +1807,7 @@ public final class WhereClauseParser implements Mutable {
             model.intersectMonotonicTimestamp(inverter);
             // a runtime bound may not be invertible when the scan opens, so it only prunes
             // and the predicate stays a residual filter. Unstable scalar SUBQUERY bounds (e.g.
-            // rnd_*) are declined by resolveScalarBound (pruning skipped, residual only); execution-stable bounds
+            // rnd_*) are declined above (pruning skipped, residual only); execution-stable bounds
             // (bind variables, now(), deterministic sub-queries) prune safely, and non-deterministic
             // direct FUNCTION bounds (systimestamp/sysdate) are rejected by resolveScalarBound
             // before reaching here.
@@ -3909,8 +3921,10 @@ public final class WhereClauseParser implements Mutable {
                 // runtime constants - (SELECT now()), (SELECT $1::timestamp) - because both opens
                 // re-read the same frozen SqlExecutionContext snapshot. Traversal-unstable sources
                 // such as (SELECT rnd_timestamp(...)) remain residual-only. The sub-query is asked
-                // before it is wrapped, because ScalarSubQueryTimestampFunction reports itself stable.
-                if (checkCursorFunctionReturnsSingleTimestamp(owner) && owner.isStableWithinExecution()) {
+                // before it is wrapped, because ScalarSubQueryTimestampFunction reports itself stable,
+                // and the caller declines once both ends resolve, as master does.
+                if (checkCursorFunctionReturnsSingleTimestamp(owner)) {
+                    isResolvedBoundStable = owner.isStableWithinExecution();
                     owner = new ScalarSubQueryTimestampFunction(owner, boundNode.position);
                     resolvedBoundFunc = owner;
                     owner = null;
@@ -3953,6 +3967,7 @@ public final class WhereClauseParser implements Mutable {
                 }
                 if (bound.isRuntimeConstant()) {
                     resolvedBoundFunc = bound;
+                    isResolvedBoundStable = true;
                     isRetained = true;
                     return BOUND_FUNC;
                 }

@@ -14788,33 +14788,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             columnIndexes,
                                             columnSizeShifts
                                     );
-                                    // The backup owns it now; clear the reference the outer catch
-                                    // would otherwise free a second time.
-                                    dfcFactory = null;
                                 }
-                                CoveringIndexRecordCursorFactory coveringFactory;
-                                try {
-                                    coveringFactory = new CoveringIndexRecordCursorFactory(
-                                            queryMeta,
-                                            sharedDfc,
-                                            keyReaderColIdx,
-                                            null,
-                                            columnIndexes,
-                                            coveringMapping,
-                                            intrinsicModel.keyValueFuncs,
-                                            false,
-                                            null,
-                                            null,
-                                            backup,
-                                            backup == null && canAnyKeyBeNull(intrinsicModel.keyValueFuncs)
-                                    );
-                                } catch (Throwable th) {
-                                    Misc.free(backup);
-                                    throw th;
-                                }
-                                // coveringFactory now owns dfcFactory -- or the backup that owns it;
-                                // clear our reference so the outer catch does not double-free it.
+                                // The covering factory owns the frames, or the backup that owns them, from
+                                // the call on, freeing them on its own failure; clear the reference the outer
+                                // catch would otherwise free a second time.
+                                final boolean isAnyKeyNullable = backup == null && canAnyKeyBeNull(intrinsicModel.keyValueFuncs);
                                 dfcFactory = null;
+                                final CoveringIndexRecordCursorFactory coveringFactory = new CoveringIndexRecordCursorFactory(
+                                        queryMeta,
+                                        sharedDfc,
+                                        keyReaderColIdx,
+                                        null,
+                                        columnIndexes,
+                                        coveringMapping,
+                                        intrinsicModel.keyValueFuncs,
+                                        false,
+                                        null,
+                                        null,
+                                        backup,
+                                        isAnyKeyNullable
+                                );
                                 if (filter != null) {
                                     return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
                                 }

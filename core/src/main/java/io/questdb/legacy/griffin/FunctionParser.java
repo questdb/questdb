@@ -44,6 +44,7 @@ import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TypeConstant;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
@@ -850,6 +851,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     .$("[factory=").$(factory)
                     .I$();
             function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            if (function != null && function.getClass() == CursorFunction.class) {
+                // a table function's cursor is stable within an execution only when its factory is, as on master
+                function = new LegacyCursorFunction(function.getRecordCursorFactory());
+            }
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
             // close failure into the original error as suppressed instead of masking it.
