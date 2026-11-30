@@ -19309,6 +19309,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             attachIndexBuilder.of(Utf8String.EMPTY);
         }
 
+        attachIndexBuilder.setCommitMode(getFlushCommitMode());
         attachIndexBuilder.reindexColumn(
                 ff,
                 attachColumnVersionReader,

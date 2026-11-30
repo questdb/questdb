@@ -96,6 +96,8 @@ import java.util.stream.Stream;
  *   column's files and the covering values of the indexes that INCLUDE it under a new name txn, UPDATE writes
  *   new column versions, links the columns of the indexes it rebuilds and rebuilds them) fsyncs that directory
  *   under SYNC only; UPDATE also fdatasyncs the column files it writes.</li>
+ *   <li>REINDEX of a posting index, which rebuilds it in place, fsyncs in each partition the generation it
+ *   reserves and the rebuilt key, each followed by the partition directory, under SYNC and ADAPTIVE only.</li>
  * </ul>
  * The crash tests that prove these are enough are in {@code DirectoryBarrierCrashTest}.
  */
@@ -292,6 +294,33 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             Assert.assertEquals(5_000_000, cfg.getAdaptiveEpochMaxRows());
             Assert.assertEquals(commitMode, CommitMode.toString(cfg.getCommitMode()));
             Assert.assertEquals(3_600_000, cfg.getAdaptiveEpochIntervalMs());
+        });
+    }
+
+    /**
+     * REINDEX rebuilds a posting index in place, under the column name txn a queued seal purge may still name. In
+     * each partition, under SYNC and ADAPTIVE, it fsyncs the value file of the generation it reserves and then the
+     * partition directory before it unlinks the old key, and the rebuilt key and then the partition directory before
+     * it removes the generations that key superseded.
+     */
+    @Test
+    public void testReindexPostingBarriers() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            final boolean durable = isSyncOrAdaptive();
+            execute("CREATE TABLE x (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1), ('2024-01-02T00:00:00.000000Z', 'b', 2)");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            final String tableDir = tableDir("x");
+
+            ff.clear();
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countOther());
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countChildren(tableDir));
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.total());
+
+            assertQuery("SELECT count() FROM x WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+            assertQuery("SELECT count() FROM x WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
         });
     }
 

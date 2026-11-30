@@ -58,6 +58,7 @@ public class IndexBuilder extends RebuildColumnBase {
     private final MemoryMAR ddlMem;
     private final PostingIndexUtils.RebuildSealTxn rebuildSealTxn = new PostingIndexUtils.RebuildSealTxn();
     private final PostingIndexUtils.SealedFileRemover sealedFileRemover = new PostingIndexUtils.SealedFileRemover();
+    private int commitMode = CommitMode.NOSYNC;
     private byte indexType = IndexType.BITMAP;
     private SymbolColumnIndexer indexer;
 
@@ -82,6 +83,18 @@ public class IndexBuilder extends RebuildColumnBase {
     public void close() {
         super.close();
         Misc.free(indexer);
+    }
+
+    /**
+     * Sets the commit mode of the rebuilds that follow. REINDEX and ATTACH rebuild a posting index in place, under a
+     * column name txn whose generations a queued seal purge may still name. Under a mode that promises power-loss
+     * durability, such a rebuild fsyncs the generation it reserves before it unlinks the old key, and the rebuilt key
+     * before it removes the generations that key superseded, so no crash loses the record of the highest generation.
+     * The default, {@link CommitMode#NOSYNC}, takes no barriers. It suits UPDATE, which rebuilds under a new column
+     * name txn that only its own commit publishes, and under SYNC fsyncs the partition directory before that commit.
+     */
+    public void setCommitMode(int commitMode) {
+        this.commitMode = commitMode;
     }
 
     private void createKeyFile(
@@ -142,10 +155,16 @@ public class IndexBuilder extends RebuildColumnBase {
         }
     }
 
+    /**
+     * Removes the sealed files of the posting column instance, except generation {@code keepSealTxn}, or all of them
+     * for -1. The rebuilt key no longer names them, so a file that does not go costs only disk space: the next
+     * rebuild starts past its sealTxn and removes it, and the column purge removes it with the column version.
+     */
     private void removeSealedFiles(FilesFacade ff, CharSequence columnName, long columnNameTxn, int plen, long keepSealTxn) {
         if (sealedFileRemover.removeExcept(ff, path, plen, columnName, columnNameTxn, keepSealTxn)) {
-            throw CairoException.critical(ff.errno()).put("could not remove posting index files [path=").put(path)
-                    .put(", column=").put(columnName).put(']');
+            LOG.error().$("could not remove superseded posting index files [path=").$(path.trimTo(plen))
+                    .$(", column=").$safe(columnName)
+                    .I$();
         }
     }
 
@@ -190,7 +209,7 @@ public class IndexBuilder extends RebuildColumnBase {
     }
 
     private void syncRebuildFile(FilesFacade ff, LPSZ file, int plen) {
-        if (CommitMode.isPowerLossDurable(configuration.getCommitMode())) {
+        if (CommitMode.isPowerLossDurable(commitMode)) {
             TableUtils.fsyncFileDurable(ff, file);
             TableUtils.fsyncDirDurable(ff, path.trimTo(plen).$());
         }

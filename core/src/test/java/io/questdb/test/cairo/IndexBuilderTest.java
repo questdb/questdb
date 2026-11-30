@@ -902,7 +902,8 @@ public class IndexBuilderTest extends AbstractCairoTest {
         // s is the first column added to the empty table, so its column name txn is 0, and its .pc
         // files carry the token 0 that txn NONE also writes. An earlier version left a superseded seal
         // of s, planted here by name. REINDEX removes the superseded files, and the covered values
-        // match those of the twin with s in CREATE TABLE.
+        // match those of the twin with s in CREATE TABLE. A superseded file REINDEX cannot remove
+        // stays behind without failing it, and the next REINDEX removes it.
         indexType = IndexType.POSTING;
         final AtomicBoolean failCleanup = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -932,7 +933,12 @@ public class IndexBuilderTest extends AbstractCairoTest {
             }
 
             failCleanup.set(true);
-            assertExceptionNoLeakCheck("REINDEX TABLE t_z LOCK EXCLUSIVE", -1, "could not remove posting index files");
+            runReindexSql("REINDEX TABLE t_z LOCK EXCLUSIVE");
+            Assert.assertFalse("REINDEX never tried to remove s.pc1.0.99", failCleanup.get());
+            Assert.assertTrue(new File(dir, "s.pc1.0.99").exists());
+            Assert.assertFalse(new File(dir, "s.pc0.0.1.99").exists());
+            Assert.assertFalse(new File(dir, "s.pv.0.99").exists());
+            assertSqlCursors("SELECT ts, s, price FROM t_twin WHERE s = 'A'", "SELECT ts, s, price FROM t_z WHERE s = 'A'");
             runReindexSql("REINDEX TABLE t_z LOCK EXCLUSIVE");
 
             final String[] names = partitionDir("t_z", "2024-01-01").list((_, name) -> name.startsWith("s.p"));
@@ -1068,6 +1074,61 @@ public class IndexBuilderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUpdateKeepsSupersededPostingFilesItCannotRemove() throws Exception {
+        // UPDATE rebuilds the index of the column it writes under a new column name txn: an empty head at
+        // generation 0, then the seal past it. A superseded generation the rebuild cannot remove stays behind and
+        // the UPDATE commits; failing it would suspend a WAL table. The next REINDEX removes the file.
+        final AtomicBoolean failRemove = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (failRemove.get() && Utf8s.containsAscii(name, "1970-01-01") && Utf8s.containsAscii(name, "s.pv.")) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            for (String table : new String[]{"t_bypass", "t_wal"}) {
+                final boolean isWal = "t_wal".equals(table);
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING, v LONG) TIMESTAMP(ts) "
+                        + "PARTITION BY DAY " + (isWal ? "WAL" : "BYPASS WAL"));
+                execute("INSERT INTO " + table + " VALUES ('1970-01-01T00:00:00', 'a', 1), "
+                        + "('1970-01-01T01:00:00', 'b', 2), ('1970-01-02T00:00:00', 'a', 3)");
+                drainWalQueue();
+
+                failRemove.set(true);
+                execute("UPDATE " + table + " SET s = 'c' WHERE v = 2");
+                drainWalQueue();
+                failRemove.set(false);
+
+                final TableToken tableToken = engine.verifyTableName(table);
+                if (isWal) {
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+                }
+                assertPostingCounts(table, 2, 0, 1);
+
+                final long columnNameTxn;
+                try (TableReader reader = engine.getReader(tableToken)) {
+                    columnNameTxn = reader.getColumnVersionReader().getColumnNameTxn(0, reader.getMetadata().getColumnIndex("s"));
+                }
+                final File dir = partitionDir(table, "1970-01-01");
+                final long updateSealTxn = readPostingSealTxn(dir, columnNameTxn);
+                Assert.assertTrue("live sealTxn=" + updateSealTxn, updateSealTxn > 0);
+                Assert.assertEquals("[0, " + updateSealTxn + "]", postingValueSealTxns(dir, columnNameTxn).toString());
+
+                engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                runReindexSql("REINDEX TABLE " + table + " COLUMN s LOCK EXCLUSIVE");
+                final long reindexSealTxn = readPostingSealTxn(dir, columnNameTxn);
+                Assert.assertTrue("UPDATE sealTxn=" + updateSealTxn + ", REINDEX sealTxn=" + reindexSealTxn, reindexSealTxn > updateSealTxn);
+                Assert.assertEquals("[" + reindexSealTxn + "]", postingValueSealTxns(dir, columnNameTxn).toString());
+                assertPostingCounts(table, 2, 0, 1);
+            }
+        });
+    }
+
     /**
      * The directory of partition {@code partitionName} of {@code tableName}: {@code partitionName}, or
      * {@code partitionName.<name txn>} once a commit rewrote the partition.
@@ -1080,6 +1141,32 @@ public class IndexBuilderTest extends AbstractCairoTest {
         return dirs[0];
     }
 
+    /**
+     * The sealTxns of the {@code s.pv} files of the posting column instance {@code columnNameTxn} in {@code dir}.
+     */
+    private static TreeSet<Long> postingValueSealTxns(File dir, long columnNameTxn) {
+        final String prefix = "s.pv." + columnNameTxn + ".";
+        final String[] names = dir.list((_, name) -> name.startsWith(prefix));
+        Assert.assertNotNull(names);
+        final TreeSet<Long> sealTxns = new TreeSet<>();
+        for (String name : names) {
+            sealTxns.add(Long.parseLong(name.substring(prefix.length())));
+        }
+        return sealTxns;
+    }
+
+    /**
+     * The sealTxn the {@code s.pk} key file of the posting column instance {@code columnNameTxn} in {@code dir} publishes.
+     */
+    private static long readPostingSealTxn(File dir, long columnNameTxn) {
+        try (Path path = new Path().of(dir.getPath())) {
+            return PostingIndexUtils.readSealTxnFromKeyFile(
+                    configuration.getFilesFacade(),
+                    PostingIndexUtils.keyFileName(path, "s", columnNameTxn)
+            );
+        }
+    }
+
     private static void runReindexSql(String query) {
         try {
             execute(query);
@@ -1087,6 +1174,12 @@ public class IndexBuilderTest extends AbstractCairoTest {
             LOG.error().$((Throwable) ex).I$();
             Assert.fail(ex.getMessage());
         }
+    }
+
+    private void assertPostingCounts(String table, long countA, long countB, long countC) throws Exception {
+        assertQuery("SELECT count() FROM " + table + " WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n" + countA + "\n");
+        assertQuery("SELECT count() FROM " + table + " WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count\n" + countB + "\n");
+        assertQuery("SELECT count() FROM " + table + " WHERE s = 'c'").noLeakCheck().expectSize().noRandomAccess().returns("count\n" + countC + "\n");
     }
 
     private void checkRebuildIndexes(FilesFacade ff, String createTableSql, Action<String> changeTable, Action<IndexBuilder> rebuildIndexAction) throws Exception {

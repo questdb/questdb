@@ -2430,7 +2430,9 @@ public final class PostingIndexUtils {
         void onValueFile(long sealTxn);
     }
 
-    /** Finds a replacement chain's first unused generation without retaining the old filenames. */
+    /**
+     * Finds a replacement chain's first unused generation without retaining the old filenames.
+     */
     public static final class RebuildSealTxn implements SealedFileVisitor {
         private long highestSealTxn;
 
@@ -2522,7 +2524,9 @@ public final class PostingIndexUtils {
             return removeExcept(ff, path, pathTrimTo, columnName, postingColumnNameTxn, -1);
         }
 
-        /** Keeps the published generation and its cover descriptor, or removes everything for -1. */
+        /**
+         * Keeps the published generation and its cover descriptor, or removes everything for -1.
+         */
         public boolean removeExcept(
                 FilesFacade ff, Path path, int pathTrimTo, CharSequence columnName, long postingColumnNameTxn, long keepSealTxn
         ) {
