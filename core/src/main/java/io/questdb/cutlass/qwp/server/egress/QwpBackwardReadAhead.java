@@ -73,7 +73,15 @@ import org.jetbrains.annotations.TestOnly;
  * checks. A check costs about as much as a request, one for each range of the window, so
  * after {@link #TRUST_STREAK} windows in a row turn out to be in memory the stream stops
  * checking, and trusts the next ones to be, in windows that take at most
- * {@link #SMALL_FRAME_RANGE_BYTES} of any range, which keeps a wrong guess cheap. Before its
+ * {@link #SMALL_FRAME_RANGE_BYTES} of any range, which keeps a wrong guess cheap. Over
+ * wide small frames (more than {@link #WIDE_PROBE_MIN_RANGES} published ranges, all within
+ * {@link #SMALL_FRAME_RANGE_BYTES}), the stream avoids paying {@code (1 + TRUST_STREAK) * ranges}
+ * {@code madvise}/{@code mincore} calls by probing three sentinel columns with {@code mincore(2)}
+ * first (0 disk faults when cold, falling back immediately to async {@code MADV_WILLNEED}), and
+ * when all three are resident, reading the frame forward with {@link FilesFacade#touchPages(long, long)}
+ * while checking {@link FilesFacade#getThreadMajorFaults()} at bounded column checkpoints and
+ * aborting immediately to async {@code MADV_WILLNEED} for the remaining columns on any major
+ * fault. Before its
  * walk reads a trusted window down, it reads the window forward, a byte of each page, see
  * {@link FilesFacade#touchPages(long, long)}: a page in memory costs a load, and a range
  * that is not comes in as one forward read, not a page at a time. Then it reads the major
@@ -131,6 +139,11 @@ public class QwpBackwardReadAhead implements Mutable {
     public static final long SMALL_FRAME_RANGE_BYTES = 64 * 1024;
     // windows in a row that must turn out to be in memory before the stream trusts the next ones
     public static final int TRUST_STREAK = 8;
+    // Minimum published ranges in a small Linux frame before probing residency via sentinel
+    // mincore(2) checks and checkpointed forward touchPages() instead of per-range mincore/madvise.
+    // Break-even is ~12-16 ranges; 32 gives a >2x syscall reduction on wide schemas while keeping
+    // narrow and 31-column schemas on the simpler per-range path.
+    public static final int WIDE_PROBE_MIN_RANGES = 32;
     // An object per carrier, the OS thread that runs the stream, see CarrierLocal. A query fiber
     // can resume on another carrier after a yield, and compiled code can then still see the
     // Thread of the carrier it yielded on, see CARRIER_LOCAL.md; this object names the carrier
@@ -141,6 +154,9 @@ public class QwpBackwardReadAhead implements Mutable {
     private static final int MAX_TRUST_STREAK = 1 << 20;
     // The egress appends a frame in slices of at most this many rows; a window holds at least one.
     private static final long MIN_WINDOW_ROWS = 1_024;
+    // Maximum columns touched between getThreadMajorFaults() checks during a wide small-frame
+    // probe once the initial exponential checkpoints (2, 4, 8, 16, 32) have passed.
+    private static final int WIDE_PROBE_FAULT_STRIDE = 32;
     // Per-range byte budget for wide frames: 256 KiB. On Linux, snapping wide advice windows down
     // to a power-of-two row count via Long.highestOneBit(x) in (x/2, x] keeps the average range in
     // [128 KiB, 256 KiB) and keeps every power-of-two fixed-size column an exact multiple of
@@ -516,6 +532,63 @@ public class QwpBackwardReadAhead implements Mutable {
         return advised;
     }
 
+    // Advises every range published by columns [startCi, columnTypes.size()) of the current small
+    // frame without checking, aux vectors first so async reads of var-size aux overlap before
+    // reading row 0's data offset; returns the bytes advised.
+    private long adviseSmallColumnsFrom(int startCi) {
+        long advised = 0;
+        for (int i = 0, n = varSizeColumns.size(); i < n; i++) {
+            final int ci = varSizeColumns.getQuick(i);
+            if (ci < startCi) {
+                continue;
+            }
+            final long auxAddress = frame.getAuxPageAddress(ci);
+            final long auxSize = frame.getAuxPageSize(ci);
+            if (auxAddress != 0 && auxSize > 0) {
+                final ColumnTypeDriver driver = ColumnType.getDriver(columnTypes.getQuick(ci));
+                final long auxLo = driver.getAuxVectorOffset(0);
+                if (auxSize > auxLo) {
+                    advised += adviseRange(auxAddress + auxLo, auxSize - auxLo, false, null);
+                }
+            }
+        }
+        for (int ci = startCi, n = columnTypes.size(); ci < n; ci++) {
+            final int columnType = columnTypes.getQuick(ci);
+            final long pageAddress = frame.getPageAddress(ci);
+            final long pageSize = frame.getPageSize(ci);
+            if (ColumnType.isVarSize(columnType)) {
+                final long auxAddress = frame.getAuxPageAddress(ci);
+                final long auxSize = frame.getAuxPageSize(ci);
+                if (auxAddress == 0 || auxSize <= 0 || pageAddress == 0 || pageSize <= 0) {
+                    continue;
+                }
+                final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, 0);
+                if (dataLo >= 0 && pageSize > dataLo) {
+                    advised += adviseRange(pageAddress + dataLo, pageSize - dataLo, false, null);
+                }
+            } else if (pageAddress != 0 && pageSize > 0) {
+                final int size = ColumnType.sizeOf(columnType);
+                final long hi = Math.min(pageSize, frameRows * size);
+                if (hi > 0) {
+                    advised += adviseRange(pageAddress, hi, false, null);
+                }
+            }
+        }
+        return advised;
+    }
+
+    // Standard small-frame advice/check path used when sentinel probing cannot verify residency
+    // (hostile sentinel aux entry or unavailable thread major fault counter).
+    private long adviseSmallFallback(boolean isFirstStreamWindow) {
+        if (isFirstStreamWindow) {
+            return adviseRows(0, frameRows, 0, false, null);
+        }
+        final long bytes = adviseUnlessResident(0, frameRows, 0);
+        countCheckedWindow(true);
+        return bytes;
+    }
+
     // Advises the ranges of the frame's rows [rowLo, rowHi) that are not in memory. After a
     // window with missing pages, advises the next windows without checking, twice as many
     // after each such window in a row.
@@ -547,13 +620,64 @@ public class QwpBackwardReadAhead implements Mutable {
             touchedSinceCheck = 0;
             return adviseRows(rowLo, rowHi, maxWindowLo, false, circuitBreaker);
         }
-        if (rowHi == frameRows && frameStreamLo == 0) {
+        final boolean isFirstStreamWindow = rowHi == frameRows && frameStreamLo == 0;
+        if (isSmallFrame
+                && frameRangeCount > WIDE_PROBE_MIN_RANGES
+                && trustStreakNeeded < MAX_TRUST_STREAK
+                && (isFirstStreamWindow || uncheckedWindows == 0)) {
+            return probeSmallFrame(isFirstStreamWindow);
+        }
+        if (isFirstStreamWindow) {
             return adviseRows(rowLo, rowHi, maxWindowLo, false, null);
         }
         final boolean isChecked = uncheckedWindows == 0;
         final long bytes = adviseUnlessResident(rowLo, rowHi, maxWindowLo);
         countCheckedWindow(isChecked);
         return bytes;
+    }
+
+    // Checks whether every range column ci publishes in the current small frame is in memory:
+    // 1 if resident (or column publishes nothing), 0 if missing, -1 if a var-size aux entry does
+    // not tell where row 0's data starts. Checks aux residency before reading row 0's offset.
+    private int checkSmallColumnResident(int ci) {
+        final int columnType = columnTypes.getQuick(ci);
+        final long pageAddress = frame.getPageAddress(ci);
+        final long pageSize = frame.getPageSize(ci);
+        if (ColumnType.isVarSize(columnType)) {
+            final long auxAddress = frame.getAuxPageAddress(ci);
+            final long auxSize = frame.getAuxPageSize(ci);
+            if (auxAddress == 0 || auxSize <= 0) {
+                return 1;
+            }
+            final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+            final long auxLo = driver.getAuxVectorOffset(0);
+            if (auxSize <= auxLo) {
+                return 1;
+            }
+            if (!ff.isPageCacheResident(auxAddress + auxLo, auxSize - auxLo)) {
+                return 0;
+            }
+            if (pageAddress == 0 || pageSize <= 0) {
+                return 1;
+            }
+            // aux is resident, so reading row 0's offset takes no disk fault
+            final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, 0);
+            if (dataLo < 0) {
+                return -1;
+            }
+            if (pageSize > dataLo && !ff.isPageCacheResident(pageAddress + dataLo, pageSize - dataLo)) {
+                return 0;
+            }
+            return 1;
+        }
+        if (pageAddress != 0 && pageSize > 0) {
+            final int size = ColumnType.sizeOf(columnType);
+            final long hi = Math.min(pageSize, frameRows * size);
+            if (hi > 0 && !ff.isPageCacheResident(pageAddress, hi)) {
+                return 0;
+            }
+        }
+        return 1;
     }
 
     private void clearFrame() {
@@ -656,6 +780,26 @@ public class QwpBackwardReadAhead implements Mutable {
         return bytes;
     }
 
+    // Whether column ci publishes at least one range for rows [0, frameRows) of the current frame.
+    private boolean isColumnPublished(int ci) {
+        final int columnType = columnTypes.getQuick(ci);
+        if (ColumnType.isVarSize(columnType)) {
+            final long auxAddress = frame.getAuxPageAddress(ci);
+            final long auxSize = frame.getAuxPageSize(ci);
+            if (auxAddress == 0 || auxSize <= 0) {
+                return false;
+            }
+            return auxSize > ColumnType.getDriver(columnType).getAuxVectorOffset(0);
+        }
+        final long pageAddress = frame.getPageAddress(ci);
+        final long pageSize = frame.getPageSize(ci);
+        if (pageAddress == 0 || pageSize <= 0) {
+            return false;
+        }
+        final int size = ColumnType.sizeOf(columnType);
+        return size > 0 && Math.min(pageSize, frameRows * size) > 0;
+    }
+
     // Whether no range the frame publishes, of values, aux entries or data, holds more than
     // SMALL_FRAME_RANGE_BYTES; a column top publishes none.
     private boolean isSmall(PageFrame frame) {
@@ -683,6 +827,141 @@ public class QwpBackwardReadAhead implements Mutable {
                 ? cap * rows / bytes
                 : (long) ((double) cap * rows / bytes);
         return windowCap(isWideAdviceWindow ? Long.highestOneBit(scaledRows) : scaledRows);
+    }
+
+    // Probes a wide small Linux frame (> WIDE_PROBE_MIN_RANGES published ranges, all <=
+    // SMALL_FRAME_RANGE_BYTES) without paying O(ranges) mincore/madvise calls when cached:
+    // 1. Check first, last and middle published columns with mincore(2) (0 disk faults when cold).
+    //    If any is missing, immediately advise all ranges async and enter cold back-off.
+    // 2. When all three sentinels are resident, read the frame forward with touchPages() while
+    //    checking getThreadMajorFaults() at bounded column checkpoints (2, 4, 8, 16, 32, then
+    //    every WIDE_PROBE_FAULT_STRIDE columns, plus the last published column). On any major
+    //    fault, abort immediately and advise the remaining columns async.
+    private long probeSmallFrame(boolean isFirstStreamWindow) {
+        final int n = columnTypes.size();
+        int firstCi = -1;
+        for (int ci = 0; ci < n; ci++) {
+            if (isColumnPublished(ci)) {
+                firstCi = ci;
+                break;
+            }
+        }
+        if (firstCi < 0) {
+            return adviseSmallFallback(isFirstStreamWindow);
+        }
+        int lastCi = firstCi;
+        for (int ci = n - 1; ci > firstCi; ci--) {
+            if (isColumnPublished(ci)) {
+                lastCi = ci;
+                break;
+            }
+        }
+        int midCi = -1;
+        if (lastCi - firstCi > 1) {
+            final int mid = (firstCi + lastCi) >>> 1;
+            for (int ci = mid; ci < lastCi; ci++) {
+                if (isColumnPublished(ci)) {
+                    midCi = ci;
+                    break;
+                }
+            }
+            if (midCi < 0) {
+                for (int ci = mid - 1; ci > firstCi; ci--) {
+                    if (isColumnPublished(ci)) {
+                        midCi = ci;
+                        break;
+                    }
+                }
+            }
+        }
+        int resident = checkSmallColumnResident(firstCi);
+        if (resident == 1 && lastCi != firstCi) {
+            resident = checkSmallColumnResident(lastCi);
+        }
+        if (resident == 1 && midCi > -1) {
+            resident = checkSmallColumnResident(midCi);
+        }
+        if (resident < 0) {
+            return adviseSmallFallback(isFirstStreamWindow);
+        }
+        if (resident == 0) {
+            final long bytes = adviseRows(0, frameRows, 0, false, null);
+            hasMissingPages = true;
+            coldRun = Math.min(MAX_COLD_RUN, coldRun + 1);
+            uncheckedWindows = (1 << coldRun) - 1;
+            countCheckedWindow(true);
+            return bytes;
+        }
+        final long startFaults = ff.getThreadMajorFaults();
+        if (startFaults < 0) {
+            // without the thread's faults the stream cannot verify residency by touching or trust windows
+            trustStreakNeeded = MAX_TRUST_STREAK;
+            return adviseSmallFallback(isFirstStreamWindow);
+        }
+        long sum = 0;
+        int touchedCols = 0;
+        // firstCi was just verified by mincore(2); start fault checks at the 2nd published column
+        int nextCheck = 2;
+        for (int ci = firstCi; ci <= lastCi; ci++) {
+            final int columnType = columnTypes.getQuick(ci);
+            final long pageAddress = frame.getPageAddress(ci);
+            final long pageSize = frame.getPageSize(ci);
+            boolean touched = false;
+            if (ColumnType.isVarSize(columnType)) {
+                final long auxAddress = frame.getAuxPageAddress(ci);
+                final long auxSize = frame.getAuxPageSize(ci);
+                if (auxAddress == 0 || auxSize <= 0) {
+                    continue;
+                }
+                final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                final long auxLo = driver.getAuxVectorOffset(0);
+                if (auxSize > auxLo) {
+                    sum += ff.touchPages(auxAddress + auxLo, auxSize - auxLo);
+                    touched = true;
+                }
+                if (pageAddress != 0 && pageSize > 0) {
+                    final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, 0);
+                    if (dataLo >= 0 && pageSize > dataLo) {
+                        sum += ff.touchPages(pageAddress + dataLo, pageSize - dataLo);
+                        touched = true;
+                    }
+                }
+            } else if (pageAddress != 0 && pageSize > 0) {
+                final int size = ColumnType.sizeOf(columnType);
+                final long hi = Math.min(pageSize, frameRows * size);
+                if (hi > 0) {
+                    sum += ff.touchPages(pageAddress, hi);
+                    touched = true;
+                }
+            }
+            if (!touched) {
+                continue;
+            }
+            touchedCols++;
+            if (touchedCols == nextCheck || ci == lastCi) {
+                if (ff.getThreadMajorFaults() != startFaults) {
+                    touchSink += sum;
+                    final long advised = adviseSmallColumnsFrom(ci + 1);
+                    auxAdvisedLo = 0;
+                    windowLo = 0;
+                    hasMissingPages = true;
+                    coldRun = Math.min(MAX_COLD_RUN, coldRun + 1);
+                    uncheckedWindows = (1 << coldRun) - 1;
+                    countCheckedWindow(true);
+                    return advised;
+                }
+                nextCheck = nextCheck < WIDE_PROBE_FAULT_STRIDE
+                        ? nextCheck * 2
+                        : nextCheck + WIDE_PROBE_FAULT_STRIDE;
+            }
+        }
+        touchSink += sum;
+        auxAdvisedLo = 0;
+        windowLo = 0;
+        hasMissingPages = false;
+        coldRun = 0;
+        countCheckedWindow(true);
+        return 0;
     }
 
     // Reads the frame's rows [rowLo, rowHi) forward, a byte of each page of their values, aux

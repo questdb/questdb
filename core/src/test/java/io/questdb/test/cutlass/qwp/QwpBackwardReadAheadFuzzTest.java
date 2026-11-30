@@ -120,6 +120,104 @@ public class QwpBackwardReadAheadFuzzTest {
         Assert.assertTrue("faults while the stream trusted: " + coverage.faultsWhileTrusted, coverage.faultsWhileTrusted > 0);
     }
 
+    @Test
+    public void testWideSmallFrameProbeFuzz() throws Exception {
+        // Fuzzes the wide small-frame probe (> WIDE_PROBE_MIN_RANGES published ranges, all <=
+        // SMALL_FRAME_RANGE_BYTES) across random mixes of fixed and var-size columns, column tops,
+        // inline VARCHARs, hostile aux entries, warm/cold/partial holes, mid-probe fault aborts,
+        // parks/resumes, and unavailable thread fault counts.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        TestUtils.assertMemoryLeak(() -> {
+            final long[] smallRows = {1, 7, 100, 500, 1_024, 2_000};
+            for (int stream = 0; stream < 80; stream++) {
+                final int cols = 34 + rnd.nextInt(46);
+                final int[] types = new int[cols];
+                for (int ci = 0; ci < cols; ci++) {
+                    types[ci] = rnd.nextInt(4) == 0
+                            ? VAR_TYPES[rnd.nextInt(VAR_TYPES.length)]
+                            : FIXED_TYPES[rnd.nextInt(FIXED_TYPES.length)];
+                }
+                final RecordingFacade ff = new RecordingFacade(true);
+                final boolean noFaults = stream % 10 == 9;
+                ff.majorFaults = noFaults ? -1 : 0;
+                ff.faultOnMissingTouch = !noFaults;
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                final int frames = 1 + rnd.nextInt(14);
+                for (int f = 0; f < frames; f++) {
+                    final long rows = smallRows[rnd.nextInt(smallRows.length)];
+                    try (SyntheticFrame frame = new SyntheticFrame(types, rows)) {
+                        for (int ci = 0; ci < cols; ci++) {
+                            if (!ColumnType.isVarSize(types[ci])) {
+                                continue;
+                            }
+                            final int pick = rnd.nextInt(6);
+                            if (pick == 0) {
+                                // column top
+                            } else if (pick == 1) {
+                                frame.values(ci, 0, ColumnType.isVarchar(types[ci]) ? r -> r % 8 : r -> 0);
+                            } else if (pick == 2) {
+                                final long dataSize = Math.min(QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES, Math.max(1, rows * 16));
+                                final long seed = rnd.nextLong();
+                                frame.offsets(ci, dataSize, r -> Math.floorMod(seed ^ (r * 0x9E3779B97F4A7C15L), 2 * dataSize));
+                            } else {
+                                final int maxValLen = (int) Math.max(1, Math.min(24, QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES / Math.max(1, rows) - 4));
+                                frame.values(ci, 0, r -> 1 + (r * 7) % maxValLen);
+                            }
+                        }
+                        if (f == 0) {
+                            readAhead.of(frame.metadata());
+                        }
+                        ff.clear();
+                        ff.clearMisses();
+                        final int mode = rnd.nextInt(4);
+                        final LongList holes;
+                        if (mode == 0) {
+                            // cold frame
+                            ff.isResident = false;
+                            holes = null;
+                        } else if (mode == 1) {
+                            // fully resident frame
+                            ff.isResident = true;
+                            holes = new LongList();
+                        } else {
+                            // resident frame with random holes
+                            ff.isResident = true;
+                            holes = addHoles(rnd, frame, ff);
+                        }
+                        final String context = "wide stream " + stream + ", frame " + f + ", cols=" + cols + ", rows=" + rows + ", mode=" + mode;
+                        readAhead.ofFrame(frame, rows);
+                        for (long emitted = 0; emitted < rows; ) {
+                            final long slice = Math.min(SLICE_ROWS, rows - emitted);
+                            final long lo = rows - emitted - slice;
+                            final long requested = ff.requestedBytes();
+                            final long counted = readAhead.advise(lo, 0);
+                            Assert.assertEquals(context, ff.requestedBytes() - requested, counted);
+                            if (holes == null) {
+                                // every byte of a cold frame must be advised or touched before the walk
+                                final LongList ranges = frame.rangesOfRows(lo, lo + slice);
+                                for (int i = 0, m = ranges.size(); i < m; i += 2) {
+                                    final long rLo = ranges.getQuick(i);
+                                    final long rHi = ranges.getQuick(i + 1);
+                                    Assert.assertEquals(context + ": cold range", rHi - rLo, ff.anyCoveredWithin(rLo, rHi));
+                                }
+                            } else {
+                                assertHolesCovered(context + ": slice [" + lo + ", " + (lo + slice) + ")", frame, ff, holes, lo, lo + slice);
+                            }
+                            emitted += slice;
+                        }
+                        ff.assertWithinExtents(context, frame);
+                        Assert.assertTrue(context + ": trusted read of " + ff.trustedReadMaxLength() + " bytes",
+                                ff.trustedReadMaxLength() <= QwpBackwardReadAhead.SMALL_FRAME_RANGE_BYTES);
+                        if (rnd.nextInt(3) == 0) {
+                            readAhead.park();
+                            readAhead.resume();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Adds up to four holes to data in memory, each in a random byte range of a random column of
     // the frame; returns them as [lo, hi) pairs.
     private static LongList addHoles(Rnd rnd, SyntheticFrame frame, RecordingFacade ff) {

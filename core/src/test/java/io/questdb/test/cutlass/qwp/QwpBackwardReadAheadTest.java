@@ -2362,6 +2362,354 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
+    public void testWideSmallFramesProbeAbortsMidFrameOnMajorFault() throws Exception {
+        // When all three sentinels are in memory but an interior column takes a major fault during
+        // the forward probe, the checkpoint aborts touchPages() and advises the remaining columns
+        // asynchronously with MADV_WILLNEED, then enters cold back-off.
+        TestUtils.assertMemoryLeak(() -> {
+            final int cols = 200;
+            final long rows = 500;
+            final long colBytes = rows * 8L;
+            final int[] types = new int[cols];
+            Arrays.fill(types, ColumnType.LONG);
+            final AddressedFrame frame = fixedAddressedFrame(types, rows);
+
+            // Fault on interior column 40: caught at the touchedCols == 64 checkpoint (ci == 63).
+            final RecordingFacade ff = new RecordingFacade(true);
+            ff.isResident = true;
+            ff.faultOnMissingTouch = true;
+            ff.miss(frame.getPageAddress(40), frame.getPageAddress(40) + colBytes);
+            final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+            readAhead.of(metadata(types));
+
+            final long advised = walk(readAhead, frame, rows);
+            Assert.assertEquals(3, ff.residencyChecks);
+            // startFaults + checkpoints at touchedCols = 2, 4, 8, 16, 32, 64
+            Assert.assertEquals(1 + 6, ff.faultReads);
+            Assert.assertEquals(64, ff.trustedReadCount());
+            Assert.assertEquals(cols - 64, ff.requestCount());
+            Assert.assertEquals((cols - 64) * colBytes, advised);
+            Assert.assertEquals(advised, ff.requestedBytes());
+            ff.assertWithinExtents("mid-probe abort col 40", frame);
+            for (int ci = 0; ci < cols; ci++) {
+                final long lo = frame.getPageAddress(ci);
+                Assert.assertEquals("col " + ci, colBytes, ff.anyCoveredWithin(lo, lo + colBytes));
+            }
+            // cold back-off armed (uncheckedWindows = 1): next frame goes out unchecked
+            Assert.assertEquals(cols * colBytes, walk(readAhead, frame, rows));
+            Assert.assertEquals(3, ff.residencyChecks);
+            Assert.assertEquals(cols - 64 + cols, ff.requestCount());
+
+            // Fault on column 1 (the 2nd published column): caught immediately at touchedCols == 2.
+            final RecordingFacade earlyFf = new RecordingFacade(true);
+            earlyFf.isResident = true;
+            earlyFf.faultOnMissingTouch = true;
+            earlyFf.miss(frame.getPageAddress(1), frame.getPageAddress(1) + colBytes);
+            final QwpBackwardReadAhead earlyReadAhead = new QwpBackwardReadAhead(earlyFf);
+            earlyReadAhead.of(metadata(types));
+            final long earlyAdvised = walk(earlyReadAhead, frame, rows);
+            Assert.assertEquals(3, earlyFf.residencyChecks);
+            // startFaults + checkpoint at touchedCols == 2
+            Assert.assertEquals(2, earlyFf.faultReads);
+            Assert.assertEquals(2, earlyFf.trustedReadCount());
+            Assert.assertEquals(cols - 2, earlyFf.requestCount());
+            Assert.assertEquals((cols - 2) * colBytes, earlyAdvised);
+        });
+    }
+
+    @Test
+    public void testWideSmallFramesProbeColdAndPartialSentinels() throws Exception {
+        // On cold or partially cached wide small frames, the three sentinel mincore(2) checks
+        // detect missing pages with zero disk faults and immediately issue async MADV_WILLNEED
+        // for all columns, keeping cold back-off and hot-head/cold-tail protection intact.
+        TestUtils.assertMemoryLeak(() -> {
+            final int cols = 200;
+            final long rows = 500;
+            final long colBytes = rows * 8L;
+            final long frameBytes = cols * colBytes;
+            final int[] types = new int[cols];
+            Arrays.fill(types, ColumnType.LONG);
+            final AddressedFrame frame = fixedAddressedFrame(types, rows);
+
+            // 1. All cold across 20 frames: sentinel #1 misses in 1 mincore, 0 touchPages/faultReads;
+            // cold back-off probes only frames 0, 2, 6 and 14 (4 mincore calls total).
+            final RecordingFacade coldFf = new RecordingFacade(true);
+            coldFf.isResident = false;
+            final QwpBackwardReadAhead coldReadAhead = new QwpBackwardReadAhead(coldFf);
+            coldReadAhead.of(metadata(types));
+            for (int f = 0; f < 20; f++) {
+                Assert.assertEquals(frameBytes, walk(coldReadAhead, frame, rows));
+            }
+            Assert.assertEquals(4, coldFf.residencyChecks);
+            Assert.assertEquals(0, coldFf.faultReads);
+            Assert.assertEquals(0, coldFf.trustedReadCount());
+            Assert.assertEquals(20 * cols, coldFf.requestCount());
+
+            // 2. Column 0 (ts) warm, remaining 199 columns cold: caught by last sentinel in 2 mincores.
+            final RecordingFacade tsWarmFf = new RecordingFacade(true);
+            tsWarmFf.isResident = true;
+            for (int ci = 1; ci < cols; ci++) {
+                tsWarmFf.miss(frame.getPageAddress(ci), frame.getPageAddress(ci) + colBytes);
+            }
+            final QwpBackwardReadAhead tsWarmReadAhead = new QwpBackwardReadAhead(tsWarmFf);
+            tsWarmReadAhead.of(metadata(types));
+            Assert.assertEquals(frameBytes, walk(tsWarmReadAhead, frame, rows));
+            Assert.assertEquals(2, tsWarmFf.residencyChecks);
+            Assert.assertEquals(0, tsWarmFf.faultReads);
+            Assert.assertEquals(0, tsWarmFf.trustedReadCount());
+            Assert.assertEquals(cols, tsWarmFf.requestCount());
+
+            // 3. First and last columns warm, middle column cold: caught by middle sentinel in 3 mincores.
+            final RecordingFacade endsWarmFf = new RecordingFacade(true);
+            endsWarmFf.isResident = true;
+            endsWarmFf.miss(frame.getPageAddress(99), frame.getPageAddress(99) + colBytes);
+            final QwpBackwardReadAhead endsWarmReadAhead = new QwpBackwardReadAhead(endsWarmFf);
+            endsWarmReadAhead.of(metadata(types));
+            Assert.assertEquals(frameBytes, walk(endsWarmReadAhead, frame, rows));
+            Assert.assertEquals(3, endsWarmFf.residencyChecks);
+            Assert.assertEquals(0, endsWarmFf.faultReads);
+            Assert.assertEquals(0, endsWarmFf.trustedReadCount());
+            Assert.assertEquals(cols, endsWarmFf.requestCount());
+
+            // 4. Hot-head / cold-tail (3 hot frames < TRUST_STREAK, then cold frames): cold transition
+            // catches missing pages in 1 mincore with 0 touchPages on the cold frame.
+            final RecordingFacade mixedFf = new RecordingFacade(true);
+            mixedFf.isResident = true;
+            final QwpBackwardReadAhead mixedReadAhead = new QwpBackwardReadAhead(mixedFf);
+            mixedReadAhead.of(metadata(types));
+            for (int f = 0; f < 3; f++) {
+                Assert.assertEquals(0, walk(mixedReadAhead, frame, rows));
+            }
+            final int hotTouches = mixedFf.trustedReadCount();
+            final int hotFaultReads = mixedFf.faultReads;
+            Assert.assertEquals(9, mixedFf.residencyChecks);
+            Assert.assertEquals(0, mixedFf.requestCount());
+            mixedFf.isResident = false;
+            Assert.assertEquals(frameBytes, walk(mixedReadAhead, frame, rows));
+            Assert.assertEquals(10, mixedFf.residencyChecks);
+            Assert.assertEquals(hotTouches, mixedFf.trustedReadCount());
+            Assert.assertEquals(hotFaultReads, mixedFf.faultReads);
+            Assert.assertEquals(cols, mixedFf.requestCount());
+            // uncheckedWindows == 1: next cold frame skips even the sentinel check
+            Assert.assertEquals(frameBytes, walk(mixedReadAhead, frame, rows));
+            Assert.assertEquals(10, mixedFf.residencyChecks);
+            Assert.assertEquals(2 * cols, mixedFf.requestCount());
+        });
+    }
+
+    @Test
+    public void testWideSmallFramesProbeResidentAndEarnTrust() throws Exception {
+        // Cached wide small frames (> WIDE_PROBE_MIN_RANGES published ranges, all <=
+        // SMALL_FRAME_RANGE_BYTES) probe three sentinel columns and touch forward with bounded
+        // fault checkpoints instead of paying (1 + TRUST_STREAK) * ranges madvise/mincore calls,
+        // then enter steady-state trusted mode (1 fault read per frame) after TRUST_STREAK frames.
+        TestUtils.assertMemoryLeak(() -> {
+            final int cols = 200;
+            final long rows = 500;
+            final long colBytes = rows * 8L;
+            final int frames = 20;
+            final int[] types = new int[cols];
+            Arrays.fill(types, ColumnType.LONG);
+            final AddressedFrame frame = fixedAddressedFrame(types, rows);
+
+            final RecordingFacade ff = new RecordingFacade(true);
+            ff.isResident = true;
+            final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+            readAhead.of(metadata(types));
+            final long sink = readAhead.getTouchSink();
+            for (int f = 0; f < frames; f++) {
+                Assert.assertEquals(0, walk(readAhead, frame, rows));
+            }
+            Assert.assertEquals(0, ff.requestCount());
+            Assert.assertEquals(3 * TRUST_STREAK, ff.residencyChecks);
+            // Each of the TRUST_STREAK probed frames reads startFaults + 11 checkpoints
+            // (2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 200); trustFromHere() adds 1; each of the
+            // remaining (frames - TRUST_STREAK) trusted frames reads faults once.
+            Assert.assertEquals(12 * TRUST_STREAK + 1 + (frames - TRUST_STREAK), ff.faultReads);
+            Assert.assertEquals(frames * cols, ff.trustedReadCount());
+            Assert.assertEquals((long) frames * cols * colBytes, ff.trustedReadBytes());
+            Assert.assertEquals(sink + (long) frames * cols * colBytes, readAhead.getTouchSink());
+            ff.assertWithinExtents("wide small resident", frame);
+
+            // Exact threshold boundary: WIDE_PROBE_MIN_RANGES stays on the standard per-range path,
+            // while WIDE_PROBE_MIN_RANGES + 1 uses the sentinel probe.
+            final int atCap = QwpBackwardReadAhead.WIDE_PROBE_MIN_RANGES;
+            final int[] capTypes = new int[atCap];
+            Arrays.fill(capTypes, ColumnType.LONG);
+            final AddressedFrame capFrame = fixedAddressedFrame(capTypes, rows);
+            final RecordingFacade capFf = new RecordingFacade(true);
+            capFf.isResident = true;
+            final QwpBackwardReadAhead capReadAhead = new QwpBackwardReadAhead(capFf);
+            capReadAhead.of(metadata(capTypes));
+            Assert.assertEquals(atCap * colBytes, walk(capReadAhead, capFrame, rows));
+            Assert.assertEquals(atCap, capFf.requestCount());
+            Assert.assertEquals(0, capFf.residencyChecks);
+            Assert.assertEquals(0, capFf.faultReads);
+
+            final int aboveCap = atCap + 1;
+            final int[] aboveTypes = new int[aboveCap];
+            Arrays.fill(aboveTypes, ColumnType.LONG);
+            final AddressedFrame aboveFrame = fixedAddressedFrame(aboveTypes, rows);
+            final RecordingFacade aboveFf = new RecordingFacade(true);
+            aboveFf.isResident = true;
+            final QwpBackwardReadAhead aboveReadAhead = new QwpBackwardReadAhead(aboveFf);
+            aboveReadAhead.of(metadata(aboveTypes));
+            Assert.assertEquals(0, walk(aboveReadAhead, aboveFrame, rows));
+            Assert.assertEquals(0, aboveFf.requestCount());
+            Assert.assertEquals(3, aboveFf.residencyChecks);
+            // startFaults + checkpoints at 2, 4, 8, 16, 32, 33
+            Assert.assertEquals(1 + 6, aboveFf.faultReads);
+        });
+    }
+
+    @Test
+    public void testWideSmallFramesProbeVarSizeColumnTopsHostileAndNoFaults() throws Exception {
+        // Exercises the wide small-frame probe with var-size columns, inline VARCHARs, leading and
+        // trailing column tops, mid-probe fault fallback ordering (aux advised before data),
+        // hostile aux entries on sentinels and interior columns, and unavailable major fault counts.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 200;
+            final int cols = 44;
+            final int[] types = new int[cols];
+            for (int ci = 0; ci < cols; ci++) {
+                if (ci < 3 || ci >= 41) {
+                    types[ci] = ColumnType.VARCHAR; // column tops (unpublished)
+                } else if (ci <= 20) {
+                    types[ci] = ColumnType.LONG;
+                } else if (ci <= 35) {
+                    types[ci] = ColumnType.VARCHAR;
+                } else {
+                    types[ci] = ColumnType.STRING;
+                }
+            }
+            try (SyntheticFrame frame = new SyntheticFrame(types, rows)) {
+                for (int ci = 21; ci <= 30; ci++) {
+                    frame.values(ci, 0, r -> 20);
+                }
+                for (int ci = 31; ci <= 35; ci++) {
+                    frame.values(ci, 0, r -> r % 8); // inline VARCHARs: aux only, no data range
+                }
+                for (int ci = 36; ci <= 40; ci++) {
+                    frame.values(ci, 0, r -> 10);
+                }
+
+                // 1. Warm probe skips leading/trailing column tops (firstCi=3, lastCi=40, midCi=21)
+                // and checks faults on lastCi even when trailing columns are column tops.
+                final RecordingFacade warmFf = new RecordingFacade(true);
+                warmFf.isResident = true;
+                final QwpBackwardReadAhead warmReadAhead = new QwpBackwardReadAhead(warmFf);
+                warmReadAhead.of(frame.metadata());
+                Assert.assertEquals(0, walk(warmReadAhead, frame, rows));
+                Assert.assertEquals(0, warmFf.requestCount());
+                // firstCi=3 (LONG: 1) + lastCi=40 (STRING: aux+data=2) + midCi=21 (VARCHAR: aux+data=2) = 5
+                Assert.assertEquals(5, warmFf.residencyChecks);
+                // 38 published cols -> startFaults + checkpoints at 2, 4, 8, 16, 32, 38 (lastCi) = 7
+                Assert.assertEquals(7, warmFf.faultReads);
+                warmFf.assertWithinExtents("wide mixed warm", frame);
+                final LongList allRanges = frame.rangesOfRows(0, rows);
+                for (int i = 0, m = allRanges.size(); i < m; i += 2) {
+                    final long lo = allRanges.getQuick(i);
+                    final long hi = allRanges.getQuick(i + 1);
+                    Assert.assertEquals("range " + i, hi - lo, warmFf.trustedCoveredWithin(lo, hi));
+                }
+
+                // 2. Mid-probe fault on col 4 (2nd published col) advises remaining columns 5..40
+                // with all var-size aux ranges advised before any var-size data ranges.
+                final RecordingFacade abortFf = new RecordingFacade(true);
+                abortFf.isResident = true;
+                abortFf.faultOnMissingTouch = true;
+                abortFf.miss(frame.getPageAddress(4), frame.getPageAddress(4) + frame.getPageSize(4));
+                final QwpBackwardReadAhead abortReadAhead = new QwpBackwardReadAhead(abortFf);
+                abortReadAhead.of(frame.metadata());
+                final long advised = walk(abortReadAhead, frame, rows);
+                Assert.assertEquals(5, abortFf.residencyChecks);
+                Assert.assertEquals(2, abortFf.faultReads);
+                Assert.assertEquals(2, abortFf.trustedReadCount()); // cols 3 and 4
+                Assert.assertEquals(abortFf.requestedBytes(), advised);
+                abortFf.assertWithinExtents("wide mixed abort", frame);
+                for (int i = 0, m = allRanges.size(); i < m; i += 2) {
+                    final long lo = allRanges.getQuick(i);
+                    final long hi = allRanges.getQuick(i + 1);
+                    Assert.assertEquals("covered range " + i, hi - lo, abortFf.anyCoveredWithin(lo, hi));
+                }
+                // All 20 remaining var-size aux ranges (cols 21..40) must precede all fixed/data ranges.
+                for (int ci = 21; ci <= 40; ci++) {
+                    final long auxLo = frame.getAuxPageAddress(ci);
+                    final long auxHi = auxLo + frame.getAuxPageSize(ci);
+                    final int auxIdx = abortFf.indexOf(auxLo, auxHi);
+                    Assert.assertTrue("aux of col " + ci + " at " + auxIdx, auxIdx >= 0 && auxIdx < 20);
+                }
+            }
+
+            // 3. Hostile aux entry on sentinel col 40 falls back cleanly without asserting or OOB.
+            try (SyntheticFrame hostileSentinel = new SyntheticFrame(types, rows)) {
+                for (int ci = 21; ci <= 30; ci++) {
+                    hostileSentinel.values(ci, 0, r -> 20);
+                }
+                for (int ci = 31; ci <= 35; ci++) {
+                    hostileSentinel.values(ci, 0, r -> r % 8);
+                }
+                for (int ci = 36; ci <= 39; ci++) {
+                    hostileSentinel.values(ci, 0, r -> 10);
+                }
+                hostileSentinel.offsets(40, 4_000, r -> 10_000L); // out-of-bounds offset on sentinel
+                final RecordingFacade hsFf = new RecordingFacade(true);
+                hsFf.isResident = true;
+                final QwpBackwardReadAhead hsReadAhead = new QwpBackwardReadAhead(hsFf);
+                hsReadAhead.of(hostileSentinel.metadata());
+                Assert.assertTrue(walk(hsReadAhead, hostileSentinel, rows) > 0);
+                Assert.assertEquals(0, hsFf.faultReads);
+                hsFf.assertWithinExtents("hostile sentinel", hostileSentinel);
+            }
+
+            // 4. Hostile aux entry on interior col 25 skips invalid data range cleanly.
+            try (SyntheticFrame hostileInterior = new SyntheticFrame(types, rows)) {
+                for (int ci = 21; ci <= 30; ci++) {
+                    if (ci == 25) {
+                        hostileInterior.offsets(ci, 4_000, r -> 10_000L);
+                    } else {
+                        hostileInterior.values(ci, 0, r -> 20);
+                    }
+                }
+                for (int ci = 31; ci <= 35; ci++) {
+                    hostileInterior.values(ci, 0, r -> r % 8);
+                }
+                for (int ci = 36; ci <= 40; ci++) {
+                    hostileInterior.values(ci, 0, r -> 10);
+                }
+                final RecordingFacade hiFf = new RecordingFacade(true);
+                hiFf.isResident = true;
+                final QwpBackwardReadAhead hiReadAhead = new QwpBackwardReadAhead(hiFf);
+                hiReadAhead.of(hostileInterior.metadata());
+                Assert.assertEquals(0, walk(hiReadAhead, hostileInterior, rows));
+                Assert.assertEquals(0, hiFf.requestCount());
+                hiFf.assertWithinExtents("hostile interior", hostileInterior);
+            }
+
+            // 5. Unavailable thread major faults (-1): reads faults once, disables probe, falls back.
+            final int wideCols = 200;
+            final int[] wideTypes = new int[wideCols];
+            Arrays.fill(wideTypes, ColumnType.LONG);
+            final AddressedFrame wideFrame = fixedAddressedFrame(wideTypes, rows);
+            final RecordingFacade noFaultFf = new RecordingFacade(true);
+            noFaultFf.isResident = true;
+            noFaultFf.majorFaults = -1;
+            final QwpBackwardReadAhead noFaultReadAhead = new QwpBackwardReadAhead(noFaultFf);
+            noFaultReadAhead.of(metadata(wideTypes));
+            Assert.assertEquals(wideCols * rows * 8L, walk(noFaultReadAhead, wideFrame, rows));
+            Assert.assertEquals(1, noFaultFf.faultReads);
+            Assert.assertEquals(3, noFaultFf.residencyChecks);
+            Assert.assertEquals(wideCols, noFaultFf.requestCount());
+            for (int f = 0; f < 5; f++) {
+                Assert.assertEquals(0, walk(noFaultReadAhead, wideFrame, rows));
+            }
+            Assert.assertEquals(1, noFaultFf.faultReads);
+            Assert.assertEquals(3 + 5 * wideCols, noFaultFf.residencyChecks);
+            Assert.assertEquals(wideCols, noFaultFf.requestCount());
+        });
+    }
+
+    @Test
     public void testWideTouchWindowsCheckCircuitBreakerEveryByteCap() throws Exception {
         // Wide synchronous touch windows (> MAX_WINDOW_BYTES) check the circuit breaker every
         // MAX_WINDOW_BYTES touched so timeouts and cancellations stop mid-window rather than
@@ -3321,6 +3669,7 @@ public class QwpBackwardReadAheadTest {
         private final LongList ranges = new LongList();
         // [lo, hi) address pairs of the windows the stream read itself while it trusted them, in read order
         private final LongList trustedReads = new LongList();
+        boolean faultOnMissingTouch;
         int faultReads;
         boolean isResident;
         long majorFaults;
@@ -3371,6 +3720,14 @@ public class QwpBackwardReadAheadTest {
         @Override
         public long touchPages(long address, long len) {
             Assert.assertTrue("len=" + len, len > 0);
+            if (faultOnMissingTouch) {
+                for (int i = 0, n = missingRanges.size(); i < n; i += 2) {
+                    if (address < missingRanges.getQuick(i + 1) && address + len > missingRanges.getQuick(i)) {
+                        majorFaults++;
+                        break;
+                    }
+                }
+            }
             (isWillNeedSupported ? trustedReads : ranges).add(address, address + len);
             return len;
         }
@@ -3420,6 +3777,15 @@ public class QwpBackwardReadAheadTest {
         // bytes of [lo, hi) the requests cover
         long coveredWithin(long lo, long hi) {
             return coveredWithin(ranges, lo, hi);
+        }
+
+        int indexOf(long lo, long hi) {
+            for (int i = 0, n = ranges.size(); i < n; i += 2) {
+                if (ranges.getQuick(i) == lo && ranges.getQuick(i + 1) == hi) {
+                    return i / 2;
+                }
+            }
+            return -1;
         }
 
         long lowestWithin(long lo, long hi) {
