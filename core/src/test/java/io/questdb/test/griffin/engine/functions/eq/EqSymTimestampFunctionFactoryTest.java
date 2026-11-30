@@ -473,6 +473,42 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSymbolReadsAsComparedText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL, t TIMESTAMP, tn TIMESTAMP_NS, d DATE, v INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                        ('2024', '2024-01-01', '2024-01-01', '2024-01-01', 0),
+                        ('2024-01-01T00:00:00.000000001Z', '2024-01-01', '2024-01-01T00:00:00.000000001Z', '2024-01-01', 1),
+                        ('1704067200000000', '2024-01-01', '2024-01-01', '2024-01-01', 2),
+                        ('1704067200000', '2024-01-01', '2024-01-01', '2024-01-01', 3),
+                        ('2024-01-01 UTC', '2024-01-01', '2024-01-01', '2024-01-01', 4),
+                        ('2024-W01', '2024-01-01', '2024-01-01', '2024-01-01', 5)
+                    """);
+            final String[][] filters = {
+                    {"s = t", "v\n0\n2\n4\n5\n"},
+                    {"s != t", "v\n1\n3\n"},
+                    {"s = tn", "v\n0\n1\n4\n5\n"},
+                    {"s = d", "v\n0\n3\n4\n5\n"},
+                    {"'2024'::SYMBOL = tn", "v\n0\n2\n3\n4\n5\n"},
+                    {"s = '2024-01-01'::TIMESTAMP", "v\n0\n2\n4\n5\n"},
+                    {"s = '2024-01-01'::TIMESTAMP_NS", "v\n0\n4\n5\n"},
+                    {"'2024-01-01T00:00:00.000000001Z'::SYMBOL = t", "v\n"},
+                    {"'2024-01-01T00:00:00.000000001Z'::SYMBOL = tn", "v\n1\n"},
+                    {"'2024-W01'::SYMBOL = t", "v\n0\n1\n2\n3\n4\n5\n"},
+                    {"'1704067200000'::SYMBOL = d", "v\n0\n1\n2\n3\n4\n5\n"}
+            };
+            for (String[] filter : filters) {
+                assertQuery("SELECT v FROM x WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+            }
+            assertQuery("SELECT '2024'::SYMBOL = '2024-01-01'::TIMESTAMP_NS y, '1704067200000'::SYMBOL = '2024-01-01'::TIMESTAMP ms")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("y\tms\ntrue\tfalse\n");
+        });
+    }
+
+    @Test
     public void testSymbolCacheReopenAfterInvalidTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (stamp VARCHAR)");

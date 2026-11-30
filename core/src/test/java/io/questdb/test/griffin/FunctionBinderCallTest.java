@@ -157,7 +157,10 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             final String[][] declarations = {
                     {"+", "ARGUMENTS"}, {"now", "RUNTIME_CONSTANT"}, {"today", "RUNTIME_CONSTANT"}, {"tomorrow", "RUNTIME_CONSTANT"},
                     {"yesterday", "RUNTIME_CONSTANT"}, {"interval", "RUNTIME_CONSTANT"}, {"systimestamp", "ROW"}, {"sysdate", "ROW"},
-                    {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}
+                    {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}, {"cancel_query", "ROW"}, {"alloc", "ROW"}, {"timestamp_shuffle", "ROW"},
+                    {"wait_wal_table", "RUNTIME_CONSTANT"}, {"json_extract", "RUNTIME_CONSTANT"},
+                    {"test_close_counter", "RUNTIME_CONSTANT"}, {"test_rt_const_ts_counter", "RUNTIME_CONSTANT"},
+                    {"alloc_ts", "RUNTIME_CONSTANT"}
             };
             for (String[] declaration : declarations) {
                 final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(declaration[0]);
@@ -203,12 +206,11 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 final IntList positions = new IntList();
                 positions.add(0);
                 final FunctionExpression call = new FunctionExpression().of(overclaiming, arguments, positions, ColumnType.INT, 0, 0);
-                call.markConstnessDeclared();
                 try {
                     binder.instantiate(call, input, sqlExecutionContext).close();
                     Assert.fail();
                 } catch (IllegalStateException e) {
-                    TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function");
+                    TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function: overclaiming(I)");
                 }
             }
         });

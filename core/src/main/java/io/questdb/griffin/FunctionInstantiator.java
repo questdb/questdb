@@ -781,8 +781,7 @@ public final class FunctionInstantiator implements Mutable {
             // The resolver empties the argument list once the factory consumes it.
             final int timestampIndex = call.getTimestampArgumentIndex();
             final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;
-            final int declaredConstness = ParanoiaState.PLAN_PARANOIA_MODE && call.isConstnessDeclared()
-                    ? declaredConstness(call, overload, frame.functions) : 0;
+            final int declaredConstness = ParanoiaState.PLAN_PARANOIA_MODE ? declaredConstness(call, overload, frame.functions) : 0;
             Function function = resolver.createFunction(overload, call.getPosition(), overload.getName(),
                     count == 0 ? null : frame.functions, count == 0 ? null : frame.positions, executionContext);
             if (hasSharedBound) {
@@ -810,7 +809,7 @@ public final class FunctionInstantiator implements Mutable {
                     throw new IllegalStateException("declared timestamp order differs from the built function");
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isAtLeast(BoundExpression.functionFlags(function), declaredConstness)) {
-                    throw new IllegalStateException("declared constness differs from the built function");
+                    throw new IllegalStateException("declared constness differs from the built function: " + overload.getFactory().getSignature());
                 }
                 return function;
             } catch (Throwable th) {
@@ -868,9 +867,9 @@ public final class FunctionInstantiator implements Mutable {
 
     /**
      * The constness a scalar call's factory declares over the functions it receives, see
-     * {@link FunctionFactory#getConstness}, which the function it builds must hold where the bound call records the
-     * declaration in place of the function's own report, see {@link FunctionExpression#isConstnessDeclared}; neither
-     * for an aggregate or a window function, which reads rows, and for a cursor.
+     * {@link FunctionFactory#getConstness}, which every function it builds holds, as a rewrite that derives the flags
+     * of a call from the declaration relies on; neither for an aggregate or a window function, which reads rows, and
+     * for a cursor.
      */
     private static int declaredConstness(FunctionExpression call, FunctionFactoryDescriptor overload, ObjList<Function> args) {
         if (call.isAggregate() || call.isWindow() || ColumnType.isCursor(call.getDataType())) {

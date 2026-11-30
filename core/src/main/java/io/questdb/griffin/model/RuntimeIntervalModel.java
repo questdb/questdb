@@ -48,6 +48,7 @@ import static io.questdb.griffin.model.IntervalUtils.STATIC_LONGS_PER_DYNAMIC_IN
 
 public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private static final Log LOG = LogFactory.getLog(RuntimeIntervalModel.class);
+    private final ComparedInstant comparedInstant = new ComparedInstant();
     // Parse positions of cursor functions and interval text, in encounter order: a cursor scalar
     // function reports a multi-row error at its position, and text one that spells no interval.
     private final IntList functionPositions;
@@ -394,8 +395,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                 IntervalUtils.invert(outIntervals, divider);
                             }
                         } else {
-                            // Subtraction or intersection with text that spells intervals, which fails at the text's
-                            // position as the filter does; NULL text matches no designated timestamp.
+                            // Subtraction or intersection with text that spells intervals, read as the filter reads it,
+                            // see IntervalSearch.parseIntervals(), which fails at the text's position as the filter does;
+                            // NULL text matches no designated timestamp.
                             final CharSequence strInterval = dynamicFunction.getStrA(null);
                             final int position = getFunctionPosition(positionIndex++);
                             if (strInterval == null) {
@@ -406,8 +408,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                 negatedNothing(outIntervals, divider, firstFuncApplied);
                                 continue;
                             }
-                            IntervalUtils.parseTickExprAndIntersect(timestampDriver, sqlExecutionContext.getCairoEngine().getConfiguration(),
-                                    strInterval, outIntervals, position, sink);
+                            IntervalSearch.parseIntervals(timestampDriver.getTimestampType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                                    strInterval, position, comparedInstant, outIntervals, sink);
                             if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                                 IntervalUtils.invert(outIntervals, divider);
                             }

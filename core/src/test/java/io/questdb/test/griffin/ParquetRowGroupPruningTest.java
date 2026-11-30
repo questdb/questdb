@@ -221,6 +221,22 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     assertIntervalInMatchesNative("d IN '[1709640000000,1688212800000]'",
                             intervalInIds(day -> march5.test(day) || LocalDate.of(2023, 7, 1).equals(day)), 1);
                     assertIntervalInMatchesNative("d NOT IN '1709640000000#Tue'", intervalInIds(march5.negate()), 0);
+                    // an epoch number in the column's unit and a PostgreSQL date with a zone name read as a comparison
+                    // reads them, alone after IN and in a list, and prune as points
+                    final Predicate<LocalDate> march5OrAugust1 = day -> march5.test(day) || LocalDate.of(2023, 8, 1).equals(day);
+                    for (String column : new String[]{"d", "t", "n"}) {
+                        final String epoch = switch (column) {
+                            case "d" -> "1709640000000";
+                            case "n" -> "1709640000000000000";
+                            default -> "1709640000000000";
+                        };
+                        assertIntervalInMatchesNative(column + " IN '" + epoch + "'", intervalInIds(march5), 3);
+                        assertIntervalInMatchesNative(column + " IN ('" + epoch + "', '2023-08-01T12:00:00.000Z')", intervalInIds(march5OrAugust1), 2);
+                        assertIntervalInMatchesNative(column + " IN '2024-03-05 12:00:00UTC'", intervalInIds(march5), 3);
+                        assertIntervalInMatchesNative(column + " IN ('2024-03-05 12:00:00UTC', '2023-08-01T12:00:00.000Z')",
+                                intervalInIds(march5OrAugust1), 2);
+                        assertIntervalInMatchesNative(column + " NOT IN '" + epoch + "'", intervalInIds(march5.negate()), 0);
+                    }
                     // an IN over a column of another type prunes by its values
                     assertIntervalInMatchesNative("id IN (5, 395)", "id\n5\n395\n", 2);
                 }

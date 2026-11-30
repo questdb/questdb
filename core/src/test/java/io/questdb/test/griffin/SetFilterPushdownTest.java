@@ -734,6 +734,12 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                             assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000, true);
                         }
                         assertInvalidTextFails(sets[i], setTypes[i]);
+                        // the epoch number of 2024-01-01 in the unit of the set's type, and a PostgreSQL date with a
+                        // zone name, read in every branch as the set's type reads them
+                        final String epoch = setTypes[i].equals("TIMESTAMP") ? "1704067200000000" : "1704067200000000000";
+                        for (String text : new String[]{epoch, "2024-01-01 UTC"}) {
+                            assertModelBinds(sets[i], ids[i], values[i], 0, text, 2_000_000, false);
+                        }
                     }
                 }
                 // the filter binds into the DATE branch over the text the set's type reads, where the JIT compiles no
@@ -1059,14 +1065,12 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     /**
      * Text that spells no instant fails where the first branch of the set reads it, at the text, as the filter above the
      * set fails: a comparison reads the text by the rule of the set's type, which it names, in every branch, and an IN
-     * list over runtime text stays above a branch of another type, so it reads the text at the set's type too. A DATE
-     * branch so rejects the epoch milliseconds and zone names it would read on its own; an IN list reads the epoch
-     * number as the interval it spells in the unit of the set's type, fenced or not.
+     * list over runtime text stays above a branch of another type, so it reads the text at the set's type too.
      */
     private void assertInvalidTextFails(String set, String setType) throws Exception {
         final String[] predicates = {"c >= $1", "c = $1", "NOT c < $1", "c BETWEEN $2 AND $1", "c IN ($2, $1)"};
         final String[] textTypes = {"STRING", "VARCHAR"};
-        for (String text : new String[]{"no instant", "1704067200000", "2024-01-01 UTC"}) {
+        for (String text : new String[]{"no instant", "2024-01-01 Mars/Olympus"}) {
             for (String textType : textTypes) {
                 bindVariableService.clear();
                 if (textType.equals("STRING")) {
@@ -1079,10 +1083,6 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 for (String predicate : predicates) {
                     final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
                     final String fenced = "SELECT id FROM (SELECT * FROM " + set + " LIMIT 100) WHERE " + predicate + " ORDER BY id";
-                    if (predicate.contains(" IN ") && text.equals("1704067200000")) {
-                        assertSqlCursors(fenced, sql);
-                        continue;
-                    }
                     final String message = "inconvertible value: `" + text + "` [" + textType + " -> " + setType + ']';
                     assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), message);
                     assertExceptionNoLeakCheck(fenced, fenced.indexOf("$1"), message);
@@ -1101,6 +1101,14 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
      * NULL, but it is neither less nor greater than any value, nor between any bounds.
      */
     private void assertModelBinds(String set, int[] ids, long[] values, long c, long other, boolean isFormatted) throws Exception {
+        assertModelBinds(set, ids, values, c, c == Numbers.LONG_NULL ? null : nanos(c).substring(1, 31), other, isFormatted);
+    }
+
+    /**
+     * {@link #assertModelBinds(String, int[], long[], long, long, boolean)} for {@code text} that spells the instant
+     * {@code c}, which an IN reads as a comparison does, alone after IN too.
+     */
+    private void assertModelBinds(String set, int[] ids, long[] values, long c, String text, long other, boolean isFormatted) throws Exception {
         final String[] predicates = {
                 "c = $1", "c != $1", "c < $1", "c <= $1", "c > $1", "c >= $1", "$1 < c", "NOT c < $1",
                 "c BETWEEN $1 AND $2", "c BETWEEN $2 AND $1", "c NOT BETWEEN $1 AND $2", "c IN ($1, $2)", "c NOT IN ($2, $1)", "c IN $1"
@@ -1125,7 +1133,6 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 v -> v != c && v != other,
                 v -> v == c
         };
-        final String text = c == nul ? null : nanos(c).substring(1, 31);
         final String otherText = nanos(other).substring(1, 31);
         final String format = ", 'yyyy-MM-ddTHH:mm:ss.SSSUUUNNN')";
         for (int form = 0, n = isFormatted ? 1 : 2; form < n; form++) {

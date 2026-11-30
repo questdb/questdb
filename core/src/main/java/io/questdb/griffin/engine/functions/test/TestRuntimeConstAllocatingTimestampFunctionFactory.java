@@ -52,6 +52,11 @@ public class TestRuntimeConstAllocatingTimestampFunctionFactory implements Funct
     private static final long ALLOC_BYTES = 1024;
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return "alloc_ts(n)";
     }

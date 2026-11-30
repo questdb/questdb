@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -61,7 +62,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts IN ('abc', 'def')", 29, "Invalid date");
             assertError("SELECT * FROM x WHERE ts IN ('2014', 'def', 'abc')", 37, "Invalid date");
             assertError("SELECT * FROM x WHERE ts NOT IN ('2014', 'def')", 41, "Invalid date");
-            assertError("SELECT * FROM x WHERE NOT (ts IN ('2014-01-02T12:30:00.000Z', '1583077401000000'))", 62, "Invalid date");
+            assertError("SELECT * FROM x WHERE NOT (ts IN ('2014-01-02T12:30:00.000Z', 'def'))", 62, "Invalid date");
             assertError("SELECT * FROM xn WHERE ts IN ('abc', '2014-01-02T12:30:00.000Z')", 30, "Invalid date");
             assertError("SELECT * FROM x WHERE ts = 'abc' OR ts = '2014-01-02T12:30:00.000Z'", 27, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts IN ('2014') OR ts = 'abc'", 45, "invalid timestamp");
@@ -94,7 +95,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertError("SELECT * FROM x WHERE ts = 'abc'", 27, "invalid timestamp");
             assertError("SELECT * FROM x WHERE 'abc' = ts", 22, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts = ''", 27, "invalid timestamp");
-            assertError("SELECT * FROM x WHERE ts = '1583077401000000'", 27, "invalid timestamp");
+            assertError("SELECT * FROM x WHERE ts = '1583077401000000x'", 27, "invalid timestamp");
             assertError("SELECT * FROM x WHERE ts = '2015-02-23T10:00:55.000Z;30m'", 27, "not a timestamp, use IN keyword with intervals");
             assertError("SELECT * FROM x WHERE '2014-03-01T12:30:00.000Z;x' = ts", 22, "not a timestamp, use IN keyword with intervals");
             assertError("SELECT * FROM xn WHERE ts = 'abc'", 28, "invalid timestamp");
@@ -207,22 +208,72 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInEpochLiteralIsInvalidDate() throws Exception {
+    public void testInEpochLiteralReadsAsTheComparisonDoes() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT * FROM x WHERE ts IN ('1583077401000000')").noLeakCheck().fails(29, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x WHERE ts IN '1583077401000000'").noLeakCheck().fails(28, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x WHERE ts NOT IN '1583077401000000'").noLeakCheck().fails(32, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x WHERE ts IN ('123')").noLeakCheck().fails(29, "Invalid date: 123");
-            assertQuery("SELECT * FROM x WHERE ts IN ('1583077401000000') AND v = 1").noLeakCheck().fails(29, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x WHERE ts IN '2014' OR ts IN ('1583077401000000')").noLeakCheck().fails(45, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM (SELECT * FROM x) WHERE ts IN ('1583077401000000')").noLeakCheck().fails(45, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v WHERE b.ts IN ('1583077401000000')").noLeakCheck().fails(55, "Invalid date: 1583077401000000");
-            assertQuery("SELECT ts, count() FROM x WHERE ts IN ('1583077401000000') SAMPLE BY 1h").noLeakCheck().fails(39, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM xn WHERE ts IN ('1583077401000000')").noLeakCheck().fails(30, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM x WHERE ts2 IN ('1583077401000000')").noLeakCheck().fails(30, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM (SELECT * FROM x LIMIT 10) WHERE ts IN '1583077401000000'").noLeakCheck().fails(53, "Invalid date: 1583077401000000");
-            assertQuery("SELECT * FROM xn WHERE ts NOT IN ('123')").noLeakCheck().fails(34, "Invalid date: 123");
+            for (String table : new String[]{"x", "xn"}) {
+                // 2014-01-02T12:30:00Z, the instant of the only row, in the unit of the table's timestamps
+                final String epoch = table.equals("x") ? "1388665800000000" : "1388665800000000000";
+                final String row = table.equals("x") ? "2014-01-02T12:30:00.000000Z" : "2014-01-02T12:30:00.000000000Z";
+                final String expected = "ts\tts2\tv\n" + row + "\t" + row + "\t1\n";
+                final String none = "ts\tts2\tv\n";
+                // the IN, the comparison it reads its text as, and the rows
+                final String[][] cases = {
+                        {"ts IN ('" + epoch + "')", "ts = '" + epoch + "'", expected},
+                        {"ts IN '" + epoch + "'", "ts = '" + epoch + "'", expected},
+                        {"ts NOT IN '" + epoch + "'", "ts != '" + epoch + "'", none},
+                        {"ts NOT IN ('" + epoch + "', '2015')", "ts != '" + epoch + "' AND ts != '2015'", none},
+                        {"ts IN ('123')", "ts = '123'", none},
+                        {"ts IN ('" + epoch + "') AND v = 1", "ts = '" + epoch + "' AND v = 1", expected},
+                        {"ts IN '2015' OR ts IN ('" + epoch + "')", "ts IN '2015' OR ts = '" + epoch + "'", expected},
+                        {"ts2 IN ('" + epoch + "', '2015')", "ts2 = '" + epoch + "' OR ts2 = '2015'", expected},
+                        {"ts2 IN '" + epoch + "'", "ts2 = '" + epoch + "'", expected}
+                };
+                for (String[] c : cases) {
+                    final String sql = "SELECT * FROM " + table + " WHERE " + c[0];
+                    assertQuery(sql).noLeakCheck().timestamp("ts").returns(c[2]);
+                    assertSqlCursors("SELECT * FROM " + table + " WHERE " + c[1], sql);
+                }
+                // the designated timestamp scans the one instant the text spells
+                assertQuery("SELECT * FROM " + table + " WHERE ts IN '" + epoch + "'").noLeakCheck()
+                        .assertsPlanContaining("intervals: [(\"" + row + "\",\"" + row + "\")]");
+                // a parameter bound to such text, or to the PostgreSQL date of the row with a zone name, reads alike,
+                // where the scan reads the intervals of the text when the query runs
+                for (String text : new String[]{epoch, "2014-01-02 12:30:00UTC"}) {
+                    for (int form = 0; form < 2; form++) {
+                        bindVariableService.clear();
+                        if (form == 0) {
+                            bindVariableService.setStr(0, text);
+                        } else {
+                            bindVariableService.setVarchar(0, new Utf8String(text));
+                        }
+                        final String[][] binds = {
+                                {"ts IN $1", "ts = $1", expected},
+                                {"ts NOT IN $1", "ts != $1", none},
+                                {"ts IN ($1, '2015')", "ts = $1 OR ts = '2015'", expected},
+                                {"ts2 IN $1", "ts2 = $1", expected}
+                        };
+                        for (String[] c : binds) {
+                            final String sql = "SELECT * FROM " + table + " WHERE " + c[0];
+                            assertQuery(sql).noLeakCheck().timestamp("ts").returns(c[2]);
+                            assertSqlCursors("SELECT * FROM " + table + " WHERE " + c[1], sql);
+                        }
+                    }
+                }
+            }
+            assertQuery("SELECT * FROM (SELECT * FROM x) WHERE ts IN ('1388665800000000')").noLeakCheck().timestamp("ts").returns("""
+                    ts\tts2\tv
+                    2014-01-02T12:30:00.000000Z\t2014-01-02T12:30:00.000000Z\t1
+                    """);
+            assertQuery("SELECT * FROM (SELECT * FROM x LIMIT 10) WHERE ts IN '1388665800000000'").noLeakCheck().timestamp("ts").returns("""
+                    ts\tts2\tv
+                    2014-01-02T12:30:00.000000Z\t2014-01-02T12:30:00.000000Z\t1
+                    """);
+            assertQuery("SELECT b.v FROM x a JOIN x b ON a.v = b.v WHERE b.ts IN ('1388665800000000')").noLeakCheck().noRandomAccess().returns("v\n1\n");
+            assertQuery("SELECT ts, count() FROM x WHERE ts IN ('1388665800000000') SAMPLE BY 1h").noLeakCheck().noRandomAccess().timestamp("ts").returns("""
+                    ts\tcount
+                    2014-01-02T12:00:00.000000Z\t1
+                    """);
         });
     }
 

@@ -50,13 +50,19 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                     {"ts BETWEEN (SELECT '2024-01-02T00:00:00.0000005Z'#) AND (SELECT '2024-01-03'#)", "v\n2\n"},
                     {"tn = (SELECT '2024-01-02T00:00:00.000001Z'#)", "v\n2\n"},
                     {"tn < (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n"},
-                    {"ts = (SELECT NULL::STRING#)", "v\n3\n"}
+                    {"ts = (SELECT NULL::STRING#)", "v\n3\n"},
+                    // an epoch number in the operand's unit, and a PostgreSQL date with a zone name
+                    {"ts = (SELECT '1704153600000001'#)", "v\n2\n"},
+                    {"tn = (SELECT '1704153600000001000'#)", "v\n2\n"},
+                    {"ts < (SELECT '1704153600000001'#)", "v\n1\n"},
+                    {"ts = (SELECT '2024-01-02 UTC'#)", "v\n1\n"},
+                    {"tn > (SELECT '2024-01-02 Europe/Berlin'#)", "v\n1\n2\n"}
             };
             for (String cast : new String[]{"", "::VARCHAR"}) {
                 for (String[] filter : filters) {
                     assertQuery("SELECT v FROM x WHERE " + filter[0].replace("#", cast)).noLeakCheck().returns(filter[1]);
                 }
-                for (String text : new String[]{"abc", "1704844800000000", "2024-01-02 UTC"}) {
+                for (String text : new String[]{"abc", "1704844800000000x", "2024-01-02 Mars/Olympus"}) {
                     final String sql = "SELECT v FROM x WHERE ts = (SELECT '" + text + "'" + cast + ")";
                     assertQuery(sql).noLeakCheck().fails(28, "the cursor selected invalid timestamp value: " + text);
                 }

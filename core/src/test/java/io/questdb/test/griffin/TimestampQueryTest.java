@@ -1233,7 +1233,11 @@ public class TimestampQueryTest extends AbstractCairoTest {
                     assertTextBind(from + "ts >= $1", textType, "2024-01-02T00:00:00.123456789Z", "k\n3\n4\n");
                     assertTextBind(from + "ts BETWEEN $1 AND '2024-01-02T00:00:00.123456Z'", textType, "2024-01-02T00:00:00.123456789Z", "k\n2\n");
                     assertTextBindFails(from + "ts > $1", 27, textType, "garbage");
-                    assertTextBindFails(from + "dateadd('h', 1, ts) > $1", 44, textType, "1641211200000000");
+                    assertTextBindFails(from + "dateadd('h', 1, ts) > $1", 44, textType, "1641211200000000x");
+                    // an epoch number of microseconds: 2022-01-03T12:00
+                    assertTextBind(from + "dateadd('h', 1, ts) > $1", textType, "1641211200000000", "k\n1\n2\n3\n4\n");
+                    assertTextBind(from + "ts > $1", textType, "1641211200000000", "k\n2\n3\n4\n");
+                    assertTextBind(from + "ts <= $1", textType, "2022-01-03 UTC", "k\n");
                 }
             }
         });

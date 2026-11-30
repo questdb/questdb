@@ -25,14 +25,47 @@
 package io.questdb.test.griffin.engine.functions.eq;
 
 import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.DateFunction;
 import io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.test.griffin.engine.AbstractFunctionFactoryTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class EqDateFunctionFactoryTest extends AbstractFunctionFactoryTest {
+
+    @Test
+    public void testCeilingReadOnlyOfOperandThatHasOne() throws Exception {
+        // an operand is a column, a constant, a runtime constant, or text a column holds that spells its value or an
+        // instant between its value and the next one, which equals no value; the right one is no constant
+        final long value = MillisTimestampDriver.floor("2020-01-01T00:00:00.001Z");
+        final String[] kinds = {"column", "constant", "runtime constant", "text", "text between values"};
+        for (int leftKind = 0; leftKind < kinds.length; leftKind++) {
+            for (int rightKind : new int[]{0, 3, 4}) {
+                final CountingDateFunction left = operand(leftKind, value);
+                final CountingDateFunction right = operand(rightKind, value);
+                final ObjList<Function> args = new ObjList<>();
+                args.add(left);
+                args.add(right);
+                final String operands = kinds[leftKind] + " = " + kinds[rightKind];
+                try (Function function = getFunctionFactory().newInstance(0, args, null, configuration, sqlExecutionContext)) {
+                    function.init(null, sqlExecutionContext);
+                    final int leftCeilCalls = left.getDateCeilCalls;
+                    Assert.assertTrue(operands, leftCeilCalls <= (leftKind == 2 ? 1 : 0));
+                    for (int i = 0; i < 1_000; i++) {
+                        Assert.assertEquals(operands, leftKind != 4 && rightKind != 4, function.getBool(null));
+                    }
+                    Assert.assertEquals(operands, leftKind >= 3 ? 1_000 : leftCeilCalls, left.getDateCeilCalls);
+                    Assert.assertEquals(operands, rightKind >= 3 ? 1_000 : 0, right.getDateCeilCalls);
+                }
+            }
+        }
+    }
 
     @Test
     public void testEquals() throws SqlException, NumericException {
@@ -97,5 +130,52 @@ public class EqDateFunctionFactoryTest extends AbstractFunctionFactoryTest {
     @Override
     protected FunctionFactory getFunctionFactory() {
         return new EqDateFunctionFactory();
+    }
+
+    // an operand of the kind testCeilingReadOnlyOfOperandThatHasOne() names
+    private static CountingDateFunction operand(int kind, long value) {
+        return new CountingDateFunction(value, kind < 3 ? -1 : kind == 3 ? value : value + 1, kind == 1, kind == 2);
+    }
+
+    private static class CountingDateFunction extends DateFunction {
+        private final long ceil;
+        private final boolean isConstant;
+        private final boolean isRuntimeConstant;
+        private final long value;
+        private int getDateCeilCalls;
+
+        // a ceiling of -1 is none; any other is the ceiling of text a comparison reads exactly
+        private CountingDateFunction(long value, long ceil, boolean isConstant, boolean isRuntimeConstant) {
+            this.value = value;
+            this.ceil = ceil;
+            this.isConstant = isConstant;
+            this.isRuntimeConstant = isRuntimeConstant;
+        }
+
+        @Override
+        public long getDate(Record rec) {
+            return value;
+        }
+
+        @Override
+        public long getDateCeil(long date) {
+            getDateCeilCalls++;
+            return ceil == -1 ? date : ceil;
+        }
+
+        @Override
+        public boolean hasCeil() {
+            return ceil != -1;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return isConstant;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
+        }
     }
 }

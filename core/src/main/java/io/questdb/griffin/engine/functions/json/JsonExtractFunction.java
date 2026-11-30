@@ -456,12 +456,13 @@ public class JsonExtractFunction implements Function {
 
     @Override
     public boolean isRuntimeConstant() {
-        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json'.
-        // Derive the report from 'json' (not the init-populated 'pointer') so it is stable from compile
-        // time on: a per-row column reports false, keeping callers that fold/cache the value once via
+        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json', and the
+        // value is known once init() has run when 'json' is constant or runtime constant, as the factories
+        // declare. Derive the report from 'json' (not the init-populated 'pointer') so it is stable from
+        // compile time on: a per-row column reports false, keeping callers that fold/cache the value once via
         // getXxx(null) - the runtime-const wrapper and the half-runtime-const eq factories - reading it
         // per row instead of dereferencing a null record.
-        return json.isRuntimeConstant();
+        return json.isConstant() || json.isRuntimeConstant();
     }
 
     @Override

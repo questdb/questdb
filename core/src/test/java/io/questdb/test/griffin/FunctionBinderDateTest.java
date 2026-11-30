@@ -35,6 +35,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
@@ -212,6 +213,47 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConversionHasCeilingUnlessItReadsTheCeiling() throws Exception {
+        // a conversion reads text at the first value not before its instant for a CEIL reading, which is then also its
+        // ceiling, and at the last one not after it for any other, which leaves it a ceiling of its own; constant,
+        // runtime-constant and per-row text alike
+        assertMemoryLeak(() -> {
+            final String text = "2024-01-02T00:00:00.0000005Z";
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO}) {
+                for (TemporalReading reading : TemporalReading.values()) {
+                    final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(ColumnType.STRING, type, reading);
+                    for (int kind = 0; kind < 3; kind++) {
+                        final boolean isRuntimeConstant = kind == 1;
+                        final Function arg = kind == 0 ? new StrConstant(text) : new StrFunction() {
+                            @Override
+                            public CharSequence getStrA(Record rec) {
+                                return text;
+                            }
+
+                            @Override
+                            public CharSequence getStrB(Record rec) {
+                                return text;
+                            }
+
+                            @Override
+                            public boolean isRuntimeConstant() {
+                                return isRuntimeConstant;
+                            }
+                        };
+                        try (Function function = TemporalTextFunctionFactory.convert(conversion, arg, type, 0)) {
+                            function.init(null, sqlExecutionContext);
+                            final long value = type == ColumnType.DATE ? function.getDate(null) : function.getTimestamp(null);
+                            final long ceil = type == ColumnType.DATE ? function.getDateCeil(value) : function.getTimestampCeil(value);
+                            Assert.assertEquals(reading + " " + kind, reading != TemporalReading.CEIL, function.hasCeil());
+                            Assert.assertEquals(reading + " " + kind, function.hasCeil(), ceil != value);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConstantTextConvertsWhereItIsBuilt() throws Exception {
         // a conversion reads constant text where it is built, failing there, or reading text it rejects as NULL as a
         // policy variant
@@ -305,18 +347,24 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 assertElementIntervals(in.argumentAt(1), ColumnType.TIMESTAMP_MICRO, 1_705_276_800_000_000L, 1_705_280_399_999_999L);
                 // a timestamp is a point, which the list compares as a value
                 Assert.assertNull(((ConstantExpression) in.argumentAt(2)).getIntervalSearch());
-                // folded text over a TIMESTAMP key reads a number as epoch microseconds
-                assertElementIntervals(in.argumentAt(3), ColumnType.TIMESTAMP_MICRO, 1_704_844_800_000_000L, 1_704_844_800_000_000L);
+                // folded text over a TIMESTAMP key reads a number as epoch microseconds, as a comparison with a TIMESTAMP
+                // reads it: a point, which the list compares as a value
+                final ConstantExpression folded = (ConstantExpression) in.argumentAt(3);
+                Assert.assertNull(folded.getIntervalSearch());
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, folded.getDataType());
+                Assert.assertEquals(1_704_844_800_000_000L, folded.getLongValue());
 
-                // a string literal over a TIMESTAMP key reads a number as no interval, and fails at the element
+                // so does a string literal, and the point it spells keeps no text, which a consumer would read at another
+                // precision
                 arguments.setQuick(3, constant("'1704844800000000'", 31));
-                try {
-                    binder.bind(call("in", arguments), input, null, sqlExecutionContext);
-                    Assert.fail();
-                } catch (SqlException e) {
-                    Assert.assertEquals(31, e.getPosition());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
-                }
+                final FunctionExpression literal = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                final ConstantExpression epochLiteral = (ConstantExpression) literal.argumentAt(3);
+                Assert.assertNull(epochLiteral.getIntervalSearch());
+                Assert.assertNull(epochLiteral.getTimestampText());
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, epochLiteral.getDataType());
+                Assert.assertEquals(1_704_844_800_000_000L, epochLiteral.getLongValue());
+                // a timestamp literal keeps its text
+                Assert.assertEquals("2024-03-01", ((ConstantExpression) literal.argumentAt(2)).getTimestampText().toString());
 
                 // text over a DATE key reads a number as epoch milliseconds, as a comparison with a DATE reads it: a point,
                 // which the list compares as a value

@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.cast.CastDateToTimestampFunctionFacto
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class EqTimestampFunctionFactory implements FunctionFactory {
@@ -136,21 +137,24 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
                 left = right;
                 right = tmpFn;
             }
+            // A side read on every row reads its ceiling only when it has one, see Function.hasCeil: an ordinary
+            // column compares as a plain value.
             if (left.isConstant()) {
                 final long leftValue = left.getTimestamp(null);
                 final long leftCeil = left.getTimestampCeil(leftValue);
                 if (right.isRuntimeConstant()) {
                     return new LeftConstRightRunTimeConstFunc(left, right, leftValue, leftCeil);
                 }
-                return new LeftConstFunc(left, right, leftValue, leftCeil);
+                return right.hasCeil() ? new LeftConstRightCeilFunc(left, right, leftValue, leftCeil)
+                        : new LeftConstFunc(left, right, leftValue, leftCeil);
             }
             if (left.isRuntimeConstant()) {
                 if (right.isRuntimeConstant()) {
                     return new MatchedBothRunTimeConstFunc(left, right);
                 }
-                return new MatchedLeftRunTimeConstFunc(left, right);
+                return right.hasCeil() ? new MatchedLeftRunTimeConstRightCeilFunc(left, right) : new MatchedLeftRunTimeConstFunc(left, right);
             }
-            return new Func(left, right);
+            return left.hasCeil() || right.hasCeil() ? new CeilFunc(left, right) : new Func(left, right);
         }
 
         // Left has lower precision and needs conversion per row. Cache whichever side
@@ -163,7 +167,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
             if (right.isRuntimeConstant()) {
                 return new LeftConstRightRunTimeConstFunc(left, right, leftValue, leftCeil);
             }
-            return new LeftConstFunc(left, right, leftValue, leftCeil);
+            return right.hasCeil() ? new LeftConstRightCeilFunc(left, right, leftValue, leftCeil)
+                    : new LeftConstFunc(left, right, leftValue, leftCeil);
+        }
+        // Text a set branch compares with a coarser column converts at the set's precision, see BranchPrecisionRewrite.
+        if (left.hasCeil() || right.hasCeil()) {
+            return new LeftConvertCeilFunc(left, right, targetDriver, leftType);
         }
         if (left.isRuntimeConstant()) {
             if (right.isConstant()) {
@@ -193,8 +202,31 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Compares two values it reads on every row, each from its ceiling to its value, which text a column holds may
-     * spell, see {@link #isEqual}.
+     * Compares two values it reads on every row, of which text a column holds may spell either, each from its ceiling
+     * to its value, see {@link #isEqual}; it reads the ceiling only of a side that has one.
+     */
+    private static class CeilFunc extends AbstractEqBinaryFunction {
+        private final boolean isLeftCeil;
+        private final boolean isRightCeil;
+
+        public CeilFunc(Function left, Function right) {
+            super(left, right);
+            this.isLeftCeil = left.hasCeil();
+            this.isRightCeil = right.hasCeil();
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long leftValue = left.getTimestamp(rec);
+            final long rightValue = right.getTimestamp(rec);
+            final long leftCeil = isLeftCeil ? left.getTimestampCeil(leftValue) : leftValue;
+            final long rightCeil = isRightCeil ? right.getTimestampCeil(rightValue) : rightValue;
+            return negated != isEqual(leftValue, leftCeil, rightValue, rightCeil);
+        }
+    }
+
+    /**
+     * Compares two values it reads on every row, neither of which has a ceiling.
      */
     private static class Func extends AbstractEqBinaryFunction {
         public Func(Function left, Function right) {
@@ -203,20 +235,37 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            final long leftValue = left.getTimestamp(rec);
-            final long rightValue = right.getTimestamp(rec);
-            return negated != isEqual(leftValue, left.getTimestampCeil(leftValue), rightValue, right.getTimestampCeil(rightValue));
+            return negated != (left.getTimestamp(rec) == right.getTimestamp(rec));
         }
     }
 
+    /**
+     * Compares a constant, from its ceiling to its value, with a value it reads on every row, which has no ceiling.
+     */
     private static class LeftConstFunc extends AbstractEqBinaryFunction {
-        private final long ceil;
-        private final long value;
+        protected long ceil;
+        protected long value;
 
         public LeftConstFunc(Function left, Function right, long value, long ceil) {
             super(left, right);
             this.value = value;
             this.ceil = ceil;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long rightValue = right.getTimestamp(rec);
+            return negated != (ceil <= rightValue && rightValue <= value);
+        }
+    }
+
+    /**
+     * {@link LeftConstFunc} over a value that has a ceiling: text a column holds, which it reads on every row from its
+     * ceiling to its value.
+     */
+    private static class LeftConstRightCeilFunc extends LeftConstFunc {
+        public LeftConstRightCeilFunc(Function left, Function right, long value, long ceil) {
+            super(left, right, value, ceil);
         }
 
         @Override
@@ -272,6 +321,35 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
             super.init(symbolTableSource, executionContext);
             leftValue = driver.from(left.getTimestamp(null), fromTimestampType);
             rightValue = right.getTimestamp(null);
+        }
+    }
+
+    /**
+     * Compares a value of the lower precision with one of the higher, reading both on every row, each from its ceiling
+     * to its value, see {@link #isEqual}: text either side may spell. It reads the ceiling only of a side that has one.
+     */
+    private static class LeftConvertCeilFunc extends AbstractEqBinaryFunction {
+        private final TimestampDriver driver;
+        private final int fromTimestampType;
+        private final boolean isLeftCeil;
+        private final boolean isRightCeil;
+
+        public LeftConvertCeilFunc(Function left, Function right, TimestampDriver driver, int fromTimestampType) {
+            super(left, right);
+            this.driver = driver;
+            this.fromTimestampType = fromTimestampType;
+            this.isLeftCeil = left.hasCeil();
+            this.isRightCeil = right.hasCeil();
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final long leftTimestamp = left.getTimestamp(rec);
+            final long leftValue = driver.from(leftTimestamp, fromTimestampType);
+            final long leftCeil = isLeftCeil ? driver.from(left.getTimestampCeil(leftTimestamp), fromTimestampType) : leftValue;
+            final long rightValue = right.getTimestamp(rec);
+            final long rightCeil = isRightCeil ? right.getTimestampCeil(rightValue) : rightValue;
+            return negated != isEqual(leftValue, leftCeil, rightValue, rightCeil);
         }
     }
 
@@ -401,18 +479,28 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class MatchedLeftRunTimeConstFunc extends AbstractEqBinaryFunction {
-        private long ceil;
-        private long value;
-
+    /**
+     * {@link LeftConstFunc} over a runtime constant, which it reads once per cursor.
+     */
+    private static class MatchedLeftRunTimeConstFunc extends LeftConstFunc {
         public MatchedLeftRunTimeConstFunc(Function left, Function right) {
-            super(left, right);
+            super(left, right, Numbers.LONG_NULL, Numbers.LONG_NULL);
         }
 
         @Override
-        public boolean getBool(Record rec) {
-            final long operand = right.getTimestamp(rec);
-            return negated != (ceil <= operand && operand <= value);
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            super.init(symbolTableSource, executionContext);
+            value = left.getTimestamp(null);
+            ceil = left.getTimestampCeil(value);
+        }
+    }
+
+    /**
+     * {@link LeftConstRightCeilFunc} over a runtime constant, which it reads once per cursor.
+     */
+    private static class MatchedLeftRunTimeConstRightCeilFunc extends LeftConstRightCeilFunc {
+        public MatchedLeftRunTimeConstRightCeilFunc(Function left, Function right) {
+            super(left, right, Numbers.LONG_NULL, Numbers.LONG_NULL);
         }
 
         @Override

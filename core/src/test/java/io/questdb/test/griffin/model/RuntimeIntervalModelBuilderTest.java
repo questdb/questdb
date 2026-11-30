@@ -1381,7 +1381,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             CharSequence text,
             int position
     ) throws SqlException {
-        final IntervalSearch search = IntervalSearch.parse(keyType, configuration, text, false, position);
+        final IntervalSearch search = IntervalSearch.parse(keyType, configuration, text, position);
         if (search == null) {
             if (operation == IntervalOperation.INTERSECT) {
                 builder.intersectEmpty();

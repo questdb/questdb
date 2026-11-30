@@ -967,16 +967,25 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 execute("CREATE TABLE base (ts " + timestampType + ", sym SYMBOL, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("CREATE MATERIALIZED VIEW v_sym AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN sym");
                 execute("CREATE MATERIALIZED VIEW v_str AS (SELECT * FROM base) EXPIRE ROWS WHEN ts = s");
+                // IN reads the text of a row as "=" does, alone after IN as in a list: the epoch number of the row's
+                // instant in the unit of its timestamp, and its PostgreSQL date with a zone name, expire their rows
+                execute("CREATE MATERIALIZED VIEW v_in_str AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN s");
+                execute("CREATE MATERIALIZED VIEW v_in_list AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN (s, '1999')");
+                final String epoch = timestampType.equals("TIMESTAMP") ? "1704189600000000" : "1704189600000000000";
                 execute("""
                         INSERT INTO base VALUES
                         ('2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z'),
+                        ('2024-01-02T10:00:00.000000Z', '#', '#'),
+                        ('2024-01-02T11:00:00.000000Z', '2024-01-02 06:00:00EST', '2024-01-02 06:00:00EST'),
                         ('2024-01-03T10:00:00.000000Z', 'not a timestamp', 'not a timestamp')
-                        """);
+                        """.replace("#", epoch));
                 drainWalAndMatViewQueues();
                 final String fraction = timestampType.equals("TIMESTAMP") ? "000000" : "000000000";
                 final String expected = "ts\tsym\ts\n2024-01-03T10:00:00." + fraction + "Z\tnot a timestamp\tnot a timestamp\n";
                 assertQuery("SELECT * FROM v_sym").timestamp("ts").noLeakCheck().returns(expected);
                 assertQuery("SELECT * FROM v_str").timestamp("ts").noLeakCheck().returns(expected);
+                assertQuery("SELECT * FROM v_in_str").timestamp("ts").noLeakCheck().returns(expected);
+                assertQuery("SELECT * FROM v_in_list").timestamp("ts").noLeakCheck().returns(expected);
                 // the plan shows the policy as a query states it, the conversion of its text being transparent, and
                 // the bound tree records the conversion of the text the comparison reads, at the column's type
                 assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s\n");
@@ -990,13 +999,16 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                               columns: [ts, sym, s]
                         """.replace("#", timestampType));
                 assertQuery("SELECT ts FROM base").timestamp("ts").expectSize().noLeakCheck().returns(
-                        "ts\n2024-01-01T08:00:00." + fraction + "Z\n2024-01-03T10:00:00." + fraction + "Z\n");
+                        "ts\n2024-01-01T08:00:00." + fraction + "Z\n2024-01-02T10:00:00." + fraction + "Z\n2024-01-02T11:00:00." + fraction
+                                + "Z\n2024-01-03T10:00:00." + fraction + "Z\n");
                 // outside a policy the same predicates still fail on the value
                 final String inSymbol = "SELECT * FROM base WHERE ts IN sym";
                 assertExceptionNoLeakCheck(inSymbol, inSymbol.indexOf("sym"), "inconvertible value: `not a timestamp` [SYMBOL -> " + timestampType + "]");
                 assertExceptionNoLeakCheck("SELECT * FROM base WHERE ts = s", 30, "inconvertible value: `not a timestamp` [STRING -> " + timestampType + "]");
                 execute("DROP MATERIALIZED VIEW v_sym");
                 execute("DROP MATERIALIZED VIEW v_str");
+                execute("DROP MATERIALIZED VIEW v_in_str");
+                execute("DROP MATERIALIZED VIEW v_in_list");
                 execute("DROP TABLE base");
                 drainWalAndMatViewQueues();
             }
@@ -1232,28 +1244,22 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         // The cleanup sweep reads the view through its policy, as every read does, so it deletes exactly the rows a
         // read hides. A value that does not convert reads as NULL in both: "=" keeps its row, so the sweep compacts
         // its partition around it, and "!=" hides it, as it hides a NULL value's row, so the sweep deletes it. E holds
-        // the epoch number of its timestamp, in nanoseconds in the text columns and in the column's microseconds in the
-        // symbol, and F a PostgreSQL date form. STRING and VARCHAR text compares as a timestamp literal does, which
-        // spells neither, so E and F do not convert there; the equality of a SYMBOL with a TIMESTAMP reads the symbol
-        // by the implicit cast, which reads both, so "=" expires them and "!=" never deletes them. G spells a timestamp
+        // the epoch number of its timestamp in the column's microseconds, and F a PostgreSQL date form, which text and a
+        // symbol compared with a TIMESTAMP read, so "=" expires them and "!=" never deletes them. G spells a timestamp
         // beyond TIMESTAMP_NS, which converts as text and as a symbol, but equals the timestamp of G in neither. Neither
         // sweep fails on a value.
         assertMemoryLeak(() -> {
             for (String text : new String[]{"s", "vc", "sym"}) {
-                final boolean isSymbol = text.equals("sym");
                 for (String[] policy : new String[][]{
-                        {"ts = " + text, isSymbol ? "B\nG\nD\n" : "B\nE\nF\nG\nD\n",
-                                isSymbol ? "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n" : "name\tnumRows\n2024-01-01\t4\n2024-01-03\t1\n"},
-                        {"ts != " + text, isSymbol ? "A\nE\nF\nC\n" : "A\nC\n",
-                                isSymbol ? "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"
-                                        : "name\tnumRows\n2024-01-01\t1\n2024-01-02\t1\n2024-01-03\t1\n"}
+                        {"ts = " + text, "B\nG\nD\n", "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n"},
+                        {"ts != " + text, "A\nE\nF\nC\n", "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"}
                 }) {
                     execute("CREATE TABLE base (k SYMBOL, ts TIMESTAMP, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     execute("""
                             INSERT INTO base VALUES
                             ('A', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
                             ('B', '2024-01-01T01:00:00.000000Z', 'not a timestamp', 'not a timestamp', 'not a timestamp'),
-                            ('E', '2024-01-01T02:00:00.000000Z', '1704074400000000000', '1704074400000000000', '1704074400000000'),
+                            ('E', '2024-01-01T02:00:00.000000Z', '1704074400000000', '1704074400000000', '1704074400000000'),
                             ('F', '2024-01-01T05:00:00.000000Z', '2024-01-01 EST', '2024-01-01 EST', '2024-01-01 EST'),
                             ('G', '2024-01-01T06:00:00.000000Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z'),
                             ('C', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
@@ -1265,10 +1271,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     final String expected = "k\n" + policy[1];
                     assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
                     // a query over the rows whose values convert reads them as the policy does
-                    final String converting = isSymbol ? "k NOT IN ('B', 'G')" : "k NOT IN ('B', 'E', 'F')";
-                    assertQuery("SELECT k FROM base WHERE " + converting + " AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
-                            .returns(isSymbol ? expected.replace("B\n", "").replace("G\n", "")
-                                    : expected.replace("B\n", "").replace("E\n", "").replace("F\n", ""));
+                    assertQuery("SELECT k FROM base WHERE k != 'B' AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
+                            .returns(expected.replace("B\n", ""));
                     final LogCapture capture = new LogCapture();
                     capture.start();
                     try {
@@ -2199,12 +2203,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     @Test
     public void testCreateWithCharThresholdRejected() throws Exception {
         // A one-character literal binds as CHAR, and a read compares the timestamp with it as timestamp text,
-        // which no single character is, so such a policy would fail every read of the view with "Invalid date".
+        // which no single character but a digit is, an epoch number, so such a policy would fail every read of the
+        // view with "Invalid date".
         // DDL binds the policy as a read does, so it refuses it at CREATE and at ALTER with the read's error, with
         // the timestamp on either side.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
-            final String[][] policies = {{"ts < 'a'", "a"}, {"'a' > ts", "a"}, {"ts >= 'x'", "x"}, {"ts < '5'", "5"}};
+            final String[][] policies = {{"ts < 'a'", "a"}, {"'a' > ts", "a"}, {"ts >= 'x'", "x"}, {"ts < 'Z'", "Z"}};
             for (String[] policy : policies) {
                 assertExceptionNoLeakCheck(
                         "create materialized view mv as (select * from base) expire rows when " + policy[0],
@@ -2223,6 +2228,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns("expire_clause\nts < '2024'\n");
+            execute("alter materialized view mv set expire rows when ts < '5'");
+            drainWalAndMatViewQueues();
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\nts < '5'\n");
         });
     }
 
@@ -2237,11 +2248,11 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     {"ts > '2300-01-01'", "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
                     {"ts < '1600-01-01'", "inconvertible value: -11676096000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
                     {"tsn > '2300-01-01'", "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
-                    {"ts2 in '1583077401000000'", "Invalid date: 1583077401000000"},
-                    {"tsn in '1583077401000000'", "Invalid date: 1583077401000000"},
-                    {"ts2 < '5'", "Invalid date [str='5']"},
-                    {"'5' > ts2", "Invalid date [str='5']"},
-                    {"v > 0 and ts < '5'", "Invalid date [str='5']"},
+                    {"ts2 in '1583077401000000x'", "Invalid date: 1583077401000000x"},
+                    {"tsn in '1583077401000000x'", "Invalid date: 1583077401000000x"},
+                    {"ts2 < 'Z'", "Invalid date [str='Z']"},
+                    {"'Z' > ts2", "Invalid date [str='Z']"},
+                    {"v > 0 and ts < 'Z'", "Invalid date [str='Z']"},
                     {"ts != 'a'", "invalid timestamp"},
                     {"ts = 'a'", "invalid timestamp"},
                     {"ts2 = 'a'", "invalid timestamp"}

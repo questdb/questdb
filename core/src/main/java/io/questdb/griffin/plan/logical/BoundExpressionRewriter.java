@@ -574,11 +574,8 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     private FunctionExpression substituted(FunctionExpression call, ObjList<BoundExpression> arguments) {
         convertTemporalText(call.getOverload(), arguments, call.getArgumentPositions(), call.isPolicyPredicate());
-        final FunctionExpression substituted = functions.next().of(call, arguments, substitutedFlags(call, arguments));
-        if (isConstnessDeclared(call, arguments)) {
-            substituted.markConstnessDeclared();
-        }
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(substituted, constantArguments);
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, substitutedFlags(call, arguments)),
+                constantArguments);
     }
 
     /**

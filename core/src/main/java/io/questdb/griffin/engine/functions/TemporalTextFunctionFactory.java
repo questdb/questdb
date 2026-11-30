@@ -63,7 +63,8 @@ import java.util.Locale;
  * conversion reads constant text once, when it is built, runtime-constant text once per cursor, and any other text on
  * every row, allocating nothing; that is the only difference between them. A {@link TemporalReading#CEIL} conversion
  * reads the first operand value not before the instant, any other the last one not after it, and every conversion reads
- * the first one as its ceiling, see {@link Function#getTimestampCeil}. A value of the operand's type therefore never
+ * the first one as its ceiling, see {@link Function#getTimestampCeil}, which only the latter has, see
+ * {@link Function#hasCeil}. A value of the operand's type therefore never
  * fails for lying outside another precision's range. NULL text reads as NULL, which the comparison then compares as it
  * compares NULL. Text that spells no instant the operand can hold fails at the text's position: constant text where the
  * conversion is built, as {@code Invalid date}, and any other text where it is read, as {@code inconvertible value}
@@ -220,6 +221,11 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean hasCeil() {
+            return !instant.isCeil;
+        }
+
+        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
             if (arg.isRuntimeConstant()) {
@@ -269,6 +275,11 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         @Override
         public long getTimestampCeil(long timestamp) {
             return MicrosTimestampDriver.INSTANCE.fromDate(instant.ceil);
+        }
+
+        @Override
+        public boolean hasCeil() {
+            return !instant.isCeil;
         }
 
         @Override
@@ -394,6 +405,11 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean hasCeil() {
+            return !instant.isCeil;
+        }
+
+        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
             if (arg.isRuntimeConstant()) {
@@ -440,6 +456,11 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
         @Override
         public long getTimestampCeil(long timestamp) {
             return instant.ceil;
+        }
+
+        @Override
+        public boolean hasCeil() {
+            return !instant.isCeil;
         }
 
         @Override
