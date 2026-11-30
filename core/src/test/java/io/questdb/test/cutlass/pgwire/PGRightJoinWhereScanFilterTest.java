@@ -48,7 +48,9 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
 
     @Test
     public void testEqualsBindVariable() throws Exception {
-        // c = ? holds for NULL = NULL: r3 three times and the NULL row of t2 row 9
+        // c = ? holds for NULL = NULL: r3 three times and the NULL row of t2 row 9.
+        // Conditional Filter guards the scan copy at open time so non-null values filter the scan
+        // while NULL falls back to the unfiltered scan on the same prepared statement.
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
             createTables(connection);
             try (PreparedStatement statement = connection.prepareStatement(
@@ -59,6 +61,92 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                     assertCount(statement, 3);
                     statement.setNull(1, Types.INTEGER);
                     assertCount(statement, 4);
+                    statement.setInt(1, 2);
+                    assertCount(statement, 3);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setInt(1, 1);
+                    assertCount(statement, 4);
+                    statement.setNull(1, Types.INTEGER);
+                    assertCount(statement, 4);
+                    statement.setInt(1, 2);
+                    assertCount(statement, 2);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConditionalRangeAndIndexedSymbolPrepared() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            createTables(connection);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("ALTER TABLE t0 ALTER COLUMN s ADD INDEX");
+                statement.execute("CREATE TABLE tb (k INT, b BOOLEAN)");
+                statement.execute("INSERT INTO tb VALUES (0, true), (1, false)");
+                statement.execute("CREATE TABLE t3 (k INT)");
+                statement.execute("INSERT INTO t3 VALUES (1), (2), (NULL), (NULL)");
+            }
+            // Closed timestamp interval with bind variables: conditional interval scan
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.ts >= ? AND t0.ts <= ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setString(1, "2024-01-05T00:00:00.000000Z");
+                    statement.setString(2, "2024-01-05T02:00:00.000000Z");
+                    assertCount(statement, 6);
+                    statement.setNull(1, Types.VARCHAR);
+                    statement.setNull(2, Types.VARCHAR);
+                    assertCount(statement, 1);
+                    statement.setNull(1, Types.VARCHAR);
+                    statement.setString(2, "2024-01-05T02:00:00.000000Z");
+                    assertCount(statement, 0);
+                    statement.setString(1, "2024-01-05T00:00:00.000000Z");
+                    statement.setNull(2, Types.VARCHAR);
+                    assertCount(statement, 0);
+                }
+            }
+            // Indexed SYMBOL equality with untyped ? bind: conditional index lookup vs full scan
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.s = ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setString(1, "a");
+                    assertCount(statement, 3);
+                    statement.setNull(1, Types.VARCHAR);
+                    assertCount(statement, 4);
+                    statement.setString(1, "b");
+                    assertCount(statement, 3);
+                    statement.setString(1, "missing");
+                    assertCount(statement, 0);
+                }
+            }
+            // BOOLEAN equality with ? bind: false matches NULL-extended rows, true rejects them
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM tb CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = tb.k WHERE tb.b = ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setBoolean(1, true);
+                    assertCount(statement, 3);
+                    statement.setBoolean(1, false);
+                    assertCount(statement, 5);
+                }
+            }
+            // Multi-RIGHT JOIN with t0.c = ? (conditional null-extension filter on intermediate RIGHT JOIN)
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c WHERE t0.c = ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setInt(1, 1);
+                    assertCount(statement, 1);
+                    statement.setInt(1, 2);
+                    assertCount(statement, 1);
+                    statement.setNull(1, Types.INTEGER);
+                    assertCount(statement, 2);
                 }
             }
         });

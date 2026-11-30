@@ -140,6 +140,11 @@ public class QueryModel implements IQueryModel {
     // since whereClause can be changed during optimization/generation stage.
     private ExpressionNode backupWhereClause;
     private boolean cacheable = true;
+    // Runtime-guarded scan-filter copy placed on a join model that sits before a master-nulling
+    // join when its WHERE conjuncts contain bind variables or runtime constants. Codegen wraps
+    // the scan in ConditionalScanFilterRecordCursorFactory instead of merging into whereClause.
+    private ExpressionNode conditionalPostJoinFilter;
+    private ExpressionNode conditionalScanFilter;
     // where clause expressions that do not reference any tables, not necessarily constants. On a join model
     // other than the first, the conjuncts of its INNER join ON clause that read no table and have one value
     // per execution, which gate the rows of that model, see SqlOptimiser.processJoinConditions()
@@ -448,6 +453,8 @@ public class QueryModel implements IQueryModel {
         parsedWhere.clear();
         whereClause = null;
         backupWhereClause = null;
+        conditionalScanFilter = null;
+        conditionalPostJoinFilter = null;
         constWhereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -791,6 +798,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public ObjList<QueryColumn> getColumns() {
         return topDownColumns.size() > 0 ? topDownColumns : bottomUpColumns;
+    }
+
+    @Override
+    public ExpressionNode getConditionalPostJoinFilter() {
+        return conditionalPostJoinFilter;
+    }
+
+    @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return conditionalScanFilter;
     }
 
     @Override
@@ -1850,6 +1867,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setCacheable(boolean b) {
         cacheable = b;
+    }
+
+    @Override
+    public void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter) {
+        this.conditionalPostJoinFilter = conditionalPostJoinFilter;
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        this.conditionalScanFilter = conditionalScanFilter;
     }
 
     @Override

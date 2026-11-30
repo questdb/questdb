@@ -276,6 +276,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     ObjList<QueryColumn> getColumns();
 
+    ExpressionNode getConditionalPostJoinFilter();
+
+    ExpressionNode getConditionalScanFilter();
+
     ExpressionNode getConstWhereClause();
 
     ObjList<LowerCaseCharSequenceIntHashMap> getCorrelatedColumns();
@@ -648,6 +652,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setBackupWhereClause(ExpressionNode backupWhereClause);
 
     void setCacheable(boolean b);
+
+    void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter);
+
+    void setConditionalScanFilter(ExpressionNode conditionalScanFilter);
 
     void setConstWhereClause(ExpressionNode constWhereClause);
 

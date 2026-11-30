@@ -114,10 +114,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // c = $1 is true on a NULL c when the value is NULL: r3 three times and the NULL row of
-            // t2 row 9. A copy would turn t2 rows 0 and 1 into NULL rows too and return 6.
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c = $1", false,
+            // t2 row 9. Conditional Filter guards the scan copy at open time so non-null values filter
+            // the scan while NULL falls back to the unfiltered scan.
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c = $1",
                     BindVarTuple.ok("1", "count\n3\n", s -> s.setInt(0, 1)),
-                    BindVarTuple.ok("NULL", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL))
+                    BindVarTuple.ok("NULL", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                    BindVarTuple.ok("2", "count\n3\n", s -> s.setInt(0, 2)),
+                    BindVarTuple.ok("NULL again", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL))
             );
             // ts > $1 is false on a NULL ts whatever the value: r2 and r3 three times each
             assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1", true,
@@ -137,14 +140,15 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     })
             );
             // ts >= $1 alone accepts the NULL rows of t2 rows 2 and 9 for a NULL value, as NULL >= NULL
-            // holds. A copy would turn all four t2 rows into NULL rows and return 4.
-            assertBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1", false,
+            // holds. Conditional Filter runs Interval forward scan for non-null $1 and full scan for NULL.
+            assertConditionalBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1",
                     BindVarTuple.ok("day", "count\n8\n", s -> s.setStr(0, "2024-01-05")),
-                    BindVarTuple.ok("NULL", "count\n2\n", s -> s.setStr(0, null))
+                    BindVarTuple.ok("NULL", "count\n2\n", s -> s.setStr(0, null)),
+                    BindVarTuple.ok("day again", "count\n8\n", s -> s.setStr(0, "2024-01-05"))
             );
-            // both bounds accept NULL for NULL values: only the NULL row of t2 row 9. A copy would
-            // turn all four t2 rows into NULL rows and return 4.
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts >= $1 AND t0.ts <= $2", false,
+            // both bounds accept NULL for NULL values: only the NULL row of t2 row 9. Conditional Filter
+            // runs Interval forward scan when $1 is non-null and falls back to full scan when $1 is NULL.
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts >= $1 AND t0.ts <= $2",
                     BindVarTuple.ok("NULL", "count\n1\n", s -> {
                         s.setStr(0, null);
                         s.setStr(1, null);
@@ -152,6 +156,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("r1 and r2", "count\n6\n", s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-05T02:00:00.000000Z");
+                    }),
+                    BindVarTuple.ok("NULL lo, non-null hi", "count\n0\n", s -> {
+                        s.setStr(0, null);
+                        s.setStr(1, "2024-01-05T02:00:00.000000Z");
+                    }),
+                    BindVarTuple.ok("non-null lo, NULL hi", "count\n0\n", s -> {
+                        s.setStr(0, "2024-01-05");
+                        s.setStr(1, null);
                     })
             );
             // ts < $1 rejects the NULL row and takes c != 1 along: r2 and r3 three times each
@@ -1261,25 +1273,26 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("1", "count\n6\n", s -> s.setInt(0, 1)),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setInt(0, Numbers.INT_NULL))
             );
-            // coalesce(NULL, 5) is 5 on the NULL row, which 5 > 4 keeps: r3 three times and the NULL row
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE coalesce(t0.c, 5) > $1", false,
-                    BindVarTuple.ok("4", "count\n4\n", s -> s.setInt(0, 4))
+            // coalesce(NULL, 5) is 5 on the NULL row, which 5 > 4 keeps (r3 three times and the NULL row)
+            // while 5 > 10 rejects: guarded by Conditional Filter at open time.
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE coalesce(t0.c, 5) > $1",
+                    BindVarTuple.ok("4", "count\n4\n", s -> s.setInt(0, 4)),
+                    BindVarTuple.ok("10", "count\n0\n", s -> s.setInt(0, 10))
             );
-            // an interval IN is no operand rule, and its bind variable does not fold, so it gets no copy: r1, r2
+            // an interval IN with a bind variable gets a Conditional Filter over the interval scan: r1, r2
             // and r3 three times each
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts IN $1", false,
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts IN $1",
                     BindVarTuple.ok("day", "count\n9\n", s -> s.setStr(0, "2024-01-05"))
             );
             // = holds for NULL = NULL, so a NULL value keeps the NULL row: r3 three times and the NULL row
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c - t0.k = $1", false,
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c - t0.k = $1",
                     BindVarTuple.ok("1", "count\n6\n", s -> s.setInt(0, 1)),
                     BindVarTuple.ok("NULL", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL))
             );
-            // The SHORT column u of a holds 0 on its NULL row: 0 * 2 is 0, not NULL, so the operand rejects
-            // nothing. r rows 1 and 2 match a rows 1 (u 7) and 2 (u 8), each twice over b, and r row 9
-            // turns into a NULL row, which 0 > -1 keeps.
+            // The SHORT column u of a holds 0 on its NULL row: 0 * 2 is 0, so -1 keeps the NULL row
+            // while 15 rejects it; Conditional Filter switches per execution.
             createSubQueryJoinTables("INT", "1", "2");
-            assertBindCounts("SELECT count(*) FROM a CROSS JOIN b RIGHT JOIN r ON r.k = a.id WHERE a.u * 2 > $1", false,
+            assertConditionalBindCounts("SELECT count(*) FROM a CROSS JOIN b RIGHT JOIN r ON r.k = a.id WHERE a.u * 2 > $1",
                     BindVarTuple.ok("-1", "count\n5\n", s -> s.setInt(0, -1)),
                     BindVarTuple.ok("15", "count\n2\n", s -> s.setInt(0, 15))
             );
@@ -1479,10 +1492,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 createSubQueryJoinTables(type, "10", "3");
                 assertSubQueryForms("%s < 5", false, "%s\tk\tk1\n3\t2\t2\n0\tnull\t9\n");
                 assertSubQueryForms("%s = 0", false, "%s\tk\tk1\n0\tnull\t9\n");
-                // passes 0 for any positive value of $1
+                // passes 0 for any positive value of $1; Conditional Filter keeps the filter on s
+                // (never pushed into b) and skips it at runtime when $1 = 5.
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 5);
-                assertSubQueryForms("%s < $1", false, "%s\tk\tk1\n3\t2\t2\n0\tnull\t9\n");
+                assertSubQueryForms("%s < $1", ScanFilterMode.CONDITIONAL, "%s\tk\tk1\n3\t2\t2\n0\tnull\t9\n");
                 // false on 0, so the copy filters b
                 assertSubQueryForms("%s > 5", true, "%s\tk\tk1\n10\t1\t1\n");
             }
@@ -1599,15 +1613,23 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     private void assertBindCounts(String sql, boolean isScanFiltered, BindVarTuple... cases) throws Exception {
+        assertBindCounts(sql, isScanFiltered ? ScanFilterMode.UNCONDITIONAL : ScanFilterMode.NONE, cases);
+    }
+
+    private void assertBindCounts(String sql, ScanFilterMode scanFilterMode, BindVarTuple... cases) throws Exception {
         final ObjList<BindVarTuple> list = cases(cases);
         bindVariableService.clear();
         cases[0].getBinds().assignBindVariables(bindVariableService);
-        assertScanFiltered(sql, isScanFiltered);
+        assertScanFiltered(sql, scanFilterMode);
         assertQuery(sql)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .assertBinds(list);
+    }
+
+    private void assertConditionalBindCounts(String sql, BindVarTuple... cases) throws Exception {
+        assertBindCounts(sql, ScanFilterMode.CONDITIONAL, cases);
     }
 
     // Per type, t0 holds a value row (k 0) and a NULL row (k 1) in the column, which the predicates write as x.
@@ -1721,8 +1743,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     typeCase("x = 1", true, false),
                     typeCase("x = 0", false, true),
                     typeCase("x::int BETWEEN 1 AND 2", true, false),
-                    // false on the NULL row for a value of 0, but true for a value of -1
-                    new TypeCase("x > $1", true, false, false, s -> s.setInt(0, 0))
+                    // false on the NULL row for a value of 0, but true for a value of -1: runtime-guarded
+                    new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setInt(0, 0))
             );
         }
     }
@@ -1764,8 +1786,21 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     // The scan of a table before the RIGHT/FULL join carries a filter when the plan below the CROSS
     // join, which holds the scans of t0 and t1, filters or narrows to intervals
     private static void assertScanFiltered(String sql, boolean isScanFiltered) throws SqlException {
+        assertScanFiltered(sql, isScanFiltered ? ScanFilterMode.UNCONDITIONAL : ScanFilterMode.NONE);
+    }
+
+    private static void assertScanFiltered(String sql, ScanFilterMode mode) throws SqlException {
         final String belowJoin = planBelowCrossJoin(sql);
-        Assert.assertEquals(sql + '\n' + belowJoin, isScanFiltered, belowJoin.contains("ilter") || belowJoin.contains("Interval"));
+        final boolean hasConditional = belowJoin.contains("Conditional Filter");
+        final boolean hasFilterOrInterval = belowJoin.contains("ilter") || belowJoin.contains("Interval");
+        switch (mode) {
+            case NONE -> Assert.assertFalse(sql + '\n' + belowJoin, hasFilterOrInterval);
+            case UNCONDITIONAL -> {
+                Assert.assertTrue(sql + '\n' + belowJoin, hasFilterOrInterval);
+                Assert.assertFalse(sql + '\n' + belowJoin, hasConditional);
+            }
+            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, hasConditional);
+        }
     }
 
     private void assertScanFilteredCount(String sql, int expectedCount, boolean isScanFiltered) throws Exception {
@@ -1773,9 +1808,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertScanFiltered(sql, isScanFiltered);
     }
 
+    private void assertSubQueryForms(String predicate, boolean isScanFiltered, String expected) throws Exception {
+        assertSubQueryForms(predicate, isScanFiltered ? ScanFilterMode.UNCONDITIONAL : ScanFilterMode.NONE, expected);
+    }
+
     // Asserts the rows of s RIGHT JOIN r and s FULL JOIN r that the predicate on the column of s that reads b.v
     // keeps, and whether the scan of b is filtered, for each way to write s
-    private void assertSubQueryForms(String predicate, boolean isScanFiltered, String expected) throws Exception {
+    private void assertSubQueryForms(String predicate, ScanFilterMode scanFilterMode, String expected) throws Exception {
         // {WITH clause, s, the name of the column of s that reads b.v}
         final String[][] forms = {
                 {"", "(SELECT b.v, b.k FROM a JOIN b ON a.id = b.id) s", "v"},
@@ -1800,7 +1839,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 assertSubQueryRows(
                         form[0] + "SELECT s." + column + ", s.k, r.k FROM " + form[1] + ' ' + join + " JOIN r ON s.k = r.k WHERE s."
                                 + predicate.formatted(column) + " ORDER BY r.k",
-                        isScanFiltered,
+                        scanFilterMode,
                         expected.formatted(column)
                 );
             }
@@ -1808,11 +1847,22 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     private void assertSubQueryRows(String sql, boolean isScanFiltered, String expected) throws Exception {
+        assertSubQueryRows(sql, isScanFiltered ? ScanFilterMode.UNCONDITIONAL : ScanFilterMode.NONE, expected);
+    }
+
+    private void assertSubQueryRows(String sql, ScanFilterMode scanFilterMode, String expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
                 .returns(expected);
         final String belowJoin = planBelowOuterJoin(sql);
-        Assert.assertEquals(sql + '\n' + belowJoin, isScanFiltered, belowJoin.contains("ilter"));
+        switch (scanFilterMode) {
+            case NONE -> Assert.assertFalse(sql + '\n' + belowJoin, belowJoin.contains("ilter"));
+            case UNCONDITIONAL -> {
+                Assert.assertTrue(sql + '\n' + belowJoin, belowJoin.contains("ilter"));
+                Assert.assertFalse(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
+            }
+            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
+        }
     }
 
     // t0 holds the column of the type under the given name, which the predicates of the cases write as x
@@ -1841,7 +1891,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .assertBinds(cases(BindVarTuple.ok(description, "count\n" + plainCount + "\n", typeCase.binds)));
-                assertBindCounts(joinSql, typeCase.isScanFiltered, BindVarTuple.ok(description, "count\n" + joinCount + "\n", typeCase.binds));
+                assertBindCounts(joinSql, typeCase.scanFilterMode, BindVarTuple.ok(description, "count\n" + joinCount + "\n", typeCase.binds));
             } catch (AssertionError | SqlException e) {
                 throw new AssertionError(description + ": " + e.getMessage(), e);
             }
@@ -1936,19 +1986,37 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     private static TypeCase typeCase(String predicate, boolean isValueKept, boolean isNullKept) {
-        return new TypeCase(predicate, isValueKept, isNullKept, !isNullKept, s -> {
-        });
+        return new TypeCase(
+                predicate,
+                isValueKept,
+                isNullKept,
+                isNullKept ? ScanFilterMode.NONE : ScanFilterMode.UNCONDITIONAL,
+                s -> {
+                }
+        );
     }
 
     private static TypeCase typeCase(String predicate, boolean isValueKept, boolean isNullKept, BindVariableTestSetter binds) {
-        return new TypeCase(predicate, isValueKept, isNullKept, !isNullKept, binds);
+        return new TypeCase(
+                predicate,
+                isValueKept,
+                isNullKept,
+                isNullKept ? ScanFilterMode.NONE : ScanFilterMode.UNCONDITIONAL,
+                binds
+        );
+    }
+
+    private enum ScanFilterMode {
+        CONDITIONAL,
+        NONE,
+        UNCONDITIONAL
     }
 
     private record TypeCase(
             String predicate,
             boolean isValueKept,
             boolean isNullKept,
-            boolean isScanFiltered,
+            ScanFilterMode scanFilterMode,
             BindVariableTestSetter binds
     ) {
     }

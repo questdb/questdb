@@ -63,7 +63,8 @@ import java.util.stream.Stream;
  * t0, so the WHERE filters after the join; when one of its conjuncts is false on the NULL row of t0,
  * SqlOptimiser also filters the scan of t0 with copies of the conjuncts. t0 holds 1M rows over ten days;
  * t1 and t2 hold {@code joinRows} rows each, and every t2 row matches. The shapes ts_ge_le_bind and
- * c_eq_bind accept NULL for a NULL value, so they keep the post-join filter only.
+ * c_eq_bind accept NULL for a NULL value, so ConditionalScanFilterRecordCursorFactory guards their
+ * scan-filter copy per execution.
  * <p>
  * Run against the baseline and the candidate build:
  * <pre>

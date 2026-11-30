@@ -325,6 +325,7 @@ import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinNotKeyedRecordCursor
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncTopKRecordCursorFactory;
+import io.questdb.griffin.engine.table.ConditionalScanFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.DeferredSingleSymbolFilterPageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.DeferredSymbolIndexFilteredRowCursorFactory;
@@ -561,6 +562,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
     // Output AST of the most recent compilePrunedScanFilter() call, read immediately by its caller.
     private ExpressionNode lastPrunedFilterExpr;
+    // Set by generateTableQuery0() when the WHERE clause produced a scan-level access path
+    // (empty intrinsic, interval scan, Parquet row-group pushdown, symbol index, or symbol pattern index).
+    private boolean lastTableQueryUsedAccessPath;
+    // Delegating RecordMetadata wrapper that exposes isSymbolTableStatic=false for conditional scan-filter probes.
+    private final NonStaticProbeMetadata nonStaticProbeMetadata = new NonStaticProbeMetadata();
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
@@ -3852,6 +3858,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
     // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
     // case this method returns null).
+    private Function compileProbeFilter(
+            ExpressionNode expr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordMetadata prev = nonStaticProbeMetadata.delegate;
+        nonStaticProbeMetadata.of(metadata);
+        try {
+            return compileBooleanFilter(expr, nonStaticProbeMetadata, executionContext);
+        } finally {
+            nonStaticProbeMetadata.of(prev);
+        }
+    }
+
     @Nullable
     private Function compilePrunedScanFilter(
             @NotNull ExpressionNode filterExpr,
@@ -4293,20 +4313,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
-    private void configureParquetRowGroupPruning(
+    private boolean configureParquetRowGroupPruning(
             PartitionFrameCursorFactory partitionFrameCursorFactory,
             ExpressionNode filter,
             TableReader reader,
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (filter == null || !executionContext.isParquetRowGroupPruningEnabled()) {
-            return;
+            return false;
         }
 
         final long partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         if (!reader.hasParquetPartitions()) {
             partitionFrameCursorFactory.setPushdownFilterCondition(partitionTableVersion, null);
-            return;
+            return false;
         }
 
         final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions =
@@ -4318,9 +4338,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         functionParser,
                         executionContext
                 );
-        if (pushdownFilterConditions != null) {
+        if (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) {
             partitionFrameCursorFactory.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
+            return true;
         }
+        return false;
     }
 
     private void configureReadParquetRowGroupPruning(
@@ -6889,6 +6911,350 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private RecordCursorFactory generateConditionalFilterOverFactory(
+            RecordCursorFactory base,
+            ExpressionNode fullCondExpr,
+            @Nullable IQueryModel model,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordMetadata baseMetadata = base.getMetadata();
+        final int tsIdx = baseMetadata.getTimestampIndex();
+        WhereClauseParser.rebuildStrandedAndOffsets(
+                expressionNodePool,
+                fullCondExpr,
+                tsIdx < 0 ? null : baseMetadata.getColumnName(tsIdx)
+        );
+        final ExpressionNode unprunedProbeExpr = deepClone(expressionNodePool, fullCondExpr);
+
+        final Function filter;
+        final ExpressionNode filterExpr;
+        try {
+            filter = compilePrunedScanFilter(fullCondExpr, baseMetadata, executionContext);
+            filterExpr = lastPrunedFilterExpr;
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        if (filter == null) {
+            return base;
+        }
+        if (filter.isRuntimeConstant()) {
+            // The predicate folded to a column-free runtime constant (e.g. `(a.x > 0 AND false) OR now() < ...`).
+            // The kept post-join filter already gates the outer join via RuntimeConstGateRecordCursorFactory,
+            // so wrapping the scan adds no selectivity.
+            Misc.free(filter);
+            return base;
+        }
+
+        RecordCursorFactory baseToFree = base;
+        Function filterToFree = filter;
+        RecordCursorFactory asyncFactoryToFree = null;
+        Function probeFilter = null;
+        Record nullRecord = null;
+        ObjList<Function> perWorkerFilters = null;
+        try {
+            backupWhereClause(filterExpr);
+            probeFilter = compileProbeFilter(unprunedProbeExpr, baseMetadata, executionContext);
+            nullRecord = NullRecordFactory.getInstance(baseMetadata);
+            if (probeFilter.isConstant()) {
+                final boolean passesNull = probeFilter.getBool(nullRecord);
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                if (passesNull) {
+                    filterToFree = Misc.free(filterToFree);
+                    baseToFree = null;
+                    return base;
+                }
+            }
+
+            if (filter.isConstant() && filter.getBool(null)) {
+                filterToFree = Misc.free(filterToFree);
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                baseToFree = null;
+                return base;
+            }
+
+            final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
+            final boolean enablePreTouch = model != null && SqlHints.hasEnablePreTouchHint(model, model.getName());
+            if (enableParallelFilter
+                    && base.supportsPageFrameCursor()
+                    && !filter.isConstant()
+                    && !filter.isRuntimeConstant()) {
+                IntHashSet filterUsedColumnIndexes = new IntHashSet();
+                collectColumnIndexes(sqlNodeStack, baseMetadata, filterExpr, filterUsedColumnIndexes);
+
+                final boolean useJit = executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED
+                        && (model == null || !model.isUpdate() || executionContext.isWalApplication());
+                final boolean canCompile = base.supportsPageFrameCursor() && JitUtil.isJitSupported();
+                RecordCursorFactory asyncFactory = null;
+                if (useJit && canCompile) {
+                    CompiledFilter compiledFilter = null;
+                    CompiledCountOnlyFilter compiledCountOnlyFilter = null;
+                    final ObjList<Function> bindVarFunctions = new ObjList<>();
+                    try {
+                        int jitOptions;
+                        Throwable jitScratchFailure = null;
+                        try {
+                            try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
+                                final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
+                                jitIRSerializer.of(jitIRMem, executionContext, baseMetadata, cursor, bindVarFunctions);
+                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                            }
+
+                            compiledFilter = new CompiledFilter();
+                            compiledFilter.compile(jitIRMem, jitOptions);
+
+                            compiledCountOnlyFilter = new CompiledCountOnlyFilter();
+                            compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
+                        } catch (Throwable th) {
+                            jitScratchFailure = th;
+                            throw th;
+                        } finally {
+                            clearJitScratch(jitScratchFailure);
+                        }
+
+                        perWorkerFilters = compileWorkerFiltersConditionally(
+                                executionContext,
+                                filter,
+                                executionContext.getSharedQueryWorkerCount(),
+                                filterExpr,
+                                baseMetadata
+                        );
+                        final ExpressionNode jitFilterClone = deepClone(expressionNodePool, filterExpr);
+                        final ObjList<Function> jitPerWorkerFilters = perWorkerFilters;
+                        final AsyncJitFilteredRecordCursorFactory asyncJitFilterFactory = new AsyncJitFilteredRecordCursorFactory(
+                                executionContext.getCairoEngine(),
+                                configuration,
+                                executionContext.getMessageBus(),
+                                base,
+                                bindVarFunctions,
+                                compiledFilter,
+                                compiledCountOnlyFilter,
+                                filter,
+                                filterUsedColumnIndexes,
+                                reduceTaskFactory,
+                                jitPerWorkerFilters,
+                                jitFilterClone,
+                                null,
+                                0,
+                                executionContext.getSharedQueryWorkerCount(),
+                                enablePreTouch
+                        );
+                        perWorkerFilters = null;
+                        baseToFree = null;
+                        filterToFree = null;
+                        asyncJitFilterFactory.rampUpLimitedReads();
+                        asyncFactory = asyncJitFilterFactory;
+                        asyncFactoryToFree = asyncFactory;
+                    } catch (SqlException | LimitOverflowException ex) {
+                        Misc.free(compiledFilter);
+                        Misc.free(compiledCountOnlyFilter);
+                        Misc.freeObjList(bindVarFunctions);
+                        Misc.freeObjList(perWorkerFilters);
+                        perWorkerFilters = null;
+                        LOG.debug()
+                                .$("JIT cannot be applied to conditional scan filter [ex=").$safe(ex.getFlyweightMessage())
+                                .$(", fd=").$(executionContext.getRequestFd()).I$();
+                    } catch (Throwable t) {
+                        Misc.free(compiledFilter, t);
+                        Misc.free(compiledCountOnlyFilter, t);
+                        Misc.freeObjList(bindVarFunctions, t);
+                        throw t;
+                    }
+                }
+                if (asyncFactory == null) {
+                    perWorkerFilters = compileWorkerFiltersConditionally(
+                            executionContext,
+                            filter,
+                            executionContext.getSharedQueryWorkerCount(),
+                            filterExpr,
+                            baseMetadata
+                    );
+                    final ExpressionNode javaFilterClone = deepClone(expressionNodePool, filterExpr);
+                    final ObjList<Function> javaPerWorkerFilters = perWorkerFilters;
+                    final AsyncFilteredRecordCursorFactory asyncFilterFactory = new AsyncFilteredRecordCursorFactory(
+                            executionContext.getCairoEngine(),
+                            configuration,
+                            executionContext.getMessageBus(),
+                            base,
+                            filter,
+                            filterUsedColumnIndexes,
+                            reduceTaskFactory,
+                            javaPerWorkerFilters,
+                            javaFilterClone,
+                            null,
+                            0,
+                            executionContext.getSharedQueryWorkerCount(),
+                            enablePreTouch
+                    );
+                    perWorkerFilters = null;
+                    baseToFree = null;
+                    filterToFree = null;
+                    asyncFilterFactory.rampUpLimitedReads();
+                    asyncFactory = asyncFilterFactory;
+                    asyncFactoryToFree = asyncFactory;
+                }
+
+                if (probeFilter == null) {
+                    asyncFactoryToFree = null;
+                    return asyncFactory;
+                }
+                final Function ownedProbe = probeFilter;
+                final Record ownedNullRecord = nullRecord;
+                probeFilter = null;
+                nullRecord = null;
+                asyncFactoryToFree = null;
+                return new ConditionalScanFilterRecordCursorFactory(asyncFactory, base, false, ownedProbe, ownedNullRecord);
+            }
+
+            if (probeFilter == null) {
+                baseToFree = null;
+                filterToFree = null;
+                return new FilteredRecordCursorFactory(base, filter);
+            }
+            final Function ownedProbe = probeFilter;
+            final Record ownedNullRecord = nullRecord;
+            probeFilter = null;
+            nullRecord = null;
+            baseToFree = null;
+            filterToFree = null;
+            return new ConditionalScanFilterRecordCursorFactory(base, filter, ownedProbe, ownedNullRecord);
+        } catch (Throwable th) {
+            Misc.freeObjList(perWorkerFilters, th);
+            Misc.free(asyncFactoryToFree, th);
+            Misc.free(filterToFree, th);
+            Misc.free(baseToFree, th);
+            Misc.free(probeFilter, th);
+            if (nullRecord instanceof Closeable closeable) {
+                Misc.free(closeable, th);
+            }
+            throw th;
+        }
+    }
+
+    private RecordCursorFactory generateConditionalScanFilter(
+            RecordCursorFactory factory,
+            IQueryModel model,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ExpressionNode condExpr = model.getConditionalScanFilter();
+        if (condExpr == null) {
+            return factory;
+        }
+        model.setConditionalScanFilter(null);
+        if (executionContext.isLiveViewCompile() || model.isUpdate()) {
+            return factory;
+        }
+        return generateConditionalFilterOverFactory(factory, condExpr, model, executionContext);
+    }
+
+    private RecordCursorFactory generateConditionalTableQuery(
+            IQueryModel model,
+            SqlExecutionContext executionContext,
+            ObjList<ExpressionNode> latestBy,
+            boolean supportsRandomAccess,
+            TableReader reader
+    ) throws SqlException {
+        final ExpressionNode fullCondExpr = model.getConditionalScanFilter();
+        final ExpressionNode unprunedProbeExpr = deepClone(expressionNodePool, fullCondExpr);
+        final ExpressionNode fullCondBackup = deepClone(expressionNodePool, fullCondExpr);
+        model.setConditionalScanFilter(null);
+        model.setWhereClause(fullCondExpr);
+
+        RecordCursorFactory filtered = null;
+        RecordCursorFactory unfiltered = null;
+        Function probeFilter = null;
+        Record nullRecord = null;
+        boolean pushedHasInterval = false;
+        try {
+            executionContext.pushHasInterval(1);
+            pushedHasInterval = true;
+            filtered = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+            executionContext.popHasInterval();
+            pushedHasInterval = false;
+
+            if (!lastTableQueryUsedAccessPath) {
+                model.setWhereClause(null);
+                model.setBackupWhereClause(null);
+                model.setConditionalScanFilter(fullCondBackup);
+                final RecordCursorFactory plainScan = filtered;
+                filtered = null;
+                return plainScan;
+            }
+
+            if (model.getWhereClause() != null) {
+                final RecordCursorFactory filteredBase = filtered;
+                filtered = null;
+                filtered = generateFilter(filteredBase, model, sharedPlaces.getPlaceCount(), executionContext);
+                if (filtered instanceof AsyncJitFilteredRecordCursorFactory jit) {
+                    jit.rampUpLimitedReads();
+                } else if (filtered instanceof AsyncFilteredRecordCursorFactory async) {
+                    async.rampUpLimitedReads();
+                }
+            }
+            model.setWhereClause(null);
+            model.setBackupWhereClause(null);
+
+            unfiltered = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+
+            final RecordMetadata probeMeta = unfiltered.getMetadata();
+            final int tsIdx = probeMeta.getTimestampIndex();
+            WhereClauseParser.rebuildStrandedAndOffsets(
+                    expressionNodePool,
+                    unprunedProbeExpr,
+                    tsIdx < 0 ? null : probeMeta.getColumnName(tsIdx)
+            );
+            probeFilter = compileProbeFilter(unprunedProbeExpr, probeMeta, executionContext);
+            nullRecord = NullRecordFactory.getInstance(probeMeta);
+            if (probeFilter.isConstant()) {
+                final boolean passesNull = probeFilter.getBool(nullRecord);
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                if (passesNull) {
+                    filtered = Misc.free(filtered);
+                    final RecordCursorFactory result = unfiltered;
+                    unfiltered = null;
+                    return result;
+                }
+                unfiltered = Misc.free(unfiltered);
+                final RecordCursorFactory result = filtered;
+                filtered = null;
+                return result;
+            }
+
+            final RecordCursorFactory ownedFiltered = filtered;
+            final RecordCursorFactory ownedUnfiltered = unfiltered;
+            final Function ownedProbe = probeFilter;
+            final Record ownedNullRecord = nullRecord;
+            filtered = null;
+            unfiltered = null;
+            probeFilter = null;
+            nullRecord = null;
+            return new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord);
+        } catch (Throwable th) {
+            if (pushedHasInterval) {
+                executionContext.popHasInterval();
+            }
+            Misc.free(filtered, th);
+            Misc.free(unfiltered, th);
+            Misc.free(probeFilter, th);
+            if (nullRecord instanceof Closeable closeable) {
+                Misc.free(closeable, th);
+            }
+            throw th;
+        }
+    }
+
     // The factory holds the places that read a shared primary built from the mark on, see SharedPlaces.
     private RecordCursorFactory generateFilter(
             RecordCursorFactory factory,
@@ -7385,9 +7751,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         ObjList<IQueryModel> inputModels = new ObjList<>();
         ObjList<ExpressionNode> whereClauses = new ObjList<>();
         ObjList<ExpressionNode> backups = new ObjList<>();
+        ObjList<ExpressionNode> conditionalScanFilters = new ObjList<>();
         // Child compilation can overwrite the models' usual backup fields. Preserve
         // separate snapshots so a rejected candidate leaves the ordinary plan intact.
-        snapshotHashJoinFilters(model, inputModels, whereClauses, backups);
+        snapshotHashJoinFilters(model, inputModels, whereClauses, backups, conditionalScanFilters);
         executionContext.pushTimestampRequiredFlag(false);
         // A join input compiled while hasInterval() is 0 publishes its interval to the enclosing
         // join level, and a WINDOW JOIN slave of that level narrows its scan to it. The fused inputs
@@ -7426,7 +7793,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // Compile the build again without the copies: it then scans what the build scans when
                 // the optimiser makes no copy. The finally block gives the copies back to the ordinary
                 // plan, which keeps them when this plan does not qualify.
-                if (!restoreHashJoinBuildWithoutScanFilterCopies(candidate.getBuildModel(), inputModels, whereClauses, backups)) {
+                if (!restoreHashJoinBuildWithoutScanFilterCopies(candidate.getBuildModel(), inputModels, whereClauses, backups, conditionalScanFilters)) {
                     return null;
                 }
                 build = Misc.free(build);
@@ -7534,6 +7901,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             for (int i = 0; i < inputModels.size(); i++) {
                 inputModels.getQuick(i).setWhereClause(whereClauses.getQuick(i));
                 inputModels.getQuick(i).setBackupWhereClause(backups.getQuick(i));
+                inputModels.getQuick(i).setConditionalScanFilter(conditionalScanFilters.getQuick(i));
             }
             Throwable failure = Misc.freeBestEffort(null, filterContext);
             failure = Misc.freeBestEffort(failure, filter);
@@ -10126,69 +10494,78 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     if (hasScanFilterCopy(filterExpr)) {
                         filter = compilePrunedScanFilter(filterExpr, postJoinFilterMetadata, executionContext);
                         filterExpr = lastPrunedFilterExpr;
-                        if (filter == null) {
-                            continue;
-                        }
                     } else {
                         filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
                     }
-                    // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
-                    // filter models) and can throw a node-pool OOM before the constructor adopts the
-                    // filter and per-worker filters. Keep the list catch-visible until construction
-                    // succeeds; constructor cleanup nulls every released slot, so the catch safely
-                    // closes only the remaining entries on failure.
-                    ObjList<Function> postFilterPerWorkerFilters = null;
-                    try {
-                        if (filter.isRuntimeConstant()) {
-                            // The whole post-join filter is a runtime constant (e.g. a scalar
-                            // boolean sub-query used directly, now(), or a bind variable). Gate the
-                            // join output behind a single per-execution evaluation instead of an
-                            // async/serial per-row filter: false returns an empty cursor without
-                            // scanning the join output, true delegates straight to it with the
-                            // join's page-frame capability preserved. The gate retains `master` as
-                            // its base and frees it once on close, so - unlike the const-false
-                            // branch that builds EmptyTableRecordCursorFactory over the freed
-                            // master's JoinRecordMetadata - no incrementRefCount is needed here.
-                            master = sharedPlaces.addGate(
-                                    new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr)),
-                                    levelSharedPlaceMark
-                            );
-                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
-                            IntHashSet filterUsedColumnIndexes = new IntHashSet();
-                            collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
+                    if (filter != null) {
+                        // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
+                        // filter models) and can throw a node-pool OOM before the constructor adopts the
+                        // filter and per-worker filters. Keep the list catch-visible until construction
+                        // succeeds; constructor cleanup nulls every released slot, so the catch safely
+                        // closes only the remaining entries on failure.
+                        ObjList<Function> postFilterPerWorkerFilters = null;
+                        try {
+                            if (filter.isRuntimeConstant()) {
+                                // The whole post-join filter is a runtime constant (e.g. a scalar
+                                // boolean sub-query used directly, now(), or a bind variable). Gate the
+                                // join output behind a single per-execution evaluation instead of an
+                                // async/serial per-row filter: false returns an empty cursor without
+                                // scanning the join output, true delegates straight to it with the
+                                // join's page-frame capability preserved. The gate retains `master` as
+                                // its base and frees it once on close, so - unlike the const-false
+                                // branch that builds EmptyTableRecordCursorFactory over the freed
+                                // master's JoinRecordMetadata - no incrementRefCount is needed here.
+                                master = sharedPlaces.addGate(
+                                        new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr)),
+                                        levelSharedPlaceMark
+                                );
+                            } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
+                                IntHashSet filterUsedColumnIndexes = new IntHashSet();
+                                collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
 
-                            postFilterPerWorkerFilters = compileWorkerFiltersConditionally(
-                                    executionContext,
-                                    filter,
-                                    executionContext.getSharedQueryWorkerCount(),
-                                    filterExpr,
-                                    postJoinFilterMetadata
-                            );
-                            final ExpressionNode postFilterClone = deepClone(expressionNodePool, filterExpr);
-                            final ObjList<Function> postFilterPerWorkerFilters0 = postFilterPerWorkerFilters;
-                            master = new AsyncFilteredRecordCursorFactory(
-                                    executionContext.getCairoEngine(),
-                                    configuration,
-                                    executionContext.getMessageBus(),
-                                    master,
-                                    filter,
-                                    filterUsedColumnIndexes,
-                                    reduceTaskFactory,
-                                    postFilterPerWorkerFilters0,
-                                    postFilterClone,
-                                    null,
-                                    0,
-                                    executionContext.getSharedQueryWorkerCount(),
-                                    SqlHints.hasEnablePreTouchHint(model, masterAlias)
-                            );
-                            postFilterPerWorkerFilters = null;
-                        } else {
-                            master = new FilteredRecordCursorFactory(master, filter);
+                                postFilterPerWorkerFilters = compileWorkerFiltersConditionally(
+                                        executionContext,
+                                        filter,
+                                        executionContext.getSharedQueryWorkerCount(),
+                                        filterExpr,
+                                        postJoinFilterMetadata
+                                );
+                                final ExpressionNode postFilterClone = deepClone(expressionNodePool, filterExpr);
+                                final ObjList<Function> postFilterPerWorkerFilters0 = postFilterPerWorkerFilters;
+                                master = new AsyncFilteredRecordCursorFactory(
+                                        executionContext.getCairoEngine(),
+                                        configuration,
+                                        executionContext.getMessageBus(),
+                                        master,
+                                        filter,
+                                        filterUsedColumnIndexes,
+                                        reduceTaskFactory,
+                                        postFilterPerWorkerFilters0,
+                                        postFilterClone,
+                                        null,
+                                        0,
+                                        executionContext.getSharedQueryWorkerCount(),
+                                        SqlHints.hasEnablePreTouchHint(model, masterAlias)
+                                );
+                                postFilterPerWorkerFilters = null;
+                            } else {
+                                master = new FilteredRecordCursorFactory(master, filter);
+                            }
+                        } catch (Throwable th) {
+                            Misc.freeObjList(postFilterPerWorkerFilters, th);
+                            Misc.free(filter, th);
+                            throw th;
                         }
-                    } catch (Throwable th) {
-                        Misc.freeObjList(postFilterPerWorkerFilters, th);
-                        Misc.free(filter, th);
-                        throw th;
+                    }
+                }
+
+                final ExpressionNode condPostJoinExpr = slaveModel.getConditionalPostJoinFilter();
+                if (condPostJoinExpr != null) {
+                    slaveModel.setConditionalPostJoinFilter(null);
+                    if (!executionContext.isLiveViewCompile() && !model.isUpdate()) {
+                        final RecordCursorFactory masterBase = master;
+                        master = null;
+                        master = generateConditionalFilterOverFactory(masterBase, condPostJoinExpr, null, executionContext);
                     }
                 }
             }
@@ -12018,6 +12395,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             isLatestByInput = wasLatestByInput;
             factory = generateFilter(factory, model, sharedPlaceMark, executionContext);
             factory = generateLatestBy(factory, model);
+            factory = generateConditionalScanFilter(factory, model, executionContext);
             factory = generateOrderBy(factory, model, executionContext);
             factory = generateLimit(factory, model, executionContext);
 
@@ -15677,7 +16055,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // this is server side execution of the update. It executes against the reader metadata, which by now
             // has to be fully up-to-date due to WAL apply execution order.
             try (TableReader reader = executionContext.getReader(tableToken, model.getMetadataVersion())) {
-                result = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+                if (!tableToken.isLiveView()
+                        && !model.isUpdate()
+                        && !executionContext.isLiveViewCompile()
+                        && latestBy.size() == 0
+                        && model.getWhereClause() == null
+                        && model.getConditionalScanFilter() != null) {
+                    result = generateConditionalTableQuery(model, executionContext, latestBy, supportsRandomAccess, reader);
+                } else {
+                    result = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+                }
             }
         }
         if (tableToken.isLiveView() && !model.isUpdate()) {
@@ -15707,6 +16094,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @Transient TableRecordMetadata metadata
     ) throws SqlException {
         // create metadata based on top-down columns that are required
+        lastTableQueryUsedAccessPath = false;
         final IntList columnIndexes = new IntList();
         final IntList columnSizeShifts = new IntList();
         int readerTimestampIndex = getTimestampIndex(model, metadata);
@@ -15885,6 +16273,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             if (intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
+                lastTableQueryUsedAccessPath = true;
                 // the WHERE clause is unsatisfiable, so the result is empty; clear the latest-by nodes
                 // so the later generateLatestBy() becomes a no-op
                 model.getLatestBy().clear();
@@ -15937,6 +16326,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             PartitionFrameCursorFactory dfcFactory;
 
             if (intrinsicModel.hasIntervalFilters()) {
+                lastTableQueryUsedAccessPath = true;
                 RuntimeIntrinsicIntervalModel intervalModel = intrinsicModel.buildIntervalModel();
                 if (hasInterval == 0) {
                     executionContext.popIntervalModel();
@@ -15968,7 +16358,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             try {
-                configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext);
+                if (configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext)) {
+                    lastTableQueryUsedAccessPath = true;
+                }
 
                 if (intrinsicModel.keyColumn != null) {
                     // existence of column would have been already validated
@@ -15990,9 +16382,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
 
                         if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                            lastTableQueryUsedAccessPath = true;
                             Misc.free(dfcFactory);
                             return new EmptyTableRecordCursorFactory(queryMeta);
                         }
+                        lastTableQueryUsedAccessPath = true;
                         return new FilterOnSubQueryRecordCursorFactory(
                                 configuration,
                                 queryMeta,
@@ -16053,6 +16447,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
 
                     if (nKeyExcludedValues == 0) {
+                        lastTableQueryUsedAccessPath = true;
                         Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         if (filter != null && filter.isConstant()) {
                             try {
@@ -16264,6 +16659,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         );
                     } else if (nKeyExcludedValues > 0) {
                         if (reader.getSymbolMapReader(columnIndexes.getQuick(keyColumnIndex)).getSymbolCount() < configuration.getMaxSymbolNotEqualsCount()) {
+                            lastTableQueryUsedAccessPath = true;
                             Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                             if (filter != null && filter.isConstant()) {
                                 try {
@@ -16359,6 +16755,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         throw th;
                     }
                     if (f != null) {
+                        lastTableQueryUsedAccessPath = true;
                         dfcFactory = null; // ownership transferred to f
                         return f;
                     }
@@ -18164,11 +18561,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IQueryModel buildModel,
             ObjList<IQueryModel> inputModels,
             ObjList<ExpressionNode> whereClauses,
-            ObjList<ExpressionNode> backups
+            ObjList<ExpressionNode> backups,
+            ObjList<ExpressionNode> conditionalScanFilters
     ) {
         boolean hasCopy = false;
         for (int i = 0, n = inputModels.size(); i < n && !hasCopy; i++) {
-            hasCopy = isOnNestedChain(buildModel, inputModels.getQuick(i)) && hasScanFilterCopy(whereClauses.getQuick(i));
+            hasCopy = isOnNestedChain(buildModel, inputModels.getQuick(i))
+                    && (hasScanFilterCopy(whereClauses.getQuick(i)) || conditionalScanFilters.getQuick(i) != null);
         }
         if (!hasCopy) {
             return false;
@@ -18178,6 +18577,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (isOnNestedChain(buildModel, model)) {
                 model.setWhereClause(removeScanFilterCopies(deepClone(expressionNodePool, whereClauses.getQuick(i))));
                 model.setBackupWhereClause(deepClone(expressionNodePool, backups.getQuick(i)));
+                model.setConditionalScanFilter(null);
             }
         }
         return true;
@@ -18246,14 +18646,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return scratch;
     }
 
-    private void snapshotHashJoinFilters(IQueryModel model, ObjList<IQueryModel> models,
-                                         ObjList<ExpressionNode> whereClauses, ObjList<ExpressionNode> backups) {
+    private void snapshotHashJoinFilters(
+            IQueryModel model,
+            ObjList<IQueryModel> models,
+            ObjList<ExpressionNode> whereClauses,
+            ObjList<ExpressionNode> backups,
+            ObjList<ExpressionNode> conditionalScanFilters
+    ) {
         while (model != null) {
             models.add(model);
             whereClauses.add(deepClone(expressionNodePool, model.getWhereClause()));
             backups.add(deepClone(expressionNodePool, model.getBackupWhereClause()));
+            conditionalScanFilters.add(deepClone(expressionNodePool, model.getConditionalScanFilter()));
             for (int i = 1; i < model.getJoinModels().size(); i++) {
-                snapshotHashJoinFilters(model.getJoinModels().getQuick(i), models, whereClauses, backups);
+                snapshotHashJoinFilters(model.getJoinModels().getQuick(i), models, whereClauses, backups, conditionalScanFilters);
             }
             model = model.getNestedModel();
         }
@@ -18717,6 +19123,99 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             this.masterTimestampColumnIndex = timestampColumnIndex;
             this.slaveSequenceColumnIndex = slaveColumnIndex;
             return this;
+        }
+    }
+
+    private static final class NonStaticProbeMetadata implements RecordMetadata {
+        private RecordMetadata delegate;
+
+        @Override
+        public int getColumnCount() {
+            return delegate.getColumnCount();
+        }
+
+        @Override
+        public int getColumnIndexQuiet(CharSequence columnName) {
+            return delegate.getColumnIndexQuiet(columnName);
+        }
+
+        @Override
+        public int getColumnIndexQuiet(CharSequence columnName, int lo, int hi) {
+            return delegate.getColumnIndexQuiet(columnName, lo, hi);
+        }
+
+        @Override
+        public byte getColumnIndexType(int columnIndex) {
+            return delegate.getColumnIndexType(columnIndex);
+        }
+
+        @Override
+        public TableColumnMetadata getColumnMetadata(int columnIndex) {
+            return delegate.getColumnMetadata(columnIndex);
+        }
+
+        @Override
+        public String getColumnName(int columnIndex) {
+            return delegate.getColumnName(columnIndex);
+        }
+
+        @Override
+        public int getColumnType(int columnIndex) {
+            return delegate.getColumnType(columnIndex);
+        }
+
+        @Override
+        public int getIndexValueBlockCapacity(int columnIndex) {
+            return delegate.getIndexValueBlockCapacity(columnIndex);
+        }
+
+        @Override
+        public RecordMetadata getMetadata(int columnIndex) {
+            return delegate.getMetadata(columnIndex);
+        }
+
+        @Override
+        public int getTimestampIndex() {
+            return delegate.getTimestampIndex();
+        }
+
+        @Override
+        public int getWriterIndex(int columnIndex) {
+            return delegate.getWriterIndex(columnIndex);
+        }
+
+        @Override
+        public boolean hasColumn(int columnIndex) {
+            return delegate.hasColumn(columnIndex);
+        }
+
+        @Override
+        public boolean isDedupKey(int columnIndex) {
+            return delegate.isDedupKey(columnIndex);
+        }
+
+        @Override
+        public boolean isSymbolTableStatic(int columnIndex) {
+            return false;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic(CharSequence columnName) {
+            return false;
+        }
+
+        @Override
+        public boolean isWalEnabled() {
+            return delegate.isWalEnabled();
+        }
+
+        @Override
+        public boolean splitsOnDot() {
+            return delegate.splitsOnDot();
+        }
+
+        private void of(RecordMetadata delegate) {
+            this.delegate = delegate;
         }
     }
 

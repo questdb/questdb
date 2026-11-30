@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
@@ -123,6 +124,86 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 BindVarTuple.ok("NULL", "count\n1\n", s -> s.setStr(0, null)),
                                 BindVarTuple.ok("absent", "count\n0\n", s -> s.setStr(0, "z")),
                                 BindVarTuple.ok("a again", "count\n1\n", s -> s.setStr(0, "a"))
+                        ));
+
+                // Conditional scan filter on a bare bind equality (t0.v = $1 and indexed t0.sym = $1):
+                // build strips the non-framed conditional copy on retry so the fused parallel plan stays active.
+                final String eqIntSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.v = $1";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 10);
+                assertQuery(eqIntSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(FUSED_COUNT_PLAN.formatted("t0.v=$0::int"));
+                assertQuery(eqIntSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("10", "count\n2\n", s -> s.setInt(0, 10)),
+                                BindVarTuple.ok("NULL", "count\n2\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                                BindVarTuple.ok("30", "count\n1\n", s -> s.setInt(0, 30))
+                        ));
+
+                final String eqSymSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym = $1";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "a");
+                assertQuery(eqSymSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(FUSED_COUNT_PLAN.formatted("t0.sym=$0::string"));
+                assertQuery(eqSymSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("a", "count\n3\n", s -> s.setStr(0, "a")),
+                                BindVarTuple.ok("NULL", "count\n3\n", s -> s.setStr(0, null)),
+                                BindVarTuple.ok("b", "count\n1\n", s -> s.setStr(0, "b"))
+                        ));
+
+                // Pure conditional timestamp interval exposes materialized page frames, so the fused
+                // build keeps Conditional Filter with Interval forward scan on t0!
+                final String rangeSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "2024-01-01T00:00");
+                bindVariableService.setStr(1, "2024-01-02T00:00");
+                assertQuery(rangeSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining(
+                                "Async Hash Join Group By",
+                                "Conditional Filter",
+                                "Interval forward scan on: t0"
+                        );
+                assertQuery(rangeSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("both", "count\n4\n", s -> {
+                                    s.setStr(0, "2024-01-01T00:00");
+                                    s.setStr(1, "2024-01-02T00:00");
+                                }),
+                                BindVarTuple.ok("both NULL", "count\n2\n", s -> {
+                                    s.setStr(0, null);
+                                    s.setStr(1, null);
+                                }),
+                                BindVarTuple.ok("lo NULL", "count\n0\n", s -> {
+                                    s.setStr(0, null);
+                                    s.setStr(1, "2024-01-02T00:00");
+                                }),
+                                BindVarTuple.ok("hi NULL", "count\n0\n", s -> {
+                                    s.setStr(0, "2024-01-01T00:00");
+                                    s.setStr(1, null);
+                                }),
+                                BindVarTuple.ok("both again", "count\n4\n", s -> {
+                                    s.setStr(0, "2024-01-01T00:00");
+                                    s.setStr(1, "2024-01-02T00:00");
+                                })
                         ));
             }
         });

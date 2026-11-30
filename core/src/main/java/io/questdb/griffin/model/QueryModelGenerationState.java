@@ -270,6 +270,8 @@ public final class QueryModelGenerationState implements Mutable {
                 addExpressions(edges, model.getFillValues());
                 add(edges, model.getWhereClause());
                 add(edges, model.getBackupWhereClause());
+                add(edges, model.getConditionalScanFilter());
+                add(edges, model.getConditionalPostJoinFilter());
                 add(edges, model.getPostJoinWhereClause());
                 add(edges, model.getConstWhereClause());
                 add(edges, model.getOuterJoinExpressionClause());
@@ -385,6 +387,8 @@ public final class QueryModelGenerationState implements Mutable {
 
     private static final class Selection {
         private final ExpressionNode backupWhere;
+        private final ExpressionNode conditionalPostJoinFilter;
+        private final ExpressionNode conditionalScanFilter;
         private final ExpressionNode constWhere;
         private final boolean isSkipped;
         private final ObjList<ExpressionNode> latestBy = new ObjList<>();
@@ -395,6 +399,8 @@ public final class QueryModelGenerationState implements Mutable {
         private Selection(IQueryModel model, IdentityHashMap<ExpressionNode, ExpressionNode> copies) {
             where = copy(model.getWhereClause(), copies, null);
             backupWhere = copy(model.getBackupWhereClause(), copies, null);
+            conditionalScanFilter = copy(model.getConditionalScanFilter(), copies, null);
+            conditionalPostJoinFilter = copy(model.getConditionalPostJoinFilter(), copies, null);
             constWhere = copy(model.getConstWhereClause(), copies, null);
             postJoinWhere = copy(model.getPostJoinWhereClause(), copies, null);
             outerJoin = copy(model.getOuterJoinExpressionClause(), copies, null);
@@ -407,6 +413,8 @@ public final class QueryModelGenerationState implements Mutable {
         private void apply(IQueryModel model, IdentityHashMap<ExpressionNode, ExpressionNode> copies, ObjectPool<ExpressionNode> pool) {
             model.setWhereClause(copy(where, copies, pool));
             model.setBackupWhereClause(copy(backupWhere, copies, pool));
+            model.setConditionalScanFilter(copy(conditionalScanFilter, copies, pool));
+            model.setConditionalPostJoinFilter(copy(conditionalPostJoinFilter, copies, pool));
             model.setConstWhereClause(copy(constWhere, copies, pool));
             model.setPostJoinWhereClause(copy(postJoinWhere, copies, pool));
             model.setOuterJoinExpressionClause(copy(outerJoin, copies, pool));

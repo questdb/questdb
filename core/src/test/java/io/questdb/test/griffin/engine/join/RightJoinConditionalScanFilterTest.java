@@ -1,0 +1,1037 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.join.AbstractJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.ConditionalScanFilterRecordCursorFactory;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.BindVariableTestSetter;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.lang.reflect.Field;
+
+/**
+ * Verifies runtime-guarded conditional scan-filter copies ({@link ConditionalScanFilterRecordCursorFactory})
+ * ahead of RIGHT and FULL OUTER joins when a single-table WHERE conjunct depends on bind variables
+ * or runtime constants (such as {@code col = $1}, {@code ts >= $1 AND ts <= $2}, {@code ts = now()}).
+ */
+public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
+
+    @Test
+    public void testBindReuseSwitchingAcrossShapesAndEmptyTables() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            final String[] queries = {
+                    // Shape X: CROSS JOIN prefix, RIGHT JOIN keyed on t1
+                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    // Shape Y: CROSS JOIN prefix, RIGHT JOIN keyed on t0
+                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    // Shape XY: CROSS JOIN prefix, RIGHT JOIN keyed on both t0 and t1
+                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k AND t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    // Direct RIGHT JOIN and FULL JOIN
+                    "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
+                    "SELECT t0.c, t0.k, t2.k FROM t0 FULL JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
+                    // Negated equality: NULL != NULL is false (filters scan), NULL != 1 is true (unfiltered scan)
+                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c != $1 ORDER BY t0.k, t1.k, t2.k",
+                    // coalesce with runtime bind variable
+                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE coalesce(t0.c, $1) = 1 ORDER BY t0.k, t1.k, t2.k"
+            };
+
+            final BindVariableTestSetter[] binds = {
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2),
+                    s -> s.setInt(0, 999),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 1)
+            };
+
+            for (String sql : queries) {
+                assertConditionalPlanAndMatchesReference(sql, binds);
+            }
+
+            // Empty t1 in Shape X: every t2 row is NULL-extended; must still match reference for NULL & non-null $1
+            execute("TRUNCATE TABLE t1");
+            for (String sql : new String[]{queries[0], queries[1], queries[5]}) {
+                assertConditionalPlanAndMatchesReference(sql, binds);
+            }
+
+            // Empty t0: every t2 row is NULL-extended
+            execute("INSERT INTO t1 VALUES (0), (1), (5)");
+            execute("TRUNCATE TABLE t0");
+            for (String sql : new String[]{queries[0], queries[1], queries[3], queries[4]}) {
+                assertConditionalPlanAndMatchesReference(sql, binds);
+            }
+        });
+    }
+
+    @Test
+    public void testCombinedConjunctsAndRuntimeNow() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            // Two conditional conjuncts on t0: scan filters whenever EITHER $1 or $2 is non-null
+            final String twoBinds = "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.c = $1 AND t0.k = $2 ORDER BY t0.k, t1.k, t2.k";
+            assertConditionalPlanAndMatchesReference(twoBinds,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setInt(1, 0);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setInt(1, 2);
+                    },
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setInt(1, Numbers.INT_NULL);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setInt(1, Numbers.INT_NULL);
+                    },
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setInt(1, 1);
+                    }
+            );
+
+            // Runtime conjunct + compile-time non-rejecting conjunct: both combined in conditional scan filter
+            final String mixedConstAndBind = "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.c = $1 AND t0.k != 999 ORDER BY t0.k, t1.k, t2.k";
+            assertConditionalPlanAndMatchesReference(mixedConstAndBind,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+
+            // Runtime constant now() without bind variables: ts = now() rejects NULL whenever now() is non-null
+            setCurrentMicros(1_704_416_400_000_000L); // 2024-01-05T01:00:00.000000Z
+            final String nowSql = "SELECT t0.c, t0.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.ts = now() ORDER BY t0.k, t2.k";
+            final String nowPlan = explainPlan(nowSql);
+            Assert.assertTrue(nowPlan, nowPlan.contains("Conditional Filter"));
+            Assert.assertTrue(nowPlan, nowPlan.contains("Interval forward scan on: t0"));
+            try (RecordCursorFactory factory = select(nowSql)) {
+                assertFactoryMatchesReference(factory, nowSql);
+                // Advance clock to another matching timestamp on the same compiled factory
+                setCurrentMicros(1_704_420_000_000_000L); // 2024-01-05T02:00:00.000000Z
+                assertFactoryMatchesReference(factory, nowSql);
+                // Advance clock to non-matching timestamp
+                setCurrentMicros(1_704_500_000_000_000L);
+                assertFactoryMatchesReference(factory, nowSql);
+            }
+        });
+    }
+
+    @Test
+    public void testCostPruningRescannedAndExpensiveDirect() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, c INT, v INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 1, 100, 'alpha1', '2024-01-05T01:00:00.000000Z'),
+                    (2, 2, 200, 'beta2',  '2024-01-05T02:00:00.000000Z'),
+                    (3, NULL, 300, NULL,  '2024-01-05T03:00:00.000000Z'),
+                    (4, 1, 400, 'alpha4', '2024-01-06T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (1, 50), (2, 150), (9, 250)");
+
+            // RESCANNED (non-equi RIGHT JOIN / JOIN_CROSS_RIGHT): per-row a.c = $1 is stripped cleanly
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String rescannedPerRow = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.c = $1 ORDER BY a.id, b.k";
+            final String rescannedPlan = planFrom(rescannedPerRow, "Nested Loop Right Join");
+            Assert.assertFalse(rescannedPlan, rescannedPlan.contains("Conditional Filter"));
+            Assert.assertFalse(rescannedPlan, rescannedPlan.contains("Filter"));
+            assertMatchesReferenceForBinds(rescannedPerRow,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+
+            // RESCANNED with timestamp interval: interval access path IS kept conditionally!
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-06");
+            final String rescannedInterval = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.ts >= $1 ORDER BY a.id, b.k";
+            final String rescannedIntervalPlan = planFrom(rescannedInterval, "Nested Loop Right Join");
+            Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Conditional Filter"));
+            Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Interval forward scan on: a"));
+            assertMatchesReferenceForBinds(rescannedInterval,
+                    s -> s.setStr(0, "2024-01-06"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "2024-01-05")
+            );
+
+            // Expensive DIRECT (md5(a.s) = $1): pruned completely (no Conditional Filter below RIGHT JOIN)
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "abc");
+            final String expensiveDirect = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) = $1 ORDER BY a.id, b.k";
+            final String expensivePlan = planFrom(expensiveDirect, "Hash Right Outer Join Light");
+            Assert.assertFalse(expensivePlan, expensivePlan.contains("Conditional Filter"));
+            Assert.assertFalse(expensivePlan, expensivePlan.contains("md5("));
+            assertMatchesReferenceForBinds(expensiveDirect,
+                    s -> s.setStr(0, "abc"),
+                    s -> s.setStr(0, null)
+            );
+
+            // Mixed cheap + expensive DIRECT: cheap a.c = $1 kept conditionally, expensive md5 dropped from scan,
+            // while probe guard retains full conjunction (c = $1 and md5(s) = $2)
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "abc");
+            final String mixedDirect = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, b.k";
+            final String mixedPlan = planFrom(mixedDirect, "Hash Right Outer Join Light");
+            Assert.assertTrue(mixedPlan, mixedPlan.contains("Conditional Filter"));
+            Assert.assertTrue(mixedPlan, mixedPlan.contains("filter: c=$0::int"));
+            Assert.assertTrue(mixedPlan, mixedPlan.contains("guard: (c=$0::int and $1::string=md5(s))"));
+            assertMatchesReferenceForBinds(mixedDirect,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setStr(1, "abc");
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, null);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, "not-null");
+                    }
+            );
+        });
+    }
+
+    @Test
+    public void testExecutionModesAndLimits() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            final String sql = "SELECT t0.k, t0.c, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k";
+            final int origJit = sqlExecutionContext.getJitMode();
+            final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    for (boolean parallel : new boolean[]{true, false}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        sqlExecutionContext.setParallelFilterEnabled(parallel);
+                        bindVariableService.clear();
+                        bindVariableService.setInt(0, 1);
+                        final String below = planFrom(sql, "Cross Join");
+                        Assert.assertTrue("jit=" + jitMode + ", parallel=" + parallel + '\n' + below,
+                                below.contains("Conditional Filter"));
+                        if (parallel) {
+                            Assert.assertTrue(below, below.contains(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"));
+                        } else {
+                            Assert.assertFalse(below, below.contains("Async"));
+                        }
+                        assertMatchesReferenceForBinds(sql,
+                                s -> s.setInt(0, 1),
+                                s -> s.setInt(0, Numbers.INT_NULL),
+                                s -> s.setInt(0, 2)
+                        );
+                    }
+                }
+
+                // Positive and negative LIMIT above RIGHT JOIN with conditional scan filter
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                sqlExecutionContext.setParallelFilterEnabled(true);
+                for (String limit : new String[]{"LIMIT 1", "LIMIT 2", "LIMIT -1", "LIMIT -2"}) {
+                    final String limitSql = "SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 " + limit;
+                    assertMatchesReferenceForBinds(limitSql,
+                            s -> s.setInt(0, 1),
+                            s -> s.setInt(0, Numbers.INT_NULL),
+                            s -> s.setInt(0, 2)
+                    );
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(origJit);
+                sqlExecutionContext.setParallelFilterEnabled(origParallel);
+            }
+        });
+    }
+
+    @Test
+    public void testFactoryCapabilityContract() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (c INT, k INT, s SYMBOL INDEX TYPE POSTING INCLUDE (k, c), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t0 VALUES (1, 0, 'a', '2024-01-05T01:00:00.000000Z'), (NULL, 1, NULL, '2024-01-06T01:00:00.000000Z')");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (0), (1), (9)");
+
+            // 1) Pure interval conditional scan: exposes materialized page frames (supportsPageFrameCursor == true),
+            //    never advertises filter stealing, time frames, or a table token.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            bindVariableService.setStr(1, "2024-01-05T23:59:59.000000Z");
+            try (RecordCursorFactory root = select("SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.ts >= $1 AND t0.ts <= $2")) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsConcurrentTimeFrameCursor());
+                Assert.assertNull(cond.getTableToken());
+                Assert.assertNull(cond.getBaseFactory());
+                Assert.assertTrue(cond.isStableWithinExecution());
+                Assert.assertTrue(cond.supportsPageFrameCursor());
+                Assert.assertTrue(cond.producesMaterializedPageFrames());
+                cond.changePageFrameSizes(16, 64);
+                try (PageFrameCursor pfc = cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    Assert.assertNotNull(pfc);
+                    Assert.assertNotNull(pfc.next());
+                }
+            }
+
+            // 2) CoveringIndex conditional scan: producesMaterializedPageFrames == false -> supportsPageFrameCursor == false!
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            try (RecordCursorFactory root = select("SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.s = $1")) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertFalse(cond.producesMaterializedPageFrames());
+                Assert.assertNull(cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC));
+            }
+
+            // 3) Async JIT conditional scan: supportsPageFrameCursor == false, usesCompiledFilter == true.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            try (RecordCursorFactory root = select("SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1")) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertNull(cond.getTableToken());
+            }
+        });
+    }
+
+    @Test
+    public void testIndexedAndCoveringSymbolAndColumnTops() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1) Covering posting index created with table + NULL rows
+            execute("CREATE TABLE t0 (c INT, k INT, s SYMBOL INDEX TYPE POSTING INCLUDE (k, c), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t0 VALUES
+                    (1, 0, NULL, '2024-01-05T01:00:00.000000Z'),
+                    (2, 1, 'a', '2024-01-05T02:00:00.000000Z'),
+                    (3, 2, 'b', '2024-01-06T01:00:00.000000Z'),
+                    (4, 3, 'a', '2024-01-06T02:00:00.000000Z'),
+                    (5, 4, NULL, '2024-01-06T03:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (0), (1)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (0), (1), (2), (3), (4), (9)");
+
+            final String sql = "SELECT t0.k, t0.s, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.s = $1 ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            final String coveringBelow = planFrom(sql, "Cross Join");
+            Assert.assertTrue(coveringBelow, coveringBelow.contains("Conditional Filter"));
+            Assert.assertTrue(coveringBelow, coveringBelow.contains("CoveringIndex"));
+            assertMatchesReferenceForBinds(sql,
+                    s -> s.setStr(0, "a"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "b"),
+                    s -> s.setStr(0, "missing"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "a")
+            );
+
+            // 2) Indexed SYMBOL added via ALTER TABLE ADD COLUMN so partition 0 has column tops (NULL)
+            execute("DROP TABLE t0");
+            execute("CREATE TABLE t0 (c INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t0 VALUES
+                    (1, 0, '2024-01-05T01:00:00.000000Z'),
+                    (2, 1, '2024-01-05T02:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t0 ADD COLUMN s SYMBOL INDEX");
+            execute("""
+                    INSERT INTO t0 (c, k, ts, s) VALUES
+                    (3, 2, '2024-01-06T01:00:00.000000Z', 'a'),
+                    (4, 3, '2024-01-06T02:00:00.000000Z', 'b'),
+                    (5, 4, '2024-01-06T03:00:00.000000Z', NULL)
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            final String indexedBelow = planFrom(sql, "Cross Join");
+            Assert.assertTrue(indexedBelow, indexedBelow.contains("Conditional Filter"));
+            Assert.assertTrue(indexedBelow, indexedBelow.contains("Index forward scan on: s"));
+            assertMatchesReferenceForBinds(sql,
+                    s -> s.setStr(0, "a"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "b"),
+                    s -> s.setStr(0, "missing"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "a")
+            );
+        });
+    }
+
+    @Test
+    public void testInnerOnFilterLatestOnSpliceAndSubqueries() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+
+            // 1) t0 already carries an INNER JOIN ON predicate (t0.whereClause != null) alongside conditional WHERE
+            final String innerOnAndCond = "SELECT t0.k, t0.c, t1.k, t2.k FROM t0 JOIN t1 ON t1.k = t0.k AND t0.k < 3"
+                    + " RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k";
+            assertConditionalPlanAndMatchesReference(innerOnAndCond,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+
+            // 2) LATEST ON t0: Conditional Filter must sit ABOVE LatestBy, never below it
+            execute("CREATE TABLE tl (c INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tl VALUES
+                    (1, 'a', '2024-01-05T01:00:00.000000Z'),
+                    (2, 'a', '2024-01-05T02:00:00.000000Z'),
+                    (NULL, 'b', '2024-01-05T03:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE tr (k SYMBOL)");
+            execute("INSERT INTO tr VALUES ('a'), ('b'), ('z')");
+            final String latestSql = "SELECT tl.c, tl.k, tr.k FROM (SELECT * FROM tl LATEST ON ts PARTITION BY k) tl"
+                    + " RIGHT JOIN tr ON tr.k = tl.k WHERE tl.c = $1 ORDER BY tr.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String latestPlan = planFrom(latestSql, "Hash Right Outer Join Light");
+            final int condIdx = latestPlan.indexOf("Conditional Filter");
+            final int latestIdx = latestPlan.indexOf("LatestBy");
+            Assert.assertTrue(latestPlan, condIdx >= 0 && latestIdx > condIdx);
+            assertQuery(latestSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            // 'a' latest row has c=2 (NOT 1!), so $1=1 must return 0 rows!
+                            BindVarTuple.ok("1", "c\tk\tk1\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("2", "c\tk\tk1\n2\ta\ta\n", s -> s.setInt(0, 2)),
+                            BindVarTuple.ok("NULL", "c\tk\tk1\nnull\tb\tb\nnull\t\tz\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                            BindVarTuple.ok("1 again", "c\tk\tk1\n", s -> s.setInt(0, 1))
+                    ));
+
+            // 3) SPLICE JOIN must NOT receive any Conditional Filter copy
+            execute("CREATE TABLE ts_a (c INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ts_a VALUES (1, '2024-01-05T01:00:00.000000Z'), (NULL, '2024-01-05T02:00:00.000000Z')");
+            execute("CREATE TABLE ts_b (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ts_b VALUES (10, '2024-01-05T01:30:00.000000Z'), (20, '2024-01-05T02:30:00.000000Z')");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String spliceSql = "SELECT ts_a.c, ts_b.k FROM ts_a SPLICE JOIN ts_b WHERE ts_a.c = $1";
+            Assert.assertFalse(explainPlan(spliceSql).contains("Conditional Filter"));
+            assertQuery(spliceSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", "c\tk\n1\tnull\n1\t10\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", "c\tk\nnull\t10\nnull\t20\n", s -> s.setInt(0, Numbers.INT_NULL))
+                    ));
+
+            // 4) Shared CTE referenced both inside RIGHT JOIN (with conditional filter) and outside in UNION ALL
+            final String sharedCteSql = """
+                    WITH shared AS (SELECT c, k FROM t0)
+                    SELECT s.c, s.k, t2.k AS rk FROM shared s RIGHT JOIN t2 ON t2.k = s.k WHERE s.c = $1
+                    UNION ALL
+                    SELECT c, k, -1 AS rk FROM shared
+                    ORDER BY rk, k, c
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            Assert.assertTrue(explainPlan(sharedCteSql).contains("Conditional Filter"));
+            assertQuery(sharedCteSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", """
+                                    c\tk\trk
+                                    1\t0\t-1
+                                    2\t1\t-1
+                                    null\t2\t-1
+                                    1\t3\t-1
+                                    1\t0\t0
+                                    """, s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", """
+                                    c\tk\trk
+                                    1\t0\t-1
+                                    2\t1\t-1
+                                    null\t2\t-1
+                                    1\t3\t-1
+                                    null\t2\t2
+                                    null\tnull\t9
+                                    """, s -> s.setInt(0, Numbers.INT_NULL)),
+                            BindVarTuple.ok("2", """
+                                    c\tk\trk
+                                    1\t0\t-1
+                                    2\t1\t-1
+                                    null\t2\t-1
+                                    1\t3\t-1
+                                    2\t1\t1
+                                    """, s -> s.setInt(0, 2))
+                    ));
+
+            // 5) Outer WHERE pushed into subquery containing RIGHT JOIN (moveWhereInsideSubQueries path)
+            final String pushedSubq = "SELECT sub.c, sub.k, sub.rk FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS rk FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + ") sub WHERE sub.c = $1 ORDER BY sub.k, sub.rk";
+            assertConditionalPlanAndMatchesReference(pushedSubq,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+        });
+    }
+
+    @Test
+    public void testInvalidCastRuntimeErrorDeferralAndLiveView() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            // Invalid timestamp bind on empty tables: probe catches cast error and falls back to unfiltered scan,
+            // so the empty join returns 0 rows cleanly instead of throwing prematurely on the probe.
+            execute("CREATE TABLE e0 (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE e2 (k INT)");
+            final String emptySql = "SELECT count(*) FROM e0 RIGHT JOIN e2 ON e2.k = e0.k WHERE e0.ts >= $1";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            try (RecordCursorFactory factory = select(emptySql)) {
+                Assert.assertTrue(explainPlan(emptySql).contains("Conditional Filter"));
+                // Bind an invalid timestamp string on the empty tables
+                bindVariableService.setStr(0, "not-a-timestamp");
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("count\n0\n", sink.toString());
+            }
+
+            // Non-empty table with invalid timestamp bind still reports ImplicitCastException from the post-join filter.
+            execute("INSERT INTO e2 VALUES (1)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            try (RecordCursorFactory factory = select(emptySql)) {
+                bindVariableService.setStr(0, "not-a-timestamp");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException");
+                } catch (ImplicitCastException expected) {
+                    // expected from kept post-join filter
+                }
+            }
+
+            // LiveView table read in RIGHT JOIN with conditional filter
+            execute("CREATE TABLE lv_base (c INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO lv_base VALUES
+                    (1, 0, '2024-01-05T01:00:00.000000Z'),
+                    (2, 1, '2024-01-05T02:00:00.000000Z'),
+                    (NULL, 2, '2024-01-05T03:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv_src FLUSH EVERY 100ms START FROM '1970-01-01T00:00:00.000000000Z' AS"
+                    + " SELECT ts, k, c, count(*) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM lv_base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv_src");
+                Assert.assertNotNull(instance);
+                for (int i = 0; i < 16 && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING; i++) {
+                    setCurrentMicros(currentMicros + 200_000L);
+                    job.run();
+                    drainWalQueue();
+                }
+                Assert.assertNotEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+            }
+            final String lvSql = "SELECT lv.c, lv.k, t2.k FROM lv_src lv RIGHT JOIN t2 ON t2.k = lv.k WHERE lv.c = $1 ORDER BY lv.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            Assert.assertTrue(explainPlan(lvSql).contains("Conditional Filter"));
+            assertQuery(lvSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", "c\tk\tk1\n1\t0\t0\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", "c\tk\tk1\nnull\tnull\t9\nnull\t2\t2\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                            BindVarTuple.ok("2", "c\tk\tk1\n2\t1\t1\n", s -> s.setInt(0, 2))
+                    ));
+        });
+    }
+
+    @Test
+    public void testMultiRightJoinConditionalNullExtensionFilters() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            execute("CREATE TABLE t3 (k INT)");
+            execute("INSERT INTO t3 VALUES (1), (2), (NULL), (NULL)");
+            // t0 RIGHT JOIN t1 ON t1.k = t0.k CROSS JOIN t_mid RIGHT JOIN t3 ON t3.k = t0.c
+            // Both t0 scan AND the intermediate t1 RIGHT JOIN get Conditional Filter!
+            final String sql = "SELECT t0.c, t0.k, t1.k, t3.k FROM t0"
+                    + " RIGHT JOIN t1 ON t1.k = t0.k"
+                    + " RIGHT JOIN t3 ON t3.k = t0.c"
+                    + " WHERE t0.c = $1 ORDER BY t0.k, t1.k, t3.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String plan = explainPlan(sql);
+            Assert.assertEquals(plan, 2, countOccurrences(plan, "Conditional Filter"));
+            assertMatchesReferenceForBinds(sql,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2),
+                    s -> s.setInt(0, 99),
+                    s -> s.setInt(0, Numbers.INT_NULL)
+            );
+
+            // Multi-RIGHT JOIN with two-bound predicate on t0: both conjuncts go to intermediate Conditional Filter
+            final String rangeMultiSql = "SELECT t0.c, t0.k, t1.k, t3.k FROM t0"
+                    + " RIGHT JOIN t1 ON t1.k = t0.k"
+                    + " RIGHT JOIN t3 ON t3.k = t0.c"
+                    + " WHERE t0.ts >= $1 AND t0.ts <= $2 ORDER BY t0.k, t1.k, t3.k";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            bindVariableService.setStr(1, "2024-01-05T02:00:00.000000Z");
+            final String rangeMultiPlan = explainPlan(rangeMultiSql);
+            Assert.assertEquals(rangeMultiPlan, 2, countOccurrences(rangeMultiPlan, "Conditional Filter"));
+            assertMatchesReferenceForBinds(rangeMultiSql,
+                    s -> {
+                        s.setStr(0, "2024-01-05");
+                        s.setStr(1, "2024-01-05T02:00:00.000000Z");
+                    },
+                    s -> {
+                        s.setStr(0, null);
+                        s.setStr(1, null);
+                    },
+                    s -> {
+                        s.setStr(0, null);
+                        s.setStr(1, "2024-01-05T02:00:00.000000Z");
+                    },
+                    s -> {
+                        s.setStr(0, "2024-01-05");
+                        s.setStr(1, null);
+                    }
+            );
+        });
+    }
+
+    @Test
+    public void testNonNullableAndSpecialColumnTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_types (
+                        k INT,
+                        b BOOLEAN,
+                        by BYTE,
+                        sh SHORT,
+                        ch CHAR,
+                        d DOUBLE,
+                        f FLOAT,
+                        v VARCHAR,
+                        u UUID,
+                        ip IPv4,
+                        dec DECIMAL(18, 2),
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO t_types VALUES
+                    (0, true,  1,  1,  'a', 1.5,  1.5,  'alpha', '11111111-1111-1111-1111-111111111111', '1.2.3.4', 1.25m, '2024-01-05T01:00:00.000000Z'),
+                    (1, false, 0,  0,  '\0', NaN, NaN,  NULL,    NULL,                                   NULL,      NULL,  '2024-01-05T02:00:00.000000Z'),
+                    (2, true,  -1, -1, 'z', -2.5, -2.5, 'zeta',  '22222222-2222-2222-2222-222222222222', '5.6.7.8', 9.99m, '2024-01-05T03:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (0), (1)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (0), (1), (2), (9)");
+
+            final String base = "SELECT t_types.k, t2.k FROM t_types CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t_types.k WHERE ";
+            final String suffix = " ORDER BY t_types.k, t2.k";
+
+            assertConditionalPlanAndMatchesReference(base + "t_types.b = $1" + suffix,
+                    s -> s.setBoolean(0, true),
+                    s -> s.setBoolean(0, false),
+                    s -> s.setBoolean(0, true)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.by = $1" + suffix,
+                    s -> s.setByte(0, (byte) 1),
+                    s -> s.setByte(0, (byte) 0),
+                    s -> s.setByte(0, (byte) -1)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.sh = $1" + suffix,
+                    s -> s.setShort(0, (short) 1),
+                    s -> s.setShort(0, (short) 0),
+                    s -> s.setShort(0, (short) -1)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.ch = $1" + suffix,
+                    s -> s.setChar(0, 'a'),
+                    s -> s.setChar(0, '\0'),
+                    s -> s.setChar(0, 'z')
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.d = $1" + suffix,
+                    s -> s.setDouble(0, 1.5),
+                    s -> s.setDouble(0, Double.NaN),
+                    s -> s.setDouble(0, -2.5)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.f = $1" + suffix,
+                    s -> s.setFloat(0, 1.5f),
+                    s -> s.setFloat(0, Float.NaN),
+                    s -> s.setFloat(0, -2.5f)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.v = $1" + suffix,
+                    s -> s.setStr(0, "alpha"),
+                    s -> s.setStr(0, null),
+                    s -> s.setStr(0, "zeta")
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.u = $1" + suffix,
+                    s -> s.setStr(0, "11111111-1111-1111-1111-111111111111"),
+                    s -> s.setStr(0, null)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.ip = $1" + suffix,
+                    s -> s.setStr(0, "1.2.3.4"),
+                    s -> s.setStr(0, null)
+            );
+            assertConditionalPlanAndMatchesReference(base + "t_types.dec = $1" + suffix,
+                    s -> s.setDecimal(0, 0, 0, 0, 125, ColumnType.getDecimalType(18, 2)),
+                    s -> s.setDecimal(0, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, ColumnType.getDecimalType(18, 2))
+            );
+        });
+    }
+
+    @Test
+    public void testParquetPartitionsAndReadParquet() throws Exception {
+        assertMemoryLeak(() -> {
+            final String savedInputRoot = inputRoot;
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            final boolean savedParallelPq = sqlExecutionContext.isParallelReadParquetEnabled();
+            try {
+                inputRoot = root;
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+
+                // 1) Native Parquet partitions: filtered delegate prunes row groups for non-null $1,
+                // while unfiltered delegate scans all row groups when $1 is NULL!
+                execute("CREATE TABLE pq_nat (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO pq_nat
+                        SELECT CASE WHEN x = 450 THEN NULL ELSE x::INT END,
+                               (x % 5)::INT,
+                               timestamp_sequence('2024-01-05T00:00:00.000000Z', 60_000_000L)
+                        FROM long_sequence(500)
+                        """);
+                execute("ALTER TABLE pq_nat CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-05'");
+                execute("CREATE TABLE pq_t2 (k INT)");
+                execute("INSERT INTO pq_t2 VALUES (0), (1), (9)");
+
+                final String nativePqSql = "SELECT pq_nat.id, pq_t2.k FROM pq_nat RIGHT JOIN pq_t2 ON pq_t2.k = pq_nat.k"
+                        + " WHERE pq_nat.id = $1 ORDER BY pq_nat.id, pq_t2.k";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 250);
+                final String nativePlan = planFrom(nativePqSql, "Hash Right Outer Join Light");
+                Assert.assertTrue(nativePlan, nativePlan.contains("Conditional Filter"));
+                assertMatchesReferenceForBinds(nativePqSql,
+                        s -> s.setInt(0, 250),
+                        s -> s.setInt(0, Numbers.INT_NULL),
+                        s -> s.setInt(0, 5),
+                        s -> s.setInt(0, Numbers.INT_NULL)
+                );
+
+                // 2) read_parquet(): must NOT mutate shared read_parquet pushdown state across non-null / NULL opens!
+                execute("CREATE TABLE pq_file_src (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO pq_file_src
+                        SELECT CASE WHEN x = 450 THEN NULL ELSE x::INT END,
+                               (x % 5)::INT,
+                               timestamp_sequence('2024-01-05T00:00:00.000000Z', 60_000_000L)
+                        FROM long_sequence(500)
+                        """);
+                try (
+                        Path path = new Path();
+                        PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                        TableReader reader = engine.getReader("pq_file_src");
+                        DirectLongList bloomCols = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT)
+                ) {
+                    path.of(root).concat("cond_pq.parquet");
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    bloomCols.add(0);
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            path,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            true,
+                            false,
+                            100,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            bloomCols.getAddress(),
+                            (int) bloomCols.size(),
+                            0.01,
+                            0.0,
+                            -1,
+                            -1L,
+                            -1L
+                    );
+                    Assert.assertTrue(Files.exists(path.$()));
+                }
+
+                for (boolean parallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelReadParquetEnabled(parallel);
+                    final String readPqSql = "SELECT p.id, pq_t2.k FROM read_parquet('cond_pq.parquet') p"
+                            + " RIGHT JOIN pq_t2 ON pq_t2.k = p.k WHERE p.id = $1 ORDER BY p.id, pq_t2.k";
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 250);
+                    final String pqPlan = planFrom(readPqSql, "Hash Right Outer Join Light");
+                    Assert.assertTrue(pqPlan, pqPlan.contains("Conditional Filter"));
+
+                    // Verify on a single compiled factory: non-null -> NULL -> non-null produces exact rows
+                    // (proving read_parquet() was NOT mutated with an unconditional pushdown filter).
+                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                    try (RecordCursorFactory factory = select(readPqSql)) {
+                        bindVariableService.setInt(0, 250);
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory, cursor);
+                        }
+                        Assert.assertEquals("id\tk\n250\t0\n", sink.toString());
+
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory, cursor);
+                        }
+                        // x=450 has id=NULL, k=0 (matches pq_t2 k=0) PLUS unmatched pq_t2 k=9
+                        Assert.assertEquals("id\tk\nnull\t0\nnull\t9\n", sink.toString());
+
+                        bindVariableService.setInt(0, 1);
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory, cursor);
+                        }
+                        Assert.assertEquals("id\tk\n1\t1\n", sink.toString());
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setParallelReadParquetEnabled(savedParallelPq);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
+                inputRoot = savedInputRoot;
+            }
+        });
+    }
+
+    @Test
+    public void testWindowJoinAheadOfRightJoinDoesNotLeakConditionalInterval() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, '2024-01-05T01:00:00.000000Z'),
+                    (2, '2024-01-06T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE w (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    (1, 10, '2024-01-05T01:00:30.000000Z'),
+                    (2, 20, '2024-01-06T01:00:30.000000Z')
+                    """);
+            execute("CREATE TABLE r (k INT)");
+            execute("INSERT INTO r VALUES (1), (2), (9)");
+
+            // If m's conditional interval leaked to w via executionContext.pushIntervalModel(),
+            // switching $1 from '2024-01-06' to NULL would drop w's 2024-01-05 row or vice versa.
+            final String sql = "SELECT m.k, sum_v, r.k FROM ("
+                    + "SELECT m.k, m.ts, sum(w.v) sum_v FROM m WINDOW JOIN w ON m.k = w.k RANGE BETWEEN 0 SECONDS PRECEDING AND 1 MINUTE FOLLOWING"
+                    + ") m RIGHT JOIN r ON r.k = m.k WHERE m.ts >= $1 ORDER BY m.k, r.k";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-06");
+            try (RecordCursorFactory factory = select(sql)) {
+                bindVariableService.setStr(0, "2024-01-06");
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("k\tsum_v\tk1\n2\t20\t2\n", sink.toString());
+
+                bindVariableService.setStr(0, null);
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("k\tsum_v\tk1\nnull\tnull\t9\n", sink.toString());
+
+                bindVariableService.setStr(0, "2024-01-05");
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                Assert.assertEquals("k\tsum_v\tk1\n1\t10\t1\n2\t20\t2\n", sink.toString());
+            }
+        });
+    }
+
+    private static ObjList<BindVarTuple> cases(BindVarTuple... cases) {
+        final ObjList<BindVarTuple> list = new ObjList<>(cases.length);
+        for (BindVarTuple c : cases) {
+            list.add(c);
+        }
+        return list;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int from = 0;
+        while ((from = haystack.indexOf(needle, from)) >= 0) {
+            count++;
+            from += needle.length();
+        }
+        return count;
+    }
+
+    private static void createCoreTables() throws SqlException {
+        execute("CREATE TABLE t0 (c INT, k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t0 VALUES
+                (1, 0, 'a', '2024-01-05T01:00:00.000000Z'),
+                (2, 1, 'b', '2024-01-05T02:00:00.000000Z'),
+                (NULL, 2, NULL, '2024-01-05T03:00:00.000000Z'),
+                (1, 3, 'a', '2024-01-06T01:00:00.000000Z')
+                """);
+        execute("CREATE TABLE t1 (k INT)");
+        execute("INSERT INTO t1 VALUES (0), (1), (5)");
+        execute("CREATE TABLE t2 (k INT)");
+        execute("INSERT INTO t2 VALUES (0), (1), (2), (9)");
+    }
+
+    private static String explainPlan(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        return sink.toString();
+    }
+
+    private static ConditionalScanFilterRecordCursorFactory findConditionalFactory(RecordCursorFactory factory) throws Exception {
+        if (factory == null) {
+            return null;
+        }
+        if (factory instanceof ConditionalScanFilterRecordCursorFactory cond) {
+            return cond;
+        }
+        if (factory instanceof AbstractJoinRecordCursorFactory) {
+            final Field masterField = AbstractJoinRecordCursorFactory.class.getDeclaredField("masterFactory");
+            masterField.setAccessible(true);
+            final ConditionalScanFilterRecordCursorFactory left = findConditionalFactory((RecordCursorFactory) masterField.get(factory));
+            if (left != null) {
+                return left;
+            }
+            final Field slaveField = AbstractJoinRecordCursorFactory.class.getDeclaredField("slaveFactory");
+            slaveField.setAccessible(true);
+            return findConditionalFactory((RecordCursorFactory) slaveField.get(factory));
+        }
+        return findConditionalFactory(factory.getBaseFactory());
+    }
+
+    private static String planFrom(String sql, String marker) throws SqlException {
+        final String plan = explainPlan(sql);
+        final int idx = plan.indexOf(marker);
+        Assert.assertTrue("Marker '" + marker + "' not found in plan for: " + sql + '\n' + plan, idx >= 0);
+        return plan.substring(idx);
+    }
+
+    private static String referenceSql(String sql) {
+        // Wrap the first FROM table in a LIMIT-fenced subquery so no scan-filter copy can be pushed into it,
+        // and evaluate the exact SQL semantics as an oracle.
+        return sql.replaceFirst("FROM (t0|t_types|a|pq_nat) ", "FROM (SELECT * FROM $1 LIMIT 1000000) $1 ");
+    }
+
+    private void assertConditionalPlanAndMatchesReference(String sql, BindVariableTestSetter... binds) throws Exception {
+        bindVariableService.clear();
+        binds[0].assignBindVariables(bindVariableService);
+        final String plan = explainPlan(sql);
+        Assert.assertTrue("Expected Conditional Filter in plan for: " + sql + '\n' + plan,
+                plan.contains("Conditional Filter"));
+        assertMatchesReferenceForBinds(sql, binds);
+    }
+
+    private void assertFactoryMatchesReference(RecordCursorFactory factory, String sql) throws Exception {
+        sink.clear();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            println(factory, cursor);
+        }
+        final String actual = sink.toString();
+
+        // Also test cursor.toTop() reuse on the same execution
+        sink.clear();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                // drain once
+            }
+            cursor.toTop();
+            println(factory, cursor);
+        }
+        Assert.assertEquals("toTop() mismatch for: " + sql, actual, sink.toString());
+
+        // Compare against LIMIT-fenced oracle (if first table matches)
+        final String refSql = referenceSql(sql);
+        if (!refSql.equals(sql)) {
+            sink.clear();
+            printSql(refSql);
+            Assert.assertEquals("Mismatch vs reference for: " + sql, sink.toString(), actual);
+        }
+    }
+
+    private void assertMatchesReferenceForBinds(String sql, BindVariableTestSetter... binds) throws Exception {
+        bindVariableService.clear();
+        binds[0].assignBindVariables(bindVariableService);
+        // Compile ONCE and execute across all bind values (switching filtered <-> unfiltered on the same factory!)
+        try (RecordCursorFactory factory = select(sql)) {
+            for (BindVariableTestSetter bind : binds) {
+                bindVariableService.clear();
+                bind.assignBindVariables(bindVariableService);
+                assertFactoryMatchesReference(factory, sql);
+            }
+        }
+    }
+}

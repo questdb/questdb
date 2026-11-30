@@ -314,6 +314,16 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getConditionalPostJoinFilter() {
+        return delegate.getConditionalPostJoinFilter();
+    }
+
+    @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return delegate.getConditionalScanFilter();
+    }
+
+    @Override
     public ExpressionNode getConstWhereClause() {
         return delegate.getConstWhereClause();
     }
@@ -1145,6 +1155,16 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setCacheable(boolean b) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
         throw new UnsupportedOperationException();
     }
 

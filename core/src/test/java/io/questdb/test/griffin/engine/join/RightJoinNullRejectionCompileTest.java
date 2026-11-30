@@ -123,17 +123,19 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
             assertBindQuery(
                     nonRejectBindSql,
                     false,
+                    true,
                     BindVarTuple.ok("int 5", "id\tk\n1\t10\nnull\t20\n", s -> s.setInt(0, 5)),
                     BindVarTuple.ok("int 2000", "id\tk\n", s -> s.setInt(0, 2000))
             );
 
             // Rejecting > with a bind variable on an expression: evaluateOnNullRow() returns UNKNOWN,
             // so hasNullOnNullRowOperand() still proves (a.x + 1) is NULL on the NULL row and enables
-            // the scan-filter copy.
+            // the unconditional scan-filter copy (no Conditional Filter wrapper).
             final String rejectBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) > $1";
             assertBindQuery(
                     rejectBindSql,
                     true,
+                    false,
                     BindVarTuple.ok("int 5", "id\tk\n1\t10\n", s -> s.setInt(0, 5)),
                     BindVarTuple.ok("int null", "id\tk\n", s -> s.setInt(0, Numbers.INT_NULL)),
                     BindVarTuple.ok("int min+1", "id\tk\n1\t10\n", s -> s.setInt(0, Integer.MIN_VALUE + 1))
@@ -793,15 +795,18 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
         return compiler.getNullProbeFunctionParsesForTesting() - before;
     }
 
-    private void assertBindQuery(String sql, boolean expectScanFilter, BindVarTuple... tuples) throws Exception {
+    private void assertBindQuery(String sql, boolean expectUnconditionalScanFilter, boolean expectConditionalScanFilter, BindVarTuple... tuples) throws Exception {
         bindVariableService.clear();
         bindVariableService.setInt(0, 5);
         final String plan = planOf(sql);
         final int joinPos = plan.indexOf("Hash Right Outer Join");
         Assert.assertTrue(plan, joinPos > 0);
         final String belowJoin = plan.substring(joinPos);
-        if (expectScanFilter) {
+        if (expectUnconditionalScanFilter) {
             Assert.assertTrue(plan, belowJoin.contains("filter:"));
+            Assert.assertFalse(plan, belowJoin.contains("Conditional Filter"));
+        } else if (expectConditionalScanFilter) {
+            Assert.assertTrue(plan, belowJoin.contains("Conditional Filter"));
         } else {
             Assert.assertFalse(plan, belowJoin.contains("filter:"));
         }
