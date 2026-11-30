@@ -30,6 +30,41 @@ import org.junit.Test;
 public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
+    public void testFinerSubQueryTextReadsAsLiteral() throws Exception {
+        // text a sub-query selects reads as the same text written as a literal: at the precision it spells, so an
+        // instant between two values of the operand equals neither and bounds a range between them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                        ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000001000Z', 2),
+                        (NULL, NULL, 3)
+                    """);
+            final String[][] filters = {
+                    {"ts = (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n"},
+                    {"ts != (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n2\n3\n"},
+                    {"ts = (SELECT '2024-01-02T00:00:00.000001000Z'#)", "v\n2\n"},
+                    {"ts < (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n"},
+                    {"ts > (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n2\n"},
+                    {"ts BETWEEN (SELECT '2024-01-02T00:00:00.0000005Z'#) AND (SELECT '2024-01-03'#)", "v\n2\n"},
+                    {"tn = (SELECT '2024-01-02T00:00:00.000001Z'#)", "v\n2\n"},
+                    {"tn < (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n"},
+                    {"ts = (SELECT NULL::STRING#)", "v\n3\n"}
+            };
+            for (String cast : new String[]{"", "::VARCHAR"}) {
+                for (String[] filter : filters) {
+                    assertQuery("SELECT v FROM x WHERE " + filter[0].replace("#", cast)).noLeakCheck().returns(filter[1]);
+                }
+                for (String text : new String[]{"abc", "1704844800000000", "2024-01-02 UTC"}) {
+                    final String sql = "SELECT v FROM x WHERE ts = (SELECT '" + text + "'" + cast + ")";
+                    assertQuery(sql).noLeakCheck().fails(28, "the cursor selected invalid timestamp value: " + text);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testMultiRowCursorFails() throws Exception {
         // a scalar sub-query yielding more than one row is an error, reported at the sub-query position
         assertMemoryLeak(() -> {

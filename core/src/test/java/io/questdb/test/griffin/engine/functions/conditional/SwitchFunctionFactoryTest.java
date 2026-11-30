@@ -2901,6 +2901,48 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTemporalKeyReadsWhenTextAsEquality() throws Exception {
+        // a WHEN text matches the rows = matches it with: DATE text reads epoch milliseconds and zone names, every key
+        // reads a year, an ISO week and a fraction, and an instant between two key values matches neither
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, t TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-10T00:00:00.000Z', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 2),
+                        ('2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', 3),
+                        ('2024-01-02T00:00:00.001Z', '2024-01-02T00:00:00.001000Z', '2024-01-02T00:00:00.001000000Z', 4),
+                        (NULL, NULL, NULL, 5)
+                    """);
+            final String[][] dateTexts = {
+                    {"'1704844800000'", "1"}, {"'1704844800000'::VARCHAR", "1"},
+                    {"'2024-01-02 UTC'", "2"}, {"'2024-01-02 Europe/Berlin'", ""}
+            };
+            final String[][] texts = {
+                    {"'2024-W01-2'", "2"}, {"'2024'", "3"}, {"'2024-01-02T00:00:00.0005Z'", ""}, {"'2024-01-02T00:00:00.001000000Z'", "4"},
+                    {"'2024-01-02T00:00:00.001+00:00'::VARCHAR", "4"}, {"'2024-01-02T01:00:00.001+01:00'::SYMBOL", "4"}, {"NULL::STRING", "5"}
+            };
+            for (String key : new String[]{"d", "t", "tn"}) {
+                for (String[] text : texts) {
+                    assertWhenTextMatches(key, text[0], text[1]);
+                }
+            }
+            for (String[] text : dateTexts) {
+                assertWhenTextMatches("d", text[0], text[1]);
+            }
+            assertQuery("SELECT CASE t WHEN '1704844800000' THEN 1 END k FROM t")
+                    .noLeakCheck()
+                    .fails(19, "inconvertible value: `1704844800000` [STRING -> TIMESTAMP]");
+            assertQuery("SELECT CASE tn WHEN '2024-01-02 UTC' THEN 1 END k FROM t")
+                    .noLeakCheck()
+                    .fails(20, "inconvertible value: `2024-01-02 UTC` [STRING -> TIMESTAMP_NS]");
+            assertQuery("SELECT CASE d WHEN '2024-01-10' THEN 1 WHEN 'abc' THEN 2 END k FROM t")
+                    .noLeakCheck()
+                    .fails(44, "inconvertible value: `abc` [STRING -> DATE]");
+        });
+    }
+
+    @Test
     public void testTimestampTextConstants() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tanc AS (SELECT timestamp_sequence('2020-01-01', 100_000_000) ts, x FROM long_sequence(3))");
@@ -2985,5 +3027,17 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         count
                         0
                         """);
+    }
+
+    private void assertWhenTextMatches(String key, String text, String matchedRows) throws Exception {
+        final StringBuilder expected = new StringBuilder("v\tk\te\n");
+        for (int v = 1; v <= 5; v++) {
+            final String match = matchedRows.contains(String.valueOf(v)) ? "1" : "0";
+            expected.append(v).append('\t').append(match).append('\t').append(match).append('\n');
+        }
+        assertQuery("SELECT v, CASE " + key + " WHEN " + text + " THEN 1 ELSE 0 END k, CASE WHEN " + key + " = " + text + " THEN 1 ELSE 0 END e FROM t")
+                .noLeakCheck()
+                .expectSize()
+                .returns(expected.toString());
     }
 }

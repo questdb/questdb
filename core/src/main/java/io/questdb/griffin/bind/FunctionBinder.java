@@ -73,7 +73,6 @@ import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalSearch;
-import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -1723,6 +1722,18 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 && (operandType != ColumnType.DATE || literalText(arguments.getQuick(index)) == null);
     }
 
+    /**
+     * Whether text compared with values of the driver's type spells an instant, see {@link ComparedInstant#ofText}.
+     */
+    private boolean isInstantText(TimestampDriver driver, CharSequence text) {
+        try {
+            comparedInstant.ofText(driver, text);
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
+    }
+
     private boolean isWindowArgument(ExpressionNode node) {
         final ExpressionNode windowRoot = windowRoot();
         if (windowRoot == null) {
@@ -2382,7 +2393,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;
-            if (text != null && !IntervalUtils.isTimestampText(driver, text)) {
+            if (text != null && !isInstantText(driver, text)) {
                 final boolean isStringLiteral = ((ConstantExpression) argument).isStringLiteral();
                 final IntervalSearch search = IntervalSearch.parseElement(keyType, executionContext.getCairoEngine().getConfiguration(),
                         text, isStringLiteral);

@@ -650,37 +650,6 @@ public final class IntervalUtils {
     }
 
     /**
-     * Whether text compared with values of the driver's precision spells a timestamp, at the precision
-     * {@link #timestampTextType} gives it, rather than intervals.
-     */
-    public static boolean isTimestampText(TimestampDriver timestampDriver, CharSequence text) {
-        try {
-            parseTimestampText(timestampTextType(timestampDriver, text), text);
-            return true;
-        } catch (NumericException e) {
-            return false;
-        }
-    }
-
-    /**
-     * The first value at the driver's precision that is not before a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseCeilLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.ceilFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
-    }
-
-    /**
-     * The last value at the driver's precision that is not after a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseFloorLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.floorFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
-    }
-
-    /**
      * Parses a TICK (Temporal Interval Calendar Kit) interval string with bracket expansion,
      * timezone support, and duration suffixes. This method is the main entry point for parsing
      * complex interval expressions that can expand to multiple disjoint time intervals.

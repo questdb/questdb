@@ -40,7 +40,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
-import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -129,6 +129,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
 
     private static class StrCursorFunc extends NegatableBooleanFunction implements BinaryFunction {
         private final TimestampDriver driver;
+        private final ComparedInstant instant = new ComparedInstant();
         private final RecordCursorFactory factory;
         private final Function leftFunc;
         private final Function rightFunc;
@@ -172,8 +173,9 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                 if (cursor.hasNext()) {
                     final CharSequence value = cursor.getRecord().getStrA(0);
                     try {
-                        epoch = IntervalUtils.parseCeilLiteral(driver, value);
-                        isEpochExact = epoch == IntervalUtils.parseFloorLiteral(driver, value);
+                        instant.ofText(driver, value);
+                        epoch = instant.getCeil(driver);
+                        isEpochExact = epoch == instant.getFloor(driver);
                     } catch (NumericException e) {
                         throw SqlException.$(rightPos, "the cursor selected invalid timestamp value: ").put(value);
                     }
@@ -292,6 +294,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
 
     private static class VarcharCursorFunc extends NegatableBooleanFunction implements BinaryFunction {
         private final TimestampDriver driver;
+        private final ComparedInstant instant = new ComparedInstant();
         private final RecordCursorFactory factory;
         private final Function leftFunc;
         private final Function rightFunc;
@@ -335,9 +338,9 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                 if (cursor.hasNext()) {
                     final Utf8Sequence value = cursor.getRecord().getVarcharA(0);
                     try {
-                        final CharSequence text = value == null ? null : value.asAsciiCharSequence();
-                        epoch = IntervalUtils.parseCeilLiteral(driver, text);
-                        isEpochExact = epoch == IntervalUtils.parseFloorLiteral(driver, text);
+                        instant.ofText(driver, value);
+                        epoch = instant.getCeil(driver);
+                        isEpochExact = epoch == instant.getFloor(driver);
                     } catch (NumericException e) {
                         throw SqlException.$(rightPos, "the cursor selected invalid timestamp value: ").put(value);
                     }

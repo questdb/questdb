@@ -234,6 +234,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     private final ObjObjHashMap<BoundExpression, CharSequence> constantTokens = new ObjObjHashMap<>();
     // List to collect predicates from AND chains for reordering
     private final ObjList<BoundExpression> collectedPredicates = new ObjList<>();
+    private final ComparedInstant comparedInstant = new ComparedInstant();
     // Memoizes containsFloatExpression() for the current predicate. See arithExprTypeCache.
     private final ObjIntHashMap<BoundExpression> containsFloatCache = new ObjIntHashMap<>(16, 0.5, NOT_CACHED);
     // Memoizes containsNarrowIntegerValue() for the current predicate. See arithExprTypeCache.
@@ -4812,8 +4813,8 @@ public class CompiledFilterIRSerializer implements Mutable {
                 final CharSequence literal = GenericLexer.unquote(token);
                 final long value;
                 try {
-                    value = IntervalUtils.parseCeilLiteral(driver, literal);
-                    if (value != IntervalUtils.parseFloorLiteral(driver, literal)) {
+                    value = comparedInstant.ofText(driver, literal).getCeil(driver);
+                    if (value != comparedInstant.getFloor(driver)) {
                         throw SqlException.position(position).put("unsupported mixed-precision timestamp constant: ").put(token);
                     }
                 } catch (NumericException e) {

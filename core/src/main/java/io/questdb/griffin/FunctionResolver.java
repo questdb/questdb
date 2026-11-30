@@ -361,7 +361,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * The constant TIMESTAMP text converts to for a TIMESTAMP parameter: at nanosecond precision when the text has
      * it, otherwise at the parameter's precision.
      */
-    public static Function timestampConstant(CharSequence text, int sigArgType) throws NumericException {
+    private static Function timestampConstant(CharSequence text, int sigArgType) throws NumericException {
         final int adaptiveType = ComparedInstant.getAdaptiveTimestampType(text, FunctionFactoryDescriptor.toType(sigArgType));
         return TimestampConstant.newInstance(ColumnType.getTimestampDriver(adaptiveType).parseFloorLiteral(text), adaptiveType);
     }
