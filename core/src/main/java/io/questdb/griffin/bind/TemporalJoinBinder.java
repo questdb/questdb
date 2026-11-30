@@ -555,6 +555,17 @@ final class TemporalJoinBinder {
     }
 
     /**
+     * Rejects a read of a slave column by each of the {@code conjuncts}, if any, a caller adds to the WHERE of a WINDOW
+     * JOIN over {@code master}, see {@link #rejectWindowJoinReads(ExpressionNode, OutputSchema, CharSequence, WindowJoinPlan)}.
+     */
+    private void rejectWindowJoinConjunctReads(@Nullable WhereConjuncts conjuncts, OutputSchema master, CharSequence masterAlias, WindowJoinPlan plan)
+            throws SqlException {
+        for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
+            rejectWindowJoinReads(conjuncts.getConjunctColumns(i), master, masterAlias, plan);
+        }
+    }
+
+    /**
      * Rejects a window function anywhere in a SELECT or ORDER BY expression of a WINDOW or HORIZON JOIN query, at the
      * position of the leftmost one.
      */
@@ -1012,28 +1023,27 @@ final class TemporalJoinBinder {
         rejectWindows(model, source, "WINDOW functions are not allowed in WINDOW JOIN queries");
         final QueryModel masterModel = sources.getQuick(0);
         final CharSequence masterAlias = first > 1 ? null : sourceAlias(masterModel);
-        // The inputs bind in the order of the query, except that a conjunct the caller adds to the WHERE of a master
-        // that joins several sources rejects a read of a slave column as it binds over the join, so the slaves bind
-        // before that join.
+        // The inputs bind in the order of the query. A conjunct the caller adds rejects a read of a slave column as it
+        // binds, so where it must filter a master that joins several sources before the LATEST ON of that join, the
+        // slaves bind before the join; elsewhere it filters the joined master once the slaves bind.
         final WindowJoinPlan plan = ctx.planNodes.windowJoinPlans.next();
         LogicalPlan master;
         if (first > 1) {
-            if (conjuncts != null) {
+            final boolean isConjunctBeforeLatest = conjuncts != null && binder.isLatestOverLeadingInput(source);
+            if (isConjunctBeforeLatest) {
                 bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
-            }
-            master = joinBinder.bindJoins(source, where, conjuncts == null ? null : windowJoinConjuncts.next().of(conjuncts, plan), first,
-                    executionContext);
-            if (conjuncts == null) {
+                master = joinBinder.bindJoins(source, where, windowJoinConjuncts.next().of(conjuncts, plan), first, executionContext);
+                conjuncts = null;
+            } else {
+                master = joinBinder.bindJoins(source, where, null, first, executionContext);
                 bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
+                rejectWindowJoinConjunctReads(conjuncts, master.getOutput(), masterAlias, plan);
             }
             where = null;
-            conjuncts = null;
         } else {
             master = binder.bindSource(masterModel, executionContext);
             bindWindowJoinSlaves(plan, sources, first, masterAlias, executionContext);
-            for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
-                rejectWindowJoinReads(conjuncts.getConjunctColumns(i), master.getOutput(), masterAlias, plan);
-            }
+            rejectWindowJoinConjunctReads(conjuncts, master.getOutput(), masterAlias, plan);
             if (binder.isLatestOverLeadingInput(source)) {
                 validateWindowJoinWhere(where, sources, first, master.getOutput());
                 master = binder.bindLatestBy(master, where, binder.bindWhereConjuncts(conjuncts, master.getOutput(), masterAlias, executionContext),

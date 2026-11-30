@@ -5118,6 +5118,13 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("CREATE TABLE us (s SYMBOL, sym SYMBOL)");
             assertExceptionNoLeakCheck("SELECT * FROM t JOIN us ON t.s = us.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
                     137, "Ambiguous column [name=sym]");
+            // a joined master binds before the slaves, as master binds it and as the WINDOW JOIN alone binds it, unless
+            // the FOR filter must reject a slave read before the LATEST ON of the joined master
+            final String inputs = "(SELECT nope1, s, ts FROM t) t JOIN u ON t.s = u.s WINDOW JOIN (SELECT nope2, sym, px, ts FROM q) q ON (t.s = q.sym) "
+                    + "RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW";
+            assertExceptionNoLeakCheck("SELECT t.s, sum(q.px) FROM " + inputs, 35, "Invalid column: nope1");
+            assertExceptionNoLeakCheck("SELECT * FROM " + inputs + " PIVOT (sum(px) FOR s IN ('a', 'b'))", 22, "Invalid column: nope1");
+            assertExceptionNoLeakCheck("SELECT * FROM " + inputs + " LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR s IN ('a', 'b'))", 85, "Invalid column: nope2");
         });
     }
 
