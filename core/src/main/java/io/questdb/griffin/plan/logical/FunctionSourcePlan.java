@@ -37,6 +37,7 @@ public final class FunctionSourcePlan extends LogicalPlan {
     private RequirementFact administrativeFact;
     private boolean hasExternalDataSource;
     private boolean isDeterministic;
+    private boolean isEmpty;
     private boolean isPageFrameSupported;
     private boolean isProjectable;
     private boolean isRandomAccess;
@@ -53,6 +54,7 @@ public final class FunctionSourcePlan extends LogicalPlan {
         administrativeFact = null;
         hasExternalDataSource = false;
         isDeterministic = false;
+        isEmpty = false;
         isPageFrameSupported = false;
         isProjectable = false;
         isRandomAccess = false;
@@ -66,6 +68,7 @@ public final class FunctionSourcePlan extends LogicalPlan {
      * Copies the physical properties of the source factory, which the table function builds once it is bound.
      */
     public void copyPhysicalProperties(FunctionSourcePlan source) {
+        isEmpty = source.isEmpty;
         isPageFrameSupported = source.isPageFrameSupported;
         isRandomAccess = source.isRandomAccess;
         orderedColumnIndex = source.orderedColumnIndex;
@@ -146,6 +149,13 @@ public final class FunctionSourcePlan extends LogicalPlan {
     }
 
     /**
+     * True when the source factory returns no rows, as the factory of a catalogue function that holds none does.
+     */
+    public boolean isEmpty() {
+        return isEmpty;
+    }
+
+    /**
      * True when the source factory supports page-frame cursors.
      */
     public boolean isPageFrameSupported() {
@@ -195,8 +205,9 @@ public final class FunctionSourcePlan extends LogicalPlan {
     /**
      * Records the physical properties of the source factory.
      */
-    public void setPhysicalProperties(boolean isRandomAccess, boolean isPageFrameSupported, PhysicalProperties.ScanDirection scanDirection,
-                                      int orderedColumnIndex) {
+    public void setPhysicalProperties(boolean isEmpty, boolean isRandomAccess, boolean isPageFrameSupported,
+                                      PhysicalProperties.ScanDirection scanDirection, int orderedColumnIndex) {
+        this.isEmpty = isEmpty;
         this.isRandomAccess = isRandomAccess;
         this.isPageFrameSupported = isPageFrameSupported;
         this.scanDirection = scanDirection;
@@ -219,6 +230,7 @@ public final class FunctionSourcePlan extends LogicalPlan {
         visitor.fact("administrativeFact", administrativeFact);
         visitor.fact("hasExternalDataSource", hasExternalDataSource);
         visitor.fact("isDeterministic", isDeterministic);
+        visitor.fact("isEmpty", isEmpty);
         visitor.fact("isPageFrameSupported", isPageFrameSupported);
         visitor.fact("isProjectable", isProjectable);
         visitor.fact("isRandomAccess", isRandomAccess);

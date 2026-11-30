@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.idx.IndexFrame;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
@@ -60,6 +61,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
@@ -343,6 +345,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         // at a time, so one query-scoped buffer can be reused across all scanned partitions.
         private final DirectLongList indexFrameRows = new DirectLongList(64, MemoryTag.NATIVE_INDEX_READER, true);
         private final SampleByFirstLastRecord record = new SampleByFirstLastRecord();
+        private final ObjList<SymbolTable> symbolTables = new ObjList<>();
         private SqlExecutionCircuitBreaker circuitBreaker;
         private int crossRowState;
         private long currentRow;
@@ -404,6 +407,8 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             indexFrameRows.setMemoryTracker(null);
             Misc.free(frameMemoryPool);
             Misc.free(frameAddressCache);
+            // symbolTables keeps its views, which hold no resources: of() reuses each one while its
+            // column stays on the same reader.
             frameMemory = null;
             frameCursor = Misc.free(frameCursor);
             memoryTracker = null;
@@ -421,7 +426,8 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
-            return frameCursor.getSymbolTable(queryToFrameColumnMapping[columnIndex]);
+            final SymbolTable symbolTable = symbolTables.getQuiet(columnIndex);
+            return symbolTable != null ? symbolTable : frameCursor.getSymbolTable(queryToFrameColumnMapping[columnIndex]);
         }
 
         @Override
@@ -771,6 +777,18 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             this.memoryTracker = sqlExecutionContext.getMemoryTracker();
             indexFrameRows.close();
             indexFrameRows.setMemoryTracker(memoryTracker);
+            final RecordMetadata outMetadata = SampleByFirstLastRecordCursorFactory.this.getMetadata();
+            for (int i = 0, n = queryToFrameColumnMapping.length; i < n; i++) {
+                final int frameColumnIndex = queryToFrameColumnMapping[i];
+                if (ColumnType.isSymbol(outMetadata.getColumnType(i))
+                        && !SymbolMapReaderImpl.isViewOfSameReader(symbolTables.getQuiet(i), frameCursor.getSymbolTable(frameColumnIndex))) {
+                    final SymbolTable symbolTable = frameCursor.newSymbolTable(frameColumnIndex);
+                    // Only table page frames reach this factory, and their symbol tables are reader views,
+                    // so close() can keep them without freeing anything.
+                    assert SymbolMapReaderImpl.getViewedReader(symbolTable) != null;
+                    symbolTables.extendAndSet(i, symbolTable);
+                }
+            }
             frameAddressCache.of(metadata, frameCursor);
             toTop();
             parseParams(this, sqlExecutionContext);
@@ -868,6 +886,11 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             }
 
             @Override
+            public CharSequence getSymB(int col) {
+                return currentRecord.getSymB(col);
+            }
+
+            @Override
             public long getTimestamp(int col) {
                 return currentRecord.getTimestamp(col);
             }
@@ -962,8 +985,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                 @Override
                 public CharSequence getSymA(int col) {
-                    int symbolId = (int) crossFrameRow.getQuick(col);
-                    return frameCursor.getSymbolTable(queryToFrameColumnMapping[col]).valueBOf(symbolId);
+                    return symbolTables.getQuick(col).valueOf((int) crossFrameRow.getQuick(col));
+                }
+
+                @Override
+                public CharSequence getSymB(int col) {
+                    return symbolTables.getQuick(col).valueBOf((int) crossFrameRow.getQuick(col));
                 }
 
                 @Override
@@ -1147,14 +1174,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                 @Override
                 public CharSequence getSymA(int col) {
-                    int symbolId;
-                    long pageAddress = pageAddresses[col];
-                    if (pageAddress > 0) {
-                        symbolId = Unsafe.getInt(pageAddress + (getRowId(firstLastIndexByCol[col]) << 2));
-                    } else {
-                        symbolId = SymbolTable.VALUE_IS_NULL;
-                    }
-                    return frameCursor.getSymbolTable(queryToFrameColumnMapping[col]).valueBOf(symbolId);
+                    return symbolTables.getQuick(col).valueOf(getInt(col));
+                }
+
+                @Override
+                public CharSequence getSymB(int col) {
+                    return symbolTables.getQuick(col).valueBOf(getInt(col));
                 }
 
                 @Override

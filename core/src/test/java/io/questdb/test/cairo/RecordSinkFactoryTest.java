@@ -34,6 +34,7 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.RecordSinkSPI;
 import io.questdb.cairo.RecordSinkTemplate;
+import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
@@ -195,6 +196,24 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             }
         }
         Assert.assertEquals(expectedPutTypes, testRecordSink.recordedTypes);
+    }
+
+    @Test
+    public void testIsWritableColumnTypeAgreesWithGetInstance() {
+        final BytecodeAssembler asm = new BytecodeAssembler();
+        final ListColumnFilter filter = new ListColumnFilter();
+        filter.add(1);
+        for (short tag = ColumnType.UNDEFINED; tag <= ColumnType.NULL; tag++) {
+            boolean isSinkGenerated;
+            try {
+                RecordSinkFactory.getInstance(configuration, asm, new SingleColumnType(tag), filter, null);
+                isSinkGenerated = true;
+            } catch (IllegalArgumentException e) {
+                isSinkGenerated = false;
+            }
+            Assert.assertEquals(ColumnType.nameOf(tag), isSinkGenerated, RecordSinkFactory.isWritableColumnType(tag));
+            Assert.assertEquals(ColumnType.nameOf(tag), isSinkGenerated && tag != ColumnType.RECORD, RecordSinkFactory.isSupportedColumnType(tag));
+        }
     }
 
     @Test

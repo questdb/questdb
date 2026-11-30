@@ -176,9 +176,10 @@ import java.util.regex.Pattern;
  * query, same row count otherwise); {@code toTop()} must leave
  * {@code preComputedStateSize()} unchanged; and {@code size()} / {@code
  * calculateSize()} must agree with the materialized row count.
- * {@code toTop()} is contractually a cheap rewind that neither re-executes
- * nor recomputes, so these properties hold for every cursor regardless of
- * access path -- a violation is always a real bug, never a benign artifact,
+ * {@code toTop()} may re-execute, as Async Stream Group By does, but must
+ * reproduce the first pass exactly, floating-point values included, so these
+ * properties hold for every cursor regardless of access path -- a violation
+ * is always a real bug, never a benign artifact,
  * so unlike the diff axes this check has no skip valves. It runs on every
  * pass (primary, shadow, JIT-on/off, bind), so each distinct factory shape
  * gets exercised.
@@ -1462,11 +1463,11 @@ public class QueryRunner {
      * pass has fully materialized. First, {@code toTop()} must preserve precomputed
      * state, so {@link RecordCursor#preComputedStateSize()} must read the same value
      * across the rewind (the invariant the assertQuery battery checks). Second,
-     * re-iterating must reproduce the first pass: {@code toTop()} is contractually a
-     * cheap rewind that neither re-executes the query nor recomputes cached state,
-     * so the second pass must yield the same rows -- the same multiset for a
-     * deterministic query (iteration order can legitimately vary for hash/parallel
-     * cursors, so a strict order check would false-positive), or at least the same
+     * re-iterating must reproduce the first pass: {@code toTop()} may re-execute the
+     * query, as Async Stream Group By does, but must yield the same rows with the same
+     * values, floating-point ones included, so the check has no tolerance -- the same
+     * multiset for a deterministic query (iteration order can legitimately vary for
+     * hash/parallel cursors, so a strict order check would false-positive), or at least the same
      * row count for a non-deterministic one (LIMIT without a fully disambiguating
      * ORDER BY). A violation is always a real bug and throws
      * {@link CursorCheckException}. Leaves the cursor exhausted.

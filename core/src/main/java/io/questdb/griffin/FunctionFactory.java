@@ -179,6 +179,17 @@ public interface FunctionFactory {
     String getSignature();
 
     /**
+     * How the function the factory builds over these arguments reads the first, a SYMBOL, see {@link SymbolRead}. The
+     * binder binds a call over the text of a SYMBOL, see {@link #isSymbolText()}, over the SYMBOL itself where the
+     * overload it then selects reads the SYMBOL as its text, see {@link FunctionResolver#resolveCastOrOverload}: the
+     * function compares the SYMBOL's keys where the text would add the hashing of each row's value. Only the types and
+     * the constness of the arguments are read.
+     */
+    default SymbolRead getSymbolRead(@Transient ObjList<Function> args) {
+        return SymbolRead.NONE;
+    }
+
+    /**
      * How a comparison reads argument {@code index} when it spells an instant finer than the operand the call compares
      * it with, see {@link #getComparedTimestampIndex}; it reads only an argument the call compares. An argument reads as
      * itself, as {@code =} and {@code !=} read it, unless the comparison declares otherwise.
@@ -342,6 +353,15 @@ public interface FunctionFactory {
      * @return true when the built function provides the matched symbol keys
      */
     default boolean isSymbolKeySetProvider(@Transient ObjList<BoundExpression> args, boolean isSymbolTableStatic) {
+        return false;
+    }
+
+    /**
+     * Whether the function the factory builds is the text of its first argument, a SYMBOL, as a cast to STRING is, and
+     * a {@link io.questdb.griffin.engine.functions.UnaryFunction} over that argument: a call that reads a SYMBOL as its
+     * text, see {@link #getSymbolRead}, binds over the argument in its place.
+     */
+    default boolean isSymbolText() {
         return false;
     }
 
@@ -555,5 +575,33 @@ public interface FunctionFactory {
          * symbol key does.
          */
         LAST
+    }
+
+    /**
+     * How a function reads a SYMBOL first argument, see {@link #getSymbolRead}.
+     */
+    enum SymbolRead {
+        /**
+         * As any other value of its type; the function declares nothing of its text.
+         */
+        NONE,
+        /**
+         * By its keys when its symbol table is static and by its text otherwise, so its value over any SYMBOL is its
+         * value over the SYMBOL's text, as for IN and {@code <> ALL}.
+         */
+        KEY_OR_TEXT,
+        /**
+         * By its keys, which stand for its values only in a static symbol table: one that is not, as rnd_symbol()'s, may
+         * give one value several keys. As for count_distinct() and string_distinct_agg().
+         */
+        KEY;
+
+        /**
+         * Whether the value of the function over a SYMBOL whose symbol table is static, {@code isSymbolTableStatic}, or
+         * not, is its value over the SYMBOL's text.
+         */
+        public boolean isText(boolean isSymbolTableStatic) {
+            return this == KEY_OR_TEXT || this == KEY && isSymbolTableStatic;
+        }
     }
 }
