@@ -42,6 +42,12 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
 import io.questdb.griffin.engine.join.MaterializedRecordCursorFactory;
+import io.questdb.mp.CarrierIdentity;
+import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberRuntimeState;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -49,6 +55,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -67,6 +74,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -428,6 +437,62 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     @Test
     public void testLaxCopyFreedByAllocationOnOwnerThread() throws Exception {
         assertLaxCopyFreedByAllocation(false);
+    }
+
+    @Test
+    public void testLaxCopyFreedByOwnAppendOnFiberMovingBetweenCarriers() throws Exception {
+        // The owner's fiber moves to the other carrier at every base row, and the copy's own append passes the limit.
+        // Under C2 the owner then failed to see the copy's lock as its own, and spun forever.
+        Assume.assumeTrue(workerCount == 0);
+        final int rowCount = 20_000;
+        final int roundCount = 20;
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 131_072);
+        run((engine, compiler, context) -> {
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (Fiber.isMounted()) {
+                        Fiber.yieldCooperatively();
+                    }
+                    return true;
+                }
+            });
+            try (
+                    MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
+                    RecordCursorFactory copy = copy(compiler, context, "SELECT x FROM long_sequence(" + rowCount + ") WHERE test_latched_counter()", false, false)
+            ) {
+                context.setMemoryTracker(tracker);
+                try {
+                    runOnCarriersInTurn(() -> {
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        for (int round = 0; round < roundCount; round++) {
+                            try (RecordCursor cursor = copy.getCursor(context)) {
+                                if ((round & 1) == 0) {
+                                    final Record record = cursor.getRecord();
+                                    for (int x = 1; x <= rowCount; x++) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                        Assert.assertEquals(x, record.getLong(0));
+                                    }
+                                    Assert.assertFalse(cursor.hasNext());
+                                } else {
+                                    counter.clear();
+                                    cursor.calculateSize(null, counter);
+                                    Assert.assertEquals(rowCount, counter.get());
+                                }
+                                // The append that passed the limit freed the copy.
+                                Assert.assertEquals(0, tracker.getUsed());
+                            }
+                        }
+                    });
+                    Assert.assertEquals(rowCount * roundCount, TestLatchedCounterFunctionFactory.getCount());
+                } finally {
+                    context.setMemoryTracker(null);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                Assert.assertEquals(0, tracker.getReclaimerCount());
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
     }
 
     @Test
@@ -1348,6 +1413,65 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             throw th;
         }
         return new MaterializedRecordCursorFactory(configuration, base, recordSink, isStrict, false, isCopiedInBatches);
+    }
+
+    // Runs the body on a fiber that two carriers resume in turn, so that it moves at each yield.
+    private static void runOnCarriersInTurn(TestUtils.LeakProneCode body) throws Exception {
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final FiberTask task = new FiberTask() {
+            @Override
+            protected boolean runStep() {
+                try {
+                    body.run();
+                } catch (Throwable th) {
+                    failure.set(th);
+                }
+                return true;
+            }
+        };
+        final FiberRuntime runtime = new FiberRuntime(1, 1);
+        final AtomicInteger turn = new AtomicInteger();
+        final AtomicBoolean isStopped = new AtomicBoolean();
+        final Thread[] carriers = new Thread[2];
+        for (int i = 0; i < carriers.length; i++) {
+            final int carrier = i;
+            carriers[i] = new Thread(() -> {
+                CarrierIdentity.bind();
+                try {
+                    if (carrier == 0 && runtime.launch(task) != LaunchResult.LAUNCHED) {
+                        throw new AssertionError("could not launch the fiber");
+                    }
+                    while (!isStopped.get()) {
+                        if (turn.get() == carrier) {
+                            runtime.drain(1);
+                            if (task.isDone()) {
+                                isStopped.set(true);
+                            }
+                            turn.set(1 - carrier);
+                        } else {
+                            Os.pause();
+                        }
+                    }
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                    isStopped.set(true);
+                } finally {
+                    CarrierIdentity.unbind();
+                }
+            }, "carrier-" + i);
+            carriers[i].start();
+        }
+        for (Thread carrier : carriers) {
+            carrier.join();
+        }
+        runtime.beginQuiesce();
+        while (runtime.state() != FiberRuntimeState.CLOSED) {
+            runtime.drain(64);
+        }
+        runtime.closeAfterDrained();
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
     }
 
     // Opens a lax copy of base under a memory tracker; test_latched_counter() counts the base rows read. The tracker is

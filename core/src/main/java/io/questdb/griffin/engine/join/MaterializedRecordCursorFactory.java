@@ -47,10 +47,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.Os;
 import org.jetbrains.annotations.Nullable;
-
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Copies the rows of its base into a record array as a cursor first reads them and replays the copy after every
@@ -236,20 +233,22 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private static final int STATE_REPLAYING = 1;
         // The cursor reads the base and holds no copy.
         private static final int STATE_STREAMING = 2;
-        // The thread that copies a row or frees the copy, or null. A spin lock, since either holds it only briefly and
-        // the owner must not hold a monitor in a fiber.
-        private final AtomicReference<Thread> copyHolder = new AtomicReference<>();
+        // Held while the owner copies a row or a thread frees the copy. A monitor, since C2 may keep a stale
+        // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield while holding it.
+        private final Object copyLock = new Object();
         private final DelegatingRecord record = new DelegatingRecord();
         private final RecordArray rows;
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
-        // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyHolder.
+        // Set under copyLock while the owner copies a row, see reclaim().
+        private boolean isOwnerCopying;
+        // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyLock.
         // A thread that took the cursor from the tracker before stopReclaims() removed it may call reclaim() later, and
         // finds it off.
         private volatile boolean isReclaimable;
         private @Nullable MemoryTracker memoryTracker;
-        // A thread that frees the copy writes it under copyHolder, as the owner does while the cursor is a reclaimer.
+        // A thread that frees the copy writes it under copyLock, as the owner does while the cursor is a reclaimer.
         // The owner reads it without the lock to choose its path, and again under the lock before it touches the copy.
         private volatile int state;
 
@@ -354,17 +353,10 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // copy itself when the row passes the limit, see copyNext(), so it skips the copy here.
         @Override
         public void reclaim() {
-            final Thread thread = Thread.currentThread();
-            if (copyHolder.get() == thread) {
-                return;
-            }
-            lockCopy(thread);
-            try {
-                if (isReclaimable && state == STATE_COPYING) {
+            synchronized (copyLock) {
+                if (!isOwnerCopying && isReclaimable && state == STATE_COPYING) {
                     freeCopy();
                 }
-            } finally {
-                copyHolder.set(null);
             }
         }
 
@@ -418,16 +410,17 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 stopReclaims();
                 return false;
             }
-            final Thread thread = Thread.currentThread();
-            lockCopy(thread);
-            try {
-                if (state == STATE_COPYING) {
-                    rows.put(baseRecord);
+            synchronized (copyLock) {
+                isOwnerCopying = true;
+                try {
+                    if (state == STATE_COPYING) {
+                        rows.put(baseRecord);
+                    }
+                } catch (CacheLimitException e) {
+                    freeCopy();
+                } finally {
+                    isOwnerCopying = false;
                 }
-            } catch (CacheLimitException e) {
-                freeCopy();
-            } finally {
-                copyHolder.set(null);
             }
             if (state == STATE_STREAMING) {
                 stopReclaims();
@@ -435,18 +428,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             return true;
         }
 
-        // Frees the copy under copyHolder. A thread that waits for the lock to free the copy itself then tries its
+        // Frees the copy under copyLock. A thread that waits for the lock to free the copy itself then tries its
         // allocation again, so the free counts before the lock goes: a Resource Group tracker sees it once published.
         private void freeCopy() {
             rows.clear();
             MemoryTracker.publishResourceMemoryCurrentThread();
             state = STATE_STREAMING;
-        }
-
-        private void lockCopy(Thread thread) {
-            while (!copyHolder.compareAndSet(null, thread)) {
-                Os.pause();
-            }
         }
 
         // Turned on before the tracker hands the cursor out. The owner copies meanwhile, so a thread may free the copy
@@ -466,9 +453,9 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private void stopReclaims() {
             if (isReclaimable) {
                 memoryTracker.removeReclaimer(this);
-                lockCopy(Thread.currentThread());
-                isReclaimable = false;
-                copyHolder.set(null);
+                synchronized (copyLock) {
+                    isReclaimable = false;
+                }
             }
         }
     }
