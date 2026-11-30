@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
@@ -65,6 +66,65 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
  */
 public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     private static final String KEYED = "SELECT p.country, count(*) n, count(p.plant_id) matched, sum(r.energy_kwh) energy, sum(p.installed_kwp) capacity";
+
+    @Test
+    public void testProjectedConstantTextComparesAsLiteral() throws Exception {
+        // The fused plan reads a text constant that a projection over the join computes in place of the projected
+        // column; compared with a DATE, TIMESTAMP or TIMESTAMP_NS, the text reads as the same text written there as a
+        // literal, text finer than the column included, rather than truncated to the column's precision.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE p (id INT, d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO r SELECT (x % 30)::INT, (x % 3)::INT, timestamp_sequence('2020-01-01', 60_000_000L) FROM long_sequence(300)");
+            execute("""
+                    INSERT INTO p SELECT x::INT,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000Z'::DATE WHEN 1 THEN '2024-01-02T00:00:00.001Z'::DATE END,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000000Z'::TIMESTAMP WHEN 1 THEN '2024-01-02T00:00:00.000001Z'::TIMESTAMP END,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000000000Z'::TIMESTAMP_NS WHEN 1 THEN '2024-01-02T00:00:00.000000001Z'::TIMESTAMP_NS END,
+                        timestamp_sequence('2020-01-01', 600_000_000L)
+                    FROM long_sequence(30)
+                    """);
+            // text between the first two values of each column, and months
+            final String[][] texts = {
+                    {"d", "2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00.0015Z"},
+                    {"t2", "2024-01-02T00:00:00.0000005Z", "2024-01-02T00:00:00.0000015Z"},
+                    {"tn", "2024-01-02T00:00:00.000000001Z", "2024-01-02T00:00:00.000000002Z"},
+                    {"d", "2024-01", "2024-02"}
+            };
+            final String[] predicates = {
+                    "# < :s", "# <= :s", "# > :s", "# >= :s", "# = :s", "# != :s", ":s < #", "# BETWEEN :s AND :e",
+                    "# BETWEEN :e AND :s", "# NOT BETWEEN :s AND :e", "# IN (:s, :e)"
+            };
+            final String[] joins = {"JOIN", "LEFT JOIN"};
+            final SqlExecutionContextImpl context = bindingContext();
+            for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jit);
+                for (String[] text : texts) {
+                    final String start = "'" + text[1] + "'";
+                    final String end = "'" + text[2] + "'";
+                    for (String predicate : predicates) {
+                        final String condition = predicate.replace("#", text[0]);
+                        for (String join : joins) {
+                            final String query = "SELECT g, count() n, sum(CASE WHEN # THEN 1 ELSE 0 END) k FROM (SELECT r.g, p.d, p.t2, p.tn~ FROM r "
+                                    + join + " p ON r.id = p.id) ORDER BY g";
+                            final String substituted = query.replace("~", ", " + start + " s, " + end + " e")
+                                    .replace("#", condition.replace(":s", "s").replace(":e", "e"));
+                            final String literal = query.replace("~", "").replace("#", condition.replace(":s", start).replace(":e", end));
+                            final String expected;
+                            try (RecordCursorFactory factory = engine.select(literal, context)) {
+                                expected = result(factory, context);
+                            }
+                            try (RecordCursorFactory factory = engine.select(substituted, context)) {
+                                assertFusedPlan(substituted, factory, context);
+                                Assert.assertEquals(substituted, expected, result(factory, context));
+                                Assert.assertEquals(substituted, expected, result(factory, context));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     @Test
     public void testNowIntervalChoosesTheBuildOnEveryExecution() throws Exception {

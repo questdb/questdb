@@ -352,9 +352,35 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 assertConversion(substituted.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 0);
                 final FunctionExpression copied = (FunctionExpression) rewriter.copy(substituted);
                 assertConversion(copied.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 0);
-                final FunctionExpression constantText = (FunctionExpression) rewriter.substituteColumn(column, 75,
-                        binder.bind(constant("'2024'"), input, null, sqlExecutionContext));
-                Assert.assertFalse(isConversion(constantText.argumentAt(1)));
+                // constant text a substitution places in the comparison converts as runtime text does, once per cursor,
+                // and reads as the literal: '2024-01' is its first instant
+                final BoundExpression month = binder.bind(constant("'2024-01'"), input, null, sqlExecutionContext);
+                final FunctionExpression constantText = (FunctionExpression) rewriter.substituteColumn(column, 75, month);
+                final FunctionExpression textConversion = (FunctionExpression) constantText.argumentAt(1);
+                Assert.assertTrue(textConversion.isConversion());
+                Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, TemporalReading.CEIL),
+                        textConversion.getOverload());
+                Assert.assertTrue(textConversion.argumentAt(0) instanceof ConstantExpression);
+                Assert.assertEquals(BoundExpression.CONSTANT, month.getFunctionFlags() & BoundExpression.CONSTANT);
+                Assert.assertEquals(month.getFunctionFlags() & ~BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT,
+                        textConversion.getFunctionFlags());
+                try (Function function = binder.instantiate(constantText, input, sqlExecutionContext)) {
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertTrue(function.getBool(timestampRecord(1, 1_704_067_199_999_999L)));
+                    Assert.assertFalse(function.getBool(timestampRecord(1, 1_704_067_200_000_000L)));
+                }
+                // a parameter no comparison reads receives constant text as it is, and converts it as it converts a
+                // literal
+                arguments.clear();
+                arguments.add(constant("'h'"));
+                arguments.add(constant("1"));
+                arguments.add(literal("s"));
+                final FunctionExpression shift = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                final FunctionExpression shiftedText = (FunctionExpression) rewriter.substituteColumn(shift, 75,
+                        binder.bind(constant("'2024-01'"), input, null, sqlExecutionContext));
+                Assert.assertTrue(shiftedText.argumentAt(2) instanceof ConstantExpression);
+                final FunctionExpression copiedText = (FunctionExpression) rewriter.copy(constantText);
+                Assert.assertSame(textConversion.getOverload(), ((FunctionExpression) copiedText.argumentAt(1)).getOverload());
                 try (Function function = binder.instantiate(substituted, input, sqlExecutionContext)) {
                     function.init(null, sqlExecutionContext);
                     Assert.assertTrue(function.getBool(timestampRecord(1, 1_704_153_600_000_000L)));

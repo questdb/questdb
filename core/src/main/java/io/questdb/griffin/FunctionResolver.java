@@ -351,14 +351,18 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * The conversion of argument {@code index} of a call of the overload, the one decision of the conversion of
-     * runtime-constant text, see {@link #convertTemporalText}: runtime-constant STRING or VARCHAR text that a TIMESTAMP
-     * or DATE parameter receives converts, unless the overload takes a cursor, which receives its arguments as they are,
-     * see {@link #coerceArguments}. Text a comparison compares with a TIMESTAMP or DATE operand, see
+     * temporal text, see {@link #convertTemporalText}: runtime-constant STRING or VARCHAR text that a TIMESTAMP or DATE
+     * parameter receives converts, unless the overload takes a cursor, which receives its arguments as they are, see
+     * {@link #coerceArguments}. Text a comparison compares with a TIMESTAMP or DATE operand, see
      * {@link FunctionFactory#getComparedTimestampIndex}, converts to the operand's type and reads as the comparison
-     * declares, see {@link FunctionFactory#getTemporalReading}; any other text converts to a TIMESTAMP or a DATE, as its
-     * parameter says.
+     * declares, see {@link FunctionFactory#getTemporalReading}, and so does constant text there, which reads as the same
+     * text written as a literal in the comparison: the binder brings a literal to the operand's precision before it
+     * converts, so only a rewrite that substitutes constant text into a bound comparison leaves constant text there, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}. Any other text converts to a TIMESTAMP or a DATE,
+     * as its parameter says.
      *
      * @param argumentType      the type of the argument
+     * @param isConstant        whether the argument is constant
      * @param isRuntimeConstant whether the argument is runtime constant
      * @param comparedType      the type of the argument the comparison compares it with, or
      *                          {@link ColumnType#UNDEFINED} when it compares none
@@ -366,8 +370,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * receives the argument as it is
      */
     public static @Nullable FunctionFactoryDescriptor conversionOf(FunctionFactoryDescriptor overload, int index, int argumentType,
-                                                                   boolean isRuntimeConstant, int comparedType) {
-        if (!isRuntimeConstant || !ColumnType.isVarcharOrString(argumentType) || index >= overload.getSigArgCount() || hasCursorParameter(overload)) {
+                                                                   boolean isConstant, boolean isRuntimeConstant, int comparedType) {
+        if (!isConstant && !isRuntimeConstant || !ColumnType.isVarcharOrString(argumentType) || index >= overload.getSigArgCount()
+                || hasCursorParameter(overload)) {
             return null;
         }
         final short parameterTypeTag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(index));
@@ -377,17 +382,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP || comparedType == ColumnType.DATE) {
             return TemporalTextFunctionFactory.of(argumentType, comparedType, overload.getFactory().getTemporalReading(index));
         }
-        return TemporalTextFunctionFactory.of(argumentType, parameterTypeTag, null);
+        return isRuntimeConstant ? TemporalTextFunctionFactory.of(argumentType, parameterTypeTag, null) : null;
     }
 
     /**
-     * Whether the arguments of a call of the overload need no conversion of runtime-constant text, see
-     * {@link #conversionOf}: a bound call records each conversion, so the call built from it receives converted text.
+     * Whether the arguments of a call of the overload need no conversion of temporal text, see {@link #conversionOf}: a
+     * bound call records each conversion, so the call built from it receives converted text.
      */
     public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, ObjList<Function> args) {
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (conversionOf(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != null) {
+            if (conversionOf(overload, i, arg.getType(), arg.isConstant(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != null) {
                 return false;
             }
         }
@@ -1855,7 +1860,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         for (int i = 0; i < count; i++) {
             final Function arg = args.getQuick(i);
             final int comparedType = comparedType(factory, args, i);
-            final FunctionFactoryDescriptor temporal = conversionOf(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
+            final FunctionFactoryDescriptor temporal = conversionOf(overload, i, arg.getType(), arg.isConstant(), arg.isRuntimeConstant(), comparedType);
             if (temporal != null) {
                 final FunctionFactoryDescriptor conversion = isPolicy ? temporal.getPolicyVariant() : temporal;
                 final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);

@@ -50,11 +50,13 @@ import java.util.Locale;
 
 /**
  * The conversion of runtime-constant text that a TIMESTAMP or DATE parameter receives, so the text parses once per
- * cursor rather than on every row. {@link io.questdb.griffin.FunctionResolver#conversionOf} decides it, and the bound
- * tree records it as a call of one of the descriptors {@link #of} gives over the text and the type the parameter
- * receives the text as, see {@link io.questdb.griffin.plan.logical.FunctionExpression#ofConversion}. The cache does not
- * register the factory, so SQL cannot call it. Each descriptor declares the type of the text it converts, STRING or
- * VARCHAR, and whether it converts to DATE or to a TIMESTAMP.
+ * cursor rather than on every row, and of constant text a rewrite substitutes into a comparison with a TIMESTAMP or
+ * DATE operand, which the binder did not bring to the operand's precision as it brings a literal.
+ * {@link io.questdb.griffin.FunctionResolver#conversionOf} decides it, and the bound tree records it as a call of one of
+ * the descriptors {@link #of} gives over the text and the type the parameter receives the text as, see
+ * {@link io.questdb.griffin.plan.logical.FunctionExpression#ofConversion}. The cache does not register the factory, so
+ * SQL cannot call it. Each descriptor declares the type of the text it converts, STRING or VARCHAR, and whether it
+ * converts to DATE or to a TIMESTAMP.
  * <p>
  * Text that a comparison compares with a TIMESTAMP or DATE operand converts at the operand's type and reads as the
  * comparison declares, see {@link TemporalReading}: it parses by the rule a text literal in the comparison parses by, at
@@ -160,7 +162,8 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     }
 
     private Function convert(Function text, int type, int position) {
-        assert ColumnType.isVarcharOrString(text.getType()) && text.isRuntimeConstant() : "runtime-constant text expected";
+        assert ColumnType.isVarcharOrString(text.getType()) && (text.isRuntimeConstant() || reading != null && text.isConstant())
+                : "runtime-constant text, or constant text a comparison reads, expected";
         assert (type == ColumnType.DATE) == isDate : "conversion to another type";
         if (reading == null) {
             return isLenient ? PolicyTextFunctionFactory.convert(text, type) : RuntimeConstFunction.wrapTemporalText(text, type, position);
