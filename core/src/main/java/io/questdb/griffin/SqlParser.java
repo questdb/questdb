@@ -1192,11 +1192,19 @@ public class SqlParser {
      * without an explicit alias is a wildcard, or a plain column reference that the parser named after its
      * column, whose name is at most 64 characters long, see
      * {@link #isNamedAfterReferencedColumn(CharSequence, CharSequence)}. Such names do not depend on the server
-     * version or the {@code cairo.sql.column.alias.*} settings, so a materialized view whose SQL names its
-     * columns maps them to its own columns by name. Any other
+     * version, so a materialized view whose SQL names its columns maps them to its own columns by name. Any other
      * unaliased column has a generated name, a duplicate name's suffix included. Wildcards and plain references
      * carry names up from subqueries, CTEs and join branches, so the walk covers those too. A model expanded
      * from a regular view is not part of the text; its columns reach the query as plain columns.
+     * <p>
+     * The answer depends on the {@code cairo.sql.column.alias.*} settings in effect: under the expression alias
+     * rules, the default, a {@code cairo.sql.column.alias.generated.max.size} below the length of a referenced
+     * column's name cuts the reference's name, which then counts as generated. Refresh asks again on every compile
+     * of the view's SQL, and nothing stores the answer, so changing these settings across that length, with a
+     * restart, switches an existing view between by-name and positional copy. A view whose columns differ from its
+     * SQL then gets the wrong values or turns invalid under positional copy, or NULL in a view column that holds
+     * the cut name under by-name copy. A SQL that aliases each column it references, as in
+     * {@code location_name AS location_name}, names its columns under any settings.
      */
     static boolean isNamingItsColumns(@Nullable IQueryModel model) {
         return findColumnWithGeneratedName(model) == null;
@@ -10627,7 +10635,10 @@ public class SqlParser {
     // without its table prefix, and without the suffix that tells a duplicate name apart. A column name longer than
     // the default cairo.sql.column.alias.generated.max.size does not count, whatever the current setting: the
     // default rules name such a reference after the column name cut to that size, and the setting can change
-    // between the view's CREATE and a refresh.
+    // between the view's CREATE and a refresh. That keeps the answer steady only across settings at or above the
+    // default: alias is the name the parse gave under the current settings, so a setting below a referenced
+    // name's length cuts that name, and the reference does not count either. Changing the setting across that
+    // length switches the view's copy between by-name and positional, see isNamingItsColumns().
     static boolean isNamedAfterReferencedColumn(CharSequence alias, CharSequence token) {
         final int lo = Chars.indexOfLastUnquoted(token, '.') + 1;
         return token.length() - lo <= PropServerConfiguration.COLUMN_ALIAS_GENERATED_MAX_SIZE_DEFAULT
