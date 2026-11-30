@@ -613,8 +613,12 @@ public class PartitionGeometry implements Closeable, Mutable {
     /**
      * Appends {@code partitionIndex}'s geometry as one full-snapshot record and returns the slot-3 word {@code _txn}
      * must publish for it.
+     *
+     * @param isLegacyRecord write the record in {@link PartitionGeometryFile#LEGACY_MAGIC} format, which a release
+     *                       from before the dedup sort version reads: on a downgrade start
+     *                       ({@link CairoConfiguration#isCommitModeAdaptiveDowngrade()})
      */
-    public long publish(int partitionIndex, long writerTxn, long seqTxn, long nowMicros, int commitMode) {
+    public long publish(int partitionIndex, long writerTxn, long seqTxn, long nowMicros, int commitMode, boolean isLegacyRecord) {
         final long partitionTimestamp = txReader.getPartitionTimestampByIndex(partitionIndex);
         final long nameTxn = txReader.getPartitionNameTxn(partitionIndex);
         final int slot = findResolved(partitionTimestamp, nameTxn);
@@ -674,7 +678,7 @@ public class PartitionGeometry implements Closeable, Mutable {
                     .put(", offset=").put(offset)
                     .put(']');
         }
-        final long size = geometryFile.append(ff, path, generation, offset, commitMode);
+        final long size = geometryFile.append(ff, path, generation, offset, commitMode, isLegacyRecord);
 
         resolved.setQuick(slot + RES_COMMITTED_RECORD_SIZE, size);
         resolved.setQuick(slot + RES_WRITER_TXN, writerTxn);

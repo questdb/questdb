@@ -716,7 +716,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 tableWriter.getTxn() + 1,
                 tableWriter.getCompositePartitionSeqTxn(),
                 tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                tableWriter.getFlushCommitMode()
+                tableWriter.getFlushCommitMode(),
+                tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
         );
 
         // The floor is the partition's OWN first piece, not the incoming o3TimestampMin, which under a rows-less
@@ -1637,7 +1638,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     tableWriter.getTxn() + 1,
                     tableWriter.getCompositePartitionSeqTxn(),
                     tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                    tableWriter.getFlushCommitMode()
+                    tableWriter.getFlushCommitMode(),
+                    tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
             );
             published = true;
         } finally {

@@ -11529,7 +11529,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     txWriter.getTxn() + 1,
                     getCompositePartitionSeqTxn(),
                     configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode()
+                    getFlushCommitMode(),
+                    configuration.isCommitModeAdaptiveDowngrade()
             );
             setGeometryRefRetiringGenerations(partitionTs, geometryRef);
         } else {
@@ -13516,7 +13517,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     txWriter.getTxn() + 1,
                     getCompositePartitionSeqTxn(),
                     configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode()
+                    getFlushCommitMode(),
+                    configuration.isCommitModeAdaptiveDowngrade()
             );
             setGeometryRefRetiringGenerations(partitionTs, geometryRef);
             // The partition ends up plain with fewer rows under the same name txn, and later in-place appends
@@ -13999,7 +14001,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode()
+                getFlushCommitMode(),
+                configuration.isCommitModeAdaptiveDowngrade()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
 
@@ -18409,7 +18412,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode()
+                getFlushCommitMode(),
+                configuration.isCommitModeAdaptiveDowngrade()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
     }
@@ -22274,7 +22278,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             txWriter.getTxn() + 1,
                             getCompositePartitionSeqTxn(),
                             configuration.getMicrosecondClock().getTicks(),
-                            getFlushCommitMode()
+                            getFlushCommitMode(),
+                            configuration.isCommitModeAdaptiveDowngrade()
                     );
                     txWriter.updatePartitionSizeByTimestamp(targetPartition, newLiveRows);
                     setGeometryRefRetiringGenerations(targetPartition, targetGeometryRef);
@@ -23380,7 +23385,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode()
+                getFlushCommitMode(),
+                configuration.isCommitModeAdaptiveDowngrade()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
     }

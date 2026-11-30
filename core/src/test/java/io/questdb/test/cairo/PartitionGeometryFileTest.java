@@ -66,6 +66,65 @@ public class PartitionGeometryFileTest extends AbstractTest {
     }
 
     @Test
+    public void testLegacyAppendWritesLegacyRecord() throws Exception {
+        final FilesFacade ff = FilesFacadeImpl.INSTANCE;
+        final java.io.File dir = temp.newFolder("legacy-append");
+        try (PartitionGeometryFile file = new PartitionGeometryFile(MemoryTag.NATIVE_DEFAULT); Path path = new Path()) {
+            path.of(dir.getAbsolutePath());
+            file.beginRecord(5, 17, 3);
+            file.addPiece(10, 20, 0, 30, 5, 100, 7);
+            file.addPiece(25, 40, 40, 30, 4, 200, UNSET);
+            file.addPiece(50, 60, 70, 10, 3, 300, 0);
+            file.setPhysicalRows(80);
+            file.setLiveRows(70);
+            file.setLastWriteMicros(400);
+            final long size = file.append(ff, path, 0, 0, CommitMode.NOSYNC, true);
+            Assert.assertEquals(PartitionGeometryFile.HEADER_SIZE + 3L * PartitionGeometryFile.LEGACY_PIECE_SIZE, size);
+            // The scratch buffer reads as the record on disk: the pieces stay, their dedup sort versions do not.
+            Assert.assertEquals(3, file.getPieceCount());
+            Assert.assertEquals(50, file.getPieceTimestampLo(2));
+            Assert.assertEquals(4, file.getPieceWriterTxn(1));
+            Assert.assertEquals(UNSET, file.getPieceDedupSortVersion(0));
+            // A current record appends right after the legacy one.
+            file.beginRecord(6, 18, 1);
+            file.addPiece(10, 60, 0, 70, 6, 500, 9);
+            final long second = file.append(ff, path, 0, size, CommitMode.NOSYNC, false);
+            Assert.assertEquals(PartitionGeometryFile.recordSize(1), second);
+
+            final ByteBuffer bytes = ByteBuffer.wrap(Files.readAllBytes(new java.io.File(dir, "_geometry.0").toPath()))
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            Assert.assertEquals(size + second, bytes.limit());
+            Assert.assertEquals(PartitionGeometryFile.LEGACY_MAGIC, bytes.getInt(PartitionGeometryFile.HEADER_OFFSET_MAGIC_32));
+            Assert.assertEquals(PartitionGeometryFile.MAGIC, bytes.getInt((int) size + PartitionGeometryFile.HEADER_OFFSET_MAGIC_32));
+
+            file.clear();
+            file.read(ff, path, 0, 0);
+            Assert.assertEquals(size, file.getReadRecordSize());
+            Assert.assertEquals(3, file.getPieceCount());
+            Assert.assertEquals(5, file.getWriterTxn());
+            Assert.assertEquals(17, file.getSeqTxn());
+            Assert.assertEquals(80, file.getPhysicalRows());
+            Assert.assertEquals(70, file.getLiveRows());
+            Assert.assertEquals(400, file.getLastWriteMicros());
+            final long[][] pieces = {{10, 20, 0, 30, 5, 100}, {25, 40, 40, 30, 4, 200}, {50, 60, 70, 10, 3, 300}};
+            for (int p = 0; p < pieces.length; p++) {
+                Assert.assertEquals(pieces[p][0], file.getPieceTimestampLo(p));
+                Assert.assertEquals(pieces[p][1], file.getPieceTimestampHi(p));
+                Assert.assertEquals(pieces[p][2], file.getPieceRowOffset(p));
+                Assert.assertEquals(pieces[p][3], file.getPieceRowCount(p));
+                Assert.assertEquals(pieces[p][4], file.getPieceWriterTxn(p));
+                Assert.assertEquals(pieces[p][5], file.getPieceLastWriteMicros(p));
+                Assert.assertEquals(UNSET, file.getPieceDedupSortVersion(p));
+            }
+
+            file.read(ff, path, 0, size);
+            Assert.assertEquals(1, file.getPieceCount());
+            Assert.assertEquals(9, file.getPieceDedupSortVersion(0));
+            Assert.assertEquals(second, file.getReadRecordSize());
+        }
+    }
+
+    @Test
     public void testLegacyRecordReadsWithUnsetVersions() throws Exception {
         final FilesFacade ff = FilesFacadeImpl.INSTANCE;
         final java.io.File dir = temp.newFolder("legacy");
@@ -156,13 +215,13 @@ public class PartitionGeometryFileTest extends AbstractTest {
             file.setPhysicalRows(80);
             file.setLiveRows(70);
             file.setLastWriteMicros(400);
-            final long size = file.append(ff, path, 2, 0, CommitMode.NOSYNC);
+            final long size = file.append(ff, path, 2, 0, CommitMode.NOSYNC, false);
             Assert.assertEquals(PartitionGeometryFile.HEADER_SIZE + 3L * PartitionGeometryFile.PIECE_SIZE, size);
             Assert.assertEquals(size, file.getRecordSize());
             // A second record appends past the first.
             file.beginRecord(6, 18, 1);
             file.addPiece(10, 60, 0, 70, 6, 500, 9);
-            final long second = file.append(ff, path, 2, size, CommitMode.NOSYNC);
+            final long second = file.append(ff, path, 2, size, CommitMode.NOSYNC, false);
 
             file.clear();
             file.read(ff, path, 2, 0);
