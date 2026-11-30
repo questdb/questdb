@@ -860,11 +860,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                Hash Join Light
-                                  condition: t3.k=t0.c
-                                    Hash Join Light
-                                      condition: t1.k=t0.k
-                            """,
+                                        Hash Join Light
+                                          condition: t3.k=t0.c
+                                            Hash Join Light
+                                              condition: t1.k=t0.k
+                                    """,
                             "filter: 0<c\n",
                             "filter: 0<k\n"
                     )
@@ -877,11 +877,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                Hash Join Light
-                                  condition: t3.k=t0.c
-                                    Hash Join Light
-                                      condition: t1.k=t0.k
-                            """,
+                                        Hash Join Light
+                                          condition: t3.k=t0.c
+                                            Hash Join Light
+                                              condition: t1.k=t0.k
+                                    """,
                             "filter: (c!=2 and 0<c)\n",
                             "Interval forward scan on: t0"
                     )
@@ -905,14 +905,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(
                             """
-                                Hash Join Light
-                                  condition: t3.k=t0.c
-                                    Hash Join Light
-                                      condition: t2.k=t1.k
-                                        Cross Join
-                                            Filter filter: c=1
-                                                LatestByDeferredListValuesFiltered
-                            """
+                                        Hash Join Light
+                                          condition: t3.k=t0.c
+                                            Hash Join Light
+                                              condition: t2.k=t1.k
+                                                Cross Join
+                                                    Filter filter: c=1
+                                                        LatestByDeferredListValuesFiltered
+                                    """
                     )
                     .withPlanNotContaining("Filter filter: t0.c=1")
                     .returns("count\n2\n");

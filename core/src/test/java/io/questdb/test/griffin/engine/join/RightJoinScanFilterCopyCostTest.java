@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -1309,6 +1310,194 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelReadParquetEnabled(savedParallel);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
                 inputRoot = savedInputRoot;
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstAndBooleanSubQueryWorkerFilterParity() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("CREATE TABLE flags (k INT, active BOOLEAN)");
+            execute("INSERT INTO flags VALUES (1, true), (2, false)");
+
+            final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
+            final int origJit = sqlExecutionContext.getJitMode();
+            try {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+
+                // 1) Two runtime-constant conjuncts + non-thread-safe DIRECT LIKE + cheap DIRECT copy:
+                // reproduces the QuaternaryAndBooleanFunction vs TernaryAndBooleanFunction mismatch
+                // between compileAndPruneDirectScanFilter()/conjoin() and FunctionParser worker clones.
+                final String twoRuntimeConstSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, sym FROM a
+                            WHERE ((id IS NULL AND false) OR $1 > 0)
+                              AND ((id IS NULL AND false) OR $2 > 0)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.sym LIKE 's%' AND sub.id IS NOT NULL
+                        ORDER BY sub.id, b.k
+                        """;
+                bindVariableService.clear();
+                bindVariableService.setInt(0, Numbers.INT_NULL);
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                try (RecordCursorFactory factory = select(twoRuntimeConstSql)) {
+                    final int[][] binds = {
+                            {Numbers.INT_NULL, Numbers.INT_NULL},
+                            {1, -1},
+                            {1, 1},
+                            {-1, 1},
+                            {1, 1},
+                    };
+                    final String[] expected = {
+                            "id\tk\n",
+                            "id\tk\n",
+                            "id\tk\n1\t1\n2\t2\n",
+                            "id\tk\n",
+                            "id\tk\n1\t1\n2\t2\n",
+                    };
+                    for (int i = 0; i < binds.length; i++) {
+                        bindVariableService.setInt(0, binds[i][0]);
+                        bindVariableService.setInt(1, binds[i][1]);
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory, cursor);
+                            planSink.of(factory, sqlExecutionContext);
+                            final String plan = planSink.getSink().toString();
+                            Assert.assertTrue(plan, countOccurrences(plan, "[state-shared]") >= 1);
+                        }
+                        Assert.assertEquals("iteration " + i, expected[i], sink.toString());
+                    }
+                }
+
+                // 2) Three runtime-constant conjuncts + non-thread-safe DIRECT LIKE:
+                // wraps TernaryAndBooleanFunction at the runtime-constant boundary identically.
+                final String threeRuntimeConstSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, sym FROM a
+                            WHERE ($1 > 0) AND ($2 > 0) AND ($1 + $2 > 1)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.sym LIKE 's%' AND sub.id IS NOT NULL
+                        ORDER BY sub.id, b.k
+                        """;
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                bindVariableService.setInt(1, 1);
+                try (RecordCursorFactory factory = select(threeRuntimeConstSql)) {
+                    sink.clear();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        println(factory, cursor);
+                        planSink.of(factory, sqlExecutionContext);
+                        final String plan = planSink.getSink().toString();
+                        Assert.assertTrue(plan, countOccurrences(plan, "[state-shared]") >= 1);
+                    }
+                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+                }
+
+                // 3) Bare scalar boolean subquery + non-thread-safe DIRECT LIKE:
+                // BooleanSubQueryFunction must stay unwrapped during boundary folding so offerStateTo()
+                // shares state for BOTH BooleanSubQueryFunction and ConstStartsWithStaticSymbolTableFunction.
+                final String singleBoolSubqSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, sym FROM a
+                            WHERE (SELECT active FROM flags WHERE k = 1 LIMIT 1)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.sym LIKE 's%'
+                        ORDER BY sub.id, b.k
+                        """;
+                try (RecordCursorFactory factory = select(singleBoolSubqSql)) {
+                    sink.clear();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        println(factory, cursor);
+                        planSink.of(factory, sqlExecutionContext);
+                        final String plan = planSink.getSink().toString();
+                        Assert.assertEquals(plan, 2, countOccurrences(plan, "[state-shared]"));
+                    }
+                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+                }
+
+                // 4) Two runtime constants + bare scalar boolean subquery + non-thread-safe DIRECT LIKE:
+                // CursorFunction must remain non-runtime-constant during boundary folding so the inner
+                // ($1 > 0 AND $2 > 0) boundary matches FunctionParser and offerStateTo() shares both states.
+                final String runtimeConstAndBoolSubqSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, sym FROM a
+                            WHERE ($1 > 0)
+                              AND ($2 > 0)
+                              AND (SELECT active FROM flags WHERE k = 1 LIMIT 1)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.sym LIKE 's%' AND sub.id IS NOT NULL
+                        ORDER BY sub.id, b.k
+                        """;
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                bindVariableService.setInt(1, 1);
+                try (RecordCursorFactory factory = select(runtimeConstAndBoolSubqSql)) {
+                    sink.clear();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        println(factory, cursor);
+                        planSink.of(factory, sqlExecutionContext);
+                        final String plan = planSink.getSink().toString();
+                        Assert.assertEquals(plan, 2, countOccurrences(plan, "[state-shared]"));
+                    }
+                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+
+                    bindVariableService.setInt(0, 0);
+                    sink.clear();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        println(factory, cursor);
+                    }
+                    Assert.assertEquals("id\tk\n", sink.toString());
+                }
+
+                // 5) Two bare scalar boolean subqueries + non-thread-safe DIRECT LIKE:
+                // both subqueries and LIKE must share state with worker clones.
+                final String twoBoolSubqSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, sym FROM a
+                            WHERE (SELECT active FROM flags WHERE k = 1 LIMIT 1)
+                              AND (SELECT active FROM flags WHERE k = 1 LIMIT 1)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.sym LIKE 's%'
+                        ORDER BY sub.id, b.k
+                        """;
+                try (RecordCursorFactory factory = select(twoBoolSubqSql)) {
+                    sink.clear();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        println(factory, cursor);
+                        planSink.of(factory, sqlExecutionContext);
+                        final String plan = planSink.getSink().toString();
+                        Assert.assertEquals(plan, 3, countOccurrences(plan, "[state-shared]"));
+                    }
+                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+                }
+
+                // 6) Non-boolean scalar subquery still fails immediately at the leaf before rhs DIRECT error.
+                final String nonBoolSubqSql = """
+                        SELECT sub.id, b.k
+                        FROM (
+                            SELECT id, s FROM a
+                            WHERE (SELECT k FROM flags WHERE k = 1 LIMIT 1)
+                        ) sub
+                        RIGHT JOIN b ON sub.id = b.k
+                        WHERE sub.s ~ '('
+                        """;
+                assertException(nonBoolSubqSql, nonBoolSubqSql.indexOf("SELECT k"), "boolean expression expected");
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setParallelFilterEnabled(origParallel);
+                sqlExecutionContext.setJitMode(origJit);
             }
         });
     }

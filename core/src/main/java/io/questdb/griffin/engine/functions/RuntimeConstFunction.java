@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.ObjList;
 
 /**
  * Wraps a runtime-constant subtree of a fixed-width scalar type, evaluates it once per cursor in
@@ -53,6 +54,35 @@ import io.questdb.griffin.SqlExecutionContext;
  * Transparent in plans ({@link #toPlan(PlanSink)} delegates to the argument).
  */
 public interface RuntimeConstFunction extends UnaryFunction {
+
+    /**
+     * Folds maximal runtime-constant operands at a non-runtime-constant boundary so each
+     * evaluates once per cursor instead of per row. When every operand is constant or runtime
+     * constant (with at least one runtime constant), the enclosing operator is itself runtime
+     * constant and wrapping is deferred to the outer boundary.
+     */
+    static void foldBoundaryArgs(ObjList<Function> args, int argCount) {
+        boolean allConstOrRuntimeConst = true;
+        boolean anyRuntimeConst = false;
+        for (int i = 0; i < argCount; i++) {
+            final Function arg = args.getQuick(i);
+            final boolean argRuntimeConst = arg != null && arg.isRuntimeConstant();
+            if (arg == null || (!argRuntimeConst && !arg.isConstant())) {
+                allConstOrRuntimeConst = false;
+            } else if (argRuntimeConst) {
+                // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
+                anyRuntimeConst = true;
+            }
+        }
+        if (anyRuntimeConst && !allConstOrRuntimeConst) {
+            for (int i = 0; i < argCount; i++) {
+                final Function arg = args.getQuick(i);
+                if (isFoldable(arg)) {
+                    args.setQuick(i, newInstance(arg));
+                }
+            }
+        }
+    }
 
     /**
      * True if the function is worth folding: runtime constant (but not compile-time constant), of a

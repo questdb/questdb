@@ -81,6 +81,7 @@ import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
+import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
@@ -3865,7 +3866,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     lastPrunedFilterExpr = lhsExpr;
                     return lhsFunc;
                 }
-                final Function combined = conjoin(lhsFunc, rhsFunc, node.position, executionContext);
+                final Function combined = conjoin(
+                        lhsFunc,
+                        lhsExpr.position,
+                        rhsFunc,
+                        rhsExpr.position,
+                        node.position,
+                        executionContext
+                );
                 lhsFunc = null;
                 rhsFunc = null;
                 node.lhs = lhsExpr;
@@ -3958,7 +3966,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             lastPrunedFilterExpr = filterExpr;
             return filter;
         }
-        return compileAndPruneDirectScanFilter(filterExpr, metadata, executionContext, false);
+        final Function filter = compileAndPruneDirectScanFilter(filterExpr, metadata, executionContext, false);
+        if (filter != null && !isBoolean(filter.getType())) {
+            // Every sibling of a scalar boolean CURSOR leaf was pruned, so it surfaced as the root.
+            try {
+                final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, lastPrunedFilterExpr.position);
+                assert coerced != null;
+                return coerced;
+            } catch (Throwable th) {
+                Misc.free(filter, th);
+                throw th;
+            }
+        }
+        return filter;
     }
 
     @Nullable
@@ -4058,12 +4078,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // have assigned BOOLEAN in FunctionParser (see generateJoinedTableGate).
                 filter.assignType(BOOLEAN, executionContext.getBindVariableService());
             }
-            if (isBoolean(filter.getType())) {
+            if (isBoolean(filter.getType()) || BooleanSubQueryFunction.isCoercible(filter)) {
+                // Leave a scalar boolean CURSOR unwrapped while inside AND so conjoin() folds
+                // runtime-constant siblings before BooleanSubQueryFunction coercion, matching
+                // FunctionParser.visit() -> createFunction().
                 return filter;
-            }
-            final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);
-            if (coerced != null) {
-                return coerced;
             }
             throw SqlException.$(expr.position, "boolean expression expected");
         } catch (Throwable th) {
@@ -10539,8 +10558,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 final int physicalJoinType = joinType == IQueryModel.JOIN_RIGHT_OUTER && isMasterNullRejected
                                         ? IQueryModel.JOIN_INNER
                                         : joinType == IQueryModel.JOIN_FULL_OUTER && isMasterNullRejected
-                                        ? IQueryModel.JOIN_LEFT_OUTER
-                                        : joinType;
+                                          ? IQueryModel.JOIN_LEFT_OUTER
+                                          : joinType;
                                 downgradedThisJoin = physicalJoinType != joinType;
                                 final boolean physicalImpliedKey = physicalJoinType != IQueryModel.JOIN_INNER && isImpliedKeyOuterJoin;
                                 boolean isMasterOnlyJoinFilter = false;
@@ -17941,10 +17960,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // The AND of two compiled conditions, which owns both once it returns: AndFunctionFactory makes the function that
-    // FunctionParser compiles for lhs AND rhs, and folds a constant side. Returns rhs when lhs is null.
+    // FunctionParser compiles for lhs AND rhs, folding constants and runtime-constant boundaries identically.
+    // Returns rhs when lhs is null.
     private Function conjoin(
             @Nullable Function lhs,
             Function rhs,
+            int position,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return conjoin(lhs, position, rhs, position, position, executionContext);
+    }
+
+    private Function conjoin(
+            @Nullable Function lhs,
+            int lhsPosition,
+            Function rhs,
+            int rhsPosition,
             int position,
             SqlExecutionContext executionContext
     ) throws SqlException {
@@ -17954,9 +17985,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ObjList<Function> args = new ObjList<>(2);
         args.add(lhs);
         args.add(rhs);
+        // Fold runtime-constant boundaries before CURSOR -> BooleanSubQueryFunction coercion,
+        // matching FunctionParser.visit() -> createFunction() so main and per-worker filters
+        // always share the exact same Function tree shape.
+        RuntimeConstFunction.foldBoundaryArgs(args, 2);
+        for (int i = 0; i < 2; i++) {
+            final Function arg = args.getQuick(i);
+            if (!isBoolean(arg.getType())) {
+                final Function coerced = BooleanSubQueryFunction.maybeWrap(arg, i == 0 ? lhsPosition : rhsPosition);
+                assert coerced != null;
+                args.setQuick(i, coerced);
+            }
+        }
         final IntList argPositions = new IntList(2);
-        argPositions.add(position);
-        argPositions.add(position);
+        argPositions.add(lhsPosition);
+        argPositions.add(rhsPosition);
         return AND_FUNCTION_FACTORY.newInstance(position, args, argPositions, configuration, executionContext);
     }
 

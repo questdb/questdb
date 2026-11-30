@@ -495,11 +495,6 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             mutableArgs.setPos(argCount);
             mutableArgPositions.clear();
             mutableArgPositions.setPos(argCount);
-            // The function about to be created is runtime constant iff every arg is constant or
-            // runtime constant and at least one is runtime constant (mirrors the function base
-            // classes). Used below to fold runtime-constant subtrees at boundaries only.
-            boolean allConstOrRuntimeConst = true;
-            boolean anyRuntimeConst = false;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
@@ -524,26 +519,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     Misc.freeObjList(mutableArgs, ex);
                     throw ex;
                 }
-
-                final boolean argRuntimeConst = arg != null && arg.isRuntimeConstant();
-                if (arg == null || (!argRuntimeConst && !arg.isConstant())) {
-                    allConstOrRuntimeConst = false;
-                } else if (argRuntimeConst) {
-                    // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
-                    anyRuntimeConst = true;
-                }
             }
-            // At a boundary (the new function is not runtime constant), each runtime-constant arg is
-            // a maximal runtime-constant subtree: wrap it so it evaluates once per cursor, not per
-            // row. Skipped when the parent is runtime constant, so only the topmost node is wrapped.
-            if (!(allConstOrRuntimeConst && anyRuntimeConst)) {
-                for (int n = 0; n < argCount; n++) {
-                    final Function arg = mutableArgs.getQuick(n);
-                    if (RuntimeConstFunction.isFoldable(arg)) {
-                        mutableArgs.setQuick(n, RuntimeConstFunction.newInstance(arg));
-                    }
-                }
-            }
+            RuntimeConstFunction.foldBoundaryArgs(mutableArgs, argCount);
             functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
         }
         positionStack.push(node.position);

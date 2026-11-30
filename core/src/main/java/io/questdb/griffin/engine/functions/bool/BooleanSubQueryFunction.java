@@ -70,6 +70,22 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
     }
 
     /**
+     * Returns {@code true} when {@code function} is a CURSOR-typed scalar sub-query yielding
+     * exactly one BOOLEAN column, so {@link #maybeWrap(Function, int)} will succeed.
+     */
+    public static boolean isCoercible(Function function) {
+        if (!ColumnType.isCursor(function.getType())) {
+            return false;
+        }
+        final RecordCursorFactory factory = function.getRecordCursorFactory();
+        if (factory == null) {
+            return false;
+        }
+        final RecordMetadata metadata = factory.getMetadata();
+        return metadata.getColumnCount() == 1 && ColumnType.tagOf(metadata.getColumnType(0)) == ColumnType.BOOLEAN;
+    }
+
+    /**
      * Wraps a CURSOR-typed function in a {@link BooleanSubQueryFunction} when the underlying
      * sub-query yields exactly one BOOLEAN column, making it usable in boolean expression
      * context. Returns {@code null} when the function is not coercible; the caller then reports
@@ -80,16 +96,8 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
      * @return the boolean adapter, or {@code null} if the function is not a scalar boolean cursor
      */
     public static @Nullable Function maybeWrap(Function function, int position) {
-        if (!ColumnType.isCursor(function.getType())) {
-            return null;
-        }
-        final RecordCursorFactory factory = function.getRecordCursorFactory();
-        if (factory == null) {
-            return null;
-        }
-        final RecordMetadata metadata = factory.getMetadata();
-        if (metadata.getColumnCount() == 1 && ColumnType.tagOf(metadata.getColumnType(0)) == ColumnType.BOOLEAN) {
-            return new BooleanSubQueryFunction(factory, function, position);
+        if (isCoercible(function)) {
+            return new BooleanSubQueryFunction(function.getRecordCursorFactory(), function, position);
         }
         return null;
     }
