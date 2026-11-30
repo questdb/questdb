@@ -670,6 +670,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             return generateSelectOneShot(model, compiledSubqueries.getQuick(compiled), executionContext, false);
         }
         final int first = subqueries.size();
+        final int keyMark = binder.keyMark();
         final Subquery subquery;
         binder.enterConsumedSubquery();
         try {
@@ -677,6 +678,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } finally {
             binder.exitConsumedSubquery();
         }
+        binder.validateKeys(keyMark);
         for (int i = first, n = subqueries.size(); i < n; i++) {
             optimiseSubquery(subqueries.getQuick(i), executionContext);
         }
@@ -3240,6 +3242,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final SqlCompilerImpl previous = functionParser.swapCompiler(this);
         try {
             root = binder.bind(model, this, executionContext);
+            binder.validateKeys(0);
         } catch (SqlException e) {
             nonDeterministicCalls.rejectCreated(functionResolver, executionContext);
             throw e;

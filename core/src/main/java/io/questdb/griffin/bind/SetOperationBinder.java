@@ -68,10 +68,10 @@ final class SetOperationBinder {
     /**
      * Resolves the output column types into {@code targetTypes} and records on the plan whether it casts its branches,
      * their cast types and its SYMBOL columns. An operation that keys the rows of its inputs, see
-     * {@link io.questdb.griffin.plan.logical.SetOperationKind#isRowKeyed}, rejects a column a map key cannot hold, see
-     * {@link #keyPosition}.
+     * {@link io.questdb.griffin.plan.logical.SetOperationKind#isRowKeyed}, records each column as a key, see
+     * {@link BindContext#addKey}, at {@link #keyPosition}.
      */
-    static void resolveTypes(SetOperationPlan plan, IntList targetTypes) throws SqlException {
+    static void resolveTypes(BindContext ctx, SetOperationPlan plan, IntList targetTypes) throws SqlException {
         final OutputSchema left = plan.getLeft().getOutput();
         final OutputSchema right = plan.getRight().getOutput();
         if (left.getColumnCount() != right.getColumnCount()) {
@@ -97,7 +97,7 @@ final class SetOperationBinder {
         }
         if (plan.getOperation().isRowKeyed()) {
             for (int i = 0, n = targetTypes.size(); i < n; i++) {
-                BindContext.validateKeyType(targetTypes.getQuick(i), keyPosition(plan, i));
+                ctx.addKey(targetTypes.getQuick(i), keyPosition(plan, i));
             }
         }
     }

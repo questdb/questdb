@@ -277,6 +277,22 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
+     * The mark of the keys bound so far, from which {@link #validateKeys} checks the keys of a query bound after it.
+     */
+    public int keyMark() {
+        return ctx.keyMark();
+    }
+
+    /**
+     * Rejects the first key bound since {@code mark}, see {@link #keyMark}, of a type a map key cannot hold. The caller
+     * runs it once the query those keys belong to has bound, so the binding error of any expression of the query
+     * comes first.
+     */
+    public void validateKeys(int mark) throws SqlException {
+        ctx.validateKeys(mark);
+    }
+
+    /**
      * Makes a computed column's alias resolvable by later columns; a plain column alias names its input column.
      */
     private static void exposeProjectionReference(OutputSchema scope, ProjectPlan project, CharSequence alias, OutputSchema source) {
@@ -751,7 +767,7 @@ public final class SqlBinder implements Mutable {
             final SetOperationPlan operation = ctx.planNodes.setOperations.next().of(
                     result, right, setOperationKind(branch.getSetOperationType()), branch.getModelPosition(), next.getModelPosition(), !continuesUnion
             );
-            SetOperationBinder.resolveTypes(operation, tmpOutputColumns);
+            SetOperationBinder.resolveTypes(ctx, operation, tmpOutputColumns);
             for (int i = 0, n = tmpOutputColumns.size(); i < n; i++) {
                 operation.getOutput().add(ctx.planNodes.nextColumnId(), result.getOutput().getColumnName(i), tmpOutputColumns.getQuick(i), result.getOutput().isVisible(i));
                 operation.getOutput().setSymbolTableStatic(i, SetOperationBinder.isSymbolTableStatic(operation, i));

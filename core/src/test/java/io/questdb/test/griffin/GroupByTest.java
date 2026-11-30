@@ -3467,6 +3467,32 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyOfUnsupportedTypeRejectedAfterBindingErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            final String texts = "(SELECT ts, x, current_schemas(true) c FROM t)";
+            final String[] queries = {
+                    "SELECT x, row_number() OVER (PARTITION BY nosuchfn(x)) rn FROM t",
+                    "SELECT x, row_number() OVER (PARTITION BY current_schemas(true), nosuchfn(x)) rn FROM t",
+                    "SELECT x, row_number() OVER (PARTITION BY current_schemas(true)) rn, nosuchfn(x) y FROM t",
+                    "SELECT nosuchfn(x) k, count() n FROM t GROUP BY k",
+                    "SELECT current_schemas(true) c, count() n FROM t GROUP BY c, nosuchfn(x)",
+                    "SELECT ts, c, nosuchfn(x) y, count() n FROM " + texts + " SAMPLE BY 1h",
+                    "SELECT DISTINCT nosuchfn(x) FROM t",
+                    "SELECT DISTINCT current_schemas(true) c, nosuchfn(x) FROM t",
+                    "SELECT a.x FROM t a JOIN t b ON nosuchfn(a.x) = b.x",
+                    "SELECT a.x FROM " + texts + " a JOIN " + texts + " b ON a.c = b.c AND nosuchfn(a.x) > 0",
+                    "SELECT a.x FROM " + texts + " a JOIN " + texts + " b ON a.c = b.c WHERE nosuchfn(a.x) > 0",
+                    "SELECT current_schemas(true) c FROM t UNION SELECT nosuchfn(x) FROM t",
+                    "SELECT nosuchfn(x) FROM (SELECT x, current_schemas(true) c FROM t EXCEPT SELECT x, current_schemas(true) c FROM t)",
+            };
+            for (String sql : queries) {
+                assertException(sql, sql.indexOf("nosuchfn"), "unknown function name: nosuchfn(LONG)");
+            }
+        });
+    }
+
+    @Test
     public void testKeyOfUnsupportedTypeRejected() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -3499,10 +3525,19 @@ public class GroupByTest extends AbstractCairoTest {
                     {"SELECT r, count() n FROM " + records, "r,", "key type is not supported: RECORD"},
                     {"SELECT DISTINCT r FROM " + records, "r FROM", "key type is not supported: RECORD"},
                     {"SELECT x, row_number() OVER (PARTITION BY r) rn FROM " + records, "r)", "key type is not supported: RECORD"},
+                    {"SELECT * FROM t PIVOT (count() FOR x IN (SELECT DISTINCT current_schemas(true) c FROM t))", "current_schemas", "key type is not supported: text[]"},
             };
             for (String[] c : cases) {
                 assertException(c[0], c[0].indexOf(c[1]), c[2]);
             }
+            assertQuery("SELECT * FROM (SELECT x FROM t) PIVOT (count() FOR x IN (SELECT DISTINCT x FROM t ORDER BY x))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            1\t2
+                            1\t1
+                            """);
             assertQuery("SELECT ts, x, count() n FROM t SAMPLE BY 1h")
                     .noLeakCheck()
                     .noRandomAccess()

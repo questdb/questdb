@@ -2732,12 +2732,22 @@ public class DeclareTest extends AbstractSqlParserTest {
             // window. Code generation compiles the keys in order, so it compiles the copy and then
             // reports the unknown function in the next key. Left in place, the declaration's node
             // has no model once FROM took it, and code generation trips over it before it reaches
-            // that key. The second key is there to end the compilation with an error: nothing
-            // refuses a declared sub-query key on its own yet, and the partition key sink throws
-            // on its CURSOR type.
+            // that key. The second key is there to end the compilation with an error that binding
+            // reports before it refuses the first key's CURSOR type, which no map key holds, see
+            // testDeclareVariableAsSubQueryKeyRejected.
             assertQuery("DECLARE @q := (SELECT 1L x) WITH c AS (SELECT * FROM @q) SELECT x, row_number() OVER (PARTITION BY @q, nosuchfn(x)) FROM c")
                     .noLeakCheck()
                     .fails(103, "unknown function name: nosuchfn(LONG)");
+        });
+    }
+
+    @Test
+    public void testDeclareVariableAsSubQueryKeyRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            final String partitioned = "DECLARE @q := (SELECT 1L x) SELECT x, row_number() OVER (PARTITION BY @q) FROM long_sequence(3)";
+            assertException(partitioned, partitioned.indexOf("SELECT 1L"), "key type is not supported: CURSOR");
+            final String laterError = "DECLARE @q := (SELECT 1L x) SELECT x, row_number() OVER (PARTITION BY @q) FROM long_sequence(3) WHERE nosuchfn(x)";
+            assertException(laterError, laterError.indexOf("nosuchfn"), "unknown function name: nosuchfn(LONG)");
         });
     }
 

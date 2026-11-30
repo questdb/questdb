@@ -111,6 +111,8 @@ final class BindContext implements Mutable {
     // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
     private final BindScopeStack scopes;
+    // type and position of each key the statement binds that a map key cannot hold, see addKey()
+    private final IntList unsupportedKeys = new IntList();
     /**
      * The query block being bound is a set-operation branch: the set operation binds the trailing
      * ORDER BY and LIMIT the parser places on its last branch, so no branch binds them itself. Every query level
@@ -169,6 +171,7 @@ final class BindContext implements Mutable {
         rowCountCalls.clear();
         syntheticNodes.clear();
         windowSyntax.clear();
+        unsupportedKeys.clear();
         isSetOperationBranch = false;
     }
 
@@ -304,17 +307,6 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Rejects, at {@code position}, a key of a type that a map key cannot hold, see
-     * {@link RecordSinkFactory#isSupportedColumnType}: GROUP BY, SAMPLE BY, DISTINCT, PARTITION BY, a hash or temporal
-     * join and a set operation other than UNION ALL key their rows in a map.
-     */
-    static void validateKeyType(int type, int position) throws SqlException {
-        if (!RecordSinkFactory.isSupportedColumnType(type)) {
-            throw SqlException.$(position, "key type is not supported: ").put(ColumnType.nameOf(type));
-        }
-    }
-
-    /**
      * The scope expressions over a window input bind in: every input column, hidden ones included, except that a
      * column the name resolves to shadows a hidden column of its name, as a source column shadows a computed column
      * named after it.
@@ -337,6 +329,19 @@ final class BindContext implements Mutable {
     private static int argumentReadType(FunctionExpression count, int argumentType) {
         return ColumnType.isGeoHash(argumentType) || ColumnType.isDecimal(argumentType) ? argumentType
                 : FunctionFactoryDescriptor.toTypeTag(count.getOverload().getArgTypeWithFlags(0));
+    }
+
+    /**
+     * Records a key of the statement at {@code position}, the expression that computes it: GROUP BY, SAMPLE BY,
+     * DISTINCT, PARTITION BY, a hash or temporal join and a set operation other than UNION ALL key their rows in a map.
+     * A key of a type a map key cannot hold, see {@link RecordSinkFactory#isSupportedColumnType}, fails once the
+     * statement has bound, see {@link #validateKeys}, so the binding error of any of its expressions comes first.
+     */
+    void addKey(int type, int position) {
+        if (!RecordSinkFactory.isSupportedColumnType(type)) {
+            unsupportedKeys.add(type);
+            unsupportedKeys.add(position);
+        }
     }
 
     void addProjection(ProjectPlan project, BoundExpression expression, OutputSchema nestedSchema, CharSequence requestedName, boolean isVisible) {
@@ -576,6 +581,14 @@ final class BindContext implements Mutable {
     }
 
     /**
+     * The number of keys recorded so far that a map key cannot hold, see {@link #addKey}: the mark from which
+     * {@link #validateKeys} rejects the keys of a statement bound after it.
+     */
+    int keyMark() {
+        return unsupportedKeys.size();
+    }
+
+    /**
      * The function binding built for the bound root, which the preparations own until code generation adopts it.
      */
     Function preparedRoot(BoundExpression root) {
@@ -678,6 +691,16 @@ final class BindContext implements Mutable {
         }
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             scope.intrinsicTimestampColumnIds.remove(output.getColumnId(i));
+        }
+    }
+
+    /**
+     * Rejects the first key recorded from {@code mark} on that a map key cannot hold, see {@link #addKey}, at the
+     * expression that computes it. Runs once the statement those keys belong to has bound.
+     */
+    void validateKeys(int mark) throws SqlException {
+        if (unsupportedKeys.size() > mark) {
+            throw SqlException.$(unsupportedKeys.getQuick(mark + 1), "key type is not supported: ").put(ColumnType.nameOf(unsupportedKeys.getQuick(mark)));
         }
     }
 
