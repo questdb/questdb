@@ -403,6 +403,12 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Text reads as an instant or as intervals by the rule of the function that reads
+                                    // it, which getLong() does not share: it reads '2024' as 2024, where an IN searches
+                                    // the year.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
@@ -439,6 +445,10 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Same as the TIMESTAMP arm: text reads by the rule of its function.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
