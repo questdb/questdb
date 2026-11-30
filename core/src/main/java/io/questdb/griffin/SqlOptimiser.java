@@ -6179,16 +6179,19 @@ public class SqlOptimiser implements Mutable {
             if (model.getUnionModel() != null) {
                 return -1;
             }
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null || model.getJoinModels().size() > 1) {
+            final IQueryModel nested = model.getNestedModel();
+            if (ast == null || ast.type != LITERAL || nested == null || nested.getJoinModels().size() > 1) {
                 return -1;
             }
-            column = findOutputColumn(model, ast.token);
-            if (column == null) {
-                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
-                if (alias != null) {
-                    column = model.getAliasToColumnMap().get(alias);
-                }
+            // NONE and DISTINCT layers pass their nested model's columns through unchanged (NONE's
+            // copyColumnsFrom copies the nested QueryColumn with its stale AST), so resolve by output
+            // name there and evaluate the alias mapping only on projecting layers.
+            final int selectModelType = model.getSelectModelType();
+            model = nested;
+            if (selectModelType == SELECT_MODEL_NONE || selectModelType == SELECT_MODEL_DISTINCT) {
+                column = model.getAliasToColumnMap().get(column.getName());
+            } else {
+                column = findOutputColumn(model, ast.token);
             }
         }
         return column != null ? column.getColumnType() : -1;

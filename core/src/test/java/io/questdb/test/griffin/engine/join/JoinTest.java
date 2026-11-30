@@ -11320,6 +11320,114 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTransitiveFilterSwappedAliases() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            // VARCHAR/SYMBOL swap: r.sym is really VARCHAR (vk), so l.sym = 5 must not copy onto vk
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "(SELECT vk AS sym, sym AS vk, id FROM tf_n) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "(SELECT vk AS sym, sym AS vk, id FROM tf_l) l JOIN (SELECT sym AS vk, vk AS sym, id FROM tf_r) r ON l.vk = r.sym WHERE l.vk = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            // predicate pushed into the join from an enclosing query (moveWhereInsideSubQueries path)
+            assertTransitiveFilter("SELECT lid, rid FROM (SELECT l.sym, l.id lid, r.id rid FROM tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym) WHERE sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // TIMESTAMP/TIMESTAMP_NS swap: numeric filter must not copy across units
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT tn AS t, t AS tn, id FROM tf_r) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t AS tn, tn AS t, id FROM tf_r) r ON l.tn = r.tn WHERE l.tn = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+            assertTransitiveFilter(select + "(SELECT tn AS t, t AS tn, id FROM tf_l) l JOIN tf_r r ON l.t = r.t WHERE l.t = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+
+            // STRING/SYMBOL swap with '05' data: copying onto SYMBOL would drop '05', copying onto STRING would fail on 's2'
+            assertTransitiveFilter(select + "tf_n l JOIN (SELECT sym AS s, s AS sym, id FROM tf_r) r ON l.s = r.s WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT s AS sym, sym AS s, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "s=5", 0);
+
+            // LEFT JOIN: a wrong copied filter fails on 's2' or turns matching rows into NULL-extended rows
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN (SELECT tn AS t, t AS tn, id FROM tf_r) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+
+            // VIEW
+            execute("CREATE VIEW v_swap_r AS (SELECT vk AS sym, sym AS vk, tn AS t, t AS tn, id FROM tf_r)");
+            assertTransitiveFilter(select + "tf_l l JOIN v_swap_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN v_swap_r r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+
+            // CTE (single-use and shared multi-use via QueryModelWrapper)
+            assertTransitiveFilter("WITH v AS (SELECT vk AS sym, sym AS vk, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter("WITH v AS (SELECT tn AS t, t AS tn, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter("WITH v AS (SELECT vk AS sym, sym AS vk, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.sym = r.sym JOIN v r2 ON r.id = r2.id WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Qualified table references and mixed-case swapped aliases
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t.vk AS sym, t.sym AS vk, t.id FROM tf_r t) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t.tn AS t, t.t AS tn, t.id FROM tf_r t) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS Sym, sym AS Vk, id FROM tf_r) r ON l.sym = r.Sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Nested double-swap (swapped back to the original type -> filter copies) and triple-swap (net swapped -> skipped)
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym AS vk, vk AS sym, id FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r)) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "sym='5'", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT tn AS t, t AS tn, id FROM (SELECT tn AS t, t AS tn, id FROM tf_r)) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t\n", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM (SELECT sym AS vk, vk AS sym, id FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r))) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // WHERE, ORDER BY, LIMIT, DISTINCT, GROUP BY, and WINDOW layers over swapped aliases
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r WHERE id > 0) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT * FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r) WHERE id > 0) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r ORDER BY id DESC LIMIT 10) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r ORDER BY s DESC) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT DISTINCT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT DISTINCT vk AS sym, sym AS vk, max(id) id FROM tf_r GROUP BY vk, sym) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, max(id) id FROM tf_r GROUP BY vk, sym) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id, row_number() OVER () rn FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0, true);
+
+            // Ordinary rename and same-type swap still resolve the true underlying type and copy the filter
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym AS k, id FROM tf_r) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "sym='5'", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t AS ts2, id FROM tf_r) r ON l.t = r.ts2 WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t\n", 2);
+            execute("CREATE TABLE tf_same (t1 TIMESTAMP, t2 TIMESTAMP, id INT)");
+            execute("INSERT INTO tf_same VALUES ('1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:01.000000Z', 4), ('2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z', 1)");
+            assertTransitiveFilter(select + "tf_same l JOIN (SELECT t2 AS t1, t1 AS t2, id FROM tf_same) r ON l.t1 = r.t1 WHERE l.t1 = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t2", 1);
+            assertTransitiveFilter(select + "tf_same l JOIN (SELECT t2 AS t1, t1 AS t2, id FROM tf_same) r ON l.t1 = r.t1 WHERE l.t1 = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t1", 1);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSwappedAliasesOuterJoinNullRejection() throws Exception {
+        // SHORT has no NULL sentinel (NullRecord yields 0), so "= 0" does NOT reject NULL-extended
+        // outer-join rows on a SHORT column, whereas INT uses Integer.MIN_VALUE and DOES reject them.
+        // Swapping SHORT and INT aliases verifies isNullRejectingJoinConstant inspects the real type.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE oj_l (k SHORT, n INT, id INT)");
+            execute("INSERT INTO oj_l VALUES (0::SHORT, 0, 1), (2::SHORT, 2, 2)");
+            execute("CREATE TABLE oj_r (k SHORT, n INT, id INT)");
+            execute("INSERT INTO oj_r VALUES (0::SHORT, 0, 1), (3::SHORT, 3, 3)");
+
+            // Real type of l.n is SHORT: NULL-extended row (null, 3) satisfies l.n = 0, so r.k = 0 must NOT be pushed
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k AS n, n AS k, id FROM oj_l) l RIGHT JOIN oj_r r ON l.n = r.k WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k AS n, n AS k, id FROM oj_l) l FULL OUTER JOIN oj_r r ON l.n = r.k WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+
+            // Real type of l.k is INT: l.k = 0 rejects NULL-extended rows, so r.n = 0 IS pushed onto oj_r
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n AS k, k AS n, id FROM oj_l) l RIGHT JOIN oj_r r ON l.k = r.n WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n AS k, k AS n, id FROM oj_l) l FULL OUTER JOIN oj_r r ON l.k = r.n WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+        });
+    }
+
+    @Test
     public void testTypeMismatch() throws Exception {
         testTypeMismatch0(false);
     }
