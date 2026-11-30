@@ -27,10 +27,12 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.DirectLongLongSortedList;
@@ -47,7 +49,9 @@ import org.junit.Test;
  * Parallel queries over string-like functions that the engine reads in a type other than
  * their own. STRING, VARCHAR, SYMBOL and CHAR functions convert such reads through
  * per-instance sinks, so the engine must give every worker its own function instance.
- * A shared instance returns values that mix the bytes of several rows.
+ * A shared instance returns values that mix the bytes of several rows. CASE and the BOOLEAN
+ * casts take every value from an argument instead, so over constant branches the workers
+ * share one instance and the conversions run in the constants.
  * <p>
  * Every expected result follows from the row numbers 1..ROW_COUNT: ROW_COUNT is a multiple
  * of 2 and 3, so half of the rows are even, a third are multiples of 3 and a sixth are
@@ -123,28 +127,36 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     public void testStringCaseAggregatesInParallelTopK() throws Exception {
         // Group k holds x = k + 1_000 * j; the CASE keeps j < k - 990: 9, 8 and 7 rows for the top keys.
         // The largest kept x of group k is k + 1_000 * (k - 991); ts is x - 1 seconds.
-        final String isKept = "length(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) = 3";
-        final String[][] cases = {
-                {"count(CASE WHEN " + isKept + " THEN 'PNP' END)", "9", "8", "7"},
-                {"count_distinct(CASE WHEN " + isKept + " THEN x END)", "9", "8", "7"},
-                {"approx_count_distinct(CASE WHEN " + isKept + " THEN x END)", "9", "8", "7"},
-                {"sum(length(CASE WHEN " + isKept + " THEN 'PNP' ELSE '' END))", "27", "24", "21"},
-                {"max(CASE WHEN " + isKept + " THEN x END)", "8999", "7998", "6997"},
-                {"mode(CASE WHEN " + isKept + " THEN x % 1_000 - 990 END)", "9", "8", "7"},
-                {"percentile_disc(CASE WHEN " + isKept + " THEN x % 1_000 - 990 END, 0.5)", "9", "8", "7"},
-                {
-                        "max(CASE WHEN " + isKept + " THEN ts END)",
-                        "1970-01-01T02:29:58.000000Z",
-                        "1970-01-01T02:13:17.000000Z",
-                        "1970-01-01T01:56:36.000000Z"
-                },
+        final String isKept = "x - x % 1_000 < (x % 1_000 - 990) * 1_000";
+        // The first CASE takes 'PNP' from a constant, so the workers share the aggregate. The second
+        // takes x::STRING, which converts through a sink, so every worker reads its own copy.
+        final String[] keptValues = {
+                "length(CASE WHEN " + isKept + " THEN 'PNP' END) = 3",
+                "length(CASE WHEN " + isKept + " THEN x::STRING END) > 0",
         };
-        for (String[] c : cases) {
-            assertParallelTopK(
-                    "SELECT x % 1_000 k, " + c[0] + " c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
-                    "k\tc\n999\t" + c[1] + "\n998\t" + c[2] + "\n997\t" + c[3] + "\n",
-                    c[0].endsWith("ts END)")
-            );
+        for (String kept : keptValues) {
+            final String[][] cases = {
+                    {"count(CASE WHEN " + kept + " THEN 'PNP' END)", "9", "8", "7"},
+                    {"count_distinct(CASE WHEN " + kept + " THEN x END)", "9", "8", "7"},
+                    {"approx_count_distinct(CASE WHEN " + kept + " THEN x END)", "9", "8", "7"},
+                    {"sum(length(CASE WHEN " + kept + " THEN 'PNP' ELSE '' END))", "27", "24", "21"},
+                    {"max(CASE WHEN " + kept + " THEN x END)", "8999", "7998", "6997"},
+                    {"mode(CASE WHEN " + kept + " THEN x % 1_000 - 990 END)", "9", "8", "7"},
+                    {"percentile_disc(CASE WHEN " + kept + " THEN x % 1_000 - 990 END, 0.5)", "9", "8", "7"},
+                    {
+                            "max(CASE WHEN " + kept + " THEN ts END)",
+                            "1970-01-01T02:29:58.000000Z",
+                            "1970-01-01T02:13:17.000000Z",
+                            "1970-01-01T01:56:36.000000Z"
+                    },
+            };
+            for (String[] c : cases) {
+                assertParallelTopK(
+                        "SELECT x % 1_000 k, " + c[0] + " c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
+                        "k\tc\n999\t" + c[1] + "\n998\t" + c[2] + "\n997\t" + c[3] + "\n",
+                        c[0].endsWith("ts END)")
+                );
+            }
         }
     }
 
@@ -163,9 +175,10 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testStringCaseCountNextToParallelTopKKey() throws Exception {
-        // the top-K orders by the key, which every worker reads through one shared function
+        // the top-K orders by the key, which every worker reads through one shared function, while
+        // x::STRING makes every worker aggregate through its own copy of count()
         assertParallelTopK(
-                "SELECT x % 1_000 k, count(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) c FROM t GROUP BY k ORDER BY k DESC LIMIT 3",
+                "SELECT x % 1_000 k, count(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN x::STRING END) c FROM t GROUP BY k ORDER BY k DESC LIMIT 3",
                 """
                         k\tc
                         999\t9
@@ -218,6 +231,50 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
                         PNP\t100000
                         W\t300000
                         """
+        );
+    }
+
+    @Test
+    public void testStringCaseOverBindVariablesSharedByWorkers() throws Exception {
+        // The CASE over typed bind variables is thread-safe, so every worker reads the one filter,
+        // and each run reads the values bound for it as VARCHAR. 'né' takes 3 bytes, like 'PNP'.
+        final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+        TestUtils.execute(
+                pool,
+                (engine, compiler, sqlExecutionContext) -> {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    engine.execute(
+                            "CREATE TABLE t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + ROW_COUNT + ")) TIMESTAMP(ts) PARTITION BY DAY",
+                            sqlExecutionContext
+                    );
+                    final BindVariableService bindVariableService = sqlExecutionContext.getBindVariableService();
+                    bindVariableService.clear();
+                    bindVariableService.setStr("a", "PNP");
+                    bindVariableService.setStr("b", "QQQQ");
+                    final String query = "SELECT count() FROM t WHERE length_bytes(CASE WHEN x % 3 = 0 THEN :a ELSE :b END) = 3";
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, query);
+                        Assert.assertSame(atom.getFilter(-1), atom.getFilter(0));
+                        // a, b and the rows of 3 bytes: the multiples of 3 are a third of the rows
+                        final Object[][] runs = {
+                                {"PNP", "QQQQ", 200_000L},
+                                {"né", "QQQQ", 200_000L},
+                                {"QQQQ", "né", 400_000L},
+                                {null, "né", 400_000L},
+                                {"", "QQQQ", 0L},
+                        };
+                        for (Object[] run : runs) {
+                            bindVariableService.setStr("a", (String) run[0]);
+                            bindVariableService.setStr("b", (String) run[1]);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(run[0] + "/" + run[1], (long) run[2], cursor.getRecord().getLong(0));
+                            }
+                        }
+                    }
+                },
+                configuration,
+                LOG
         );
     }
 

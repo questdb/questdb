@@ -3110,7 +3110,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     "s ~ 'uy'",
                     "vc LIKE 'b%'",
                     "ch = 'b'",
-                    "CASE WHEN v % 2 = 0 THEN 'buy' END = 'buy'",
+                    // a CASE over a STRING column reads it through the column's sinks, so it stays unshareable
+                    "CASE WHEN v % 2 = 0 THEN s END = 'buy'",
             };
             final String[] patterns = {"c", "b"};
             for (String residual : residuals) {
@@ -3134,17 +3135,31 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 }
             }
 
-            // control: a residual workers can share keeps the adaptive route
-            assertQuery("SELECT v FROM t WHERE sym LIKE 'c%' AND v % 2 = 0 LIMIT 3")
-                    .noLeakCheck()
-                    .withPlanContaining("AdaptiveSymbolPattern")
-                    .returns(expectedEvenV("c", false, 3));
+            // control: residuals workers can share keep the adaptive route. CASE and the BOOLEAN casts
+            // take every value from an argument, so over constants they hold no state.
+            final String[] sharedResiduals = {
+                    "v % 2 = 0",
+                    "CASE WHEN v % 2 = 0 THEN 'buy' END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'buy'::VARCHAR END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'b' END = 'b'",
+                    "CASE v % 2 WHEN 0 THEN 'buy' END = 'buy'",
+                    "(v % 2 = 0)::STRING = 'true'",
+                    "(v % 2 = 0)::SYMBOL = 'true'",
+                    "(v % 2 = 0)::VARCHAR = 'true'",
+            };
+            for (String residual : sharedResiduals) {
+                assertQuery("SELECT v FROM t WHERE sym LIKE 'c%' AND " + residual + " LIMIT 3")
+                        .noLeakCheck()
+                        .withPlanContaining("AdaptiveSymbolPattern")
+                        .returns(expectedEvenV("c", false, 3));
+            }
         });
     }
 
-    // Workers that shared one string CASE would overwrite each other's converted value.
+    // A string CASE holds no state, so the workers of the scan route share one instance, even when
+    // they read it as VARCHAR. A CASE that converted through a buffer of its own would miscount here.
     @Test
-    public void testStringCaseResidualRunsOnWorkerClones() throws Exception {
+    public void testStringCaseResidualSharedByWorkers() throws Exception {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new WorkerPool(() -> 4);
             TestUtils.execute(
@@ -3158,16 +3173,17 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                   x
                                 FROM long_sequence(600_000)""", executionContext);
 
-                        // length_bytes() reads the STRING CASE as VARCHAR, which converts through the
-                        // function's sink.
+                        // 'b' is 90% of the table, so the estimate picks the scan route. length_bytes()
+                        // reads the STRING CASE as VARCHAR.
                         final String query = "SELECT v FROM t WHERE sym LIKE 'b%' AND length_bytes(CASE WHEN v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
                         try (
                                 RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory();
                                 RecordCursor cursor = factory.getCursor(executionContext)
                         ) {
                             planSink.of(factory, executionContext);
+                            TestUtils.assertContains(planSink.getSink(), "AdaptiveSymbolPattern");
                             TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 4");
-                            Assert.assertFalse(Chars.contains(planSink.getSink(), "AdaptiveSymbolPattern"));
                             long count = 0;
                             while (cursor.hasNext()) {
                                 count++;
@@ -3175,6 +3191,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             // the multiples of 3 up to 600_000 without the multiples of 30
                             Assert.assertEquals(200_000 - 20_000, count);
                         }
+                        Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
                     },
                     configuration,
                     LOG
