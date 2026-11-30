@@ -93,8 +93,8 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * projection and the rest the remaining projection. Each column ID is the
      * original writer index, preserved across type changes. A {@code VARCHAR_SLICE}
      * projection type decodes to slice entries. {@code isBaseStable} promises that the
-     * base views outlive every decode resource built from the window, so slice entries
-     * may point into them; otherwise base values are copied into the resource.
+     * base views read as slices outlive every decode resource of the window, so slice
+     * entries may point into them; other base values are copied into the resource.
      */
     void prepareWindow(
             int windowIndex,

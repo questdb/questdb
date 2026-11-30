@@ -44,8 +44,9 @@ import org.jetbrains.annotations.Nullable;
  * Owns the Java side of one prepared partition-frame window. The native cursor
  * borrows the base views, so this object closes the cursor before releasing the
  * Parquet base backing. Decode resources may point into the base views: a native
- * base stays mapped for the query, and a Parquet base's {@link ParquetBaseLease}
- * is retained by the decoded frame buffers with every resource built from it.
+ * base stays mapped for the query, and the decoded frame buffers retain a Parquet base's
+ * {@link ParquetBaseLease} with each resource built from a window that lends VARCHAR slices.
+ * The decode copies other columns, so otherwise the window frees the base when it changes.
  */
 final class PartitionFrameWindowContext implements QuietCloseable {
     private final BaseViewLease baseViewLease;
@@ -94,12 +95,12 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     }
 
     /**
-     * The Parquet base lease of the prepared window, or {@code null} for a native or
-     * empty base. A decode resource built from the window points into it.
+     * The Parquet base lease of the prepared window if it lends a VARCHAR column as slices,
+     * which a decode resource built from the window may point into, or {@code null}.
      */
     @Nullable
     ParquetBaseLease baseLease() {
-        return baseViewLease.lease;
+        return baseViewLease.hasSliceColumn() ? baseViewLease.lease : null;
     }
 
     boolean bind(long state) {
@@ -147,9 +148,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     frameState,
                     window
             );
-            // Both bases outlive every decode resource built from the window: a native base
-            // stays mapped for the query, and the decoded frame buffers retain a Parquet
-            // base's lease with each resource, so slices may point into either.
+            // Slices may point into either base: a native base stays mapped for the query,
+            // and the decoded frame buffers retain a Parquet base's lease with each resource
+            // built from a window that lends VARCHAR slices. The decode copies other columns.
             decoder.prepareWindow(
                     window,
                     projectionPlan.pairs(),
@@ -285,6 +286,16 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 }
             }
             return -1;
+        }
+
+        // prepareParquet stores VARCHAR as VARCHAR_SLICE, the only type whose rows point into the base.
+        private boolean hasSliceColumn() {
+            for (long i = 1, n = parquetColumns.size(); i < n; i += 2) {
+                if (parquetColumns.get(i) == ColumnType.VARCHAR_SLICE) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void prepare(
@@ -442,8 +453,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     /**
      * The decoded Parquet base of one window and the chunk resource its slices point
      * into. The window holds one reference; each decoded frame buffer that retains a
-     * decode resource built from the window holds another. The last release frees the
-     * buffers and the chunk resource, and returns the lease for reuse.
+     * decode resource built from a window that lends VARCHAR slices holds another.
+     * The last release frees the buffers and the chunk resource, and returns the lease
+     * for reuse.
      */
     static final class ParquetBaseLease implements QuietCloseable {
         private static final byte FREED_BUFFER_POISON = (byte) 0xA5;
