@@ -53,7 +53,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
  * <p>
  * {@link #wrapTemporalText(Function, int, int)} reuses the TIMESTAMP and DATE wrappers for runtime-constant text that a
  * TIMESTAMP or DATE parameter receives, so the text parses once per cursor; {@link #wrapTimestampText} wraps the
- * text a comparison reads at the precision of its TIMESTAMP operand.
+ * text a comparison reads at the precision of its TIMESTAMP operand. {@link TemporalTextFunctionFactory} builds both.
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.

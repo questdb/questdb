@@ -772,6 +772,7 @@ public final class FunctionInstantiator implements Mutable {
             } else {
                 FunctionResolver.wrapRuntimeConstants(call, frame.functions);
             }
+            assert FunctionResolver.isTemporalTextConverted(overload, frame.functions) : "bound call does not record the conversion of its text";
             // The resolver empties the argument list once the factory consumes it.
             final int timestampIndex = call.getTimestampArgumentIndex();
             final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;

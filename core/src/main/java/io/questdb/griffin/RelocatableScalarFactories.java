@@ -24,6 +24,7 @@
 
 package io.questdb.griffin;
 
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.array.DoubleArrayAvgFunctionFactory;
 import io.questdb.griffin.engine.functions.array.DoubleArrayCountFunctionFactory;
@@ -519,6 +520,7 @@ final class RelocatableScalarFactories {
         FACTORIES.add(MonthOfYearFunctionFactory.class);
         FACTORIES.add(NanosOfMicrosFunctionFactory.class);
         FACTORIES.add(SecondOfMinuteFunctionFactory.class);
+        FACTORIES.add(TemporalTextFunctionFactory.class);
         FACTORIES.add(TimestampAddFunctionFactory.class);
         FACTORIES.add(TimestampCeilFunctionFactory.class);
         FACTORIES.add(TimestampDiffFunctionFactory.class);

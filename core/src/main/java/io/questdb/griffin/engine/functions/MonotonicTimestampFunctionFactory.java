@@ -31,7 +31,6 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionInstantiator;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -57,19 +56,6 @@ public interface MonotonicTimestampFunctionFactory {
     static MonotonicTimestampFunctionFactory of(BoundExpression expression) {
         return expression instanceof FunctionExpression call && call.getOverload() != null
                 && call.getOverload().getFactory() instanceof MonotonicTimestampFunctionFactory factory ? factory : null;
-    }
-
-    /**
-     * The type the function built for {@code call} receives its argument {@code index} as, which the bound argument
-     * does not record for runtime-constant text, by the decision the resolver wraps the text by, see
-     * {@link FunctionResolver#receivedArgumentType}.
-     */
-    static int timestampArgumentType(FunctionExpression call, int index) {
-        final BoundExpression argument = call.argumentAt(index);
-        final int compared = call.getOverload().getFactory().getComparedTimestampIndex(index);
-        final int comparedType = compared >= 0 && compared < call.getArgumentCount() ? call.argumentAt(compared).getDataType() : ColumnType.UNDEFINED;
-        return FunctionResolver.receivedArgumentType(call.getOverload(), index, argument.getDataType(),
-                (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
     }
 
     /**

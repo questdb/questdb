@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
@@ -150,10 +151,10 @@ import static io.questdb.griffin.SqlKeywords.*;
  * Resolves and constructs functions for every consumer that builds them: literal constants, bind variables and
  * calls. A call resolves in phases over its already-built and folded ({@link #foldArgument}) arguments -
  * {@link #resolveCast}, then {@link #selectOverload}, both driven by {@link #resolveCastOrOverload}, then
- * {@link #coerceArguments} - and is then constructed by {@link #createFunction} or
- * admitted unconstructed by {@link #admitUnconstructed}. Arguments are functions: constants, columns, and the
- * placeholders of calls left unconstructed. Every phase but {@link #resolveCast} releases the arguments when it
- * fails.
+ * {@link #coerceArguments} - and is then constructed by {@link #createFunction}, once {@link #convertTemporalText}
+ * converted its runtime-constant text, or admitted unconstructed by {@link #admitUnconstructed}. Arguments are
+ * functions: constants, columns, and the placeholders of calls left unconstructed. Every phase but
+ * {@link #resolveCast} releases the arguments when it fails.
  */
 public class FunctionResolver implements Mutable, SwitchFunctionFactory.EqualityFactory {
     private static final boolean ASSERTIONS_ENABLED = FunctionResolver.class.desiredAssertionStatus();
@@ -171,7 +172,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final IntList equalityPositions = new IntList();
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
-    private final ObjList<Class<? extends FunctionFactory>> implicitConversions = new ObjList<>();
+    private final ObjList<FunctionFactoryDescriptor> implicitConversions = new ObjList<>();
     private final Long256Impl long256Sink = new Long256Impl();
     private boolean cursorFunctionInstantiated;
     private FunctionResolver equalityResolver;
@@ -346,11 +347,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * The type the factory of the overload receives argument {@code index} as, the one decision of the conversion of
-     * runtime-constant text that the resolver wraps when it constructs a call and that a bound call reads, see
-     * {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory#timestampArgumentType}: text passed to
-     * a TIMESTAMP parameter arrives at the type of the TIMESTAMP operand a comparison compares it with, see
-     * {@link FunctionFactory#getComparedTimestampIndex}, and otherwise as a TIMESTAMP or a DATE, as its parameter
-     * says. An overload that takes a cursor, and any other argument, receives the argument as it is, see
+     * runtime-constant text, see {@link #convertTemporalText}: text passed to a TIMESTAMP parameter arrives at the type
+     * of the TIMESTAMP operand a comparison compares it with, see {@link FunctionFactory#getComparedTimestampIndex}, and
+     * otherwise as a TIMESTAMP or a DATE, as its parameter says. An overload that takes a cursor, and any other argument, receives the argument as it is, see
      * {@link #coerceArguments}.
      *
      * @param argumentType      the type of the argument
@@ -370,6 +369,21 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             return argumentType;
         }
         return ColumnType.tagOf(comparedType) == ColumnType.TIMESTAMP ? comparedType : ColumnType.getTimestampType(argumentType);
+    }
+
+    /**
+     * Whether the arguments of a call of the overload need no conversion of runtime-constant text, see
+     * {@link #convertTemporalText}: a bound call records each conversion, so the call built from it receives converted
+     * text.
+     */
+    public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, ObjList<Function> args) {
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final Function arg = args.getQuick(i);
+            if (receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType(overload.getFactory(), args, i)) != arg.getType()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -671,7 +685,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     }
                 } else if (argTypeTag == ColumnType.SYMBOL && sigArgTypeTag == ColumnType.INT) {
                     args.setQuick(k, new CastSymbolToIntFunctionFactory.Func(arg));
-                    implicitConversions.setQuick(k, CastSymbolToIntFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastSymbolToIntFunctionFactory.class));
                 } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
                     if (sigArgTypeTag == ColumnType.TIMESTAMP) {
                         final CharSequence timestampStr = arg.getStrA(null);
@@ -689,34 +703,37 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     }
                 } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
                     args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
-                    implicitConversions.setQuick(k, CastUuidToStrFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastUuidToStrFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
                     args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
-                    implicitConversions.setQuick(k, CastIPv4ToStrFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastIPv4ToStrFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
                     args.setQuick(k, new CastIPv4ToVarcharFunctionFactory.Func(arg));
-                    implicitConversions.setQuick(k, CastIPv4ToVarcharFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastIPv4ToVarcharFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
                     args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
-                    implicitConversions.setQuick(k, CastIntervalToStrFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastIntervalToStrFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
                     args.setQuick(k, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-                    implicitConversions.setQuick(k, CastIntToDecimalFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastIntToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
                     args.setQuick(k, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
-                    implicitConversions.setQuick(k, CastLongToDecimalFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastLongToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
                     args.setQuick(k, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-                    implicitConversions.setQuick(k, CastShortToDecimalFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastShortToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
                     args.setQuick(k, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-                    implicitConversions.setQuick(k, CastByteToDecimalFunctionFactory.class);
+                    implicitConversions.setQuick(k, castConversion(CastByteToDecimalFunctionFactory.class));
                 } else if (sigArgTypeTag == ColumnType.LONG256) {
-                    implicitConversions.setQuick(k, AbstractCastToLong256Function.widenInteger(args, k));
+                    final Class<? extends FunctionFactory> widening = AbstractCastToLong256Function.widenInteger(args, k);
+                    if (widening != null) {
+                        implicitConversions.setQuick(k, castConversion(widening));
+                    }
                 }
                 if (hasCursorParameter && implicitConversions.getQuick(k) != null) {
                     assert argPositions != null;
@@ -742,6 +759,32 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             final SqlException ex = SqlException.$(position, "window function ").put(name).put(" does not support an untyped NULL argument; cast it to a concrete type, e.g. null::double");
             Misc.freeObjList(args, ex);
             throw ex;
+        }
+    }
+
+    /**
+     * Converts each runtime-constant STRING or VARCHAR argument that the overload's TIMESTAMP or DATE parameter
+     * receives, so the factory reads the value the text spells, parsed once per cursor rather than on every row, and
+     * records each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast.
+     * Text that a comparison compares with a TIMESTAMP operand converts at that operand's precision, rounded as the
+     * comparison declares, see {@link FunctionFactory#getComparedTimestampIndex}; the binder converts it after it has
+     * brought the comparison's constants to the precision of its operand. The conversion takes ownership of the
+     * argument it replaces.
+     */
+    public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions) {
+        final int count = args == null ? 0 : args.size();
+        implicitConversions.clear();
+        implicitConversions.setPos(count);
+        final FunctionFactory factory = overload.getFactory();
+        for (int i = 0; i < count; i++) {
+            final Function arg = args.getQuick(i);
+            final int comparedType = comparedType(factory, args, i);
+            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
+            if (type != arg.getType()) {
+                final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i));
+                args.setQuick(i, TemporalTextFunctionFactory.convert(conversion, arg, type, argPositions.getQuick(i)));
+                implicitConversions.setQuick(i, conversion);
+            }
         }
     }
 
@@ -884,15 +927,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         equalityPositions.add(rightPosition);
         resolveCastOrOverload("=", rightPosition, equalityArgs, equalityPositions, null, 0, executionContext);
         coerceArguments(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, TimestampTextError.INVALID_DATE, executionContext);
+        convertTemporalText(selectedOverload, equalityArgs, equalityPositions);
         return createFunction(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, executionContext);
     }
 
     /**
      * Constructs a previously selected overload without parsing or resolving an expression.
-     * Argument types, required constants and implicit casts must already have been resolved.
-     * Runtime-constant text passed to a TIMESTAMP or DATE parameter reaches the factory wrapped,
-     * so it parses once per cursor rather than on every row, unless the call compares it with a
-     * scalar sub-query: such an operand takes no implicit conversion, see {@link #coerceArguments}.
+     * Argument types, required constants, implicit casts and the conversion of runtime-constant
+     * text must already have been resolved, see {@link #coerceArguments} and {@link #convertTemporalText}.
      * The factory may modify both argument lists. Argument ownership is transferred to the
      * returned function on success, or released here on failure; callers must not close the
      * arguments separately. The argument list is cleared after a successful transfer.
@@ -908,7 +950,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         final FunctionFactory factory = overload.getFactory();
         try {
             admitRequirements(factory.getExecutionRequirements(), position, name, false, executionContext);
-            wrapTemporalText(overload, args, argPositions);
         } catch (Throwable th) {
             Misc.freeObjList(args, th);
             throw th;
@@ -1112,9 +1153,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * The cast factory whose function the last {@link #coerceArguments} inserted at the argument index, or null.
+     * The conversion whose function the last {@link #coerceArguments} or {@link #convertTemporalText} inserted at the
+     * argument index: a registered cast or a {@link TemporalTextFunctionFactory} descriptor, or null.
      */
-    public Class<? extends FunctionFactory> getImplicitConversion(int index) {
+    public FunctionFactoryDescriptor getImplicitConversion(int index) {
         return implicitConversions.getQuiet(index);
     }
 
@@ -1346,6 +1388,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             }
         }
         throw invalidArgument(name, position, args, argPositions, expectedDescriptor);
+    }
+
+    private static int comparedType(FunctionFactory factory, ObjList<Function> args, int index) {
+        final int compared = factory.getComparedTimestampIndex(index);
+        assert compared < args.size() : "comparison declares an operand it does not have";
+        return compared >= 0 ? args.getQuick(compared).getType() : ColumnType.UNDEFINED;
     }
 
     private static int countWindowOverloads(ObjList<FunctionFactoryDescriptor> overload) {
@@ -1690,25 +1738,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         ex.put(ColumnType.nameOf(arg.getType()));
     }
 
-    private static void wrapTemporalText(FunctionFactoryDescriptor overload, @Nullable ObjList<Function> args, IntList argPositions) {
-        if (args == null) {
-            return;
-        }
-        final FunctionFactory factory = overload.getFactory();
-        for (int i = 0, n = args.size(); i < n; i++) {
-            final Function arg = args.getQuick(i);
-            final int compared = factory.getComparedTimestampIndex(i);
-            final int comparedType = compared >= 0 && compared < n ? args.getQuick(compared).getType() : ColumnType.UNDEFINED;
-            final int type = receivedArgumentType(overload, i, arg.getType(), arg.isRuntimeConstant(), comparedType);
-            if (type == arg.getType()) {
-                continue;
-            }
-            args.setQuick(i, ColumnType.isTimestamp(type) && type == comparedType
-                    ? RuntimeConstFunction.wrapTimestampText(arg, type, argPositions.getQuick(i), factory.isTimestampRoundedUp(i))
-                    : RuntimeConstFunction.wrapTemporalText(arg, type, argPositions.getQuick(i)));
-        }
-    }
-
     // Checks a call or SHOW statement before it is constructed, a rejected one must not run at all. A PIVOT IN subquery
     // that derives an ordinary view's metadata rejects administrative ones, and a compile that stores the result in a
     // materialized or live view, at CREATE or at refresh, rejects administrative and catalogue ones alike.
@@ -1743,6 +1772,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         for (int i = capturedFacts.size() - 2 + offset; i > -1 && capturedFacts.getQuick(i) == null; i -= 2) {
             capturedFacts.setQuick(i, fact);
         }
+    }
+
+    private FunctionFactoryDescriptor castConversion(Class<? extends FunctionFactory> factoryClass) {
+        final ObjList<FunctionFactoryDescriptor> casts = functionFactoryCache.getOverloadList("cast");
+        for (int i = 0, n = casts.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = casts.getQuick(i);
+            if (overload.getFactory().getClass() == factoryClass) {
+                return overload;
+            }
+        }
+        throw new IllegalStateException("implicit conversion factory is not registered as a cast");
     }
 
     @Nullable
