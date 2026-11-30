@@ -60,6 +60,9 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                     final String sql = "SELECT v FROM x WHERE ts = (SELECT '" + text + "'" + cast + ")";
                     assertQuery(sql).noLeakCheck().fails(28, "the cursor selected invalid timestamp value: " + text);
                 }
+                // TIMESTAMP_NS holds no instant of 1677-01-01, which the text spells at microseconds
+                final String beyond = "SELECT v FROM x WHERE tn = (SELECT '1677-01-01'" + cast + ")";
+                assertQuery(beyond).noLeakCheck().fails(0, "[TIMESTAMP -> TIMESTAMP_NS]");
             }
         });
     }
