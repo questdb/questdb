@@ -48,9 +48,9 @@ public class PartitionGeometryFile implements Closeable, Mutable {
     public static final long DEDUP_SORT_VERSION_UNSET = -1;
     public static final int HEADER_SIZE = 56;
     /**
-     * Record format with 48-byte pieces, written before the dedup sort version existed. Read only: {@link #read}
-     * widens its pieces in memory to the current layout with {@link #DEDUP_SORT_VERSION_UNSET}; {@link #append}
-     * always writes {@link #MAGIC}.
+     * Record format with 48-byte pieces, written before the dedup sort version existed. {@link #read} widens its
+     * pieces in memory to the current layout with {@link #DEDUP_SORT_VERSION_UNSET}; {@link #append} writes it only
+     * when asked to, for a release that reads this format alone, and drops the dedup sort versions then.
      */
     public static final int LEGACY_MAGIC = 0x4D4F4547; // 'G','E','O','M'
     public static final int LEGACY_PIECE_SIZE = 48;
@@ -158,13 +158,24 @@ public class PartitionGeometryFile implements Closeable, Mutable {
     /**
      * Appends the record built since {@link #beginRecord(long, long, int)} at {@code offset} of {@code
      * <partitionDir>/_geometry.<generation>}, creating the file when it does not exist, and syncs it per
-     * {@code commitMode}.
+     * {@code commitMode}. Returns the size the record takes on disk.
+     *
+     * @param isLegacyRecord write the {@link #LEGACY_MAGIC} format, which a release from before the dedup sort
+     *                       version reads, dropping each piece's dedup sort version; the scratch buffer reads as
+     *                       that record afterwards, with every dedup sort version unset
      */
-    public long append(FilesFacade ff, Path partitionDir, int generation, long offset, int commitMode) {
-        final long size = recordSize(pieceCount);
-        Unsafe.putInt(buf + HEADER_OFFSET_MAGIC_32, MAGIC);
+    public long append(FilesFacade ff, Path partitionDir, int generation, long offset, int commitMode, boolean isLegacyRecord) {
+        final int pieceSize;
+        if (isLegacyRecord) {
+            narrowToLegacyPieces();
+            pieceSize = LEGACY_PIECE_SIZE;
+        } else {
+            Unsafe.putInt(buf + HEADER_OFFSET_MAGIC_32, MAGIC);
+            pieceSize = PIECE_SIZE;
+        }
+        final long size = HEADER_SIZE + (long) pieceSize * pieceCount;
         Unsafe.putInt(buf + HEADER_OFFSET_PIECE_COUNT_32, pieceCount);
-        Unsafe.putLong(buf + HEADER_OFFSET_CHECKSUM_64, checksum(buf, pieceCount, PIECE_SIZE));
+        Unsafe.putLong(buf + HEADER_OFFSET_CHECKSUM_64, checksum(buf, pieceCount, pieceSize));
 
         final int dirLen = partitionDir.size();
         long fd = -1;
@@ -185,6 +196,9 @@ public class PartitionGeometryFile implements Closeable, Mutable {
                 ff.close(fd);
             }
             partitionDir.trimTo(dirLen);
+            if (isLegacyRecord) {
+                widenLegacyPieces(pieceCount);
+            }
         }
         return size;
     }
@@ -444,6 +458,18 @@ public class PartitionGeometryFile implements Closeable, Mutable {
     private long getPieceLong(int index, int fieldOffset) {
         assert index > -1 && index < pieceCount;
         return Unsafe.getLong(buf + HEADER_SIZE + (long) PIECE_SIZE * index + fieldOffset);
+    }
+
+    /**
+     * Packs the pieces of the record being built back to back in the legacy 48-byte layout, first piece first so no
+     * source bytes are overwritten before they are moved, dropping their dedup sort versions, and stamps
+     * {@link #LEGACY_MAGIC}. {@link #widenLegacyPieces} undoes it, with every dedup sort version unset.
+     */
+    private void narrowToLegacyPieces() {
+        for (int p = 1; p < pieceCount; p++) {
+            Vect.memmove(buf + HEADER_SIZE + (long) LEGACY_PIECE_SIZE * p, buf + HEADER_SIZE + (long) PIECE_SIZE * p, LEGACY_PIECE_SIZE);
+        }
+        Unsafe.putInt(buf + HEADER_OFFSET_MAGIC_32, LEGACY_MAGIC);
     }
 
     /**

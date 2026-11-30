@@ -31,10 +31,12 @@ import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.ColumnVersionWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.PartitionGeometryFile;
 import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.std.FilesFacade;
@@ -56,6 +58,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -68,9 +71,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * back to an older release.
  */
 public class DowngradeLockTest extends AbstractCairoTest {
+    // The geometry ref packs 4 bits of generation (TxReader.PARTITION_GEOMETRY_MAX_GENERATION, which is protected).
+    private static final int GEOMETRY_GENERATION_COUNT = 16;
     private static final String NON_WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day bypass wal";
     // The _pm footer flags of the dedup sort section and of the index row map section.
-    private static final long PM_DEDUP_SORT_BIT = 1L << 2;
+    private static final long PM_DEDUP_SORT_BIT = 1L << 3;
     private static final long PM_INDEX_ROW_MAP_BIT = 1L << 32;
     private static final String WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day wal";
 
@@ -372,6 +377,81 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDowngradeStartFailureOnFirstGeometryRecordLeavesTableLocked() throws Exception {
+        final AtomicBoolean isGeometryWriteFailing = new AtomicBoolean();
+        assertMemoryLeak(geometryWriteFailingFacade(isGeometryWriteFailing, true), () -> {
+            final TableToken token = createCompositeTable();
+            try (Path path = new Path()) {
+                tablePath(path, token);
+                final String records = compositeGeometryRecords(token);
+                Assert.assertFalse("the fixture must append the current record past offset 0", records.contains(":0 "));
+                engine.releaseAllReaders();
+
+                // _txn names the rewritten records, but the record at offset 0 of their generation cannot be
+                // rewritten: the start fails and the lock stays.
+                isGeometryWriteFailing.set(true);
+                try {
+                    downgradeStart(token);
+                    Assert.fail("the downgrade start must fail when it cannot rewrite the record at offset 0");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not append partition geometry");
+                }
+                isGeometryWriteFailing.set(false);
+                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                Assert.assertNotEquals(records, compositeGeometryRecords(token));
+                Assert.assertFalse(compositeGeometryRecords(token).contains("GEO2@"));
+                assertOlderReleaseRefuses(path);
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
+                engine.releaseAllReaders();
+
+                // The next downgrade start finds the named records in the older format and still rewrites the
+                // record at offset 0.
+                downgradeStart(token);
+                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                assertOlderReleaseReadsGeometry(token);
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
+            }
+        });
+    }
+
+    @Test
+    public void testDowngradeStartFailureOnGeometryLeavesTableLocked() throws Exception {
+        final AtomicBoolean isGeometryWriteFailing = new AtomicBoolean();
+        assertMemoryLeak(geometryWriteFailingFacade(isGeometryWriteFailing, false), () -> {
+            final TableToken token = createCompositeTable();
+            try (Path path = new Path()) {
+                tablePath(path, token);
+                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                final String records = compositeGeometryRecords(token);
+                TestUtils.assertContains(records, "GEO2@");
+                engine.releaseAllReaders();
+
+                // The geometry record cannot be rewritten: the start fails, _txn still names the old records and
+                // the lock stays, so no older release opens a table whose records it cannot read.
+                isGeometryWriteFailing.set(true);
+                try {
+                    downgradeStart(token);
+                    Assert.fail("the downgrade start must fail when it cannot write the geometry record");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not append partition geometry");
+                }
+                isGeometryWriteFailing.set(false);
+                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                Assert.assertEquals(records, compositeGeometryRecords(token));
+                assertOlderReleaseRefuses(path);
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
+                engine.releaseAllReaders();
+
+                // The next downgrade start finishes the job.
+                downgradeStart(token);
+                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                assertOlderReleaseReadsGeometry(token);
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
+            }
+        });
+    }
+
+    @Test
     public void testDowngradeStartFailureOnParquetMetadataLeavesTableLocked() throws Exception {
         final AtomicBoolean isParquetMetaOpenFailing = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -453,35 +533,17 @@ public class DowngradeLockTest extends AbstractCairoTest {
     @Test
     public void testDowngradeStartKeepsCompositeMarker() throws Exception {
         assertMemoryLeak(() -> {
-            // A composite day that is not the last partition, as CompositeStorageVersionTest builds it.
-            execute("CREATE TABLE t AS (" +
-                    "SELECT cast(x AS int) i, rnd_str(5, 16, 2) s," +
-                    " timestamp_sequence('2024-01-01', 1_000_000L) ts" +
-                    " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            drainWalQueue();
-            execute("INSERT INTO t SELECT cast(x AS int) + 100_000 i, rnd_str(5, 16, 2) s," +
-                    " timestamp_sequence('2024-01-03', 1_000_000L) ts FROM long_sequence(1_000)");
-            drainWalQueue();
-            for (int i = 0; i < 2; i++) {
-                execute("INSERT INTO t SELECT cast(x AS int) + 300_000 i, rnd_str(5, 16, 2) s," +
-                        " timestamp_sequence('2024-01-01T01:00:00', 1_000_000L) ts FROM long_sequence(200)");
-                drainWalQueue();
-            }
-            final TableToken token = engine.verifyTableName("t");
-            try (TableReader reader = engine.getReader(token)) {
-                Assert.assertTrue("fixture produced no composite partition", reader.getTxFile().hasCompositePartitions());
-            }
-            engine.releaseAllWriters();
-            engine.releaseAllReaders();
-
+            final TableToken token = createCompositeTable();
             try (Path path = new Path()) {
                 tablePath(path, token);
                 Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
 
                 downgradeStart(token);
-                // The lock goes, the composite marker stays: 10.1 reads composite partitions, older releases
-                // do not.
+                // The lock goes, the composite marker stays: 10.2.0 reads composite partitions, older releases
+                // do not. It reads only the geometry record format before the dedup sort version, so the start
+                // rewrites each composite partition's current record in that format.
                 Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
+                assertOlderReleaseReadsGeometry(token);
                 Assert.assertFalse(cvAnyAreaHasTrailer(path));
                 final int len = path.size();
                 try (MemoryMR mem = Vm.getCMRInstance()) {
@@ -492,13 +554,33 @@ public class DowngradeLockTest extends AbstractCairoTest {
                     path.trimTo(len);
                 }
 
-                // A writer of the downgrade start leaves it that way.
+                // A writer of the downgrade start leaves it that way, its composite records included.
                 execute("INSERT INTO t SELECT cast(x AS int) + 500_000 i, rnd_str(5, 16, 2) s," +
                         " timestamp_sequence('2024-01-04', 1_000_000L) ts FROM long_sequence(10)");
                 drainWalQueue();
+                final String recordsBefore = compositeGeometryRecords(token);
+                execute("INSERT INTO t SELECT cast(x AS int) + 600_000 i, rnd_str(5, 16, 2) s," +
+                        " timestamp_sequence('2024-01-01T02:00:00', 1_000_000L) ts FROM long_sequence(100)");
+                drainWalQueue();
                 engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                Assert.assertNotEquals("the O3 commit must publish a composite record", recordsBefore, compositeGeometryRecords(token));
                 Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21410\n");
+                assertOlderReleaseReadsGeometry(token);
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21510\n");
+
+                // The way back up reads those records and writes the current format again.
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
+                engine.getTableSequencerAPI().resetForReboot(token);
+                new RecoveryCoordinator(engine).recover();
+                execute("INSERT INTO t SELECT cast(x AS int) + 700_000 i, rnd_str(5, 16, 2) s," +
+                        " timestamp_sequence('2024-01-01T03:00:00', 1_000_000L) ts FROM long_sequence(100)");
+                drainWalQueue();
+                engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                TestUtils.assertContains(compositeGeometryRecords(token), "GEO2@");
+                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21610\n");
+                assertQuery("select count() from t where i > 600_000").noRandomAccess().expectSize().returns("count\n200\n");
             }
         });
     }
@@ -585,6 +667,32 @@ public class DowngradeLockTest extends AbstractCairoTest {
                 assertOlderReleaseOpens(path);
                 assertQuery("t").timestamp("ts").expectSize().returns("ts\tv\n2024-09-01T00:00:00.000000Z\t12\n");
             }
+        });
+    }
+
+    @Test
+    public void testDowngradeStartRewritesRetiredGeometryGenerations() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createCompositeTable();
+            // Generations _txn does not name, which 10.2.0's purge may still be asked to delete: a size-cap rotation
+            // retires one next to a composite partition's current generation, a MAKE-PLAIN one in a plain
+            // partition's directory.
+            final int nextGeneration;
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionComposite(1));
+                nextGeneration = TxReader.geometryGeneration(reader.getTxFile().getGeometryRef(0)) + 1;
+            }
+            plantRetiredGeometryGeneration(token, 0, nextGeneration);
+            plantRetiredGeometryGeneration(token, 1, 0);
+            engine.releaseAllReaders();
+
+            downgradeStart(token);
+            try (Path path = new Path()) {
+                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(tablePath(path, token)));
+            }
+            assertOlderReleaseReadsGeometry(token);
+            assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
         });
     }
 
@@ -787,6 +895,77 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     /**
+     * Reads the table's geometry by the rule of 10.2.0 ({@link #assertOlderReleaseReadsGeometryRecord}): the current
+     * record of every composite partition, and the record at offset 0 of every {@code _geometry} file in every
+     * partition directory. 10.2.0's purge of a retired generation reads that record for the txn the generation became
+     * current at, which must precede any later retirement; a record there that does not verify lets it delete the
+     * file without asking whether a reader or a save point still holds the generation.
+     */
+    private static void assertOlderReleaseReadsGeometry(TableToken token) throws IOException {
+        int compositeCount = 0;
+        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+            final TxReader txFile = reader.getTxFile();
+            for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {
+                for (int generation = 0; generation < GEOMETRY_GENERATION_COUNT; generation++) {
+                    final ByteBuffer file = geometryFile(reader, token, path, i, generation);
+                    if (file != null) {
+                        final String recordName = path + " at offset 0";
+                        assertOlderReleaseReadsGeometryRecord(file, 0, recordName);
+                        Assert.assertTrue(
+                                "writer txn of " + recordName,
+                                file.getLong(PartitionGeometryFile.HEADER_OFFSET_WRITER_TXN_64) <= txFile.getTxn()
+                        );
+                    }
+                }
+                if (!txFile.isPartitionComposite(i)) {
+                    continue;
+                }
+                compositeCount++;
+                final long ref = txFile.getGeometryRef(i);
+                final ByteBuffer file = geometryFile(reader, token, path, i, TxReader.geometryGeneration(ref));
+                Assert.assertNotNull(file);
+                final int offset = (int) TxReader.geometryOffset(ref);
+                Assert.assertEquals(txFile.getPartitionSize(i), assertOlderReleaseReadsGeometryRecord(file, offset, path + " at offset " + offset));
+                Assert.assertEquals(txFile.getPartitionSize(i), file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_LIVE_ROWS_64));
+            }
+        }
+        Assert.assertTrue("no composite partition to check", compositeCount > 0);
+    }
+
+    /**
+     * Reads the record at {@code offset} of {@code file} by the rule of 10.2.0, which knows only the record format
+     * before the dedup sort version: magic {@link PartitionGeometryFile#LEGACY_MAGIC}, pieces of
+     * {@link PartitionGeometryFile#LEGACY_PIECE_SIZE} bytes and a checksum over that layout. Returns the sum of the
+     * pieces' row counts.
+     */
+    private static long assertOlderReleaseReadsGeometryRecord(ByteBuffer file, int offset, String recordName) {
+        final int magic = file.getInt(offset + PartitionGeometryFile.HEADER_OFFSET_MAGIC_32);
+        Assert.assertEquals("magic of " + recordName, PartitionGeometryFile.LEGACY_MAGIC, magic);
+        final int pieceCount = file.getInt(offset + PartitionGeometryFile.HEADER_OFFSET_PIECE_COUNT_32);
+        Assert.assertTrue(pieceCount > 0 && pieceCount <= 1 << 20);
+        final int piecesLo = offset + PartitionGeometryFile.HEADER_SIZE;
+        final int recordHi = piecesLo + pieceCount * PartitionGeometryFile.LEGACY_PIECE_SIZE;
+        Assert.assertTrue(recordHi <= file.limit());
+        long h = 0xcbf29ce484222325L;
+        h = mix(h, magic);
+        h = mix(h, pieceCount);
+        h = mix(h, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_WRITER_TXN_64));
+        h = mix(h, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_PHYSICAL_ROWS_64));
+        h = mix(h, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_LIVE_ROWS_64));
+        h = mix(h, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_LAST_WRITE_MICROS_64));
+        h = mix(h, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_SEQ_TXN_64));
+        long rowCount = 0;
+        for (int p = piecesLo; p < recordHi; p += Long.BYTES) {
+            h = mix(h, file.getLong(p));
+            if ((p - piecesLo) % PartitionGeometryFile.LEGACY_PIECE_SIZE == PartitionGeometryFile.PIECE_OFFSET_ROW_COUNT_64) {
+                rowCount += file.getLong(p);
+            }
+        }
+        Assert.assertEquals("checksum of " + recordName, file.getLong(offset + PartitionGeometryFile.HEADER_OFFSET_CHECKSUM_64), h);
+        return rowCount;
+    }
+
+    /**
      * The exact-match check a release before 10.1 runs on open, and the range check 10.1 runs, which accepts
      * at most {@link ColumnType#COMPOSITE_STORAGE_VERSION}: both must refuse the table.
      */
@@ -820,6 +999,28 @@ public class DowngradeLockTest extends AbstractCairoTest {
             }
             Assert.assertEquals(expected, actual.toString());
         }
+    }
+
+    /**
+     * The format and the location of each composite partition's current geometry record, as {@code _txn} names it.
+     */
+    private static String compositeGeometryRecords(TableToken token) throws IOException {
+        final StringBuilder sink = new StringBuilder();
+        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+            final TxReader txFile = reader.getTxFile();
+            for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {
+                if (txFile.isPartitionComposite(i)) {
+                    final long ref = txFile.getGeometryRef(i);
+                    final int magic = geometryFile(reader, token, path, i, TxReader.geometryGeneration(ref)).getInt((int) TxReader.geometryOffset(ref));
+                    sink.append(switch (magic) {
+                        case PartitionGeometryFile.MAGIC -> "GEO2";
+                        case PartitionGeometryFile.LEGACY_MAGIC -> "GEOM";
+                        default -> Integer.toHexString(magic);
+                    }).append('@').append(TxReader.geometryGeneration(ref)).append(':').append(TxReader.geometryOffset(ref)).append(' ');
+                }
+            }
+        }
+        return sink.toString();
     }
 
     private static boolean cvAreaHasTrailer(FilesFacade ff, long fd, Path path, long tempMem8b, int offsetField, int sizeField) {
@@ -925,6 +1126,66 @@ public class DowngradeLockTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * {@code _geometry.<generation>} of partition {@code partitionIndex}, or null when its directory has no such file.
+     * Leaves {@code path} at the file.
+     */
+    private static ByteBuffer geometryFile(TableReader reader, TableToken token, Path path, int partitionIndex, int generation) throws IOException {
+        geometryFilePath(reader, token, path, partitionIndex, generation);
+        final java.nio.file.Path file = Paths.get(path.toString());
+        if (!Files.exists(file)) {
+            return null;
+        }
+        return ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static void geometryFilePath(TableReader reader, TableToken token, Path path, int partitionIndex, int generation) {
+        final TxReader txFile = reader.getTxFile();
+        TableUtils.setPathForNativePartition(
+                tablePath(path, token),
+                reader.getMetadata().getTimestampType(),
+                reader.getPartitionedBy(),
+                txFile.getPartitionTimestampByIndex(partitionIndex),
+                txFile.getPartitionNameTxn(partitionIndex)
+        );
+        path.concat(TableUtils.PARTITION_GEOMETRY_FILE_NAME).put('.').put(generation);
+    }
+
+    /**
+     * Fails every write to a {@code _geometry} file opened while {@code isGeometryWriteFailing} is set, or, with
+     * {@code isFirstRecordOnly}, only the writes at offset 0.
+     */
+    private static FilesFacade geometryWriteFailingFacade(AtomicBoolean isGeometryWriteFailing, boolean isFirstRecordOnly) {
+        return new TestFilesFacadeImpl() {
+            private long geometryFd = -1;
+
+            @Override
+            public boolean close(long fd) {
+                if (fd == geometryFd) {
+                    geometryFd = -1;
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (isGeometryWriteFailing.get() && Utf8s.containsAscii(name, TableUtils.PARTITION_GEOMETRY_FILE_NAME)) {
+                    geometryFd = fd;
+                }
+                return fd;
+            }
+
+            @Override
+            public long write(long fd, long address, long len, long offset) {
+                if (fd == geometryFd && (!isFirstRecordOnly || offset == 0)) {
+                    return -1;
+                }
+                return super.write(fd, address, len, offset);
+            }
+        };
+    }
+
     private static int metaStorageVersion(Path tablePath) {
         final int len = tablePath.size();
         try (MemoryMR mem = Vm.getCMRInstance()) {
@@ -934,6 +1195,13 @@ public class DowngradeLockTest extends AbstractCairoTest {
         } finally {
             tablePath.trimTo(len);
         }
+    }
+
+    // The step of the geometry record checksum.
+    private static long mix(long h, long v) {
+        h ^= v;
+        h *= 0x100000001b3L;
+        return h;
     }
 
     /**
@@ -956,6 +1224,20 @@ public class DowngradeLockTest extends AbstractCairoTest {
         try (TableReader reader = engine.getReader(token)) {
             Assert.assertTrue(reader.getTxFile().isPartitionParquet(0));
             return reader.getTxFile().getPartitionNameTxn(0);
+        }
+    }
+
+    /**
+     * Copies the file that holds the current record of composite partition 0, as it is, to
+     * {@code _geometry.<generation>} of partition {@code partitionIndex}, leaving {@code _txn} alone: a generation
+     * nothing names, of the kind a rotation or a MAKE-PLAIN leaves for the purge.
+     */
+    private static void plantRetiredGeometryGeneration(TableToken token, int partitionIndex, int generation) throws IOException {
+        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+            final ByteBuffer source = geometryFile(reader, token, path, 0, TxReader.geometryGeneration(reader.getTxFile().getGeometryRef(0)));
+            Assert.assertNotNull(source);
+            geometryFilePath(reader, token, path, partitionIndex, generation);
+            Files.write(Paths.get(path.toString()), source.array(), StandardOpenOption.CREATE_NEW);
         }
     }
 
@@ -1099,6 +1381,32 @@ public class DowngradeLockTest extends AbstractCairoTest {
                         """);
             }
         });
+    }
+
+    /**
+     * A composite day that is not the last partition, as CompositeStorageVersionTest builds it.
+     */
+    private TableToken createCompositeTable() throws Exception {
+        execute("CREATE TABLE t AS (" +
+                "SELECT cast(x AS int) i, rnd_str(5, 16, 2) s," +
+                " timestamp_sequence('2024-01-01', 1_000_000L) ts" +
+                " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        drainWalQueue();
+        execute("INSERT INTO t SELECT cast(x AS int) + 100_000 i, rnd_str(5, 16, 2) s," +
+                " timestamp_sequence('2024-01-03', 1_000_000L) ts FROM long_sequence(1_000)");
+        drainWalQueue();
+        for (int i = 0; i < 2; i++) {
+            execute("INSERT INTO t SELECT cast(x AS int) + 300_000 i, rnd_str(5, 16, 2) s," +
+                    " timestamp_sequence('2024-01-01T01:00:00', 1_000_000L) ts FROM long_sequence(200)");
+            drainWalQueue();
+        }
+        final TableToken token = engine.verifyTableName("t");
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertTrue("fixture produced no composite partition", reader.getTxFile().hasCompositePartitions());
+        }
+        engine.releaseAllWriters();
+        engine.releaseAllReaders();
+        return token;
     }
 
     /**

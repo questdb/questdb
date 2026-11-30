@@ -908,7 +908,7 @@ impl FooterBuilder {
         }
 
         // Header-flag sections first (bloom), then footer-flag sections in ascending bit
-        // order: seq_txn (bit 0), scratchpad (bit 1), dedup sort versions (bit 2),
+        // order: seq_txn (bit 0), scratchpad (bit 1), dedup sort versions (bit 3),
         // index row map (bit 32).
         if !self.bloom_filter_section.is_empty() {
             buf.extend_from_slice(&self.bloom_filter_section);

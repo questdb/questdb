@@ -413,9 +413,9 @@ pub fn convert_from_parquet(
             if col_meta.format == Some(QdbMetaColFormat::LocalKeyIsGlobal) {
                 flags = flags.with_local_key_is_global();
             }
-            if col_meta.ascii == Some(true) {
-                flags = flags.with_ascii();
-            }
+            // No IS_ASCII from the footer's `ascii`: a header flag must hold for every row group,
+            // and the footer value may be stale (9.3.4 and 9.3.5 kept it true after merging
+            // non-ASCII rows in place).
         }
 
         if let Some(sc) = sorting_cols.iter().find(|sc| sc.column_idx == i as i32) {
@@ -523,6 +523,10 @@ pub fn convert_from_parquet(
 /// `dedup_sorts[i]` is the dedup sort claim of row group `i`, see
 /// [`RowGroupBlockBuilder::set_dedup_sort`]. A row group past the end of the
 /// slice makes no claim.
+///
+/// `is_chunk_ascii` holds, by row group and column, whether every value of the
+/// chunk is ASCII; a row group or a column it lacks is not. The column flags
+/// in `columns` go to the header as they are and flag no chunk.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_parquet_metadata(
     columns: &[ParquetMetaColumnInfo<'_>],
@@ -536,6 +540,7 @@ pub fn generate_parquet_metadata(
     seq_txn: SeqTxn,
     dedup_sorts: &[RowGroupDedupSort],
     bloom_source: &dyn BloomFilterSource,
+    is_chunk_ascii: &[Vec<bool>],
 ) -> ParquetMetaResult<(Vec<u8>, u64)> {
     let mut writer = ParquetMetaWriter::new();
     writer.designated_timestamp(designated_timestamp);
@@ -566,10 +571,28 @@ pub fn generate_parquet_metadata(
         if let Some(sort) = dedup_sorts.get(rg_idx) {
             block.set_dedup_sort(sort);
         }
+        if let Some(is_chunk_ascii) = is_chunk_ascii.get(rg_idx) {
+            set_chunk_ascii_flags(&mut block, is_chunk_ascii)?;
+        }
         writer.add_row_group(block);
     }
 
     writer.finish()
+}
+
+/// Flags the column chunks of `block` that `is_chunk_ascii` marks, by column.
+pub fn set_chunk_ascii_flags(
+    block: &mut RowGroupBlockBuilder,
+    is_chunk_ascii: &[bool],
+) -> ParquetMetaResult<()> {
+    for (col_idx, _) in is_chunk_ascii
+        .iter()
+        .enumerate()
+        .filter(|(_, &is_ascii)| is_ascii)
+    {
+        block.set_column_chunk_ascii(col_idx)?;
+    }
+    Ok(())
 }
 
 /// Builds a row-group block from a raw thrift `RowGroup`, including inlining

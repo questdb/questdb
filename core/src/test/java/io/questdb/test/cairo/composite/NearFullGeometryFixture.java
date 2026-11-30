@@ -131,7 +131,7 @@ final class NearFullGeometryFixture {
             final long offset = roomForPieces == 0
                     ? NEAR_FULL_OFFSET
                     : PartitionGeometryFile.MAX_FILE_SIZE - record.getRecordSize() - PartitionGeometryFile.recordSize(roomForPieces);
-            record.append(ff, path, generation, offset, configuration.getCommitMode());
+            record.append(ff, path, generation, offset, configuration.getCommitMode(), false);
             writer.setPartitionGeometryRefForTest(partitionTs, TxReader.packGeometryRef(generation, offset));
             txWriter.commit(new ObjList<>());
         }
