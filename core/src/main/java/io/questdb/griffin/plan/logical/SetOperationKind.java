@@ -35,6 +35,14 @@ public enum SetOperationKind {
     INTERSECT,
     INTERSECT_ALL;
 
+    /**
+     * Whether the operation keys the rows of its inputs in a map to combine them: every operation but UNION ALL, which
+     * concatenates them.
+     */
+    public boolean isRowKeyed() {
+        return this != UNION_ALL;
+    }
+
     public boolean isUnion() {
         return this == UNION || this == UNION_ALL;
     }

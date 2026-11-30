@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -84,13 +85,13 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The index of the first column of the schema a copy of the rows cannot hold, such as a RECORD; -1 when a copy
-     * holds every column. A factory that keeps copies of the rows of an input, see {@link #isInputRowCopied}, reads
-     * only an input whose columns a copy holds.
+     * The index of the first column of the schema a copy of the rows cannot hold, such as a RECORD, see
+     * {@link RecordSinkFactory#isSupportedColumnType}; -1 when a copy holds every column. A factory that keeps copies
+     * of the rows of an input, see {@link #isInputRowCopied}, reads only an input whose columns a copy holds.
      */
     public static int copyRejectedColumn(OutputSchema schema) {
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            if (!isCopyHeld(schema.getColumnType(i))) {
+            if (!RecordSinkFactory.isSupportedColumnType(schema.getColumnType(i))) {
                 return i;
             }
         }
@@ -118,7 +119,7 @@ public final class PlanToFactoryRules {
         final OutputSchema slave = step.getInput().getOutput();
         for (int i = 0, n = slave.getColumnCount(); i < n; i++) {
             final int type = slave.getColumnType(i);
-            if (!RecordValueSinkFactory.isSupportedColumnType(type) && isCopyHeld(type) && !step.hasKeyOn(slave.getColumnId(i))) {
+            if (!RecordValueSinkFactory.isSupportedColumnType(type) && RecordSinkFactory.isSupportedColumnType(type) && !step.hasKeyOn(slave.getColumnId(i))) {
                 return i;
             }
         }
@@ -1027,18 +1028,6 @@ public final class PlanToFactoryRules {
         final ColumnExpression column = LogicalPlans.endpointColumn(aggregate);
         return column != null && ColumnType.isTimestamp(column.getDataType()) && aggregate.getChild() instanceof LimitPlan limit
                 && limit.getHi() == null && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) == 1;
-    }
-
-    /**
-     * True when a copy of the rows holds a column of the type: any type the map value of a hash join or GROUP BY
-     * holds, and the variable-size types, intervals and NULL.
-     */
-    private static boolean isCopyHeld(int type) {
-        return RecordValueSinkFactory.isSupportedColumnType(type) || switch (ColumnType.tagOf(type)) {
-            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY, ColumnType.ARRAY, ColumnType.INTERVAL,
-                 ColumnType.NULL -> true;
-            default -> false;
-        };
     }
 
     /**
