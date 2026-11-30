@@ -44,7 +44,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SingleSymbolFilter;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionInstantiator;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -104,14 +103,12 @@ final class SampleByFactoryGenerator {
     private final IntList firstLastKinds;
     private final IntList firstLastPositions;
     private final FunctionInstantiator functionInstantiator;
-    private final FunctionResolver functionResolver;
     private final IntList groupByFunctionPositions;
     private final SortFactoryGenerator sortGenerator;
 
     SampleByFactoryGenerator(
             CairoConfiguration configuration,
             SqlCodeGenerator codeGenerator,
-            FunctionResolver functionResolver,
             FunctionInstantiator functionInstantiator,
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
@@ -125,7 +122,6 @@ final class SampleByFactoryGenerator {
         this.configuration = configuration;
         this.aggregateGenerator = aggregateGenerator;
         this.codeGenerator = codeGenerator;
-        this.functionResolver = functionResolver;
         this.functionInstantiator = functionInstantiator;
         this.asm = asm;
         this.entityColumnFilter = entityColumnFilter;
@@ -603,21 +599,6 @@ final class SampleByFactoryGenerator {
         }
     }
 
-    private Function instantiateFillValue(
-            BoundExpression value,
-            int targetType,
-            OutputSchema input,
-            RecordMetadata metadata,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        final Function fill = functionInstantiator.instantiate(value, input, metadata, executionContext);
-        if (fill.getType() == targetType || !ColumnType.isArray(targetType)) {
-            return fill;
-        }
-        final Function cast = functionResolver.createImplicitCast(value.getPosition(), fill, targetType, executionContext);
-        return cast == null ? fill : cast;
-    }
-
     /**
      * Consumes the function: a constant bound in a constant timezone converts now, any other bound converts once
      * it and the timezone have their per-execution values.
@@ -680,8 +661,7 @@ final class SampleByFactoryGenerator {
             values.setPos(entryCount);
             for (int i = 0; i < entryCount; i++) {
                 if (plan.getModes().getQuick(i) == FillMode.VALUE) {
-                    final int targetType = metadata.getColumnType(input.getColumnIndexById(plan.getTargetColumnIds().getQuick(i)));
-                    values.setQuick(i, instantiateFillValue(plan.getValues().getQuick(i), targetType, input, metadata, executionContext));
+                    values.setQuick(i, functionInstantiator.instantiate(plan.getValues().getQuick(i), input, metadata, executionContext));
                 }
             }
             final int timestampIndex = input.getColumnIndexById(plan.getTimestampColumnId());
@@ -853,7 +833,7 @@ final class SampleByFactoryGenerator {
             for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
                 final BoundExpression value = plan.getFillValues().getQuick(k);
                 if (value != null) {
-                    fillConstants.setQuick(k, instantiateFillValue(value, aggregates.getQuick(k).getType(), input, baseMetadata, executionContext));
+                    fillConstants.setQuick(k, functionInstantiator.instantiate(value, input, baseMetadata, executionContext));
                 }
             }
             final GenericRecordMetadata metadata = new GenericRecordMetadata();

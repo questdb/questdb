@@ -39,7 +39,6 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionInstantiator;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -132,7 +131,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     public SqlCodeGenerator(
             CairoConfiguration configuration,
-            FunctionResolver functionResolver,
             CharacterStore characterStore,
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
@@ -176,7 +174,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     expressionRewriter, functionSources, reduceTaskFactory, planTables);
             this.sortGenerator = new SortFactoryGenerator(configuration, this, filterGenerator, projectionGenerator, asm, entityColumnFilter,
                     recordComparatorCompiler);
-            this.sampleByGenerator = new SampleByFactoryGenerator(configuration, this, functionResolver, functionInstantiator, asm,
+            this.sampleByGenerator = new SampleByFactoryGenerator(configuration, this, functionInstantiator, asm,
                     entityColumnFilter, sortGenerator, aggregateGenerator, tmpIndexes, tmpValues, tmpMasterKeys, temporaries.slaveKeys);
             this.setOperationGenerator = new SetOperationFactoryGenerator(configuration, this, sortGenerator, asm, entityColumnFilter);
             this.windowGenerator = new WindowFactoryGenerator(configuration, this, functionInstantiator, asm, entityColumnFilter,
