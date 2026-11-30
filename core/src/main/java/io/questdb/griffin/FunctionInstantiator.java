@@ -781,6 +781,8 @@ public final class FunctionInstantiator implements Mutable {
             // The resolver empties the argument list once the factory consumes it.
             final int timestampIndex = call.getTimestampArgumentIndex();
             final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;
+            final int declaredConstness = ParanoiaState.PLAN_PARANOIA_MODE && call.isConstnessDeclared()
+                    ? declaredConstness(call, overload, frame.functions) : 0;
             Function function = resolver.createFunction(overload, call.getPosition(), overload.getName(),
                     count == 0 ? null : frame.functions, count == 0 ? null : frame.positions, executionContext);
             if (hasSharedBound) {
@@ -806,6 +808,9 @@ public final class FunctionInstantiator implements Mutable {
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
                     throw new IllegalStateException("declared timestamp order differs from the built function");
+                }
+                if (ParanoiaState.PLAN_PARANOIA_MODE && !isAtLeast(BoundExpression.functionFlags(function), declaredConstness)) {
+                    throw new IllegalStateException("declared constness differs from the built function");
                 }
                 return function;
             } catch (Throwable th) {
@@ -850,6 +855,35 @@ public final class FunctionInstantiator implements Mutable {
         } finally {
             endWorkerClones();
         }
+    }
+
+    /**
+     * Whether a function of {@code flags} is as constant as {@code constness}, {@link BoundExpression#CONSTANT},
+     * {@link BoundExpression#RUNTIME_CONSTANT} or neither, says, or more: a constant is also as constant as a runtime
+     * constant.
+     */
+    private static boolean isAtLeast(int flags, int constness) {
+        return constness == 0 || (flags & BoundExpression.CONSTANT) != 0 || (flags & constness) != 0;
+    }
+
+    /**
+     * The constness a scalar call's factory declares over the functions it receives, see
+     * {@link FunctionFactory#getConstness}, which the function it builds must hold where the bound call records the
+     * declaration in place of the function's own report, see {@link FunctionExpression#isConstnessDeclared}; neither
+     * for an aggregate or a window function, which reads rows, and for a cursor.
+     */
+    private static int declaredConstness(FunctionExpression call, FunctionFactoryDescriptor overload, ObjList<Function> args) {
+        if (call.isAggregate() || call.isWindow() || ColumnType.isCursor(call.getDataType())) {
+            return 0;
+        }
+        boolean isConstant = true;
+        boolean isFixed = true;
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final Function arg = args.getQuick(i);
+            isConstant &= arg.isConstant();
+            isFixed &= arg.isConstant() || arg.isRuntimeConstant();
+        }
+        return overload.getFactory().getConstness().flagsOf(isConstant, isFixed);
     }
 
     /**

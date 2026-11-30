@@ -25,13 +25,17 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -118,6 +122,77 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 final FunctionExpression call = new FunctionExpression().of(random, arguments, positions, ColumnType.INT, randomFlags, 0);
                 final BoundExpression substituted = rewriter.substituteColumn(call, 21, bindViaApi(binder, compiler.parseExpression("1"), input));
                 Assert.assertEquals(randomFlags, substituted.getFunctionFlags() & (CONSTNESS | randomFlags));
+                // the factory declares a random call neither constant nor runtime constant over constants, whatever flags
+                // the call holds
+                Assert.assertEquals(FunctionFactory.Constness.ROW, random.getFactory().getConstness());
+                final FunctionExpression unflagged = new FunctionExpression().of(random, arguments, positions, ColumnType.INT, 0, 0);
+                Assert.assertEquals(0, rewriter.substituteColumn(unflagged, 21, bindViaApi(binder, compiler.parseExpression("1"), input))
+                        .getFunctionFlags() & CONSTNESS);
+                // today(tz) is runtime constant over a constant zone, as its factory declares
+                final BoundExpression today = bindViaApi(binder, compiler.parseExpression("today(s)"), input);
+                Assert.assertEquals(0, today.getFunctionFlags() & CONSTNESS);
+                assertConstness(binder, rewriter.substituteColumn(today, 20, bindViaApi(binder, compiler.parseExpression("'UTC'"), input)), input,
+                        BoundExpression.RUNTIME_CONSTANT);
+            }
+        });
+    }
+
+    @Test
+    public void testConstnessDeclarationsFollowArguments() throws Exception {
+        // a call constant over constants and runtime constant over runtime constants, unless its factory declares it
+        // runtime constant or of the row; plan paranoia rejects a function less constant than its factory declares
+        // where the bound call holds the declaration
+        assertMemoryLeak(() -> {
+            final int c = BoundExpression.CONSTANT;
+            final int r = BoundExpression.RUNTIME_CONSTANT;
+            Assert.assertEquals(c, FunctionFactory.Constness.ARGUMENTS.flagsOf(true, true));
+            Assert.assertEquals(r, FunctionFactory.Constness.ARGUMENTS.flagsOf(false, true));
+            Assert.assertEquals(0, FunctionFactory.Constness.ARGUMENTS.flagsOf(false, false));
+            Assert.assertEquals(r, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(true, true));
+            Assert.assertEquals(r, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(false, true));
+            Assert.assertEquals(0, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(false, false));
+            Assert.assertEquals(0, FunctionFactory.Constness.ROW.flagsOf(true, true));
+            final String[][] declarations = {
+                    {"+", "ARGUMENTS"}, {"now", "RUNTIME_CONSTANT"}, {"today", "RUNTIME_CONSTANT"}, {"rnd_int", "ROW"},
+                    {"systimestamp", "ROW"}, {"sysdate", "ROW"}, {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}
+            };
+            for (String[] declaration : declarations) {
+                final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(declaration[0]);
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    Assert.assertEquals(declaration[0], declaration[1], overloads.getQuick(i).getFactory().getConstness().name());
+                }
+            }
+            final OutputSchema input = new OutputSchema().add(21, "i", ColumnType.INT, true);
+            final FunctionFactoryDescriptor overclaiming = new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "overclaiming(I)";
+                }
+
+                @Override
+                public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration,
+                                            SqlExecutionContext sqlExecutionContext) {
+                    return new IntFunction() {
+                        @Override
+                        public int getInt(Record rec) {
+                            return 0;
+                        }
+                    };
+                }
+            });
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final ObjList<BoundExpression> arguments = new ObjList<>();
+                arguments.add(ConstantExpression.FACTORY.newInstance().ofInt(1, 0));
+                final IntList positions = new IntList();
+                positions.add(0);
+                final FunctionExpression call = new FunctionExpression().of(overclaiming, arguments, positions, ColumnType.INT, 0, 0);
+                call.markConstnessDeclared();
+                try {
+                    binder.instantiate(call, input, sqlExecutionContext).close();
+                    Assert.fail();
+                } catch (IllegalStateException e) {
+                    TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function");
+                }
             }
         });
     }

@@ -48,6 +48,11 @@ public class RndStringListFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "rnd_str(V)";
     }

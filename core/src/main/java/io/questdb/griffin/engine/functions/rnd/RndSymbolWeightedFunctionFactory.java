@@ -51,6 +51,11 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "rnd_symbol_weighted(V)";
     }

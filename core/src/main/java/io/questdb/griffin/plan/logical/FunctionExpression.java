@@ -39,6 +39,7 @@ public final class FunctionExpression extends BoundExpression {
     private final IntList argumentPositions = new IntList();
     private final ObjList<BoundExpression> arguments;
     private RequirementFact administrativeFact;
+    private boolean isConstnessDeclared;
     private boolean isConversion;
     private boolean isOrderIdentity;
     private boolean isPolicyPredicate;
@@ -68,6 +69,7 @@ public final class FunctionExpression extends BoundExpression {
         arguments.clear();
         overload = null;
         administrativeFact = null;
+        isConstnessDeclared = false;
         isConversion = false;
         isPolicyPredicate = false;
         isSetOperation = false;
@@ -181,6 +183,15 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     /**
+     * Whether the constness flags of the call are the ones its factory declares over its arguments, which a rewrite
+     * that changed the constness of an argument derived, see {@link #markConstnessDeclared}; plan paranoia checks the
+     * function built for such a call against the declaration.
+     */
+    public boolean isConstnessDeclared() {
+        return isConstnessDeclared;
+    }
+
+    /**
      * A conversion the resolver or a rewrite inserted for an argument of the call above it: an implicit cast or the
      * conversion of temporal text, see {@link #ofConversion}. The call decided it for the types of its own
      * arguments, so a call bound again over other arguments decides it again from the argument it converts.
@@ -230,6 +241,14 @@ public final class FunctionExpression extends BoundExpression {
 
     public boolean isWindow() {
         return overload.getFactory().isWindow();
+    }
+
+    /**
+     * Records that the constness flags of the call are the ones its factory declares over its arguments, see
+     * {@link io.questdb.griffin.FunctionFactory#getConstness}, rather than the ones the function built for it reported.
+     */
+    public void markConstnessDeclared() {
+        isConstnessDeclared = true;
     }
 
     public void markPolicyPredicate() {
@@ -329,6 +348,7 @@ public final class FunctionExpression extends BoundExpression {
 
     private void copyFacts(FunctionExpression expression) {
         administrativeFact = expression.administrativeFact;
+        isConstnessDeclared = expression.isConstnessDeclared;
         isConversion = expression.isConversion;
         isPolicyPredicate = expression.isPolicyPredicate;
         isSetOperation = expression.isSetOperation;

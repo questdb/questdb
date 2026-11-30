@@ -60,6 +60,20 @@ public interface FunctionFactory {
     }
 
     /**
+     * How the constness of a call of the scalar function the factory builds follows from the constness of its
+     * arguments, see {@link Constness}. Every function the factory builds is at least as constant as its declaration
+     * says of the arguments it receives, and may be more, as a factory that folds its call is. A rewrite that puts a
+     * constant or a runtime constant in place of an argument of a bound call reads it, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against the function
+     * built from the rewritten call. The default follows the arguments, or, for a factory that builds runtime-constant
+     * functions, see {@link #isRuntimeConstant}, holds the call runtime constant over them; a random or stateful
+     * function, and one whose value changes from row to row by itself, declares {@link Constness#ROW}.
+     */
+    default Constness getConstness() {
+        return isRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ARGUMENTS;
+    }
+
+    /**
      * The row of a group whose argument the group by function the factory builds reports, when the rows of the group
      * ascend by its only argument and hold no NULL in it. The planner answers such a function from that row alone, e.g.
      * min() or first() of the designated timestamp from the first row of a table scan, max() or last() from the last.
@@ -391,6 +405,40 @@ public interface FunctionFactory {
 
     default boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
         return true;
+    }
+
+    /**
+     * How the constness of a call follows from the constness of its arguments, see {@link #getConstness}.
+     */
+    enum Constness {
+        /**
+         * Constant over constants, runtime constant over constants and runtime constants one at least, and neither
+         * over any other argument; constant without arguments.
+         */
+        ARGUMENTS,
+        /**
+         * Runtime constant over constants and runtime constants, as {@code now()} is, and neither over any other
+         * argument.
+         */
+        RUNTIME_CONSTANT,
+        /**
+         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are.
+         */
+        ROW;
+
+        /**
+         * The constness, {@link BoundExpression#CONSTANT}, {@link BoundExpression#RUNTIME_CONSTANT} or neither, of a
+         * call over arguments that are all constant, {@code isEveryArgumentConstant}, or all constant or runtime
+         * constant, {@code isEveryArgumentFixed}.
+         */
+        public int flagsOf(boolean isEveryArgumentConstant, boolean isEveryArgumentFixed) {
+            return switch (this) {
+                case ARGUMENTS -> isEveryArgumentConstant ? BoundExpression.CONSTANT
+                        : isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case RUNTIME_CONSTANT -> isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case ROW -> 0;
+            };
+        }
     }
 
     /**

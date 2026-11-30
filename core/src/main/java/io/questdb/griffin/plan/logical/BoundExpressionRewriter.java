@@ -500,20 +500,16 @@ public final class BoundExpressionRewriter implements Mutable {
      * already had adds nothing, since the function has reported it or holds the argument outside its argument tree, as
      * a SYMBOL IN holds its bind variables.
      * <p>
-     * A substitution that changes whether an argument is constant or runtime constant changes the call as the function
-     * of a call over its arguments reports, see {@link io.questdb.griffin.engine.functions.BinaryFunction#isConstant}:
-     * a scalar call that then reads only constants is constant, and one that reads only constants and runtime
-     * constants, one at least, is runtime constant, as a constant in place of the last column the call reads makes it.
-     * A call whose arguments keep their constness, a call without arguments included, keeps the constness its function
-     * reported, which its own nature may decide, as {@code now()} or {@code test_fault()}. So does a call random or
-     * non-deterministic in itself, which no argument made so, and an aggregate, which keeps its state over the rows of
-     * its group. No substitution rewrites a window function, which reads the rows of its window.
+     * A substitution that changes whether an argument is constant or runtime constant changes the constness of a scalar
+     * call as its factory declares it follows from its arguments, see {@link FunctionFactory#getConstness}: a call that
+     * follows its arguments and then reads only constants is constant, as a constant in place of the last column the call
+     * reads makes it. A call whose arguments keep their constness, a call without arguments included, keeps the
+     * constness its function reported, and so does an aggregate, which keeps its state over the rows of its group. No
+     * substitution rewrites a window function, which reads the rows of its window.
      */
     private static int substitutedFlags(FunctionExpression call, ObjList<BoundExpression> arguments) {
         int flags = call.getFunctionFlags();
         final int constness = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
-        int argumentFlagUnion = 0;
-        boolean isConstnessChanged = false;
         boolean isConstant = true;
         boolean isFixed = true;
         for (int i = 0, n = arguments.size(); i < n; i++) {
@@ -521,16 +517,13 @@ public final class BoundExpressionRewriter implements Mutable {
             final int originalFlags = call.argumentAt(i).getFunctionFlags();
             flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
             flags &= argumentFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION;
-            argumentFlagUnion |= originalFlags;
-            isConstnessChanged |= ((argumentFlags ^ originalFlags) & constness) != 0;
             isConstant &= (argumentFlags & BoundExpression.CONSTANT) != 0;
             isFixed &= (argumentFlags & constness) != 0;
         }
-        final int ownFlags = call.getFunctionFlags() & ~argumentFlagUnion & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM);
-        if (isConstnessChanged && isFixed && ownFlags == 0 && !call.isAggregate()) {
+        if (isConstnessDeclared(call, arguments)) {
             assert !call.isWindow() : "a substitution rewrites a window call";
             flags &= ~constness;
-            flags |= isConstant ? BoundExpression.CONSTANT : BoundExpression.RUNTIME_CONSTANT;
+            flags |= call.getOverload().getFactory().getConstness().flagsOf(isConstant, isFixed);
         }
         return flags;
     }
@@ -581,8 +574,29 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     private FunctionExpression substituted(FunctionExpression call, ObjList<BoundExpression> arguments) {
         convertTemporalText(call.getOverload(), arguments, call.getArgumentPositions(), call.isPolicyPredicate());
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, substitutedFlags(call, arguments)),
-                constantArguments);
+        final FunctionExpression substituted = functions.next().of(call, arguments, substitutedFlags(call, arguments));
+        if (isConstnessDeclared(call, arguments)) {
+            substituted.markConstnessDeclared();
+        }
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(substituted, constantArguments);
+    }
+
+    /**
+     * Whether the constness of a call whose arguments a substitution rewrote is the one its factory declares over them,
+     * see {@link #substitutedFlags}: a scalar call one of whose arguments the substitution made constant or runtime
+     * constant, or no longer so.
+     */
+    private static boolean isConstnessDeclared(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        if (call.isAggregate()) {
+            return false;
+        }
+        final int constness = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            if (((arguments.getQuick(i).getFunctionFlags() ^ call.argumentAt(i).getFunctionFlags()) & constness) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
