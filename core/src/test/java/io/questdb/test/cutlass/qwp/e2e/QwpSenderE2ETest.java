@@ -57,6 +57,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.reflect.Array;
+import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.UUID;
@@ -3110,6 +3111,125 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testNamedDesignatedTimestampInAutoSchemaMode() throws Exception {
+        runInContext(port -> {
+            String microTable = "test_qwp_named_designated_ts_micro";
+            execute("CREATE TABLE " + microTable + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + port + ";")) {
+                sender.table(microTable)
+                        .longColumn("x", 1L)
+                        .timestampColumn("ts", 1_000_000L, ChronoUnit.MICROS)
+                        .atNow();
+                sender.table(microTable)
+                        .longColumn("x", 2L)
+                        .timestampColumn("ts", Instant.ofEpochSecond(2))
+                        .atNow();
+                sender.table(microTable)
+                        .longColumn("x", 3L)
+                        .longColumn("ts", 3_000_000L)
+                        .atNow();
+                sender.table(microTable)
+                        .longColumn("x", 4L)
+                        .stringColumn("TS", "1970-01-01T00:00:04.000000Z")
+                        .atNow();
+                sender.table(microTable)
+                        .longColumn("x", 5L)
+                        .at(5_000_000L, ChronoUnit.MICROS);
+                // First value wins when both a named designated write and at() appear on the same row.
+                sender.table(microTable)
+                        .longColumn("x", 6L)
+                        .timestampColumn("ts", 6_000_000L, ChronoUnit.MICROS)
+                        .at(9_000_000L, ChronoUnit.MICROS);
+                sender.table(microTable)
+                        .longColumn("x", 7L)
+                        .stringColumn("ts", null)
+                        .atNow();
+                // A NULL named value leaves the designated timestamp to at().
+                sender.table(microTable)
+                        .longColumn("x", 8L)
+                        .stringColumn("ts", null)
+                        .at(8_000_000L, ChronoUnit.MICROS);
+                sender.table(microTable)
+                        .longColumn("x", 9L)
+                        .longColumn("ts", Long.MIN_VALUE)
+                        .at(Instant.ofEpochSecond(9));
+                // at() rejects an invalid argument even after a named value, and the row rolls back.
+                sender.table(microTable)
+                        .longColumn("x", 10L)
+                        .timestampColumn("ts", 10_000_000L, ChronoUnit.MICROS);
+                LineSenderSchemaException error = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.at((Instant) null)
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                sender.flush();
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT x, ts FROM " + microTable + " WHERE x <> 7 ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts
+                            1\t1970-01-01T00:00:01.000000Z
+                            2\t1970-01-01T00:00:02.000000Z
+                            3\t1970-01-01T00:00:03.000000Z
+                            4\t1970-01-01T00:00:04.000000Z
+                            5\t1970-01-01T00:00:05.000000Z
+                            6\t1970-01-01T00:00:06.000000Z
+                            8\t1970-01-01T00:00:08.000000Z
+                            9\t1970-01-01T00:00:09.000000Z
+                            """);
+            assertQuery("SELECT count() FROM " + microTable + " WHERE x = 7 AND ts > '2020-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n1\n");
+
+            String nanoTable = "test_qwp_named_designated_ts_nano";
+            execute("CREATE TABLE " + nanoTable + " (x LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + port + ";")) {
+                sender.table(nanoTable)
+                        .longColumn("x", 1L)
+                        .timestampColumn("ts", 1_000_000L, ChronoUnit.MICROS)
+                        .atNow();
+                sender.table(nanoTable)
+                        .longColumn("x", 2L)
+                        .timestampColumn("ts", Instant.ofEpochSecond(2, 123_456_789))
+                        .atNow();
+                sender.table(nanoTable)
+                        .longColumn("x", 3L)
+                        .longColumn("ts", 3_000_000_000L)
+                        .atNow();
+                sender.table(nanoTable)
+                        .longColumn("x", 4L)
+                        .timestampColumn("ts", 4_000_000_000L, ChronoUnit.NANOS)
+                        .atNow();
+                sender.table(nanoTable)
+                        .longColumn("x", 5L)
+                        .at(5_000_000_000L, ChronoUnit.NANOS);
+                sender.flush();
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT x, ts FROM " + nanoTable + " ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t1970-01-01T00:00:01.000000000Z
+                            2\t1970-01-01T00:00:02.123456789Z
+                            3\t1970-01-01T00:00:03.000000000Z
+                            4\t1970-01-01T00:00:04.000000000Z
+                            5\t1970-01-01T00:00:05.000000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testDuplicateDesignatedTimestampRejectedWhenNamedColumnIsFirst() throws Exception {
         assertDuplicateDesignatedTimestampRejected("test_qwp_duplicate_ts_named_first", false);
     }
@@ -5379,18 +5499,6 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             execute("CREATE TABLE " + table + " (v LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
             long timestampNanos = 1_645_747_200_000_000_000L;
 
-            // The schema-aware sender refuses the named designated timestamp before
-            // the row reaches the wire.
-            try (QwpWebSocketSender sender = connectWs(port)) {
-                sender.table(table).longColumn("v", 2L);
-                LineSenderSchemaException error = Assert.assertThrows(
-                        LineSenderSchemaException.class,
-                        () -> sender.timestampColumn("ts", timestampNanos + 1, ChronoUnit.NANOS));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
-                Assert.assertTrue(error.getMessage(), error.getMessage().contains("column=ts"));
-                sender.cancelRow();
-            }
-
             // The legacy contract ships both columns, and the server refuses the frame.
             assertServerRejection(
                     Sender.SchemaMode.OFF,
@@ -5421,7 +5529,8 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             try (QwpWebSocketSender sender = connectWs(port)) {
                 sender.table(table)
                         .longColumn("v", 3L)
-                        .at(timestampNanos + 2, ChronoUnit.NANOS);
+                        .timestampColumn("ts", timestampNanos + 2, ChronoUnit.NANOS)
+                        .atNow();
                 sender.flush();
             }
             drainWalQueue();

@@ -142,7 +142,7 @@ public class QwpSchemaLongTimestampE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
-    public void testPublicSenderRollsBackInvalidRowAndRejectsNamedDesignatedTimestamp() throws Exception {
+    public void testPublicSenderRollsBackInvalidRowAndAcceptsNamedDesignatedTimestamp() throws Exception {
         runInContext(port -> {
             for (Target target : Target.values()) {
                 String tableName = "schema_long_ts_rows_" + target.suffix;
@@ -167,12 +167,9 @@ public class QwpSchemaLongTimestampE2ETest extends AbstractQwpWebSocketTest {
                             .stringColumn("marker", "C")
                             .at(2, target.unit);
 
-                    sender.stringColumn("marker", "failed-designated");
-                    LineSenderSchemaException designated = Assert.assertThrows(
-                            LineSenderSchemaException.class,
-                            () -> sender.longColumn("ts", 3)
-                    );
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
+                    sender.stringColumn("marker", "designated")
+                            .longColumn("ts", 3)
+                            .atNow();
 
                     sender.stringColumn("marker", "D").at(4, target.unit);
                     long fsn = sender.flushAndGetSequence();
@@ -185,6 +182,7 @@ public class QwpSchemaLongTimestampE2ETest extends AbstractQwpWebSocketTest {
                         .noLeakCheck().expectSize().returns("marker\tvalue\tn\tts\n"
                                 + "A\tnull\ttrue\t1\n"
                                 + "C\t" + Long.MAX_VALUE + "\tfalse\t2\n"
+                                + "designated\tnull\ttrue\t3\n"
                                 + "D\tnull\ttrue\t4\n");
             }
         });

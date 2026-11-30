@@ -89,7 +89,7 @@ public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
-    public void testNamedDesignatedTimestampIsRejectedAndNextRowRecovers() throws Exception {
+    public void testNamedDesignatedTimestampAcceptsValidTextAndRejectsInvalidText() throws Exception {
         runInContext(port -> {
             for (Target target : Target.values()) {
                 String table = "schema_string_designated_" + target.suffix;
@@ -97,19 +97,24 @@ public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
                         + ") timestamp(ts) partition by day wal");
                 try (QwpWebSocketSender sender = connectWs(
                         port, 0, 0, TimeUnit.MILLISECONDS.toNanos(Integer.MAX_VALUE - 1L))) {
-                    sender.table(table).stringColumn("marker", "failed");
+                    sender.table(table)
+                            .stringColumn("marker", "A")
+                            .stringColumn("ts", "1970-01-01T00:00:00.000001Z")
+                            .atNow();
+                    sender.stringColumn("marker", "failed");
                     LineSenderSchemaException error = Assert.assertThrows(
                             LineSenderSchemaException.class,
-                            () -> sender.stringColumn("ts", "1970-01-01T00:00:00Z"));
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
-                    sender.stringColumn("marker", "C").at(2, target.unit);
+                            () -> sender.stringColumn("ts", "not-a-timestamp"));
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                    sender.stringColumn("marker", "C").at(2_000, target.unit);
                     long fsn = sender.flushAndGetSequence();
                     Assert.assertTrue(fsn >= 0);
                     Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));
                 }
                 drainWalQueue();
-                assertQuery("select marker, cast(ts as long) ts from " + table)
-                        .noLeakCheck().expectSize().returns("marker\tts\nC\t2\n");
+                long aValue = target == Target.TIMESTAMP ? 1 : 1_000;
+                assertQuery("select marker, cast(ts as long) ts from " + table + " order by ts")
+                        .noLeakCheck().expectSize().returns("marker\tts\nA\t" + aValue + "\nC\t2000\n");
             }
         });
     }

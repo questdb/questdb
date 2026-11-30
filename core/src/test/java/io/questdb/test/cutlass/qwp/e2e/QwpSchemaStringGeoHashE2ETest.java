@@ -151,7 +151,7 @@ public class QwpSchemaStringGeoHashE2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> sender.stringColumn("ts", "0")
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, designated.getReason());
                 sender.stringColumn("marker", "D").at(3, ChronoUnit.MICROS);
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));

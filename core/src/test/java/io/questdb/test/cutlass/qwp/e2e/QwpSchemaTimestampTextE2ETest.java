@@ -144,19 +144,17 @@ public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
-    public void testPublicSenderRejectsNamedDesignatedTimestampAndNullInstant() throws Exception {
+    public void testPublicSenderAcceptsNamedDesignatedTimestampAndRejectsNullInstant() throws Exception {
         runInContext(port -> {
             execute("create table schema_timestamp_text_guards "
                     + "(v string, marker string, ts timestamp) timestamp(ts) partition by day wal");
             try (QwpWebSocketSender sender = connectWs(
                     port, 0, 0, TimeUnit.MILLISECONDS.toNanos(Integer.MAX_VALUE - 1L))) {
-                sender.table("schema_timestamp_text_guards").stringColumn("marker", "failed-A");
-                LineSenderSchemaException designated = Assert.assertThrows(
-                        LineSenderSchemaException.class,
-                        () -> sender.timestampColumn("ts", 1, ChronoUnit.MICROS)
-                );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
-                Assert.assertTrue(designated.getMessage(), designated.getMessage().contains("column=ts"));
+                sender.table("schema_timestamp_text_guards")
+                        .timestampColumn("v", 1, ChronoUnit.SECONDS)
+                        .stringColumn("marker", "A")
+                        .timestampColumn("ts", 1_000_000, ChronoUnit.MICROS)
+                        .atNow();
 
                 sender.stringColumn("marker", "failed-B");
                 LineSenderSchemaException nullInstant = Assert.assertThrows(
@@ -174,8 +172,9 @@ public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));
             }
             drainWalQueue();
-            assertQuery("select v, marker, ts from schema_timestamp_text_guards")
+            assertQuery("select v, marker, ts from schema_timestamp_text_guards order by ts")
                     .noLeakCheck().expectSize().timestamp("ts").returns("v\tmarker\tts\n"
+                            + "1970-01-01T00:00:01.000Z\tA\t1970-01-01T00:00:01.000000Z\n"
                             + "1970-01-01T00:00:02.000Z\tC\t1970-01-01T00:00:03.000000Z\n");
         });
     }

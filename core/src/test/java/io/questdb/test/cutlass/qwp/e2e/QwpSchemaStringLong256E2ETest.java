@@ -147,7 +147,7 @@ public class QwpSchemaStringLong256E2ETest extends AbstractQwpWebSocketTest {
                 sender.stringColumn("marker", "failed-designated");
                 LineSenderSchemaException designated = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.stringColumn("ts", "0xff"));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, designated.getReason());
                 sender.stringColumn("marker", "D").at(3, ChronoUnit.MICROS);
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));
