@@ -203,6 +203,31 @@ public final class IntervalSearch {
     }
 
     /**
+     * The search a key of {@code keyType} makes of the same text, when a key of this search's precision holds every
+     * value of that key exactly, as a set operation widens the column of a branch: this search at the key's precision,
+     * otherwise its intervals rounded inward to it, so a value matches exactly when its widened value does, and the
+     * text keeps the reading of the key it was parsed for, its epoch unit included. A date variable, whose intervals
+     * follow the clock, converts to no other precision, see {@link #isConvertibleTo}.
+     */
+    public IntervalSearch atKeyType(int keyType) {
+        final int keyTimestampType = ColumnType.getTimestampType(keyType);
+        if (keyTimestampType == timestampType) {
+            return this;
+        }
+        assert compiledExpr == null : "a date variable converts to no other precision";
+        final TimestampDriver driver = ColumnType.getTimestampDriver(keyTimestampType);
+        final LongList converted = new LongList(intervals.size());
+        for (int i = 0, n = intervals.size(); i < n; i += 2) {
+            final long lo = driver.ceilFrom(intervals.getQuick(i), timestampType);
+            final long hi = driver.floorFrom(intervals.getQuick(i + 1), timestampType);
+            if (lo <= hi) {
+                converted.add(lo, hi);
+            }
+        }
+        return new IntervalSearch(keyTimestampType, converted, null);
+    }
+
+    /**
      * The compiled tick expression of a text with a date variable, or null for static intervals. Evaluate it with
      * {@link CompiledTickExpression#evaluate(LongList, long)}, which keeps no state.
      */
@@ -216,6 +241,14 @@ public final class IntervalSearch {
      */
     public @Nullable LongList getIntervals() {
         return intervals;
+    }
+
+    /**
+     * Whether a key of {@code keyType} reads the text of this search as the key it was parsed for does, see
+     * {@link #atKeyType}.
+     */
+    public boolean isConvertibleTo(int keyType) {
+        return compiledExpr == null || ColumnType.getTimestampType(keyType) == timestampType;
     }
 
     /**

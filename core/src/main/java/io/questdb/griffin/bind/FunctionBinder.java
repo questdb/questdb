@@ -63,6 +63,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.IntervalTextConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -670,6 +671,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         if (node.type == ExpressionNode.LITERAL) {
             bindProjectedOffsets(node);
         }
+    }
+
+    /**
+     * The intervals the text at {@code index} carries from the binding of the call a rewrite binds again, see
+     * {@link IntervalTextConstant}, or null for text the binder has not read.
+     */
+    private static @Nullable IntervalSearch boundIntervalSearch(ObjList<Function> args, int index) {
+        return args.getQuick(index) instanceof IntervalTextConstant text ? text.getIntervalSearch() : null;
     }
 
     private static long foldedReference(int columnId, int position) {
@@ -1330,6 +1339,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 assert arguments.getQuick(i) instanceof ConstantExpression : "constant text bound to a non-constant";
                 assert factory.isIntervalSearch() : "a membership test over a TIMESTAMP or DATE key reads text as an IN list does";
                 final ConstantExpression text = (ConstantExpression) arguments.getQuick(i);
+                final IntervalSearch bound = boundIntervalSearch(args, i);
+                if (bound != null) {
+                    // a rewrite moved the member to a key of another type, which reads it as the key it was bound for
+                    final IntervalSearch search = bound.atKeyType(keyType);
+                    attachIntervalSearch(args, i, search);
+                    isMatchable |= search.getIntervals().size() > 0;
+                    continue;
+                }
                 memberIntervals.clear();
                 if (!IntervalSearch.parseElement(keyType, sqlExecutionContext.getCairoEngine().getConfiguration(), text.getText(),
                         text.isStringLiteral(), text.getPosition(), comparedInstant, memberIntervals, memberSink)) {
@@ -1570,8 +1587,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (folded == null && isIntervalSearch(overload, args)) {
                 assert arguments.getQuick(1) instanceof ConstantExpression : "constant text bound to a non-constant";
                 final ConstantExpression text = (ConstantExpression) arguments.getQuick(1);
-                intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
-                        args.getQuick(1).getStrA(null), text.isStringLiteral(), positions.getQuick(1));
+                final IntervalSearch bound = boundIntervalSearch(args, 1);
+                if (bound != null) {
+                    // a rewrite moved the text to a key of another type, which reads it as the key it was bound for
+                    intervalSearch = bound.atKeyType(args.getQuick(0).getType());
+                    if (intervalSearch.getIntervals() != null && intervalSearch.getIntervals().size() == 0) {
+                        intervalSearch = null;
+                    }
+                } else {
+                    intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                            args.getQuick(1).getStrA(null), text.isStringLiteral(), positions.getQuick(1));
+                }
                 if (intervalSearch == null) {
                     folded = BooleanConstant.FALSE;
                 }
