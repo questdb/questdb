@@ -44,6 +44,7 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -117,6 +118,62 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setJitMode(savedJitMode);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(isPruningEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeTextBoundsPruneTemporalColumnsAsLiteralsDo() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (t2 TIMESTAMP, tn TIMESTAMP_NS, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // a row a second from 2024-01-01 in ten row groups of 100 seconds, and a later partition, which stays native
+            execute("""
+                    INSERT INTO x
+                    SELECT t, t::TIMESTAMP_NS, t::DATE, t FROM (SELECT timestamp_sequence('2024-01-01', 1_000_000) t FROM long_sequence(1_000))
+                    """);
+            execute("INSERT INTO x VALUES ('2025-01-01', '2025-01-01', '2025-01-01', '2025-01-01')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2025-01-01'");
+            // every predicate but != pushes a condition down that drops row groups
+            final String[] predicates = {
+                    "? < :s", "? <= :s", "? > :s", "? >= :s", "? = :s", ":s < ?", "NOT (? < :s)", "NOT (? >= :s)",
+                    "? BETWEEN :s AND :e", "? BETWEEN :e AND :s", "? != :s"
+            };
+            // text between two rows, finer than every column, and text at a row
+            final String[][] texts = {
+                    {"2024-01-01T00:02:00.0000005Z", "2024-01-01T00:04:00.000000001Z"},
+                    {"2024-01-01T00:02:00.000Z", "2024-01-01T00:04:00Z"}
+            };
+            final String[] textTypes = {"STRING", "VARCHAR"};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"t2", "tn", "d"}) {
+                        for (String predicate : predicates) {
+                            final String sql = "SELECT count() c, min(ts), max(ts) FROM x WHERE " + predicate.replace("?", column);
+                            for (String[] text : texts) {
+                                printSql(sql.replace(":s", "'" + text[0] + "'").replace(":e", "'" + text[1] + "'"));
+                                final String expected = sink.toString();
+                                for (String textType : textTypes) {
+                                    bindVariableService.clear();
+                                    if (textType.equals("STRING")) {
+                                        bindVariableService.setStr("s", text[0]);
+                                        bindVariableService.setStr("e", text[1]);
+                                    } else {
+                                        bindVariableService.setVarchar("s", new Utf8String(text[0]));
+                                        bindVariableService.setVarchar("e", new Utf8String(text[1]));
+                                    }
+                                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                                    assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                                    Assert.assertEquals(sql + ' ' + text[0], !predicate.contains("!="), ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
             }
         });
     }
