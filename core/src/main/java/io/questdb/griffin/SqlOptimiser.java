@@ -836,6 +836,15 @@ public class SqlOptimiser implements Mutable {
     }
 
     /**
+     * Returns true for a join key column that can join with a key of another type: SYMBOL, STRING
+     * and VARCHAR join with each other, as do TIMESTAMP columns of either precision. A key of
+     * unknown type (-1) may be one of them. Keys of every other type join only with their own type.
+     */
+    private static boolean isMixedTypeJoinKey(int columnType) {
+        return columnType < 0 || ColumnType.isSymbolOrStringOrVarchar(columnType) || ColumnType.isTimestamp(columnType);
+    }
+
+    /**
      * Returns true for a join whose result depends on which master rows arrive NULL-extended: INNER
      * and CROSS drop or multiply them, RIGHT and FULL OUTER drop the unmatched ones. Such a join
      * cannot run before an earlier non-equi RIGHT/FULL OUTER join, see
@@ -2054,6 +2063,25 @@ public class SqlOptimiser implements Mutable {
                                     && !hasNonEquiNullingJoin;
                         }
                         if (!isTransitiveFilterSafe) {
+                            continue;
+                        }
+                        // The join compares keys of mixed types (SYMBOL, STRING and VARCHAR; TIMESTAMP
+                        // of either precision) by value, but "column op constant" follows the column's
+                        // type: a STRING column casts to the number it is compared with, a SYMBOL column
+                        // compares the number's text, and a TIMESTAMP column reads a number in its own
+                        // unit, and fails when a far date does not fit TIMESTAMP_NS. The derived filter
+                        // means the same as the source filter only when both key columns have the same
+                        // type, or when the keys are text and the constant is a string literal. A key of
+                        // any other type joins only with its own type, so one such key proves the first.
+                        // The optimiser does not know the type of a computed key (-1).
+                        final int sourceType = getJoinColumnType(joinModels, sourceIndex, name);
+                        final int targetType = getJoinColumnType(joinModels, jc.aIndexes.getQuick(k), jc.aNames.getQuick(k));
+                        if ((sourceType != targetType || sourceType < 0)
+                                && isMixedTypeJoinKey(sourceType)
+                                && isMixedTypeJoinKey(targetType)
+                                && !(constNode.type == CONSTANT
+                                && Chars.isQuoted(constNode.token)
+                                && (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)))) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -6048,11 +6076,27 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    /**
+     * Returns the type of a join model's column, or -1 when the optimiser cannot tell it, as for a
+     * computed column. The column name comes from a join context or the constant registry, both of
+     * which hold the names LiteralCollector stripped of their table prefix.
+     */
+    private int getJoinColumnType(ObjList<IQueryModel> joinModels, int modelIndex, CharSequence columnName) {
+        assert Chars.indexOfLastUnquoted(columnName, '.') < 0;
+        final IQueryModel model = joinModels.getQuick(modelIndex);
+        return getQueryColumnType(model, model.getAliasToColumnMap().get(columnName));
+    }
+
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
         while (column != null && column.getColumnType() < 0) {
             final ExpressionNode ast = column.getAst();
+            // A later UNION branch can widen the column's type, and a join takes the column from
+            // one of several models, which the lookup below does not tell apart: the type is unknown.
+            if (model.getUnionModel() != null) {
+                return -1;
+            }
             model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+            if (ast == null || ast.type != LITERAL || model == null || model.getJoinModels().size() > 1) {
                 return -1;
             }
             column = findOutputColumn(model, ast.token);
@@ -6814,12 +6858,7 @@ public class SqlOptimiser implements Mutable {
         if (!isFoldableConstantExpression(constNode, sqlExecutionContext)) {
             return false;
         }
-        final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getJoinColumnType(joinModels, modelIndex, columnName);
         if (columnType < 0) {
             return false;
         }
