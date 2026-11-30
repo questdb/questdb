@@ -1,0 +1,1146 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.test.AbstractCairoTest;
+import org.junit.Test;
+
+public class LateralFullJoinTagTest extends AbstractCairoTest {
+
+    @Test
+    public void testFullJoinByteShortBooleanCharNoPhantoms() throws Exception {
+        assertMemoryLeak(() -> {
+            // BYTE: o={0,1,2}, l={(0,10)}, r={(0,100)}
+            execute("CREATE TABLE o_byte (b BYTE)");
+            execute("INSERT INTO o_byte VALUES (0), (1), (2)");
+            execute("CREATE TABLE l_byte (k BYTE, lv INT)");
+            execute("INSERT INTO l_byte VALUES (0, 10)");
+            execute("CREATE TABLE r_byte (k BYTE, rv INT)");
+            execute("INSERT INTO r_byte VALUES (0, 100)");
+
+            final String expectedByte = """
+                    b\tlk\tlv\trk\trv
+                    0\t0\t10\t0\t100
+                    1\t0\tnull\t0\t100
+                    1\t0\t10\t0\tnull
+                    2\t0\tnull\t0\t100
+                    2\t0\t10\t0\tnull
+                    """;
+
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns(expectedByte);
+
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o CROSS JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns(expectedByte);
+
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o LEFT JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .returns(expectedByte);
+
+            // WHERE l.lv IS NULL (inner and outer): b=0 must have 0 rows, b=1 and b=2 keep their unmatched right rows
+            final String expectedOnlyUnmatchedRight = """
+                    b\tlk\tlv\trk\trv
+                    1\t0\tnull\t0\t100
+                    2\t0\tnull\t0\t100
+                    """;
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                        WHERE l.lv IS NULL
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns(expectedOnlyUnmatchedRight);
+
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    WHERE sub.lv IS NULL
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns(expectedOnlyUnmatchedRight);
+
+            // Single-sided WHERE r.rv IS NOT NULL (Pass 1b does not reduce FULL JOIN)
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                        WHERE r.rv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // Outer table without 0: unmatched right rows must not be dropped
+            execute("CREATE TABLE o_byte_nozero (b BYTE)");
+            execute("INSERT INTO o_byte_nozero VALUES (1), (2)");
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte_nozero o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            1\t0\tnull\t0\t100
+                            1\t0\t10\t0\tnull
+                            2\t0\tnull\t0\t100
+                            2\t0\t10\t0\tnull
+                            """);
+
+            // Pass 3 lifting when WHERE equates non-nullable BYTE column to outer ref (both INNER and LEFT LATERAL)
+            // For o.b=0: l.k=0 holds for the matched row (0,10,0,100); for o.b=1,2: l.k=0 != o.b (including NULL-extended l.k=0)
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                        WHERE l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            """);
+
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte o LEFT JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                        WHERE l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\tnull
+                            2\t0\tnull\t0\tnull
+                            """);
+
+            // Wildcard SELECT * must not expose the internal marker column
+            assertQuery("""
+                    SELECT o.b, sub.*
+                    FROM o_byte o JOIN LATERAL (
+                        SELECT *
+                        FROM l_byte l FULL JOIN r_byte r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.k, sub.lv, sub.k1, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tk\tlv\tk1\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            1\t0\t10\t0\tnull
+                            2\t0\tnull\t0\t100
+                            2\t0\t10\t0\tnull
+                            """);
+
+            // BYTE projected only in SELECT while INT is correlated in ON
+            execute("CREATE TABLE o_byte_proj (id INT, b BYTE)");
+            execute("INSERT INTO o_byte_proj VALUES (0, 0), (1, 0), (1, 1)");
+            execute("CREATE TABLE l_int (k INT, lv INT)");
+            execute("INSERT INTO l_int VALUES (0, 10)");
+            execute("CREATE TABLE r_int (k INT, rv INT)");
+            execute("INSERT INTO r_int VALUES (0, 100)");
+            assertQuery("""
+                    SELECT o.id, o.b, sub.ob, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_byte_proj o JOIN LATERAL (
+                        SELECT o.b AS ob, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_int l FULL JOIN r_int r ON l.k = r.k AND l.k = o.id
+                    ) sub ON true
+                    ORDER BY o.id, o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tb\tob\tlk\tlv\trk\trv
+                            0\t0\t0\t0\t10\t0\t100
+                            1\t0\t0\tnull\tnull\t0\t100
+                            1\t0\t0\t0\t10\tnull\tnull
+                            1\t1\t1\tnull\tnull\t0\t100
+                            1\t1\t1\t0\t10\tnull\tnull
+                            """);
+
+            // SHORT
+            execute("CREATE TABLE o_short (b SHORT)");
+            execute("INSERT INTO o_short VALUES (0), (1), (2)");
+            execute("CREATE TABLE l_short (k SHORT, lv INT)");
+            execute("INSERT INTO l_short VALUES (0, 10)");
+            execute("CREATE TABLE r_short (k SHORT, rv INT)");
+            execute("INSERT INTO r_short VALUES (0, 100)");
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_short o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_short l FULL JOIN r_short r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns(expectedByte);
+
+            // BOOLEAN
+            execute("CREATE TABLE o_bool (b BOOLEAN)");
+            execute("INSERT INTO o_bool VALUES (false), (true)");
+            execute("CREATE TABLE l_bool (k BOOLEAN, lv INT)");
+            execute("INSERT INTO l_bool VALUES (false, 10)");
+            execute("CREATE TABLE r_bool (k BOOLEAN, rv INT)");
+            execute("INSERT INTO r_bool VALUES (false, 100)");
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_bool o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_bool l FULL JOIN r_bool r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            false\tfalse\t10\tfalse\t100
+                            true\tfalse\tnull\tfalse\t100
+                            true\tfalse\t10\tfalse\tnull
+                            """);
+
+            // CHAR
+            execute("CREATE TABLE o_char (b CHAR)");
+            execute("INSERT INTO o_char VALUES (0::CHAR), ('a'), ('b')");
+            execute("CREATE TABLE l_char (k CHAR, lv INT)");
+            execute("INSERT INTO l_char VALUES (0::CHAR, 10)");
+            execute("CREATE TABLE r_char (k CHAR, rv INT)");
+            execute("INSERT INTO r_char VALUES (0::CHAR, 100)");
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_char o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_char l FULL JOIN r_char r ON l.k = r.k AND l.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            \t\t10\t\t100
+                            a\t\tnull\t\t100
+                            a\t\t10\t\tnull
+                            b\t\tnull\t\t100
+                            b\t\t10\t\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullJoinChainedAndMixedJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (b BYTE)");
+            execute("INSERT INTO o VALUES (0), (1), (2)");
+            execute("CREATE TABLE l (k BYTE, lv INT)");
+            execute("INSERT INTO l VALUES (0, 10), (1, 11)");
+            execute("CREATE TABLE r (k BYTE, rv INT)");
+            execute("INSERT INTO r VALUES (0, 100), (2, 102)");
+            execute("CREATE TABLE s (k BYTE, sv INT)");
+            execute("INSERT INTO s VALUES (0, 1_000), (2, 1_002)");
+
+            // Two chained FULL JOINs:
+            // o.b=0: l(0,10)-r(0,100) matches s(0,1000); l(1,11)-null; null-r(2,102) matches s(2,1002)
+            // o.b=1: l(0,10)-null; l(1,11)-null; null-r(0,100) matches s(0,1000); null-r(2,102) matches s(2,1002)
+            // o.b=2: l(0,10)-null; l(1,11)-null; null-r(0,100) matches s(0,1000); null-r(2,102) matches s(2,1002)
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, s.sv
+                        FROM l
+                        FULL JOIN r ON l.k = r.k AND l.k = o.b
+                        FULL JOIN s ON s.k = r.k AND r.rv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tsv
+                            0\tnull\t102\t1002
+                            0\t10\t100\t1000
+                            0\t11\tnull\tnull
+                            1\tnull\t100\t1000
+                            1\tnull\t102\t1002
+                            1\t10\tnull\tnull
+                            1\t11\tnull\tnull
+                            2\tnull\t100\t1000
+                            2\tnull\t102\t1002
+                            2\t10\tnull\tnull
+                            2\t11\tnull\tnull
+                            """);
+
+            // Chained FULL JOIN where s also has unmatched right rows (all 3 tag branches active!)
+            execute("CREATE TABLE s2 (k BYTE, sv INT)");
+            execute("INSERT INTO s2 VALUES (0, 1_000), (3, 1_003)");
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, s2.sv
+                        FROM l
+                        FULL JOIN r ON l.k = r.k AND l.k = o.b
+                        FULL JOIN s2 ON s2.k = r.k AND r.rv IS NOT NULL AND s2.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tsv
+                            0\tnull\tnull\t1003
+                            0\tnull\t102\tnull
+                            0\t10\t100\t1000
+                            0\t11\tnull\tnull
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t1003
+                            1\tnull\t100\tnull
+                            1\tnull\t102\tnull
+                            1\t10\tnull\tnull
+                            1\t11\tnull\tnull
+                            2\tnull\tnull\t1000
+                            2\tnull\tnull\t1003
+                            2\tnull\t100\tnull
+                            2\tnull\t102\tnull
+                            2\t10\tnull\tnull
+                            2\t11\tnull\tnull
+                            """);
+
+            // FULL JOIN -> uncorrelated LEFT JOIN -> FULL JOIN
+            execute("CREATE TABLE u (k BYTE, uv INT)");
+            execute("INSERT INTO u VALUES (0, 50)");
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.uv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, u.uv, s2.sv
+                        FROM l
+                        FULL JOIN r ON l.k = r.k AND l.k = o.b
+                        LEFT JOIN u ON u.k = l.k AND l.lv IS NOT NULL
+                        FULL JOIN s2 ON s2.k = u.k AND u.uv IS NOT NULL AND s2.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.uv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tuv\tsv
+                            0\tnull\tnull\tnull\t1003
+                            0\tnull\t102\tnull\tnull
+                            0\t10\t100\t50\t1000
+                            0\t11\tnull\tnull\tnull
+                            1\tnull\tnull\tnull\t1000
+                            1\tnull\tnull\tnull\t1003
+                            1\tnull\t100\tnull\tnull
+                            1\tnull\t102\tnull\tnull
+                            1\t10\tnull\t50\tnull
+                            1\t11\tnull\tnull\tnull
+                            2\tnull\tnull\tnull\t1000
+                            2\tnull\tnull\tnull\t1003
+                            2\tnull\t100\tnull\tnull
+                            2\tnull\t102\tnull\tnull
+                            2\t10\tnull\t50\tnull
+                            2\t11\tnull\tnull\tnull
+                            """);
+
+            // FULL JOIN -> RIGHT JOIN: RIGHT JOIN resets tag to single branch (Hash Join to outerRef)
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, s2.sv
+                        FROM l
+                        FULL JOIN r ON l.k = r.k AND l.k = o.b
+                        RIGHT JOIN s2 ON s2.k = r.k AND r.rv IS NOT NULL AND s2.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tsv
+                            0\tnull\tnull\t1003
+                            0\t10\t100\t1000
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t1003
+                            2\tnull\tnull\t1000
+                            2\tnull\tnull\t1003
+                            """);
+
+            // RIGHT JOIN -> FULL JOIN: RIGHT JOIN's slave must get a marker before the later FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, s2.sv
+                        FROM l
+                        RIGHT JOIN r ON l.k = r.k AND l.k = o.b
+                        FULL JOIN s2 ON s2.k = r.k AND r.rv IS NOT NULL AND s2.k = o.b
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tsv
+                            0\tnull\tnull\t1003
+                            0\tnull\t102\tnull
+                            0\t10\t100\t1000
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t1003
+                            1\tnull\t100\tnull
+                            1\tnull\t102\tnull
+                            2\tnull\tnull\t1000
+                            2\tnull\tnull\t1003
+                            2\tnull\t100\tnull
+                            2\tnull\t102\tnull
+                            """);
+
+            // FULL JOIN -> ON-correlated INNER JOIN -> FULL JOIN (exercises isOnCorrelated && isTagExpression)
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv, sub.uv, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv, u.uv, s2.sv
+                        FROM l
+                        FULL JOIN r ON l.k = r.k AND l.k = o.b
+                        JOIN u ON u.k = o.b
+                        FULL JOIN s2 ON s2.k = u.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv, sub.uv, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv\tuv\tsv
+                            0\tnull\tnull\tnull\t1003
+                            0\tnull\t102\t50\t1000
+                            0\t10\t100\t50\t1000
+                            0\t11\tnull\t50\t1000
+                            1\tnull\tnull\tnull\t1000
+                            1\tnull\tnull\tnull\t1003
+                            2\tnull\tnull\tnull\t1000
+                            2\tnull\tnull\tnull\t1003
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullJoinCorrelatedSubqueryTagSources() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (b BYTE)");
+            execute("INSERT INTO o VALUES (0), (1), (2)");
+            execute("CREATE TABLE l (k BYTE, lv INT)");
+            execute("INSERT INTO l VALUES (0, 10)");
+            execute("CREATE TABLE l2 (k BYTE, lv INT)");
+            execute("INSERT INTO l2 VALUES (1, 20)");
+            execute("CREATE TABLE r (k BYTE, rv INT)");
+            execute("INSERT INTO r VALUES (0, 100)");
+            execute("CREATE TABLE s (k BYTE, sv INT)");
+            execute("INSERT INTO s VALUES (0, 1_000)");
+
+            // 1. Correlated FROM subquery (simple projection) + FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.lv, r.k AS rk, r.rv
+                        FROM (SELECT l.k, l.lv FROM l WHERE l.k = o.b) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // 2. Correlated FROM subquery with bare wildcard SELECT * + FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.lv, r.k AS rk, r.rv
+                        FROM (SELECT * FROM l WHERE l.k = o.b) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // 3. Unaliased correlated FROM subquery + FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT lk, lv, r.k AS rk, r.rv
+                        FROM (SELECT l.k AS lk, l.lv FROM l WHERE l.k = o.b)
+                        FULL JOIN r ON lk = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // 4. Correlated FROM subquery with GROUP BY + FULL JOIN (exercises 2-layer wrapper)
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.cnt, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.cnt, r.k AS rk, r.rv
+                        FROM (SELECT l.k, count(*) AS cnt FROM l WHERE l.k = o.b GROUP BY l.k) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.cnt, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tcnt\trk\trv
+                            0\t0\t1\t0\t100
+                            1\t0\tnull\t0\t100
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // 5. Correlated FROM subquery with DISTINCT + FULL JOIN (exercises 2-layer wrapper)
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, r.k AS rk, r.rv
+                        FROM (SELECT DISTINCT l.k FROM l WHERE l.k = o.b) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\trk\trv
+                            0\t0\t0\t100
+                            1\t0\t0\t100
+                            2\t0\t0\t100
+                            """);
+
+            // 6. Correlated FROM subquery with UNION ALL + FULL JOIN (exercises 2-layer wrapper over set-op)
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.lv, r.k AS rk, r.rv
+                        FROM (
+                            SELECT l.k, l.lv FROM l WHERE l.k = o.b
+                            UNION ALL
+                            SELECT l2.k, l2.lv FROM l2 WHERE l2.k = o.b
+                        ) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trk\trv
+                            0\t0\t10\t0\t100
+                            1\t0\tnull\t0\t100
+                            1\t1\t20\t0\tnull
+                            2\t0\tnull\t0\t100
+                            """);
+
+            // 7. Correlated INNER JOIN subquery before FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.l2v, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, m.lv AS l2v, r.rv
+                        FROM l
+                        JOIN (SELECT l2.k, l2.lv FROM l2 WHERE l2.k = o.b) m ON true
+                        FULL JOIN r ON r.k = m.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.l2v, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\tl2v\trv
+                            0\tnull\tnull\t100
+                            1\tnull\tnull\t100
+                            1\t10\t20\tnull
+                            2\tnull\tnull\t100
+                            """);
+
+            // 8. Promoted scalar-aggregate INNER subquery before FULL JOIN (isMasterTagRequired must be true)
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.mv, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, m.mv, r.rv
+                        FROM l
+                        JOIN (SELECT max(l2.lv) AS mv FROM l2 WHERE l2.k = o.b) m ON true
+                        FULL JOIN r ON r.k = l.k AND m.mv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.mv, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\tmv\trv
+                            0\tnull\tnull\t100
+                            0\t10\tnull\tnull
+                            1\t10\t20\t100
+                            2\tnull\tnull\t100
+                            2\t10\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, r.rv
+                        FROM l
+                        JOIN (SELECT count(*) AS cnt FROM l2 WHERE l2.k = o.b) m ON true
+                        FULL JOIN r ON r.k = l.k AND m.cnt > 0
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\trv
+                            0\tnull\t100
+                            0\t10\tnull
+                            1\t10\t100
+                            2\tnull\t100
+                            2\t10\tnull
+                            """);
+
+            // 9. Correlated FULL JOIN slave subquery followed by another FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lv, sub.l2v, sub.sv
+                    FROM o JOIN LATERAL (
+                        SELECT l.lv, m.lv AS l2v, s.sv
+                        FROM l
+                        FULL JOIN (SELECT l2.k, l2.lv FROM l2 WHERE l2.k = o.b) m ON l.k = m.k
+                        FULL JOIN s ON s.k = m.k AND m.lv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY o.b, sub.lv, sub.l2v, sub.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlv\tl2v\tsv
+                            0\tnull\tnull\t1000
+                            0\t10\tnull\tnull
+                            1\tnull\tnull\t1000
+                            1\tnull\t20\tnull
+                            1\t10\tnull\tnull
+                            2\tnull\tnull\t1000
+                            2\t10\tnull\tnull
+                            """);
+
+            // 10. Correlated FROM subquery with non-aggregate GROUP BY + FULL JOIN
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, r.rv
+                        FROM (SELECT l.k FROM l WHERE l.k = o.b GROUP BY l.k) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\trv
+                            0\t0\t100
+                            1\t0\t100
+                            2\t0\t100
+                            """);
+
+            // 11. Correlated FROM subquery with ORDER BY + LIMIT 1 (window compensation) + FULL JOIN
+            execute("CREATE TABLE l_multi (k BYTE, lv INT)");
+            execute("INSERT INTO l_multi VALUES (0, 10), (0, 30)");
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.lv, r.rv
+                        FROM (SELECT l_multi.k, l_multi.lv FROM l_multi WHERE l_multi.k = o.b ORDER BY l_multi.lv DESC LIMIT 1) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trv
+                            0\t0\t30\t100
+                            1\t0\tnull\t100
+                            2\t0\tnull\t100
+                            """);
+
+            // 12. Correlated FROM subquery with LATEST ON + FULL JOIN
+            execute("CREATE TABLE l_ts (ts TIMESTAMP, sym SYMBOL, k BYTE, lv INT) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO l_ts VALUES
+                        ('2024-01-01T00:00:00Z', 's1', 0, 10),
+                        ('2024-01-01T00:01:00Z', 's1', 0, 20)
+                    """);
+            assertQuery("""
+                    SELECT o.b, sub.lk, sub.lv, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.k AS lk, f.lv, r.rv
+                        FROM (SELECT k, lv FROM l_ts WHERE k = o.b LATEST ON ts PARTITION BY sym) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.lk, sub.lv, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tlk\tlv\trv
+                            0\t0\t20\t100
+                            1\t0\tnull\t100
+                            2\t0\tnull\t100
+                            """);
+
+            // 13. Correlated FROM subquery explicitly projecting outer column o.b (exercises existing user-column branch in addBranchTagMarker)
+            assertQuery("""
+                    SELECT o.b, sub.ob, sub.lk, sub.lv, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT f.ob, f.k AS lk, f.lv, r.rv
+                        FROM (SELECT o.b AS ob, l.k, l.lv FROM l WHERE l.k = o.b) f
+                        FULL JOIN r ON f.k = r.k
+                    ) sub ON true
+                    ORDER BY o.b, sub.ob, sub.lk, sub.lv, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b\tob\tlk\tlv\trv
+                            0\t0\t0\t10\t100
+                            1\t0\t0\tnull\t100
+                            2\t0\t0\tnull\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullJoinNonCoalesceableTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l_t (k INT, lv INT)");
+            execute("INSERT INTO l_t VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE r_t (k INT, rv INT)");
+            execute("INSERT INTO r_t VALUES (1, 100), (3, 300)");
+
+            // 1. BINARY (non-null via from_base64, ON-correlated + SELECT-only + single-sided WHERE)
+            execute("CREATE TABLE o_bin (id INT, b BINARY)");
+            execute("INSERT INTO o_bin VALUES (1, from_base64('QQ==')), (2, from_base64('QkI='))");
+            assertQuery("""
+                    SELECT o.id, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_bin o JOIN LATERAL (
+                        SELECT l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = length(o.b)
+                    ) sub ON true
+                    ORDER BY 1, 2, 3, 4, 5
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tlk\tlv\trk\trv
+                            1\tnull\tnull\t3\t300
+                            1\t1\t10\t1\t100
+                            1\t2\t20\tnull\tnull
+                            2\tnull\tnull\t1\t100
+                            2\tnull\tnull\t3\t300
+                            2\t1\t10\tnull\tnull
+                            2\t2\t20\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, length(sub.ob) AS blen, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_bin o JOIN LATERAL (
+                        SELECT o.b AS ob, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = o.id
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tblen\tlk\tlv\trk\trv
+                            1\t1\tnull\tnull\t3\t300
+                            1\t1\t1\t10\t1\t100
+                            1\t1\t2\t20\tnull\tnull
+                            2\t2\tnull\tnull\t1\t100
+                            2\t2\tnull\tnull\t3\t300
+                            2\t2\t1\t10\tnull\tnull
+                            2\t2\t2\t20\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, length(sub.ob) AS blen, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_bin o JOIN LATERAL (
+                        SELECT o.b AS ob, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = o.id
+                        WHERE l.lv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tblen\tlk\tlv\trk\trv
+                            1\t1\t1\t10\t1\t100
+                            1\t1\t2\t20\tnull\tnull
+                            2\t2\t1\t10\tnull\tnull
+                            2\t2\t2\t20\tnull\tnull
+                            """);
+
+            // 2. DOUBLE[] and DOUBLE[][]
+            execute("CREATE TABLE o_arr1 (id INT, a DOUBLE[])");
+            execute("INSERT INTO o_arr1 VALUES (1, ARRAY[1.0]), (2, ARRAY[3.0, 4.0])");
+            assertQuery("""
+                    SELECT o.id, sub.oa, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_arr1 o JOIN LATERAL (
+                        SELECT o.a AS oa, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = array_count(o.a)
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\toa\tlk\tlv\trk\trv
+                            1\t[1.0]\tnull\tnull\t3\t300
+                            1\t[1.0]\t1\t10\t1\t100
+                            1\t[1.0]\t2\t20\tnull\tnull
+                            2\t[3.0,4.0]\tnull\tnull\t1\t100
+                            2\t[3.0,4.0]\tnull\tnull\t3\t300
+                            2\t[3.0,4.0]\t1\t10\tnull\tnull
+                            2\t[3.0,4.0]\t2\t20\tnull\tnull
+                            """);
+
+            execute("CREATE TABLE o_arr2 (id INT, a DOUBLE[][])");
+            execute("INSERT INTO o_arr2 VALUES (1, ARRAY[[1.0, 2.0]]), (2, ARRAY[[3.0, 4.0], [5.0, 6.0]])");
+            assertQuery("""
+                    SELECT o.id, sub.oa, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_arr2 o JOIN LATERAL (
+                        SELECT o.a AS oa, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = dim_length(o.a, 1)
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\toa\tlk\tlv\trk\trv
+                            1\t[[1.0,2.0]]\tnull\tnull\t3\t300
+                            1\t[[1.0,2.0]]\t1\t10\t1\t100
+                            1\t[[1.0,2.0]]\t2\t20\tnull\tnull
+                            2\t[[3.0,4.0],[5.0,6.0]]\tnull\tnull\t1\t100
+                            2\t[[3.0,4.0],[5.0,6.0]]\tnull\tnull\t3\t300
+                            2\t[[3.0,4.0],[5.0,6.0]]\t1\t10\tnull\tnull
+                            2\t[[3.0,4.0],[5.0,6.0]]\t2\t20\tnull\tnull
+                            """);
+
+            // 3. GEOHASH across all 4 storage widths (GEOBYTE, GEOSHORT, GEOINT, GEOLONG)
+            execute("CREATE TABLE o_geo (id INT, g1 GEOHASH(1c), g3 GEOHASH(3c), g5 GEOHASH(5c), g9 GEOHASH(9c))");
+            execute("INSERT INTO o_geo VALUES (1, #u, #u33, #u33dc, #u33dc0000), (2, #g, #gcp, #gcpvj, #gcpvj0000)");
+            execute("CREATE TABLE l_geo (k GEOHASH(5c), lv INT)");
+            execute("INSERT INTO l_geo VALUES (#u33dc, 10)");
+            execute("CREATE TABLE r_geo (k GEOHASH(5c), rv INT)");
+            execute("INSERT INTO r_geo VALUES (#u33dc, 100)");
+
+            assertQuery("""
+                    SELECT o.id, sub.lv, sub.rv
+                    FROM o_geo o JOIN LATERAL (
+                        SELECT l.lv, r.rv
+                        FROM l_geo l FULL JOIN r_geo r ON l.k = r.k AND l.k = o.g5
+                    ) sub ON true
+                    ORDER BY 1, 2, 3
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tlv\trv
+                            1\t10\t100
+                            2\tnull\t100
+                            2\t10\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, sub.g1, sub.g3, sub.g9, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_geo o JOIN LATERAL (
+                        SELECT o.g1, o.g3, o.g9, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = o.id
+                    ) sub ON true
+                    ORDER BY 1, 5, 6, 7, 8
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tg1\tg3\tg9\tlk\tlv\trk\trv
+                            1\tu\tu33\tu33dc0000\tnull\tnull\t3\t300
+                            1\tu\tu33\tu33dc0000\t1\t10\t1\t100
+                            1\tu\tu33\tu33dc0000\t2\t20\tnull\tnull
+                            2\tg\tgcp\tgcpvj0000\tnull\tnull\t1\t100
+                            2\tg\tgcp\tgcpvj0000\tnull\tnull\t3\t300
+                            2\tg\tgcp\tgcpvj0000\t1\t10\tnull\tnull
+                            2\tg\tgcp\tgcpvj0000\t2\t20\tnull\tnull
+                            """);
+
+            // 4. LONG128
+            execute("CREATE TABLE o_l128 (id INT, x LONG128)");
+            execute("INSERT INTO o_l128 VALUES (1, to_long128(1, 2)), (2, to_long128(3, 4))");
+            execute("CREATE TABLE l_l128 (k LONG128, lv INT)");
+            execute("INSERT INTO l_l128 VALUES (to_long128(1, 2), 10)");
+            execute("CREATE TABLE r_l128 (k LONG128, rv INT)");
+            execute("INSERT INTO r_l128 VALUES (to_long128(1, 2), 100)");
+
+            assertQuery("""
+                    SELECT o.id, sub.lv, sub.rv
+                    FROM o_l128 o JOIN LATERAL (
+                        SELECT l.lv, r.rv
+                        FROM l_l128 l FULL JOIN r_l128 r ON l.k = r.k AND l.k = o.x
+                    ) sub ON true
+                    ORDER BY 1, 2, 3
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tlv\trv
+                            1\t10\t100
+                            2\tnull\t100
+                            2\t10\tnull
+                            """);
+
+            // 5. INTERVAL
+            assertQuery("""
+                    WITH o AS (
+                        SELECT 1 AS id, interval('2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z') AS iv
+                        UNION ALL
+                        SELECT 2 AS id, interval('2024-01-03T00:00:00Z', '2024-01-04T00:00:00Z') AS iv
+                    )
+                    SELECT o.id, sub.oiv, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT o.iv AS oiv, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = o.id AND o.iv IS NOT NULL
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\toiv\tlk\tlv\trk\trv
+                            1\t('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')\tnull\tnull\t3\t300
+                            1\t('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')\t1\t10\t1\t100
+                            1\t('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')\t2\t20\tnull\tnull
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')\tnull\tnull\t1\t100
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')\tnull\tnull\t3\t300
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')\t1\t10\tnull\tnull
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')\t2\t20\tnull\tnull
+                            """);
+
+            // 6. NULL-typed outer column
+            assertQuery("""
+                    WITH o AS (
+                        SELECT 1 AS id, NULL AS n
+                        UNION ALL
+                        SELECT 2 AS id, NULL AS n
+                    )
+                    SELECT o.id, sub.on_col, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o JOIN LATERAL (
+                        SELECT o.n AS on_col, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_t l FULL JOIN r_t r ON l.k = r.k AND l.k = o.id AND o.n IS NULL
+                    ) sub ON true
+                    ORDER BY 1, 3, 4, 5, 6
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\ton_col\tlk\tlv\trk\trv
+                            1\tnull\tnull\tnull\t3\t300
+                            1\tnull\t1\t10\t1\t100
+                            1\tnull\t2\t20\tnull\tnull
+                            2\tnull\tnull\tnull\t1\t100
+                            2\tnull\tnull\tnull\t3\t300
+                            2\tnull\t1\t10\tnull\tnull
+                            2\tnull\t2\t20\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullJoinNullKeysNestedLateralAndPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            // Multi-column outer keys mixing NULL / NaN with non-nullable BYTE (0 and 1)
+            execute("CREATE TABLE o_mix (id INT, d DOUBLE, b BYTE)");
+            execute("INSERT INTO o_mix VALUES (NULL, NULL, 0), (NULL, NULL, 1), (0, 1.0, 0), (1, NULL, 1)");
+            execute("CREATE TABLE l_int (k INT, lv INT)");
+            execute("INSERT INTO l_int VALUES (0, 10)");
+            execute("CREATE TABLE r_int (k INT, rv INT)");
+            execute("INSERT INTO r_int VALUES (0, 100)");
+
+            assertQuery("""
+                    SELECT o.id, o.d, o.b, sub.ob, sub.lk, sub.lv, sub.rk, sub.rv
+                    FROM o_mix o JOIN LATERAL (
+                        SELECT o.b AS ob, o.d AS od, l.k AS lk, l.lv, r.k AS rk, r.rv
+                        FROM l_int l FULL JOIN r_int r ON l.k = r.k AND l.k = o.id
+                    ) sub ON true
+                    ORDER BY o.id, o.d, o.b, sub.lk, sub.lv, sub.rk, sub.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\td\tb\tob\tlk\tlv\trk\trv
+                            null\tnull\t0\t0\tnull\tnull\t0\t100
+                            null\tnull\t0\t0\t0\t10\tnull\tnull
+                            null\tnull\t1\t1\tnull\tnull\t0\t100
+                            null\tnull\t1\t1\t0\t10\tnull\tnull
+                            0\t1.0\t0\t0\t0\t10\t0\t100
+                            1\tnull\t1\t1\tnull\tnull\t0\t100
+                            1\tnull\t1\t1\t0\t10\tnull\tnull
+                            """);
+
+            // Nested LATERAL inside LATERAL where both levels have FULL JOIN over BYTE
+            execute("CREATE TABLE o1 (b1 BYTE)");
+            execute("INSERT INTO o1 VALUES (0), (1)");
+            execute("CREATE TABLE o2 (b2 BYTE)");
+            execute("INSERT INTO o2 VALUES (0), (1)");
+            execute("CREATE TABLE l_b (k BYTE, lv INT)");
+            execute("INSERT INTO l_b VALUES (0, 10)");
+            execute("CREATE TABLE r_b (k BYTE, rv INT)");
+            execute("INSERT INTO r_b VALUES (0, 100)");
+
+            assertQuery("""
+                    SELECT o1.b1, mid.b2, mid.lv, mid.rv
+                    FROM o1 JOIN LATERAL (
+                        SELECT o2.b2, inner_sub.lv, inner_sub.rv
+                        FROM o2 JOIN LATERAL (
+                            SELECT l.lv, r.rv
+                            FROM l_b l FULL JOIN r_b r ON l.k = r.k AND l.k = o1.b1 AND r.k = o2.b2
+                        ) inner_sub ON true
+                    ) mid ON true
+                    ORDER BY o1.b1, mid.b2, mid.lv, mid.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b1\tb2\tlv\trv
+                            0\t0\t10\t100
+                            0\t1\tnull\t100
+                            0\t1\t10\tnull
+                            1\t0\tnull\t100
+                            1\t0\t10\tnull
+                            1\t1\tnull\t100
+                            1\t1\t10\tnull
+                            """);
+
+            // Nested LATERAL inside LATERAL where the inner body has chained FULL JOINs over BYTE
+            // (exercises wrapWithOuterRefCopy's isOuterRefCopyWrapper branch with needsMarker=true)
+            execute("CREATE TABLE s_b (k BYTE, sv INT)");
+            execute("INSERT INTO s_b VALUES (0, 1_000)");
+            assertQuery("""
+                    SELECT o1.b1, mid.b2, mid.lv, mid.rv, mid.sv
+                    FROM o1 JOIN LATERAL (
+                        SELECT o2.b2, inner_sub.lv, inner_sub.rv, inner_sub.sv
+                        FROM o2 JOIN LATERAL (
+                            SELECT l.lv, r.rv, s.sv
+                            FROM l_b l
+                            FULL JOIN r_b r ON l.k = r.k AND l.k = o1.b1 AND r.k = o2.b2
+                            FULL JOIN s_b s ON s.k = r.k AND r.rv IS NOT NULL AND s.k = o1.b1 AND s.k = o2.b2
+                        ) inner_sub ON true
+                    ) mid ON true
+                    ORDER BY o1.b1, mid.b2, mid.lv, mid.rv, mid.sv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            b1\tb2\tlv\trv\tsv
+                            0\t0\t10\t100\t1000
+                            0\t1\tnull\tnull\t1000
+                            0\t1\tnull\t100\tnull
+                            0\t1\t10\tnull\tnull
+                            1\t0\tnull\tnull\t1000
+                            1\t0\tnull\t100\tnull
+                            1\t0\t10\tnull\tnull
+                            1\t1\tnull\tnull\t1000
+                            1\t1\tnull\t100\tnull
+                            1\t1\t10\tnull\tnull
+                            """);
+
+            // Plan checks:
+            // 1. Single FULL JOIN keeps Hash Full Outer Join and does not emit coalesce()
+            assertQuery("""
+                    SELECT o1.b1, sub.lv, sub.rv
+                    FROM o1 JOIN LATERAL (
+                        SELECT l.lv, r.rv
+                        FROM l_b l FULL JOIN r_b r ON l.k = r.k AND l.k = o1.b1
+                    ) sub ON true
+                    ORDER BY 1, 2, 3
+                    """)
+                    .withPlanContaining("Hash Full Outer Join")
+                    .expectSize()
+                    .returns("""
+                            b1\tlv\trv
+                            0\t10\t100
+                            1\tnull\t100
+                            1\t10\tnull
+                            """);
+
+            // 2. RIGHT JOIN without FULL JOIN must not introduce any presence marker and keeps Hash Join
+            assertQuery("""
+                    SELECT o1.b1, sub.lv, sub.rv
+                    FROM o1 JOIN LATERAL (
+                        SELECT l.lv, r.rv
+                        FROM l_b l RIGHT JOIN r_b r ON l.k = r.k AND l.k = o1.b1
+                    ) sub ON true
+                    ORDER BY 1, 2, 3
+                    """)
+                    .withPlanContaining("Hash Right Outer Join")
+                    .withPlanNotContaining("__qdb_tag_present__")
+                    .expectSize()
+                    .returns("""
+                            b1\tlv\trv
+                            0\t10\t100
+                            1\tnull\t100
+                            """);
+        });
+    }
+}
