@@ -528,8 +528,8 @@ public class SqlOptimiser implements Mutable {
     private boolean optimisingViewText;
     // The number of ordering edges in force at each ordering pass that applyModelOnOrderingConstraints
     // prepares, summed over the life of the optimiser: the edges it applies from tempIntList and
-    // deferredInnerKeyEdges, and the edges of outerJoinOrderingEdges. clear() keeps it, so tests read the
-    // delta around a compile.
+    // deferredInnerKeyEdges, and the edges of outerJoinOrderingEdges that doReorderTables counts from
+    // getParentCount() on the pass. clear() keeps it, so tests read the delta around a compile.
     private long orderingEdgeApplications;
     // The number of getSetOperationColumnType() calls, memo hits included, over the life of the optimiser. It
     // counts on entry, before any work. clear() keeps it, so tests read the delta around a type query or a compile.
@@ -3443,7 +3443,7 @@ public class SqlOptimiser implements Mutable {
                 ensureOrderingContext(parent, i);
             }
         }
-        orderingEdgeApplications += (tempIntList.size() - edgeBase + deferredInnerKeyEdges.size()) / 2 + outerJoinOrderingEdges.getEdgeCount();
+        orderingEdgeApplications += (tempIntList.size() - edgeBase + deferredInnerKeyEdges.size()) / 2;
     }
 
     private void assignFilters(IQueryModel parent, SqlExecutionContext sqlExecutionContext) throws SqlException {
@@ -6215,8 +6215,10 @@ public class SqlOptimiser implements Mutable {
     // Orders the join models of the level into ordered and returns the cost of the order, or
     // Integer.MAX_VALUE when the ordering edges leave a model out. With isDeferring, it defers the models
     // that isDeferredJoinModel accepts. The cost does not depend on the order, so reorderTables compares
-    // the candidate roots without deferring and defers only the order it keeps.
-    private int doReorderTables(IQueryModel parent, IntList ordered, boolean isDeferring) {
+    // the candidate roots without deferring and defers only the order it keeps. With isCountingOuterEdges,
+    // it adds the edges of outerJoinOrderingEdges to orderingEdgeApplications from the parent counts it
+    // already computes for inCount.
+    private int doReorderTables(IQueryModel parent, IntList ordered, boolean isDeferring, boolean isCountingOuterEdges) {
         tempCrossIndexes.clear();
         ordered.clear();
         this.orderingStack.clear();
@@ -6227,6 +6229,7 @@ public class SqlOptimiser implements Mutable {
         prepareDeferredModels(parent, isDeferring);
 
         int cost = 0;
+        long outerEdgeCount = 0;
 
         for (int i = 0; i < n; i++) {
             if (!hasOrderingParents(joinModels, i)) {
@@ -6236,8 +6239,13 @@ public class SqlOptimiser implements Mutable {
                     tempCrossIndexes.add(i);
                 }
             } else {
-                joinModels.getQuick(i).getJoinContext().inCount = getOrderingParentCount(joinModels, i);
+                final int outerParents = outerJoinOrderingEdges.getParentCount(i);
+                outerEdgeCount += outerParents;
+                joinModels.getQuick(i).getJoinContext().inCount = getOrderingParentCount(joinModels, i, outerParents);
             }
+        }
+        if (isCountingOuterEdges) {
+            orderingEdgeApplications += outerEdgeCount;
         }
 
         while (true) {
@@ -7802,9 +7810,9 @@ public class SqlOptimiser implements Mutable {
     // Returns the number of the ordering parents of the model at childIndex, counting once a parent that both
     // its join context and outerJoinOrderingEdges hold. A model with ordering parents has a join context, see
     // ensureOrderingContext.
-    private int getOrderingParentCount(ObjList<IQueryModel> joinModels, int childIndex) {
+    private int getOrderingParentCount(ObjList<IQueryModel> joinModels, int childIndex, int outerParentCount) {
         final IntHashSet parents = joinModels.getQuick(childIndex).getJoinContext().parents;
-        int count = outerJoinOrderingEdges.getParentCount(childIndex) + parents.size();
+        int count = outerParentCount + parents.size();
         for (int i = 0, n = parents.size(); i < n; i++) {
             if (outerJoinOrderingEdges.isEdge(parents.get(i), childIndex, false)) {
                 count--;
@@ -12711,7 +12719,7 @@ public class SqlOptimiser implements Mutable {
             }
             applyModelOnOrderingConstraints(model);
             IntList ordered = model.nextOrderedJoinModels();
-            int thisCost = doReorderTables(model, ordered, false);
+            int thisCost = doReorderTables(model, ordered, false, true);
 
             // we have to have root, even if it is expensive
             // so the first iteration sets the root regardless
@@ -12721,7 +12729,7 @@ public class SqlOptimiser implements Mutable {
                 cost = thisCost;
                 if (thisCost != Integer.MAX_VALUE) {
                     // orders the same models again, deferring the pinned models without join keys
-                    doReorderTables(model, ordered, true);
+                    doReorderTables(model, ordered, true, false);
                 }
                 model.setOrderedJoinModels(ordered);
                 if (z < zc - 1) {
@@ -18712,7 +18720,7 @@ public class SqlOptimiser implements Mutable {
         applyModelOnOrderingConstraints(parent);
 
         final IntList ordered = parent.nextOrderedJoinModels();
-        final int cost = doReorderTables(parent, ordered, true);
+        final int cost = doReorderTables(parent, ordered, true, true);
         // model 0 has no parent left, and every edge into an ancestor comes from an ancestor placed before it
         assert cost != Integer.MAX_VALUE && ordered.getQuick(0) == 0;
         parent.setOrderedJoinModels(ordered);

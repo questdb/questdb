@@ -83,8 +83,8 @@ public class OuterJoinOrderingEdgesTest {
         Assert.assertEquals("[4, 5]", dependents(edges, 1));
         Assert.assertEquals("[4, 5]", dependents(edges, 2));
         Assert.assertEquals("[4, 5]", dependents(edges, 0));
-        Assert.assertEquals(4 + 4 + 1, edges.getEdgeCount());
-        Assert.assertEquals(edges.getEdgeCount(), countEdges(edges, 8));
+        Assert.assertEquals(4 + 4 + 1, sumParentCounts(edges, 8));
+        Assert.assertEquals(countEdges(edges, 8), sumParentCounts(edges, 8));
     }
 
     @Test
@@ -112,7 +112,7 @@ public class OuterJoinOrderingEdgesTest {
         Assert.assertEquals(0, edges.getParentCount(6));
         Assert.assertFalse(edges.hasDependents(2));
         Assert.assertEquals("[]", dependents(edges, 2));
-        Assert.assertEquals(0, edges.getEdgeCount());
+        Assert.assertEquals(0, sumParentCounts(edges, 8));
 
         edges.putConsumerEdgesInForce();
         Assert.assertTrue(edges.isEdge(2, 3, false));
@@ -130,35 +130,13 @@ public class OuterJoinOrderingEdgesTest {
         for (int c = 0; c < 8; c++) {
             Assert.assertEquals("child " + c, c == 3 || c == 5 || c == 6, edges.hasParents(c, false));
         }
-        Assert.assertEquals(1 + 2 + 2, edges.getEdgeCount());
-        Assert.assertEquals(edges.getEdgeCount(), countEdges(edges, 8));
+        Assert.assertEquals(1 + 2 + 2, sumParentCounts(edges, 8));
+        Assert.assertEquals(countEdges(edges, 8), sumParentCounts(edges, 8));
         // a boundary after the last consumer is a parent of none
         edges.addNullingJoinBoundary(7);
         Assert.assertFalse(edges.hasDependents(7));
         Assert.assertEquals("[]", dependents(edges, 7));
-        Assert.assertEquals(1 + 2 + 2, edges.getEdgeCount());
-    }
-
-    @Test
-    public void testEdgeCount() {
-        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
-        edges.of(10);
-        edges.pinWholePrefix(4);
-        Assert.assertTrue(edges.pinPrefix(5, set(1, 3)));
-        edges.addNullingJoinConsumer(2);
-        edges.addNullingJoinConsumer(4);
-        edges.addNullingJoinConsumer(5);
-        edges.addNullingJoinConsumer(6);
-        edges.addNullingJoinBoundary(1);
-        edges.addNullingJoinBoundary(3);
-        // the pins only, while the consumer edges are pending
-        Assert.assertEquals(4 + 3, edges.getEdgeCount());
-        Assert.assertEquals(4 + 3, edges.getPinCount());
-        edges.putConsumerEdgesInForce();
-        // 1 -> 2; none into 4, which pins 1 and 3; 1 -> 5 and 3 -> 5, which 5 leaves unpinned; 1 -> 6 and 3 -> 6
-        Assert.assertEquals(4 + 3 + 1 + 2 + 2, edges.getEdgeCount());
-        Assert.assertEquals(edges.getEdgeCount(), countEdges(edges, 10));
-        Assert.assertEquals(4 + 3, edges.getPinCount());
+        Assert.assertEquals(1 + 2 + 2, sumParentCounts(edges, 8));
     }
 
     @Test
@@ -179,7 +157,7 @@ public class OuterJoinOrderingEdgesTest {
             Assert.assertEquals(-1, edges.nextDependent());
         }
         Assert.assertFalse(edges.isEdge(0, 999, true));
-        Assert.assertEquals(0, edges.getEdgeCount());
+        Assert.assertEquals(0, sumParentCounts(edges, 1_000));
         Assert.assertEquals(0, edges.getPinCount());
         Assert.assertEquals(capacity, edges.getBufferCapacity());
     }
@@ -199,7 +177,7 @@ public class OuterJoinOrderingEdgesTest {
         edges.of(10);
         Assert.assertEquals(0, edges.getPinCount());
         Assert.assertEquals(0, edges.getPartialPinWordCount());
-        Assert.assertEquals(0, edges.getEdgeCount());
+        Assert.assertEquals(0, sumParentCounts(edges, 10));
         for (int i = 0; i < 10; i++) {
             Assert.assertFalse(edges.hasParents(i, true));
             Assert.assertFalse(edges.hasDependents(i));
@@ -220,6 +198,30 @@ public class OuterJoinOrderingEdgesTest {
         Assert.assertEquals(5 + 6, edges.getPinCount());
         Assert.assertEquals(8, edges.getPartialPinWordCount());
         Assert.assertEquals(5 + 6, countEdges(edges, 10));
+    }
+
+    @Test
+    public void testParentCountSumMatchesEdgesInForce() {
+        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
+        edges.of(10);
+        edges.pinWholePrefix(4);
+        Assert.assertTrue(edges.pinPrefix(5, set(1, 3)));
+        edges.addNullingJoinConsumer(0);
+        edges.addNullingJoinConsumer(2);
+        edges.addNullingJoinConsumer(4);
+        edges.addNullingJoinConsumer(5);
+        edges.addNullingJoinConsumer(6);
+        edges.addNullingJoinBoundary(1);
+        edges.addNullingJoinBoundary(3);
+        // the pins only, while the consumer edges are pending
+        Assert.assertEquals(4 + 3, sumParentCounts(edges, 10));
+        Assert.assertEquals(4 + 3, edges.getPinCount());
+        edges.putConsumerEdgesInForce();
+        // none into 0 (before first boundary); 1 -> 2; none into 4, which pins 1 and 3;
+        // 1 -> 5 and 3 -> 5, which 5 leaves unpinned; 1 -> 6 and 3 -> 6
+        Assert.assertEquals(4 + 3 + 1 + 2 + 2, sumParentCounts(edges, 10));
+        Assert.assertEquals(countEdges(edges, 10), sumParentCounts(edges, 10));
+        Assert.assertEquals(4 + 3, edges.getPinCount());
     }
 
     @Test
@@ -396,7 +398,7 @@ public class OuterJoinOrderingEdgesTest {
         edges.addNullingJoinBoundary(220);
         edges.pinWholePrefix(220);
         edges.putConsumerEdgesInForce();
-        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1, edges.getEdgeCount());
+        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1, sumParentCounts(edges, 300));
     }
 
     private static IntHashSet set(int... values) {
@@ -405,5 +407,17 @@ public class OuterJoinOrderingEdgesTest {
             set.add(v);
         }
         return set;
+    }
+
+    // sums getParentCount across the level and checks that hasParents agrees with a positive count,
+    // the invariant doReorderTables relies on when counting outer join edges
+    private static long sumParentCounts(OuterJoinOrderingEdges edges, int modelCount) {
+        long sum = 0;
+        for (int c = 0; c < modelCount; c++) {
+            final int count = edges.getParentCount(c);
+            Assert.assertEquals("child " + c, count > 0, edges.hasParents(c, false));
+            sum += count;
+        }
+        return sum;
     }
 }

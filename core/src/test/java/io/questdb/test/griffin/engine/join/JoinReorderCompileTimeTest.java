@@ -153,6 +153,92 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonEquiFullAndPartialPinFullJoinChainCountsEdgesOnce() throws Exception {
+        // Two partial-pin consumer chains behind B non-equi FULL joins:
+        // 1) keyless LEFT JOIN ON true between B non-equi FULL joins and B equi FULL joins: each equi FULL join
+        //    leaves the LEFT join unpinned and pins the B boundaries, giving B * (2B + 1) pins and 0 extra consumer edges.
+        // 2) forward-referencing t1 read by B non-equi FULL joins followed by B equi FULL joins and t(2B+2): each
+        //    equi FULL join leaves t1 and the B boundaries unpinned, giving B * (B + 2) pins and B * (B + 1) non-pin
+        //    consumer edges, plus B + 1 explicit ordering edges from tempIntList/deferredInnerKeyEdges.
+        // Both shapes run a second deferral pass of doReorderTables, which must not double-count the outer edges.
+        assertMemoryLeak(() -> {
+            createChainTables(82);
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int boundaryCount = 20; boundaryCount <= 40; boundaryCount += 20) {
+                    final long keylessPinCount = (long) boundaryCount * (2L * boundaryCount + 1);
+                    final int keylessPinWords = 2 * boundaryCount + 1;
+                    assertPinFootprint(
+                            compiler,
+                            nonEquiFullAndKeylessLeftPartialPinChain(boundaryCount),
+                            boundaryCount,
+                            2L * boundaryCount + 1,
+                            keylessPinCount,
+                            keylessPinWords,
+                            keylessPinCount,
+                            0
+                    );
+
+                    final long unpinnedBoundaryPinCount = (long) boundaryCount * (boundaryCount + 2);
+                    final long unpinnedBoundaryConsumerEdges = (long) boundaryCount * (boundaryCount + 1);
+                    final long explicitEdges = boundaryCount + 1;
+                    final int unpinnedBoundaryPinWords = 2 * boundaryCount + 1;
+                    assertPinFootprint(
+                            compiler,
+                            nonEquiFullAndUnpinnedBoundaryPartialPinChain(boundaryCount),
+                            2L * boundaryCount + 2,
+                            3L * boundaryCount + 2,
+                            unpinnedBoundaryPinCount,
+                            unpinnedBoundaryPinWords,
+                            unpinnedBoundaryPinCount + unpinnedBoundaryConsumerEdges + explicitEdges,
+                            boundaryCount
+                    );
+                }
+            }
+            assertQuery(nonEquiFullAndKeylessLeftPartialPinChain(40))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+            assertQuery(nonEquiFullAndUnpinnedBoundaryPartialPinChain(40))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+            // Verify non-empty rows for both shapes (B = 1):
+            // t0=(1), t1=(1), t2=(2), t3=(1),(99), t4=(1)
+            execute("INSERT INTO t0 VALUES (1, 0)");
+            execute("INSERT INTO t1 VALUES (1, 0)");
+            execute("INSERT INTO t2 VALUES (2, 0)");
+            execute("INSERT INTO t3 VALUES (1, 0), (99, 0)");
+            execute("INSERT INTO t4 VALUES (1, 0)");
+            // keyless LEFT shape: (t0=1,t1=null,t2=2,t3=1), (null,1,2,null), (null,null,null,99) -> 3 rows
+            assertQuery(nonEquiFullAndKeylessLeftPartialPinChain(1))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            3
+                            """);
+            // unpinned boundary shape: (t0=1,t1=1,t2=2,t3=1,t4=1) survives the final INNER JOIN t4 -> 1 row
+            assertQuery(nonEquiFullAndUnpinnedBoundaryPartialPinChain(1))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderingReleasesPinnedKeyParentOnce() throws Exception {
         // Every FULL join of t0 FULL JOIN t1 ON t1.k = t0.k FULL JOIN t2 ON t2.k = t1.k ... has its key parent both in
         // its join context and, as a pin, in OuterJoinOrderingEdges. doReorderTables counts that parent once when it
@@ -348,6 +434,36 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
         return sb.toString();
     }
 
+    // t0 FULL JOIN t1 ON t1.k > t0.k ... FULL JOIN tB ON tB.k > t(B-1).k LEFT JOIN t(B+1) ON true
+    // FULL JOIN t(B+2) ON t(B+2).k = t0.k ... FULL JOIN t(2B+1) ON t(2B+1).k = t0.k
+    private static String nonEquiFullAndKeylessLeftPartialPinChain(int boundaryCount) {
+        final StringBuilder sb = new StringBuilder("SELECT count(*) FROM t0");
+        for (int i = 1; i <= boundaryCount; i++) {
+            sb.append(" FULL JOIN t").append(i).append(" ON t").append(i).append(".k > t").append(i - 1).append(".k");
+        }
+        sb.append(" LEFT JOIN t").append(boundaryCount + 1).append(" ON true");
+        for (int j = 0; j < boundaryCount; j++) {
+            final int idx = boundaryCount + 2 + j;
+            sb.append(" FULL JOIN t").append(idx).append(" ON t").append(idx).append(".k = t0.k");
+        }
+        return sb.toString();
+    }
+
+    // t0 JOIN t1 ON t1.k = t(2B+2).k FULL JOIN t2 ON t2.k > t1.k ... FULL JOIN t(B+1) ON t(B+1).k > t1.k
+    // FULL JOIN t(B+2) ON t(B+2).k = t0.k ... FULL JOIN t(2B+1) ON t(2B+1).k = t0.k JOIN t(2B+2) ON t(2B+2).k = t0.k
+    private static String nonEquiFullAndUnpinnedBoundaryPartialPinChain(int boundaryCount) {
+        final int last = 2 * boundaryCount + 2;
+        final StringBuilder sb = new StringBuilder("SELECT count(*) FROM t0 JOIN t1 ON t1.k = t").append(last).append(".k");
+        for (int i = 2; i <= boundaryCount + 1; i++) {
+            sb.append(" FULL JOIN t").append(i).append(" ON t").append(i).append(".k > t1.k");
+        }
+        for (int j = 0; j < boundaryCount; j++) {
+            final int idx = boundaryCount + 2 + j;
+            sb.append(" FULL JOIN t").append(idx).append(" ON t").append(idx).append(".k = t0.k");
+        }
+        return sb.append(" JOIN t").append(last).append(" ON t").append(last).append(".k = t0.k").toString();
+    }
+
     private static String timeSeriesJoinAfterChain(int chainLength, int deferredKeyCount) {
         final StringBuilder sb = new StringBuilder("SELECT count(*) FROM trades t CROSS JOIN c0");
         for (int i = 1; i <= chainLength; i++) {
@@ -466,6 +582,19 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
             int pinWordCount,
             long edgeCount
     ) throws Exception {
+        assertPinFootprint(compiler, sql, parentCount, dependencyCount, pinCount, pinWordCount, edgeCount, 0);
+    }
+
+    private void assertPinFootprint(
+            SqlCompilerImpl compiler,
+            String sql,
+            long parentCount,
+            long dependencyCount,
+            long pinCount,
+            int pinWordCount,
+            long edgeCount,
+            int edgeListSize
+    ) throws Exception {
         final long edgesBefore = compiler.getOrderingEdgeApplicationsForTesting();
         final ExecutionModel executionModel = compiler.generateExecutionModel(sql, sqlExecutionContext);
         final ObjList<IQueryModel> joinModels = joinLevel((IQueryModel) executionModel).getJoinModels();
@@ -479,7 +608,7 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
         Assert.assertEquals(sql, parentCount, parents);
         Assert.assertEquals(sql, dependencyCount, dependencies);
         Assert.assertEquals(sql, edgeCount, compiler.getOrderingEdgeApplicationsForTesting() - edgesBefore);
-        Assert.assertEquals(sql, 0, compiler.getOrderingEdgeListSizeForTesting());
+        Assert.assertEquals(sql, edgeListSize, compiler.getOrderingEdgeListSizeForTesting());
         Assert.assertEquals(sql, pinCount, compiler.getOuterJoinPinCountForTesting());
         Assert.assertEquals(sql, pinWordCount, compiler.getOuterJoinPinWordCountForTesting());
     }

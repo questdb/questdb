@@ -131,19 +131,6 @@ public final class OuterJoinOrderingEdges implements Mutable {
     }
 
     /**
-     * Returns the number of edges in force: the pins and the consumer edges that are not pins.
-     */
-    public long getEdgeCount() {
-        long count = pinCount;
-        if (isConsumerEdgeInForce) {
-            for (int c = nextSetBit(consumerWords, firstNullingBoundary + 1); c != -1; c = nextSetBit(consumerWords, c + 1)) {
-                count += getConsumerParentCount(c);
-            }
-        }
-        return count;
-    }
-
-    /**
      * Returns the number of parents in force of the model at childIndex.
      */
     public int getParentCount(int childIndex) {
