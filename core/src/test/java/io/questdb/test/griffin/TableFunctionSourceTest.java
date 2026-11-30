@@ -37,10 +37,14 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.catalogue.AbstractEmptyCatalogueFunctionFactory;
+import io.questdb.griffin.engine.functions.catalogue.InformationSchemaFunctionFactory;
+import io.questdb.griffin.engine.functions.catalogue.PgIndexFunctionFactory;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntList;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
@@ -141,6 +145,34 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                     assertRowsOnly(factory, "typname\nint4\n");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testEmptyCatalogueFactoriesDeclareNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<CharSequence> names = factories.keys();
+            final ObjList<Class<?>> stubs = new ObjList<>();
+            for (int i = 0, n = names.size(); i < n; i++) {
+                final ObjList<FunctionFactoryDescriptor> descriptors = factories.get(names.getQuick(i));
+                for (int j = 0, m = descriptors.size(); j < m; j++) {
+                    final FunctionFactory factory = descriptors.getQuick(j).getFactory();
+                    if (factory instanceof AbstractEmptyCatalogueFunctionFactory) {
+                        final Function function = factory.newInstance(0, new ObjList<>(), new IntList(), configuration, sqlExecutionContext);
+                        try {
+                            Assert.assertTrue(factory.getSignature(), function.getRecordCursorFactory().isEmpty());
+                        } finally {
+                            Misc.free(function);
+                        }
+                        stubs.add(factory.getClass());
+                    }
+                }
+            }
+            Assert.assertTrue(stubs.contains(InformationSchemaFunctionFactory.class));
+            Assert.assertTrue(stubs.contains(PgIndexFunctionFactory.class));
+            assertSourceEmpty("SELECT * FROM pg_catalog.pg_index()", true);
+            assertSourceEmpty("SELECT * FROM pg_catalog.pg_class()", false);
         });
     }
 
@@ -320,6 +352,19 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
             Assert.assertTrue(source instanceof FunctionSourcePlan);
             Assert.assertEquals(expectedSourceColumnCount, source.getOutput().getColumnCount());
             assertRowsOnly(factory, expected);
+        }
+    }
+
+    private static void assertSourceEmpty(String sql, boolean isEmpty) throws SqlException {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            LogicalPlan source = compiler.getPlanForTesting();
+            while (source.inputCount() > 0) {
+                source = source.inputAt(0);
+            }
+            Assert.assertEquals(sql, isEmpty, ((FunctionSourcePlan) source).isEmpty());
         }
     }
 

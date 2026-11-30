@@ -258,6 +258,17 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true when every cursor of this factory returns no rows, whatever the execution context, so a planner may
+     * treat the rows the factory returns as known to be none when the query compiles. The default is {@code false}:
+     * a factory that does not override it may return rows.
+     *
+     * @return true if the factory's cursors never return a row
+     */
+    default boolean isEmpty() {
+        return false;
+    }
+
+    /**
      * Returns true unless this factory can PROVE its result is stable across two cursor opens.
      * The contract is fail-safe: the default is {@code true} ("assume unstable") and a factory
      * asserts determinism by overriding this to return {@code false} only when every value source
