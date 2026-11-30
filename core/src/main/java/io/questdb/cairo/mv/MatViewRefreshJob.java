@@ -329,8 +329,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * The column count must always match. Column names are compared only when the query has a wildcard in
      * its top-level select list, for example {@code SELECT * FROM v} over a regular view that ALTER VIEW can
      * reorder: the expansion then decides which column lands at each position. Without a wildcard the stored
-     * query text fixes what every column computes; CREATE stores a passthrough view's query with its wildcard
-     * expanded for that reason.
+     * query text fixes what every column computes; versions before the explicit column name rules stored a
+     * passthrough view's query with its wildcard expanded for that reason. CREATE now stores the query as
+     * written, and a top-level wildcard over named columns names the view's columns, which refresh maps by name.
      * <p>
      * The names can also differ in how the alias rules in effect name columns. QuestDB 8.x and
      * {@code cairo.sql.column.alias.expression.enabled=false} name {@code avg(price)} "avg" and a repeated
