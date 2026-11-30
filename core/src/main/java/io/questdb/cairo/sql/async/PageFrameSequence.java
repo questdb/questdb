@@ -69,6 +69,7 @@ import java.io.Closeable;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrameSequence implements Closeable {
@@ -83,6 +84,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     private static volatile IntConsumer laneClaimHookForTesting;
     private static volatile long laneRowBudgetForTesting = -1;
     private static volatile IntConsumer reducedCheckHookForTesting;
+    private static volatile Consumer<PageFrameSequence<?>> reducerErrorHookForTesting;
     private static volatile Runnable stagedTasksSkippedHookForTesting;
     private final MillisecondClock clock;
     // The first reducer error of a completion-tracked sequence, whose owner never reads the failed task.
@@ -226,6 +228,13 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     @TestOnly
     public static void setReducedCheckHookForTesting(@Nullable IntConsumer hook) {
         reducedCheckHookForTesting = hook;
+    }
+
+    // Runs on the thread that records the first reducer error of a completion-tracked sequence, before it stops the
+    // sequence, see onReducerError().
+    @TestOnly
+    public static void setReducerErrorHookForTesting(@Nullable Consumer<PageFrameSequence<?>> hook) {
+        reducerErrorHookForTesting = hook;
     }
 
     // Runs on the owner each time it ends the staged tasks that no thread took, before it checks whether every task
@@ -818,12 +827,17 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     // A thread that fails to reduce a task reports it here, on every path that reduces one: PageFrameReduceJob,
     // PageFrameFiberTask, PageFrameReduceDispatcher and reduceLocally(). The sequence also keeps the first error of a
-    // completion-tracked task, which the cancellation makes its owner throw before it reaches the task.
+    // completion-tracked task, which the cancellation makes its owner throw before it reaches the task. Every failing
+    // thread stops the sequence before it marks its task, since the thread with the first error may not have yet.
     void onReducerError(PageFrameReduceTask task, Throwable th) {
         getReduceTarget(task).setErrorMsg(th);
-        if (!isCompletionTracked || errorState.setError(th)) {
-            cancelOnReducerError(th);
+        if (isCompletionTracked && errorState.setError(th)) {
+            final Consumer<PageFrameSequence<?>> hook = reducerErrorHookForTesting;
+            if (hook != null) {
+                hook.accept(this);
+            }
         }
+        cancelOnReducerError(th);
     }
 
     // Every path that ends a task calls this before the task's queue slot goes back to the publishers, whether it

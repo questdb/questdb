@@ -1350,6 +1350,72 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameFailingAfterFirstErrorFailsQuery() throws Exception {
+        // A worker records the error of frame 3 and has yet to stop the query when another worker fails frame 1. The
+        // owner must throw rather than skip frame 1 and fill the LIMIT from frame 2.
+        Assume.assumeTrue(parallel && workers > 1 && frameRows > 1);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Integer.MAX_VALUE);
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final AtomicBoolean isFirstErrorRecorded = new AtomicBoolean();
+        final AtomicBoolean isSecondFrameFailed = new AtomicBoolean();
+        PageFrameSequence.setReducerErrorHookForTesting(sequence -> {
+            isFirstErrorRecorded.set(true);
+            while (sequence.isActive()) {
+                Os.pause();
+            }
+        });
+        // The owner reduces no frame until both frames failed.
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+            while (isFailing.get() && !isSecondFrameFailed.get()) {
+                Os.pause();
+            }
+        });
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(workers, WorkerPoolMode.LEGACY), (engine, compiler, context) -> {
+                final int limit = 2 * frameRows - 1;
+                final String expected = createHeldFrameTable(engine, compiler, context, " AND x <= " + limit);
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        final long x = rec.getLong(1);
+                        if (isFailing.get() && x == 3L * frameRows + 1) {
+                            throw CairoException.nonCritical().put("frame 3 failed");
+                        }
+                        if (isFailing.get() && x == frameRows + 1) {
+                            while (!isFirstErrorRecorded.get()) {
+                                Os.pause();
+                            }
+                            isSecondFrameFailed.set(true);
+                            throw CairoException.nonCritical().put("frame 1 failed");
+                        }
+                        return true;
+                    }
+                });
+                try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + limit, context).getRecordCursorFactory()) {
+                    // Frames 1 and 3 start lanes of their own, so workers take them from the queue.
+                    Assert.assertTrue(((AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory)).getAtom().getLaneCount() > 3);
+                    isFailing.set(true);
+                    try {
+                        read(factory, context);
+                        Assert.fail("the query returned rows past frame 1, which failed");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "frame 3 failed");
+                    } finally {
+                        isFailing.set(false);
+                    }
+                    Assert.assertTrue(isSecondFrameFailed.get());
+                    Assert.assertEquals(expected, sortedLines(read(factory, context)));
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }, configuration, LOG));
+        } finally {
+            PageFrameSequence.setReducerErrorHookForTesting(null);
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
+    }
+
+    @Test
     public void testLimitAndFillRewindLaxCopyUnderThem() throws Exception {
         // A negative LIMIT or a keyed FILL rewinds its input, so it copies a stream GROUP BY under it, which a rewind would
         // run again. Over a copy that a LIMIT or FILL under it made, it rewinds that copy and makes none of its own.
