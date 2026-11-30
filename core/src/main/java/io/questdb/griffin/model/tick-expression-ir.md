@@ -42,13 +42,15 @@ Bits 63–27, 24 and 22–7 are reserved (zero).
 `compileTickExpr()` returns an expression without IR when the IR cannot hold
 it exactly, see `isCompilable()`: numeric brackets in the time
 (`T[09..17]:30`), brackets after a time list, a time list slot with its own
-timezone, an element with its own timezone or day filter (`[$today#Mon]`), a
-static element under a time list or with a time of its own under a time
-override, or a month or year element with a duration outside the forms the IR
-expands. It does the
-same for an offset or duration unit that the timestamp driver does not add.
-`evaluate()` parses such an expression against the "now" of the query, as it
-parses a bind variable.
+timezone, a repeating interval suffix (`;1h;1d;3`, or any second `;`), an
+element with its own timezone or day filter (`[$today#Mon]`), a static element
+under a time list or with a time of its own under a time override, or a month
+or year element with a duration outside the forms the IR expands. It does the
+same for an offset or duration unit that the timestamp driver does not add, and
+for a time override that `parseInterval()` rejects but `parseTickExpr()`
+accepts (such as an ISO `Z` or numeric offset suffix like `T15:00:00Z` or
+`T15:00:00+01:00`). `evaluate()` parses such an expression against the "now" of
+the query, as it parses a bind variable.
 
 A list with a tick calendar whose only `;` starts its duration keeps the own
 extent of each fixed date in its STATIC entries: the tick calendar cuts the

@@ -304,7 +304,7 @@ public final class IntervalUtils {
         int timeLo = suffixLo;
         int timeHi = compileSuffixTimeHi(tzMarkerPos, durationSemicolon, durationHi);
 
-        if (!isCompilable(effectiveSeq, elemListLo, elemListHi, isBareVar, timeLo, timeHi, durationSemicolon, exchangeSchedule != null)) {
+        if (!isCompilable(effectiveSeq, elemListLo, elemListHi, isBareVar, timeLo, timeHi, durationSemicolon, durationHi, exchangeSchedule != null)) {
             // The expression parses when it evaluates, against the "now" of the query: whether a
             // range starts after it ends, or expands to too many intervals, can depend on "now",
             // which the clock at compile time does not stand for. CompiledTickExpression.validate()
@@ -338,10 +338,17 @@ public final class IntervalUtils {
 
         int timeOverrideCount = 0;
         if (timeLo < timeHi) {
+            final boolean hasDurationForTime = durationSemicolon >= 0 && (isBareVar || exchangeSchedule == null);
             timeOverrideCount = compileTimeOverrides(
                     timestampDriver, configuration, effectiveSeq,
-                    timeLo, timeHi, position, irList, parseSink, tmp
+                    timeLo, timeHi, hasDurationForTime, position, irList, parseSink, tmp
             );
+            if (timeOverrideCount < 0) {
+                // A time override that parseInterval() rejects but parseFloor()/parseAnyFormat()
+                // accepts (e.g. an ISO 'Z' or numeric offset suffix such as T15:00:00Z or
+                // T15:00:00+01:00): parse it on every evaluation like a bind variable.
+                return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
+            }
         }
 
         // A list with a tick calendar whose only ';' starts its duration keeps the own extents of its
@@ -387,8 +394,7 @@ public final class IntervalUtils {
         // here, where their own extents stay apart and the windows merged: such a list parses as its
         // bind variable on each evaluation, and the IR above evaluates it where the evaluation is lenient
         // and the parse fails, see CompiledTickExpression.evaluate(). The duration holds no ';', as
-        // compileDurationParts() fails a ';' of the duration, or reads it as a unit that no timestamp
-        // driver adds, which returned above.
+        // isCompilable() returns false for any second ';'.
         assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
         if (isOwnExtentCalendarList && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)) {
             final LongList ownExtentIr = new LongList(irList.size());
@@ -978,33 +984,7 @@ public final class IntervalUtils {
 
     /**
      * Parses a TICK interval expression as {@link #parseTickExpr(TimestampDriver, CairoConfiguration,
-     * CharSequence, int, int, int, LongList, StringSink, long, int)} does, except that with
-     * {@code isBareDurationPerDate} a bare date variable expression with a tick calendar and a duration, such
-     * as {@code $todayT15:00#XNYS;1h}, makes each of its dates and time slots as wide as the duration before
-     * the tick calendar cuts them, and the calendar extends what it keeps of them by the duration.
-     * WhereClauseParser's compile-time inversion of a literal that {@link #compileTickExpr} rejects is the
-     * only caller that sets it: that inversion accepts a single interval only, and the residual filter cannot
-     * evaluate such a literal, so it keeps the intervals it has always inverted.
-     */
-    public static void parseTickExpr(
-            TimestampDriver timestampDriver,
-            CairoConfiguration configuration,
-            CharSequence seq,
-            int lo,
-            int lim,
-            int position,
-            LongList out,
-            StringSink sink,
-            long nowTimestamp,
-            int checks,
-            boolean isBareDurationPerDate
-    ) throws SqlException {
-        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, checks, isBareDurationPerDate, false);
-    }
-
-    /**
-     * Parses a TICK interval expression as {@link #parseTickExpr(TimestampDriver, CairoConfiguration,
-     * CharSequence, int, int, int, LongList, StringSink, long, int, boolean)} does, except
+     * CharSequence, int, int, int, LongList, StringSink, long, int)} does, except
      * that with {@code isDateListDurationAfterCalendar} a date list with a tick calendar, whose only ';'
      * starts its duration, such as {@code [$today, 2025-01-24]#XNYS;1h}, makes each of its dates and time
      * slots keep its own extent, while it still parses with the duration, and the tick calendar extends
@@ -1027,7 +1007,6 @@ public final class IntervalUtils {
             StringSink sink,
             long nowTimestamp,
             int checks,
-            boolean isBareDurationPerDate,
             boolean isDateListDurationAfterCalendar
     ) throws SqlException {
         assert configuration.getSqlIntervalMaxIntervalsAfterMerge() > configuration.getSqlIntervalIncrementalMergeThreshold()
@@ -1186,14 +1165,12 @@ public final class IntervalUtils {
             // duration extends what they keep, as for a date list. The dates still parse with the
             // duration, which fails them as it does without a calendar, but keep their own extent, see
             // PendingSteps.isDurationAfterCalendar. A suffix with another ';', such as a repeating
-            // interval, keeps parsing with each date as its suffix, and so does every suffix that the
-            // caller parses with isBareDurationPerDate.
+            // interval, keeps parsing with each date as its suffix.
             int semicolon = -1;
             boolean isDurationAfterCalendar = false;
             if (exchangeSchedule != null) {
                 semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
-                isDurationAfterCalendar = !isBareDurationPerDate
-                        && semicolon >= 0
+                isDurationAfterCalendar = semicolon >= 0
                         && findDurationSemicolon(wrappedSink, semicolon + 1, wrappedSink.length()) < 0;
             }
             try {
@@ -1453,6 +1430,11 @@ public final class IntervalUtils {
             // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
             // filter AFTER it (intersects with UTC trading hours)
             applyPendingSteps(timestampDriver, configuration, out, expressionSteps, position);
+            if (tzMarkerPos >= 0 && !expressionSteps.isTzUsed) {
+                // Every time-list slot carried its own timezone and skipped the expression's;
+                // validate the shadowed timezone so an invalid one still fails the expression.
+                applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), effectiveSeq, tzLo, tzHi, position);
+            }
             // Union all bracket-expanded intervals with each other
             // (they were added without union during expansion)
             if (out.size() > outSize + 2) {
@@ -2149,6 +2131,7 @@ public final class IntervalUtils {
 
         if (steps.tzLo >= 0) {
             applyTimezoneToIntervals(timestampDriver, configuration, out, lo, steps.tzSeq, steps.tzLo, steps.tzHi, errorPos);
+            steps.isTzUsed = true;
         }
 
         if (steps.isClipped && steps.isClippedInUtc) {
@@ -2795,13 +2778,17 @@ public final class IntervalUtils {
     /**
      * Parses a single time element (e.g. "09:00" or "09:00@+05:00") and appends
      * one (offset, width, zoneMatch) triple to irList.
+     *
+     * @return true if encoded into irList, or false if the time is accepted by
+     * {@link #parseTickExpr} (e.g. ISO 'Z' or numeric offset suffix) but cannot be encoded in IR
      */
-    private static void compileOneTimeOverride(
+    private static boolean compileOneTimeOverride(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             CharSequence effectiveSeq,
             int elemStart,
             int elemEnd,
+            boolean hasDuration,
             int position,
             LongList irList,
             StringSink parseSink,
@@ -2830,6 +2817,9 @@ public final class IntervalUtils {
         try {
             timestampDriver.parseInterval(parseSink, 0, parseSink.length(), IntervalOperation.INTERSECT, tmp);
         } catch (NumericException e) {
+            if (isParserAcceptedTime(timestampDriver, parseSink, hasDuration)) {
+                return false;
+            }
             throw SqlException.$(position, "Invalid time in time list: ").put(effectiveSeq, es, timeEnd);
         }
         long tLo = decodeIntervalLo(tmp, 0);
@@ -2858,6 +2848,7 @@ public final class IntervalUtils {
         irList.add(tLo);
         irList.add(tHi - tLo);
         irList.add(zoneMatch);
+        return true;
     }
 
     /**
@@ -3028,7 +3019,8 @@ public final class IntervalUtils {
      * Parses a bracket time list like T[09:00,14:00,16:30@+05:00] and appends
      * (offset, width, zoneMatch) triples to irList.
      *
-     * @return number of time overrides parsed
+     * @return number of time overrides parsed, or -1 if any slot is accepted by
+     * {@link #parseTickExpr} (e.g. ISO 'Z' or numeric offset suffix) but cannot be encoded in IR
      */
     private static int compileTimeOverrideBracketList(
             TimestampDriver timestampDriver,
@@ -3036,6 +3028,7 @@ public final class IntervalUtils {
             CharSequence effectiveSeq,
             int tContentLo,
             int timeHi,
+            boolean hasDuration,
             int position,
             LongList irList,
             StringSink parseSink,
@@ -3053,26 +3046,28 @@ public final class IntervalUtils {
         }
 
         int timeOverrideCount = 0;
+        boolean hasUncompilableTime = false;
         int elemStart = tContentLo + 1;
         for (int i = tContentLo + 1; i <= bracketEnd; i++) {
             char c = i < bracketEnd ? effectiveSeq.charAt(i) : ',';
             if (c == ',') {
-                compileOneTimeOverride(
+                hasUncompilableTime |= !compileOneTimeOverride(
                         timestampDriver, configuration, effectiveSeq,
-                        elemStart, i, position, irList, parseSink, tmp
+                        elemStart, i, hasDuration, position, irList, parseSink, tmp
                 );
                 timeOverrideCount++;
                 elemStart = i + 1;
             }
         }
-        return timeOverrideCount;
+        return hasUncompilableTime ? -1 : timeOverrideCount;
     }
 
     /**
      * Parses time override(s) from the suffix (e.g. "T09:30" or "T[09:00,14:00]")
      * and appends (offset, width, zoneMatch) triples to irList.
      *
-     * @return number of time overrides parsed
+     * @return number of time overrides parsed, or -1 if a time override is accepted by
+     * {@link #parseTickExpr} (e.g. ISO 'Z' or numeric offset suffix) but cannot be encoded in IR
      */
     private static int compileTimeOverrides(
             TimestampDriver timestampDriver,
@@ -3080,6 +3075,7 @@ public final class IntervalUtils {
             CharSequence effectiveSeq,
             int timeLo,
             int timeHi,
+            boolean hasDuration,
             int position,
             LongList irList,
             StringSink parseSink,
@@ -3096,7 +3092,7 @@ public final class IntervalUtils {
         if (effectiveSeq.charAt(tContentLo) == '[') {
             return compileTimeOverrideBracketList(
                     timestampDriver, configuration, effectiveSeq,
-                    tContentLo, timeHi, position, irList, parseSink, tmp
+                    tContentLo, timeHi, hasDuration, position, irList, parseSink, tmp
             );
         }
 
@@ -3108,6 +3104,9 @@ public final class IntervalUtils {
         try {
             timestampDriver.parseInterval(parseSink, 0, parseSink.length(), IntervalOperation.INTERSECT, tmp);
         } catch (NumericException e) {
+            if (isParserAcceptedTime(timestampDriver, parseSink, hasDuration)) {
+                return -1;
+            }
             throw SqlException.$(position, "Invalid time override: ").put(effectiveSeq, tContentLo, timeHi);
         }
         long tLo = decodeIntervalLo(tmp, 0);
@@ -3672,6 +3671,7 @@ public final class IntervalUtils {
 
         // Parse comma-separated date elements, respecting nested brackets
         int elementStart = contentStart;
+        boolean globalTzUsed = false;
 
         for (int i = contentStart; i <= contentEnd; i++) {
             char c = i < contentEnd ? seq.charAt(i) : ','; // Treat end as virtual comma
@@ -3709,7 +3709,7 @@ public final class IntervalUtils {
 
                     if (rangeOpPos >= 0) {
                         // Handle date variable range - expand into multiple dates
-                        expandDateVariableRange(
+                        globalTzUsed |= expandDateVariableRange(
                                 timestampDriver,
                                 configuration,
                                 checks,
@@ -4040,6 +4040,15 @@ public final class IntervalUtils {
                     // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
                     // filter AFTER it (intersects with UTC trading hours)
                     applyPendingSteps(timestampDriver, configuration, out, elementSteps, errorPos);
+                    if (elemTzMarker >= 0) {
+                        if (!elementSteps.isTzUsed) {
+                            // Every time-list slot carried its own timezone and skipped the element's;
+                            // validate the shadowed element timezone.
+                            applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), elementSteps.tzSeq, elementSteps.tzLo, elementSteps.tzHi, errorPos);
+                        }
+                    } else if (globalTzMarker >= 0) {
+                        globalTzUsed |= elementSteps.isTzUsed;
+                    }
                 } finally {
                     stepsPool.release(elementSteps);
                 }
@@ -4055,6 +4064,11 @@ public final class IntervalUtils {
 
                 elementStart = i + 1;
             }
+        }
+        if (globalTzMarker >= 0 && !globalTzUsed) {
+            // Every element or time-list slot overrode the list timezone (or no element produced
+            // days); validate the shadowed list timezone so an invalid one still fails.
+            applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, globalTzLo, globalTzHi, errorPos);
         }
     }
 
@@ -4084,7 +4098,7 @@ public final class IntervalUtils {
      * <p>
      * Consider extracting a shared helper method if this becomes a maintenance burden.
      */
-    private static void expandDateVariableRange(
+    private static boolean expandDateVariableRange(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             int checks,
@@ -4191,7 +4205,7 @@ public final class IntervalUtils {
             // without the range order check, such a range adds no interval, and still fails on a
             // timezone or day filter of its element that does not parse, as a day of it would
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, startDay, errorPos, out, sink);
-            return;
+            return false;
         }
 
         if (isPointInTimeRange) {
@@ -4253,7 +4267,7 @@ public final class IntervalUtils {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
                         durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
             }
-            return;
+            return elemTzMarker < 0 && globalTzMarker >= 0;
         }
 
         // Day-based range: iterate from start to end by days. When one endpoint is a point in time,
@@ -4280,6 +4294,8 @@ public final class IntervalUtils {
         long currentTimestamp = startTimestamp;
         long previousTimestamp = currentTimestamp - 1; // For infinite loop protection
         boolean hasDay = false;
+        boolean elemTzValidated = false;
+        boolean rangeGlobalTzUsed = false;
 
         while (currentTimestamp <= endTimestamp) {
             // Safety check: addDays always advances the timestamp, so this should never trigger
@@ -4469,6 +4485,15 @@ public final class IntervalUtils {
                 assert daySteps.hasTimeList == hadTimeListBracket;
 
                 applyPendingSteps(timestampDriver, configuration, out, daySteps, errorPos);
+                if (elemTzMarker >= 0) {
+                    if (!daySteps.isTzUsed && !elemTzValidated) {
+                        // Validate the range element's shadowed timezone once across all days.
+                        applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), daySteps.tzSeq, daySteps.tzLo, daySteps.tzHi, errorPos);
+                        elemTzValidated = true;
+                    }
+                } else if (globalTzMarker >= 0) {
+                    rangeGlobalTzUsed |= daySteps.isTzUsed;
+                }
             } finally {
                 stepsPool.release(daySteps);
             }
@@ -4497,6 +4522,7 @@ public final class IntervalUtils {
             // timezone or day filter of its element that does not parse, as a day of it would
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, false, startTimestamp, errorPos, out, sink);
         }
+        return rangeGlobalTzUsed;
     }
 
     /**
@@ -4760,6 +4786,7 @@ public final class IntervalUtils {
                                 clipWindows.add(enclosingSteps.clipLo, enclosingSteps.clipHi);
                                 if (enclosingSteps.tzLo >= 0) {
                                     applyTimezoneToIntervals(timestampDriver, configuration, clipWindows, 0, enclosingSteps.tzSeq, enclosingSteps.tzLo, enclosingSteps.tzHi, errorPos);
+                                    enclosingSteps.isTzUsed = true;
                                 }
                             } else {
                                 slotSteps.clipLo = enclosingSteps.clipLo;
@@ -4822,6 +4849,9 @@ public final class IntervalUtils {
                     // Run the steps on the intervals that no merge has processed yet
                     if (slotSteps != null) {
                         applyPendingSteps(timestampDriver, configuration, out, slotSteps, errorPos);
+                        if (enclosingSteps != null && tzLo < 0 && globalTzLo >= 0 && slotSteps.isTzUsed) {
+                            enclosingSteps.isTzUsed = true;
+                        }
                     }
                 } finally {
                     tlPendingSteps.get().release(slotSteps);
@@ -5077,8 +5107,9 @@ public final class IntervalUtils {
     /**
      * Returns whether {@link CompiledTickExpression}'s IR represents the expression exactly. The IR
      * holds a single time or a plain time list per day, so it cannot represent numeric brackets
-     * in the time ({@code T[09..17]:30}), brackets after a time list ({@code T[09:00,10:00]:[15,45]})
-     * or a time list slot with its own timezone ({@code T[09:00@Asia/Tokyo]}). It also cannot
+     * in the time ({@code T[09..17]:30}), brackets after a time list ({@code T[09:00,10:00]:[15,45]}),
+     * a time list slot with its own timezone ({@code T[09:00@Asia/Tokyo]}), or a repeating interval
+     * suffix ({@code ;1h;1d;3}, which holds more than one ';'). It also cannot
      * represent an element with its own timezone or day filter ({@code [$today#Mon]}), a static
      * element under a time list or with a time part of its own, such as {@code T09:30} or
      * {@code T[09:00,10:00]}, under a time override, or a month or year element with a duration,
@@ -5094,8 +5125,13 @@ public final class IntervalUtils {
             int timeLo,
             int timeHi,
             int durationSemicolon,
+            int durationHi,
             boolean hasTickCalendar
     ) {
+        if (durationSemicolon >= 0 && compileFindCharOrNeg1(seq, durationSemicolon + 1, durationHi, ';') >= 0) {
+            // repeating interval suffix (e.g. ";1h;1d;3") or malformed extra ';' — parse on evaluation
+            return false;
+        }
         boolean hasTimeList = false;
         for (int i = timeLo; i < timeHi; i++) {
             if (seq.charAt(i) == '[') {
@@ -5230,6 +5266,26 @@ public final class IntervalUtils {
             }
         }
         return false;
+    }
+
+    /**
+     * Checks whether {@link #parseTickExpr} accepts a date+time string that
+     * {@link TimestampDriver#parseInterval} rejected, using the same fallback
+     * ({@link TimestampDriver#parseAnyFormat} with a duration suffix,
+     * {@link TimestampDriver#parseFloor} without one) as {@link #parseRange} and
+     * {@link #parseIntervalSuffix}.
+     */
+    private static boolean isParserAcceptedTime(TimestampDriver timestampDriver, CharSequence seq, boolean hasDuration) {
+        try {
+            if (hasDuration) {
+                timestampDriver.parseAnyFormat(seq, 0, seq.length());
+            } else {
+                timestampDriver.parseFloor(seq, 0, seq.length());
+            }
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
     }
 
     /**
@@ -6535,6 +6591,10 @@ public final class IntervalUtils {
         // an element of a date list, or a day of a date variable range, rather than a time list element
         boolean isElement;
         boolean isMultiDayIgnored;
+        // whether the timezone of this element has been applied/validated on at least one interval
+        // or slot; when false at the end of an element with tzLo >= 0 (e.g. every time-list slot
+        // overrode it), the caller validates the shadowed timezone so an invalid one still fails
+        boolean isTzUsed;
         // the start of the intervals that the steps an incremental merge runs before it unions them
         // have not run on yet
         int lo;
@@ -6562,6 +6622,7 @@ public final class IntervalUtils {
             isDurationAfterCalendar = false;
             isElement = false;
             isMultiDayIgnored = false;
+            isTzUsed = false;
             lo = 0;
             parent = null;
             tzHi = -1;

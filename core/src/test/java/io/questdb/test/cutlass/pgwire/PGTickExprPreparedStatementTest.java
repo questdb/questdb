@@ -69,14 +69,31 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                 statement.execute("INSERT INTO base SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 60_000_000L), 1 FROM long_sequence(5_760)");
             }
             drainWalQueue();
-            try (PreparedStatement bind = connection.prepareStatement("SELECT count(), min(ts), max(ts) FROM base WHERE ts IN ?")) {
+            try (
+                    PreparedStatement bind = connection.prepareStatement("SELECT count(), min(ts), max(ts) FROM base WHERE ts IN ?");
+                    PreparedStatement isoZ = connection.prepareStatement("SELECT count(), min(ts), max(ts) FROM base WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
+                    PreparedStatement repeating = connection.prepareStatement("SELECT count(), min(ts), max(ts) FROM base WHERE dateadd('h', 1, ts) IN '$todayT15:00;1h;1d;1'")
+            ) {
                 bind.setString(1, "$todayT[15:00,16:00]#XNYS;1h");
                 for (int i = 0; i < 2; i++) {
                     currentMicros = friday;
                     assertRows(bind, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n121,2025-01-24 15:00:00.0,2025-01-24 17:00:00.0\n");
+                    assertRows(isoZ, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n61,2025-01-24 14:00:00.0,2025-01-24 15:00:00.0\n");
+                    assertRows(repeating, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-24 14:00:00.0,2025-01-24 14:59:00.0\n");
                     currentMicros = monday;
                     assertRows(bind, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n121,2025-01-27 15:00:00.0,2025-01-27 17:00:00.0\n");
+                    assertRows(isoZ, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n61,2025-01-27 14:00:00.0,2025-01-27 15:00:00.0\n");
+                    assertRows(repeating, "count[BIGINT],min[TIMESTAMP],max[TIMESTAMP]\n60,2025-01-27 14:00:00.0,2025-01-27 14:59:00.0\n");
                 }
+            }
+            // Malformed bare date-variable literals fail instead of freezing a cached plan
+            final String trailingEmptySql = "SELECT count(), min(ts), max(ts) FROM base WHERE dateadd('h', 1, ts) IN '$todayT[15:00,];1h'";
+            try (PreparedStatement malformed = connection.prepareStatement(trailingEmptySql)) {
+                assertFails(malformed, "Empty element in time list", trailingEmptySql.indexOf("'$") + 1);
+            }
+            final String shadowedBogusSql = "SELECT count(), min(ts), max(ts) FROM base WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]@Bogus;1h'";
+            try (PreparedStatement malformed = connection.prepareStatement(shadowedBogusSql)) {
+                assertFails(malformed, "invalid timezone: Bogus", shadowedBogusSql.indexOf("'$") + 1);
             }
         }, () -> factoryProvider = new DefaultFactoryProvider() {
             @Override

@@ -140,19 +140,23 @@ public class WalTickExprTest extends AbstractCairoTest {
                     assertRowsWithValue(name, 3, "61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z");
                 }
 
-                // dateadd('h', 1, ts) IN a literal whose time the IR rejects runs on the static
-                // inversion of the parse as the statement compiles, which makes the minute at 15:00 an
-                // hour-wide window and extends what the session keeps of it by an hour again, see
-                // MonotonicTimestampPruningTest#testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion.
-                // The UPDATE of the table without WAL runs on it; the one of the WAL table compiles the
-                // filter for the apply, which in() cannot build, and fails before the client sees it
-                // succeed. The WAL table then keeps applying.
-                update("UPDATE nw SET v = 4 WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
-                assertRowsWithValue("nw", 4, "120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z");
+                // dateadd('h', 1, ts) IN a parser-accepted ISO 'Z' literal parses on every
+                // evaluation with single-duration semantics on both non-WAL and WAL tables.
+                // Malformed literals such as a trailing empty slot or a shadowed invalid timezone
+                // fail cleanly at compile time on both tables without advancing the WAL sequencer.
+                for (String name : new String[]{"nw", "w"}) {
+                    update("UPDATE " + name + " SET v = 4 WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
+                    drainWalQueue();
+                    assertRowsWithValue(name, 4, "61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z");
+                }
                 final TableToken walToken = engine.verifyTableName("w");
-                final String rejected = "UPDATE w SET v = 4 WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'";
                 final long seqTxn = engine.getTableSequencerAPI().lastTxn(walToken);
-                assertExceptionNoLeakCheck(rejected, rejected.indexOf("'$"), "Invalid time override: 15:00:00Z");
+                for (String name : new String[]{"nw", "w"}) {
+                    final String trailing = "UPDATE " + name + " SET v = 4 WHERE dateadd('h', 1, ts) IN '$todayT[15:00,]#XNYS;1h'";
+                    assertExceptionNoLeakCheck(trailing, trailing.indexOf("'$"), "Empty element in time list");
+                    final String bogus = "UPDATE " + name + " SET v = 4 WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]@Bogus#XNYS;1h'";
+                    assertExceptionNoLeakCheck(bogus, bogus.indexOf("'$"), "invalid timezone: Bogus");
+                }
                 Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(walToken));
 
                 // a duration that does not parse in a bind variable acts as a null value in the apply

@@ -2380,8 +2380,8 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     sqlExecutionContext.setJitMode(jitMode);
                     assertIntrinsicRows("ts IN '$now - 1h..$now;1h'", range);
                 }
-                // the IR rejects one ';' more with an error of its own
-                assertLiteralFailsWhenQueryCompiles("$now - 1h..$now;1h;1d", "Expected number before unit ';'");
+                // any second ';' parses on evaluation and fails with the parser's error
+                assertLiteralFailsWhenQueryCompiles("$now - 1h..$now;1h;1d", "Invalid interval format: ;1h;1d");
                 for (String[] tickExpr : new String[][]{
                         {"$now - 1h..$now;1h#Tue", "Expected number before unit '#'"},
                         {"$now - 1h..$now;1x", "Invalid duration unit: x"},
@@ -2402,11 +2402,68 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     }
                     bindVariableService.clear();
                 }
-                // the IR rejects the repeating interval, and the form that parses on every
-                // evaluation takes it
-                assertTickExprBindVariableMatches("$now - 1h..$now;1h;1d;3", range);
+                // repeating intervals parse on every evaluation both as literals and as bind variables
+                assertTickExprMatches("$now - 1h..$now;1h;1d;3", range);
                 assertTickExprMatches("[$now - 1h..$now@+00:00];1h;1d;3", range);
                 assertIntrinsicRows("ts IN '$now - 1h..$now;1h'", range);
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testRepeatingIntervalsIsoOffsetTimesAndShadowedInvalidTimezones() throws Exception {
+        // Repeating intervals (";dur;period;count") and parser-accepted ISO 'Z'/offset time
+        // overrides compile to parse-on-evaluation expressions matching bind variables across
+        // interval scan, non-designated column, monotonic wrapper, NOT IN, and JIT on/off.
+        // Shadowed invalid timezones fail consistently both as literals and as bind variables.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
+                               timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts2
+                        FROM long_sequence(96)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    // repeating intervals on $today (hourly rows on 2024-01-02 and 2024-01-03)
+                    assertTickExprMatches("$today;1h;1d;2", "2\t2024-01-02T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z");
+                    assertTickExprMatches("$todayT09:00;1h;1d;2", "2\t2024-01-02T09:00:00.000000Z\t2024-01-03T09:00:00.000000Z");
+                    assertTickExprMatches("[$today]T09:00;2h;1d;2", "4\t2024-01-02T09:00:00.000000Z\t2024-01-03T10:00:00.000000Z");
+                    // ISO 'Z' and numeric offset time overrides
+                    assertTickExprMatches("$todayT09:00:00Z", "1\t2024-01-02T09:00:00.000000Z\t2024-01-02T09:00:00.000000Z");
+                    assertTickExprMatches("$todayT09:00:00Z;2h", "2\t2024-01-02T09:00:00.000000Z\t2024-01-02T10:00:00.000000Z");
+                    assertTickExprMatches("$todayT10:00:00+01:00;2h", "2\t2024-01-02T09:00:00.000000Z\t2024-01-02T10:00:00.000000Z");
+                    assertTickExprMatches("$todayT[09:00:00Z,14:00:00Z];1h", "2\t2024-01-02T09:00:00.000000Z\t2024-01-02T14:00:00.000000Z");
+                    // shadowed invalid timezones fail across every literal and bind-variable path
+                    for (String bad : new String[]{
+                            "2024-01-02T[09:00@UTC]@Bogus",
+                            "$todayT[09:00@UTC]@Bogus",
+                            "$todayT[09:00@UTC]@Bogus;1h",
+                            "[$today@UTC]@Bogus",
+                            "[$today@Bogus]T[09:00@UTC]"
+                    }) {
+                        assertLiteralFailsWhenQueryCompiles(bad, "invalid timezone: Bogus");
+                        for (boolean isVarchar : new boolean[]{false, true}) {
+                            setTickExprBindVariable(bad, isVarchar);
+                            for (String sql : new String[]{
+                                    "SELECT count() FROM t WHERE ts IN $1",
+                                    "SELECT count() FROM t WHERE ts2 IN $1",
+                                    "SELECT count() FROM t WHERE dateadd('h', 1, ts) IN $1"
+                            }) {
+                                assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "invalid timezone: Bogus");
+                            }
+                        }
+                        bindVariableService.clear();
+                    }
+                }
             } finally {
                 bindVariableService.clear();
                 sqlExecutionContext.setJitMode(jitMode);

@@ -577,8 +577,7 @@ public class TickCalendarTest {
                                                             timePartSlots[t],
                                                             zone.isEmpty() ? 0 : driver.fromHours(8),
                                                             suffix.substring(1),
-                                                            driver.fromSeconds(durationSeconds[d]),
-                                                            false
+                                                            driver.fromSeconds(durationSeconds[d])
                                                     ),
                                                     parsed
                                             );
@@ -770,169 +769,181 @@ public class TickCalendarTest {
     }
 
     @Test
-    public void testBareDurationPerDateKeepsStaticInversionWindows() {
-        // WhereClauseParser's static inversion of a literal that compileTickExpr() rejects parses a
-        // bare date variable expression with a tick calendar and a duration with
-        // isBareDurationPerDate: each date and time slot is a window as wide as the duration from
-        // where it starts, the tick calendar cuts the windows, and the duration extends what it keeps
-        // again. Without it, as every other caller parses, each keeps its own extent, and the
-        // duration extends what the tick calendar keeps once. Without a ';', with a day filter, or
-        // with another ';', both parse alike. XNYS trades from 14:30 to 21:00Z on Friday 2025-01-24
-        // and the days before it, from 13:30 to 20:00Z on Friday 2025-04-04, and not on Saturday
-        // 2025-01-25.
+    public void testBareDateVariableTickCalendarExtendsOnceAndValidatesShadowedZones() throws SqlException {
+        // A bare date variable expression with a tick calendar and a duration keeps each date and
+        // time slot at its own extent, cuts by the sessions of the calendar, and extends what the
+        // calendar keeps by the duration once. Parser-accepted ISO 'Z' and offset times compile to
+        // parse-on-evaluation expressions matching parseTickExpr(); shadowed invalid global
+        // timezones fail in both parseTickExpr() and compileTickExpr(). XNYS trades from 14:30 to
+        // 21:00Z on Friday 2025-01-24 and the days before it, from 13:30 to 20:00Z on Friday
+        // 2025-04-04, and not on Saturday 2025-01-25.
         final String[][] cases = {
-                // now, expression, with isBareDurationPerDate, without it
+                // now, expression, expected parsed intervals/error, compileError (or null when compileTickExpr matches parseTickExpr)
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,16:00]#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:00:59.999999Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:00:59.999999Z}]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT15:00:00Z#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]",
+                        null
                 },
-                // a window of no length ends before it starts
+                // a duration of zero or empty keeps the point itself
                 {
                         FRIDAY_NOON,
                         "$todayT15:00:00Z#XNYS;0h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T14:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:00.000000Z}]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT15:00:00Z#XNYS;",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T14:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:00.000000Z}]",
+                        null
                 },
-                // a negative duration makes the window the hour before the point
+                // a negative duration produces an inverted interval from the point
                 {
                         FRIDAY_NOON,
                         "$todayT15:00:00Z#XNYS;-1h",
-                        "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T13:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T14:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T14:00:00.000000Z}]",
+                        null
                 },
-                // 14:00Z lies before the session, its window from 14:00 into it
+                // 14:00Z lies before the session
                 {
                         FRIDAY_NOON,
                         "$todayT15:00:00+01:00#XNYS;1h",
-                        "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
-                        "[]"
+                        "[]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00:00Z,17:00:00Z]#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T18:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z},{lo=2025-01-24T17:00:00.000000Z, hi=2025-01-24T18:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z},{lo=2025-01-24T17:00:00.000000Z, hi=2025-01-24T18:00:00.000000Z}]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00:00Z,18:00:00Z]#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z},{lo=2025-01-24T18:00:00.000000Z, hi=2025-01-24T19:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z},{lo=2025-01-24T18:00:00.000000Z, hi=2025-01-24T19:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z},{lo=2025-01-24T18:00:00.000000Z, hi=2025-01-24T19:00:00.000000Z}]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT20:30:00Z#XNYS;4h",
-                        "[{lo=2025-01-24T20:30:00.000000Z, hi=2025-01-25T00:59:59.999999Z}]",
-                        "[{lo=2025-01-24T20:30:00.000000Z, hi=2025-01-25T00:30:00.000000Z}]"
+                        "[{lo=2025-01-24T20:30:00.000000Z, hi=2025-01-25T00:30:00.000000Z}]",
+                        null
                 },
+                // shadowed invalid global timezone fails in both parseTickExpr and compileTickExpr
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00@UTC,16:30@UTC]@Bogus#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T18:29:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z},{lo=2025-01-24T16:30:00.000000Z, hi=2025-01-24T17:30:59.999999Z}]"
+                        "error: invalid timezone: Bogus",
+                        "invalid timezone: Bogus"
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00@UTC,16:00@UTC]:[00,30]@Bogus#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T18:00:29.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:00:30.999999Z}]"
+                        "error: invalid timezone: Bogus",
+                        "invalid timezone: Bogus"
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,]#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]",
+                        "Empty element in time list"
                 },
                 {
                         FRIDAY_NOON,
                         "$today-3d..$todayT15:00:00Z#XNYS;1h",
-                        "[{lo=2025-01-21T15:00:00.000000Z, hi=2025-01-21T16:59:59.999999Z},{lo=2025-01-22T15:00:00.000000Z, hi=2025-01-22T16:59:59.999999Z},"
-                                + "{lo=2025-01-23T15:00:00.000000Z, hi=2025-01-23T16:59:59.999999Z},{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]",
                         "[{lo=2025-01-21T15:00:00.000000Z, hi=2025-01-21T16:00:00.000000Z},{lo=2025-01-22T15:00:00.000000Z, hi=2025-01-22T16:00:00.000000Z},"
-                                + "{lo=2025-01-23T15:00:00.000000Z, hi=2025-01-23T16:00:00.000000Z},{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]"
+                                + "{lo=2025-01-23T15:00:00.000000Z, hi=2025-01-23T16:00:00.000000Z},{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]",
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$today..$today+2dT15:00:00Z#XNYS;1h",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]",
+                        null
                 },
-                // the hour-wide window of the day ends before the session starts
-                {FRIDAY_NOON, "$today#XNYS;1h", "[]", "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"},
-                // slots that the windows tile, and that they do not
+                {FRIDAY_NOON, "$today#XNYS;1h", "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]", null},
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,15:00:30]#XNYS;30s",
                         "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:01:29.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:01:29.999999Z}]"
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,15:00:30]#XNYS;1m",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:02:29.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:01:59.999999Z}]"
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:01:59.999999Z}]",
+                        null
                 },
                 {
                         "2025-04-04T12:00:00.000000Z",
                         "$todayT[13,13:30:00Z]#XNYS;10m",
-                        "[{lo=2025-04-04T13:30:00.000000Z, hi=2025-04-04T13:49:59.999999Z}]",
-                        "[{lo=2025-04-04T13:30:00.000000Z, hi=2025-04-04T14:09:59.999999Z}]"
+                        "[{lo=2025-04-04T13:30:00.000000Z, hi=2025-04-04T14:09:59.999999Z}]",
+                        null
                 },
-                {FRIDAY_NOON, "$todayT09:00:00Z#XNYS;1h", "[]", "[]"},
-                {"2025-01-25T12:00:00.000000Z", "$todayT15:00:00Z#XNYS;1h", "[]", "[]"},
+                {FRIDAY_NOON, "$todayT09:00:00Z#XNYS;1h", "[]", null},
+                {"2025-01-25T12:00:00.000000Z", "$todayT15:00:00Z#XNYS;1h", "[]", null},
                 // without a ';', with a day filter, and with another ';'
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,16:00]#XNYS",
                         "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z},{lo=2025-01-24T16:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z},{lo=2025-01-24T16:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]"
+                        null
                 },
                 {
                         FRIDAY_NOON,
                         "$todayT[15:00,16:00]#Fri;1h",
                         "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]",
-                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z}]"
+                        null
                 },
-                {FRIDAY_NOON, "$todayT[15:00,16:00]#XNYS;1h;1d;2", "error: Expected number before unit ';'", "error: Expected number before unit ';'"},
+                {FRIDAY_NOON, "$todayT[15:00,16:00]#XNYS;1h;1d;2", "error: Expected number before unit ';'", null},
                 // errors
-                {FRIDAY_NOON, "$todayT[15:00,25:00]#XNYS;1x", "error: Invalid duration unit: x", "error: Invalid duration unit: x"},
-                {FRIDAY_NOON, "$tody#XNYS;1h", "error: Unknown date variable: $tody", "error: Unknown date variable: $tody"}
+                {FRIDAY_NOON, "$todayT[15:00,25:00]#XNYS;1x", "error: Invalid duration unit: x", "Invalid time in time list: 25:00"},
+                {FRIDAY_NOON, "$tody#XNYS;1h", "error: Unknown date variable: $tody", "Unknown date variable: $tody"}
         };
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             for (String[] c : cases) {
                 final long now = driver.parseFloorLiteral(c[0]);
                 final String context = c[1] + " at " + c[0] + " [" + ColumnType.nameOf(timestampType) + ']';
-                Assert.assertEquals(context, forTimestampType(c[2], timestampType), parseTickExpr(driver, c[1], now, IntervalUtils.TICK_CHECK_ALL, true));
-                Assert.assertEquals(context, forTimestampType(c[3], timestampType), parseTickExpr(driver, c[1], now, IntervalUtils.TICK_CHECK_ALL, false));
-                // the overload without the parameter parses without it
-                Assert.assertEquals(context, forTimestampType(c[3], timestampType), parseTickExpr(driver, c[1], now));
+                final String expected = forTimestampType(c[2], timestampType);
+                Assert.assertEquals(context, expected, parseTickExpr(driver, c[1], now));
+                if (c[3] != null) {
+                    try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, configuration, c[1], 0, c[1].length(), 0)) {
+                        Assert.fail(context + " should have failed to compile with: " + c[3]);
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), c[3]);
+                    }
+                } else {
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, c[1], 0, c[1].length(), 0)) {
+                        final LongList out = new LongList();
+                        String evaluated;
+                        try {
+                            compiled.evaluate(out, now);
+                            evaluated = intervalToString(driver, out);
+                        } catch (CairoException e) {
+                            evaluated = "error: " + e.getFlyweightMessage();
+                        }
+                        Assert.assertEquals(context + " compiled", expected, evaluated);
+                    }
+                }
             }
         }
     }
 
     @Test
-    public void testBareDurationPerDateLeavesOtherForms() throws SqlException {
-        // isBareDurationPerDate changes only how the parser takes a bare date variable expression
-        // with a tick calendar and a duration. An interval without a date variable, with or without
-        // a timezone, a tick calendar and a duration, a date list, and dates of month precision
-        // parse alike with it and without it, and as their IR evaluates them. Without a tick
-        // calendar, a duration makes each date as long as the duration; with one, the duration
-        // extends what the session of Friday 2025-01-24, from 14:30 to 21:00Z, keeps of the minute.
+    public void testOtherFormsParseAndCompileConsistently() throws SqlException {
+        // An interval without a date variable, with or without a timezone, a tick calendar and a
+        // duration, a date list, and dates of month precision parse as documented and evaluate to
+        // the same intervals via the IR. Without a tick calendar, a duration makes each date as
+        // long as the duration; with one, the duration extends what the session of Friday
+        // 2025-01-24, from 14:30 to 21:00Z, keeps of the minute.
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
@@ -947,7 +958,7 @@ public class TickCalendarTest {
                     {"[2025-01-24, $today]T15:00;1h", "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]"}
             };
             for (String[] c : cases) {
-                assertParsedAlikeWithAndWithoutDurationPerDate(driver, c[0], friday, forTimestampType(c[1], timestampType));
+                assertParsedAndCompiledIr(driver, c[0], friday, forTimestampType(c[1], timestampType));
             }
             // every day of January and February 2025 at 09:30, an hour long, and every day of
             // January at 09:30, a minute long, which today, Friday 2025-01-24, is one of
@@ -961,8 +972,8 @@ public class TickCalendarTest {
                 }
             }
             Assert.assertEquals(2 * 59, twoMonths.size());
-            assertParsedAlikeWithAndWithoutDurationPerDate(driver, "2025-[01,02]T09:30;1h", friday, intervalToString(driver, twoMonths));
-            assertParsedAlikeWithAndWithoutDurationPerDate(driver, "[2025-01, $today]T09:30", friday, intervalToString(driver, january));
+            assertParsedAndCompiledIr(driver, "2025-[01,02]T09:30;1h", friday, intervalToString(driver, twoMonths));
+            assertParsedAndCompiledIr(driver, "[2025-01, $today]T09:30", friday, intervalToString(driver, january));
         }
     }
 
@@ -1182,9 +1193,6 @@ public class TickCalendarTest {
                 {"[$today, 2025-01-24T15:00;1h;1d]#XNYS;1h", "Count not a number"},
                 {"[$today, 2025-[01..02]T15:00:00-05;1h;1d]#XNYS;1h", "Count not a number"},
                 {"[$today, 2025-01-[24,25;1h;1d]]#XNYS;1h", "Expected ',' or end of bracket"},
-                {"[$today, 2025-01-24]#XNYS;1h1;1d1;", "Period not a number"},
-                {"[$today, 2025-01-24]#XNYS;1;", "Invalid interval format: 2025-01-24;1;"},
-                {"[$today, 2025-01-24]#XNYS;1;23;", "Count not a number"},
                 {"[$today;1h;1d, 2025-01-24]#XNYS;1h", "Unknown date variable: $today;1h;1d"},
                 // the date, the time or the duration does not parse
                 {"[$today, 2025-01-32]#XNYS;1h", "Invalid date: 2025-01-32"},
@@ -1194,14 +1202,26 @@ public class TickCalendarTest {
                 {"[$today, 2025-01-24 15:00:00]#XNYS;1h", "Invalid date: 2025-01-24 15:00:00"},
                 {"[$today, 2025-01-24]#XNYS;1x", "Invalid duration unit: x"},
                 {"[$today, 2025-01-24T[15:00,25:00]]#XNYS;1x", "Invalid duration unit: x"},
-                {"[$today, 2025-01-24]#XNYS;h", "Expected number before unit 'h'"},
-                {"[$today, 2025-01-24]#XNYS;1h;1d;2", "Expected number before unit ';'"}
+                {"[$today, 2025-01-24]#XNYS;h", "Expected number before unit 'h'"}
+        };
+        // A second ';' in the duration suffix parses on evaluation and matches parseTickExpr()
+        final String[] secondSemicolonCases = {
+                "[$today, 2025-01-24]#XNYS;1h1;1d1;",
+                "[$today, 2025-01-24]#XNYS;1;",
+                "[$today, 2025-01-24]#XNYS;1;23;",
+                "[$today, 2025-01-24]#XNYS;1h;1d;2"
         };
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             for (String[] c : cases) {
                 assertCompileError(configuration, driver, c[0], c[1]);
                 assertCompileError(configuration, driver, c[0].replace("#XNYS", "#Fri").replace("#XHKG", "#Fri"), c[1]);
+            }
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            for (String expr : secondSemicolonCases) {
+                Assert.assertEquals(expr, parseTickExpr(driver, expr, friday), evaluateCompiledTickExpr(driver, expr, friday));
+                final String dayFilter = expr.replace("#XNYS", "#Fri");
+                Assert.assertEquals(dayFilter, parseTickExpr(driver, dayFilter, friday), evaluateCompiledTickExpr(driver, dayFilter, friday));
             }
         }
         // nine digits of a second are more than microseconds hold
@@ -3665,11 +3685,10 @@ public class TickCalendarTest {
                 final String unknownUnit = "$now - 1h..$now#XNYS;1x";
                 Assert.assertEquals(unknownUnit + context, "error: Invalid duration unit: x", parseTickExpr(driver, unknownUnit, now));
                 Assert.assertEquals(unknownUnit + context, "error: Invalid duration unit: x", evaluateCompiledTickExpr(driver, unknownUnit, now));
-                // one ';' more, which the parser shows from the first ';' on, and which the IR
-                // rejects with an error of its own
+                // one ';' more parses on evaluation and fails with the exact parser error
                 final String oneMore = "$now - 1h..$now#XNYS;1h;1d";
                 Assert.assertEquals(oneMore + context, "error: Invalid interval format: ;1h;1d", parseTickExpr(driver, oneMore, now));
-                Assert.assertEquals(oneMore + context, "compile error: Expected number before unit ';'", evaluateCompiledTickExpr(driver, oneMore, now));
+                Assert.assertEquals(oneMore + context, "error: Invalid interval format: ;1h;1d", evaluateCompiledTickExpr(driver, oneMore, now));
                 // the session keeps 14:30 to 15:00 of the range at 15:00Z, and the duration takes its
                 // end to 16:00
                 final String wellFormed = "$now - 1h..$now#XNYS;1h";
@@ -4317,14 +4336,12 @@ public class TickCalendarTest {
     }
 
     /**
-     * Asserts that the parser parses the expression to the expected intervals with and without
-     * isBareDurationPerDate, and that the IR of an expression with a date variable evaluates it to
-     * them. SQL parses an expression without one as it compiles.
+     * Asserts that the parser parses the expression to the expected intervals, and that the IR of
+     * an expression with a date variable evaluates it to them.
      */
-    private static void assertParsedAlikeWithAndWithoutDurationPerDate(TimestampDriver driver, String expression, long now, String expected) throws SqlException {
+    private static void assertParsedAndCompiledIr(TimestampDriver driver, String expression, long now, String expected) throws SqlException {
         final String context = expression + " [" + ColumnType.nameOf(driver.getTimestampType()) + ']';
-        Assert.assertEquals(context, expected, parseTickExpr(driver, expression, now, IntervalUtils.TICK_CHECK_ALL, true));
-        Assert.assertEquals(context, expected, parseTickExpr(driver, expression, now, IntervalUtils.TICK_CHECK_ALL, false));
+        Assert.assertEquals(context, expected, parseTickExpr(driver, expression, now));
         if (expression.indexOf('$') < 0) {
             return;
         }
@@ -4526,11 +4543,6 @@ public class TickCalendarTest {
      * of the calendar, each end extended by the duration, and merged. The expression offset moves
      * the days and the slots without a timezone or a zone of their own, as a timezone of the
      * expression such as @+08:00 does.
-     * <p>
-     * With isDurationPerDate, each day and slot is instead a window as wide as the duration from
-     * where it starts, which the duration extends again after the tick calendar cuts it, as
-     * WhereClauseParser's static inversion parses such an expression. That takes a duration longer
-     * than zero.
      */
     private static String modelBareDateVariable(
             TimestampDriver driver,
@@ -4538,10 +4550,8 @@ public class TickCalendarTest {
             String[] slots,
             long expressionOffset,
             String calendar,
-            long duration,
-            boolean isDurationPerDate
+            long duration
     ) {
-        assert !isDurationPerDate || duration > 0;
         final LongList extents = new LongList();
         for (int i = 0, n = days.size(); i < n; i++) {
             final long day = days.getQuick(i);
@@ -4551,11 +4561,6 @@ public class TickCalendarTest {
                 for (String slot : slots) {
                     addSlotExtent(driver, day, slot, expressionOffset, extents);
                 }
-            }
-        }
-        if (isDurationPerDate) {
-            for (int i = 0, n = extents.size(); i < n; i += 2) {
-                extents.setQuick(i + 1, extents.getQuick(i) + duration - 1);
             }
         }
         final LongList kept = intersect(union(extents), sessions(driver, calendar));
@@ -4600,20 +4605,6 @@ public class TickCalendarTest {
      */
     private static String parseTickExpr(TimestampDriver driver, String expression, long now, int checks) {
         return parseTickExpr(configuration, driver, expression, now, checks);
-    }
-
-    /**
-     * Returns the intervals that the parser parses the expression to with the checks, with or
-     * without isBareDurationPerDate, or its error.
-     */
-    private static String parseTickExpr(TimestampDriver driver, String expression, long now, int checks, boolean isBareDurationPerDate) {
-        final LongList out = new LongList();
-        try {
-            IntervalUtils.parseTickExpr(driver, configuration, expression, 0, expression.length(), 0, out, sink, now, checks, isBareDurationPerDate);
-            return intervalToString(driver, out);
-        } catch (SqlException e) {
-            return "error: " + e.getFlyweightMessage();
-        }
     }
 
     /**
@@ -4862,9 +4853,6 @@ public class TickCalendarTest {
         private int repeatingSuffixCount;
         private int slotZoneCount;
         private int timeListCount;
-        // the modelled shapes with a duration longer than zero, which the windows of the static
-        // inversion model too
-        private int windowModelCount;
 
         void assertEveryShape() {
             Assert.assertTrue("a time list", timeListCount > 0);
@@ -4881,7 +4869,6 @@ public class TickCalendarTest {
             Assert.assertTrue("a time with a zone", pointInTimeCount > 0);
             Assert.assertTrue("an IR", irCount > 0);
             Assert.assertTrue("a modelled shape", modelCount > 0);
-            Assert.assertTrue("a modelled shape with a duration longer than zero", windowModelCount > 0);
         }
 
         void check(Rnd rnd) throws SqlException {
@@ -4912,7 +4899,6 @@ public class TickCalendarTest {
                     .$(", pointsInTime=").$(pointInTimeCount)
                     .$(", irs=").$(irCount)
                     .$(", modelled=").$(modelCount)
-                    .$(", windowModelled=").$(windowModelCount)
                     .I$();
         }
 
@@ -5087,17 +5073,9 @@ public class TickCalendarTest {
                 // the date list counts the same intervals, see checkDateListAndIr()
                 Assert.assertTrue(context + ": " + parsed, isIntervalLimitError(parsed));
             } else {
-                Assert.assertEquals(context, modelBareDateVariable(driver, days, slots, 0, calendar, duration, false), parsed);
+                Assert.assertEquals(context, modelBareDateVariable(driver, days, slots, 0, calendar, duration), parsed);
             }
             modelCount++;
-            if (!isSmallLimit && MODEL_DURATION_SECONDS[durationIndex] > 0) {
-                windowModelCount++;
-                Assert.assertEquals(
-                        context + " with isBareDurationPerDate",
-                        modelBareDateVariable(driver, days, slots, 0, calendar, duration, true),
-                        parseTickExpr(driver, text, now, checks, true)
-                );
-            }
             final boolean isNested = hasOverlappingExtents(driver, days, slots);
             final String withoutCalendar = parseTickExpr(limitConfiguration, driver, expression + timePart + ';' + MODEL_DURATIONS[durationIndex], now, checks);
             checkDateListAndIr(driver, limitConfiguration, text, now, checks, isSmallLimit, context, parsed, withoutCalendar, isReadOnlyWithDuration);

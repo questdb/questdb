@@ -1039,7 +1039,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     parseSink,
                     now,
                     isLenient ? checks | IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : checks,
-                    false,
                     true
             );
             return true;

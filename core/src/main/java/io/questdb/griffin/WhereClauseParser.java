@@ -1834,9 +1834,10 @@ public final class WhereClauseParser implements Mutable {
      * {@link TimestampMonotonicInverter} inverts it when the scan opens. Where every function of
      * the chain inverts any intervals exactly, the scan selects exactly the rows that the
      * predicate holds for, and no residual filter remains, see {@link #isTickInversionExact}.
-     * Otherwise the predicate stays a residual filter, as for any runtime bound. The few such
-     * expressions that {@link IntervalUtils#compileTickExpr} cannot compile keep the static
-     * inversion.
+     * Otherwise the predicate stays a residual filter, as for any runtime bound. A date-variable
+     * literal that {@link IntervalUtils#compileTickExpr} rejects never falls back to the static
+     * compile-time inversion below; returning {@code false} leaves it to the residual {@code in()}
+     * filter so it fails with the same error as plain {@code ts IN}.
      */
     private boolean analyzeMonotonicTimestampInInterval(
             IntrinsicModel model,
@@ -1870,39 +1871,33 @@ public final class WhereClauseParser implements Mutable {
                             inArg.position
                     );
                     tickExpr.setExpiryPolicy(inArg.isExpiryPolicy);
-                } catch (SqlException | CairoException e) {
-                    // The compiled form does not support every expression the static parser below
-                    // accepts, and in() rejects such an expression, so only the static inversion can
-                    // run it. It keeps doing so, frozen at compile time as before.
-                }
-                if (tickExpr != null) {
-                    try {
-                        if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
-                            return false;
-                        }
-                        final boolean isExact = isTickInversionExact(head, tickExpr, outDriver);
-                        final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
-                        // ownership transferred to the inverter
-                        head = null;
-                        tickExpr = null;
-                        model.intersectMonotonicTimestamp(inverter);
-                        if (isExact) {
-                            node.intrinsicValue = IntrinsicModel.TRUE;
-                            return true;
-                        }
-                        // the inversion may select more rows than the predicate holds for, or none it
-                        // can narrow the scan to, so the predicate stays a residual filter
+                    if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
                         return false;
-                    } finally {
-                        Misc.free(tickExpr);
                     }
+                    final boolean isExact = isTickInversionExact(head, tickExpr, outDriver);
+                    final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
+                    // ownership transferred to the inverter
+                    head = null;
+                    tickExpr = null;
+                    model.intersectMonotonicTimestamp(inverter);
+                    if (isExact) {
+                        node.intrinsicValue = IntrinsicModel.TRUE;
+                        return true;
+                    }
+                    // the inversion may select more rows than the predicate holds for, or none it
+                    // can narrow the scan to, so the predicate stays a residual filter
+                    return false;
+                } catch (SqlException | CairoException e) {
+                    // Never fall back to compile-time static parsing for a date-variable literal:
+                    // leaving the predicate as a residual filter reports the same compile error
+                    // as plain ts IN instead of freezing the query plan to the compile-time clock.
+                    return false;
+                } finally {
+                    Misc.free(tickExpr);
                 }
             }
             tempInIntervals.clear();
             try {
-                // A literal with a date variable that compileTickExpr() rejects reaches this inversion, which
-                // in() cannot back with a residual filter, so it parses the literal as it always has, see
-                // IntervalUtils.parseTickExpr()
                 IntervalUtils.parseTickExpr(
                         outDriver,
                         executionContext.getCairoEngine().getConfiguration(),
@@ -1913,8 +1908,7 @@ public final class WhereClauseParser implements Mutable {
                         tempInIntervals,
                         intervalSink,
                         outDriver.getTicks(),
-                        IntervalUtils.TICK_CHECK_ALL,
-                        true
+                        IntervalUtils.TICK_CHECK_ALL
                 );
             } catch (SqlException | CairoException e) {
                 return false;

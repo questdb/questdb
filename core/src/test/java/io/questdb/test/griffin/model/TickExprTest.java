@@ -154,7 +154,7 @@ public class TickExprTest {
     // a period with a unit that does not repeat
     private static final String[] FUZZ_REJECTED_SUFFIXES = {";1h;1d", ";1h;1d;3;4", ";1h;xd;3", ";1h;1d;0", ";1h;1x;3"};
     // the repeating interval of the parser, a duration, a period and a count, which the compiled form
-    // rejects, see DateVariableDetectionChecker
+    // parses on every evaluation, see DateVariableDetectionChecker
     private static final String FUZZ_REPEATING_SUFFIX = ";1h;1d;3";
     private static final String[] FUZZ_SHIFTS = {" + 1d", "+2h", " - 1bd", "-30m", "+1w", " - 1M", "+90s"};
     private static final String[] FUZZ_STATIC_ELEMENTS = {"2024-01-05", "2024-01-05T10:00", "2024-01", "2024-01-0[1..3]"};
@@ -4310,6 +4310,110 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprParserAcceptedTimeOverrides() throws SqlException {
+        // Time overrides rejected by parseInterval() but accepted by parseFloor()/parseAnyFormat()
+        // (e.g. ISO 'Z' or numeric offset suffixes, and 'UTC' when a duration is present) compile
+        // to parse-on-evaluation expressions that agree with parseTickExpr() across day changes.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long[] nows = {
+                timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z")
+        };
+        final String[] validExprs = {
+                "$todayT15:00:00Z",
+                "$todayT15:00:00Z;1h",
+                "$todayT15:00:00.000Z",
+                "$todayT15:00:00.123456Z",
+                "$todayT15:00:00+01:00",
+                "$todayT15:00:00+01:00;1h",
+                "$todayT15:00:00-05:30;30m",
+                "$todayT[15:00:00Z]",
+                "$todayT[15:00:00Z];1h",
+                "$todayT[15:00:00Z,17:00]",
+                "$todayT[15:00,17:00:00Z];1h",
+                "$todayT[15:00:00Z,17:00:00+02:00];1h",
+                "[$today]T15:00:00Z",
+                "[$today]T15:00:00+01:00;1h",
+                "$todayT15:00:00UTC;1h",
+                "[$today]T15:00:00UTC;1h",
+                "$today..$tomorrowT15:00:00Z;1h",
+                "[2025-01-24, $today]T15:00:00Z;1h"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : validExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0
+            )) {
+                Assert.assertTrue(expr + " should parse on evaluation", compiled.isParsedOnEvaluation());
+                for (long now : nows) {
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, parsed, new StringSink(), now);
+                    final LongList evaluated = new LongList();
+                    compiled.evaluate(evaluated, now);
+                    Assert.assertEquals(expr + " at " + now, intervalToString(timestampDriver, parsed).toString(), intervalToString(timestampDriver, evaluated).toString());
+                }
+            }
+        }
+        // Invalid times still fail at compile time
+        assertCompileError("[$today]Tabc", "Invalid time override: abc");
+        assertCompileError("$todayT25:00:00Z", "Invalid time override: 25:00:00Z");
+        assertCompileError("$todayT15:00Z", "Invalid time override: 15:00Z");
+        assertCompileError("$todayT15:00:00UTC", "Invalid time override: 15:00:00UTC");
+        assertCompileError("$todayT[15:00:00Z,25:00]", "Invalid time in time list: 25:00");
+        assertCompileError("$todayT[15:00:00Z,]", "Empty element in time list");
+        assertCompileError("$todayT[15:00:00Z]@Bogus", "invalid timezone: Bogus");
+        assertCompileError("$todayT15:00:00Z@Bogus", "invalid timezone: Bogus");
+        // Unknown duration unit with parser-accepted time fails on validate() with parser error
+        assertFailsLikeBindVariable("$todayT15:00:00Z;1x", nows[0], "Invalid duration unit: x");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCompiledTickExprRepeatingIntervalSuffix() throws SqlException {
+        // Repeating interval suffixes (";dur;period;count", or any second ';') compile to
+        // parse-on-evaluation expressions that agree with parseTickExpr() across day changes and
+        // DST boundaries, and reject malformed repeating suffixes with the parser's error.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long[] nows = {
+                timestampDriver.parseFloorLiteral("2024-03-30T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z")
+        };
+        final String[] validExprs = {
+                "$today;1h;1d;1",
+                "$today;1h;1d;3",
+                "$todayT15:00;1h;1d;3",
+                "[$today]T09:00;1h;1d;3",
+                "$today;2d;1d;3",
+                "$todayT09:00@Europe/London;1h;1d;3",
+                "[$today, 2024-01-05]T09:00;1h;1d;2",
+                "$today..$tomorrowT09:00;1h;1d;2"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : validExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0
+            )) {
+                Assert.assertTrue(expr + " should parse on evaluation", compiled.isParsedOnEvaluation());
+                for (long now : nows) {
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, parsed, new StringSink(), now);
+                    final LongList evaluated = new LongList();
+                    compiled.evaluate(evaluated, now);
+                    Assert.assertEquals(expr + " at " + now, intervalToString(timestampDriver, parsed).toString(), intervalToString(timestampDriver, evaluated).toString());
+                }
+            }
+        }
+        // Malformed repeating suffixes fail on validate()/evaluate() like bind variables
+        assertFailsLikeBindVariable("$today;1h;1d", nows[1], "Invalid interval format: 2025-01-24;1h;1d");
+        assertFailsLikeBindVariable("$today;1h;1d;0", nows[1], "Count must be positive");
+        assertFailsLikeBindVariable("$today;1h;1x;3", nows[1], "Unknown period: x at 1");
+        assertFailsLikeBindVariable("[$today]T09:00;1x;1d;3", nows[1], "Invalid duration unit: x");
+        assertFailsLikeBindVariable("$today;1h;1d;3;4", nows[1], "Invalid interval format (too many semicolons): 2025-01-24;1h;1d;3;4");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledTickExprUnknownDurationUnitKeepsCompileErrors() {
         // A duration with a unit that the timestamp drivers do not add makes the compiled form parse
         // the expression when it evaluates, once it built the IR in full: SQL compiling a literal
@@ -4323,7 +4427,6 @@ public class TickExprTest {
                 {"[$today]T[25:00];1x", "Invalid time in time list: 25:00", "Invalid date: 2024-01-02T25:00"},
                 {"$today@Bogus/Zone;1x", "invalid timezone: Bogus/Zone", "Invalid duration unit: x"},
                 {"$today;h1x", "Expected number before unit 'h'", "Expected number before unit 'h'"},
-                {"[$today]T09:00;1x;1d;3", "Expected number before unit ';'", "Invalid duration unit: x"},
                 // the compiled form reports a later error of the duration than the parser
                 {"$today;1x-", "Missing unit at end of duration", "Invalid duration unit: x"},
                 {"$today;1x99999999999h", "Duration not a number: 99999999999", "Invalid duration unit: x"}
@@ -7098,45 +7201,46 @@ public class TickExprTest {
                 // a character of 4 UTF-8 bytes is two Java chars, the first one takes the place of
                 // the unit
                 {"1\uD83D\uDE00", "Invalid duration unit: \uD83D", "Expected number before unit '\uDE00'"},
-                // one ';' more, which the parser shows from the first ';' on
-                {"1h;1d", "Invalid interval format: ;1h;1d", "Expected number before unit ';'"},
-                {"1h;", "Invalid interval format: ;1h;", "Expected number before unit ';'"},
-                {";", "Invalid interval format: ;;", "Expected number before unit ';'"},
+                // one ';' more, which the parser shows from the first ';' on; any second ';'
+                // parses on evaluation and fails with the exact parser error
+                {"1h;1d", "Invalid interval format: ;1h;1d", null},
+                {"1h;", "Invalid interval format: ;1h;", null},
+                {";", "Invalid interval format: ;;", null},
                 {"1;", "Invalid interval format: ;1;", null},
                 // three or more
-                {"1h;1d;3;4", "Invalid interval format (too many semicolons): ;1h;1d;3;4", "Expected number before unit ';'"},
-                {"1h;1d;3;", "Invalid interval format (too many semicolons): ;1h;1d;3;", "Expected number before unit ';'"},
-                {";;;", "Invalid interval format (too many semicolons): ;;;;", "Expected number before unit ';'"},
+                {"1h;1d;3;4", "Invalid interval format (too many semicolons): ;1h;1d;3;4", null},
+                {"1h;1d;3;", "Invalid interval format (too many semicolons): ;1h;1d;3;", null},
+                {";;;", "Invalid interval format (too many semicolons): ;;;;", null},
                 // two: a duration, a period and a count, which the parser checks in this order:
                 // the number of the period
-                {"1h;d;3", "Period not a number", "Expected number before unit ';'"},
-                {"1h;xd;3", "Period not a number", "Expected number before unit ';'"},
-                {"1h;;3", "Period not a number", "Expected number before unit ';'"},
-                {"1h;;", "Period not a number", "Expected number before unit ';'"},
-                {";;", "Period not a number", "Expected number before unit ';'"},
-                {"1h;99999999999d;3", "Period not a number", "Expected number before unit ';'"},
-                {"1h;2147483648d;3", "Period not a number", "Expected number before unit ';'"},
-                {"1x;xd;0", "Period not a number", "Expected number before unit ';'"},
+                {"1h;d;3", "Period not a number", null},
+                {"1h;xd;3", "Period not a number", null},
+                {"1h;;3", "Period not a number", null},
+                {"1h;;", "Period not a number", null},
+                {";;", "Period not a number", null},
+                {"1h;99999999999d;3", "Period not a number", null},
+                {"1h;2147483648d;3", "Period not a number", null},
+                {"1x;xd;0", "Period not a number", null},
                 // the count
-                {"1h;1d;x", "Count not a number", "Expected number before unit ';'"},
-                {"1h;1d;", "Count not a number", "Expected number before unit ';'"},
-                {"1h;1d;3x", "Count not a number", "Expected number before unit ';'"},
-                {"1h;1d;99999999999", "Count not a number", "Expected number before unit ';'"},
-                {"1h;1d;0", "Count must be positive", "Expected number before unit ';'"},
-                {"1h;1d;-1", "Count must be positive", "Expected number before unit ';'"},
-                {"x;1d;0", "Count must be positive", "Expected number before unit 'x'"},
-                {"1x;1d;0", "Count must be positive", "Expected number before unit ';'"},
+                {"1h;1d;x", "Count not a number", null},
+                {"1h;1d;", "Count not a number", null},
+                {"1h;1d;3x", "Count not a number", null},
+                {"1h;1d;99999999999", "Count not a number", null},
+                {"1h;1d;0", "Count must be positive", null},
+                {"1h;1d;-1", "Count must be positive", null},
+                {"x;1d;0", "Count must be positive", null},
+                {"1x;1d;0", "Count must be positive", null},
                 // the duration
-                {"1x;1d;3", "Invalid duration unit: x", "Expected number before unit ';'"},
-                {"1x;1q;3", "Invalid duration unit: x", "Expected number before unit ';'"},
-                {"1h#Tue;1d;3", "Expected number before unit '#'", "Expected number before unit '#'"},
-                {"1h-;1d;3", "Missing unit at end of duration", "Duration not a number: -"},
-                {"1;1d;3", "Missing unit at end of duration", "Expected number before unit ';'"},
+                {"1x;1d;3", "Invalid duration unit: x", null},
+                {"1x;1q;3", "Invalid duration unit: x", null},
+                {"1h#Tue;1d;3", "Expected number before unit '#'", null},
+                {"1h-;1d;3", "Missing unit at end of duration", null},
+                {"1;1d;3", "Missing unit at end of duration", null},
                 // the unit of the period
-                {"1h;1x;3", "Unknown period: x at 1", "Expected number before unit ';'"},
-                {"1h;1w;3", "Unknown period: w at 1", "Expected number before unit ';'"},
-                {"1h;1n;3", "Unknown period: n at 1", "Expected number before unit ';'"},
-                {"1h;1D;3", "Unknown period: D at 1", "Expected number before unit ';'"}
+                {"1h;1x;3", "Unknown period: x at 1", null},
+                {"1h;1w;3", "Unknown period: w at 1", null},
+                {"1h;1n;3", "Unknown period: n at 1", null},
+                {"1h;1D;3", "Unknown period: D at 1", null}
         };
         for (String[] suffix : suffixes) {
             // the reference: the same text after a point in time and after a day, where the parser
@@ -7183,9 +7287,8 @@ public class TickExprTest {
             }
         }
         // The repeating interval of the parser, a duration, a period and a count, repeats nothing
-        // after such a range, with every count that a day takes, from 1 to the largest int. The IR
-        // rejects it, and the form that parses on every evaluation takes it, as for every other
-        // element.
+        // after such a range, with every count that a day takes, from 1 to the largest int. Any
+        // second ';' makes the compiled form parse on every evaluation, as for every other element.
         final String[] repeatingSuffixes = {
                 "1h;1d;3", ";1d;3", "1h;1_0d;3", "1h;+1d;3", "1h;-1d;3", "1h;1d;+3", "1h;1d;3_0", "1h;1M;2", "1h;1y;2",
                 "1h;1s;2", "1h;1m;2", "1h;1h;2", "1h;0d;3", "1h;1d;1", "1h;1s;2147483647"
@@ -7195,11 +7298,7 @@ public class TickExprTest {
                 final String expression = range.expression().replace("?", suffix);
                 final String expected = forTimestampType(range.intervals());
                 assertParsedAtEveryCheckLevel(expected, expression, now);
-                if (range.hasIr()) {
-                    assertCompileError(expression, "Expected number before unit ';'");
-                } else {
-                    assertCompiledEvaluatesTo(expected, expression, now, false);
-                }
+                assertCompiledEvaluatesTo(expected, expression, now, false);
             }
         }
         // a range that starts after it ends adds no interval without the range order check
@@ -7374,11 +7473,10 @@ public class TickExprTest {
         // time parts that the compiled form parses on every evaluation
         final String[] parsedTimeParts = {
                 "T[09..10]:30", "T[01,02]:30", "T[10:30@+02:00]", "T[09:00@Europe/London,10:00]", "T[09:00,10:00]:[15,45]",
-                "T[00..23]:[00..59]", "T[00..23]:[00..59]:00"
+                "T[00..23]:[00..59]", "T[00..23]:[00..59]:00", "T09:00:00Z", "T09:00:00+01:00", "T[09:00:00Z]", "T[09:00:00Z,10:00]"
         };
         // time parts that the parser takes after a day, and the IR rejects, with its error
         final String[][] irRejectedTimeParts = {
-                {"T09:00:00Z", "Invalid time override: 09:00:00Z"},
                 {"T[09:00,]", "Empty element in time list"}
         };
         final OwnTimeElement[] elements = {
@@ -11874,6 +11972,84 @@ public class TickExprTest {
     }
 
     @Test
+    public void testShadowedInvalidTimezoneRejectedInParseAndCompile() throws SqlException {
+        // When every time-list slot or date-list element overrides an enclosing timezone (or a
+        // range yields no days), the shadowed timezone is still validated so an invalid one fails
+        // consistently in parseTickExpr() and compileTickExpr(), with zero pooled-object leaks.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long friday = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final String[] staticInvalid = {
+                "2025-01-24T[15:00@UTC]@Bogus",
+                "2025-01-24T[15:00@UTC]@Bogus;1h",
+                "2025-01-24T[15:00@UTC,16:00@Europe/London]@Bogus;1h",
+                "2025-01-24T[15:00@UTC]@Bogus#Fri",
+                "2025-01-[24,25]T[15:00@UTC]@Bogus",
+                "2025-01T[15:00@UTC]@Bogus",
+                "[2025-01-24@Bogus]T[15:00@UTC]",
+                "[2025-01-24T10:00@UTC]@Bogus"
+        };
+        final String[] globalInvalidDateVar = {
+                "$todayT[15:00@UTC]@Bogus",
+                "$todayT[15:00@UTC]@Bogus;1h",
+                "[$today]T[15:00@UTC]@Bogus;1h",
+                "[$today@UTC]@Bogus",
+                "[$today@UTC, $tomorrow@Europe/London]@Bogus",
+                "[$today..$tomorrow@UTC]@Bogus",
+                "[$now..$now + 1h@UTC]@Bogus",
+                "[$today@UTC]@Bogus#Fri"
+        };
+        final String[] elementInvalidDateVar = {
+                "[$today@Bogus]T[15:00@UTC]",
+                "[$today..$tomorrow@Bogus]T[15:00@UTC]",
+                "[$now..$tomorrow@Bogus]T[15:00@UTC]"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : staticInvalid) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+        }
+        for (String expr : globalInvalidDateVar) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+            assertCompileError(expr, "invalid timezone: Bogus");
+        }
+        for (String expr : elementInvalidDateVar) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+            assertFailsLikeBindVariable(expr, friday, "invalid timezone: Bogus");
+        }
+        // Zero-day business-day range on a weekend still validates the shadowed global timezone
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd@UTC]@Bogus", saturday, "invalid timezone: Bogus");
+        assertCompileError("[$today..$today + 0bd@UTC]@Bogus", "invalid timezone: Bogus");
+        // Reversed range without TICK_CHECK_RANGE_ORDER still validates the shadowed global timezone
+        for (int checks : new int[]{IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0}) {
+            assertParseFails("[$tomorrow..$today]@Bogus", friday, checks, 7, "invalid timezone: Bogus");
+        }
+        // Valid shadowed timezones still produce the overriding zone's intervals
+        assertBracketInterval(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                "2025-01-24T[15:00@UTC]@America/New_York;1h"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                "$todayT[15:00@UTC]@Europe/London;1h",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-24T23:59:59.999999Z}]",
+                "[$today@UTC]@America/New_York",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z},{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:00:59.999999Z}]",
+                "[$today..$tomorrow@America/New_York]T[15:00@UTC]",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        // Error precedence preserved: invalid duration/time fails before shadowed global timezone
+        assertParseFailsAtEveryCheckLevel("[$today@UTC]@Bogus;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$today]T[15:00@UTC]@Bogus;1x", friday, "Invalid duration unit: x");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testTimezoneDstOverlapTimeListSlotClip() throws SqlException {
         // On 2024-10-27 Berlin clocks fall back at 01:00Z, and $now = 02:30 local time happens
         // twice, at 00:30Z and at 01:30Z. A slot with its own timezone is a point in time, which
@@ -12160,10 +12336,7 @@ public class TickExprTest {
         switch (rnd.nextInt(20)) {
             case 0, 1 -> duration = pick(rnd, FUZZ_UNKNOWN_UNIT_DURATIONS);
             case 2 -> duration = pick(rnd, FUZZ_REJECTED_SUFFIXES);
-            case 3 -> {
-                duration = FUZZ_REPEATING_SUFFIX;
-                isMalformed = true;
-            }
+            case 3 -> duration = FUZZ_REPEATING_SUFFIX;
             default -> duration = pick(rnd, FUZZ_DURATIONS);
         }
         if (rnd.nextInt(10) == 0) {
@@ -14012,9 +14185,9 @@ public class TickExprTest {
      * slot by both timezones, and the parser by its own. A timezone of an element that does not
      * parse counts as well-formed: the compiled form parses an expression with an element with a
      * timezone of its own on every evaluation, and so does a day filter of an element that does not
-     * parse. The repeating interval of the parser, a duration, a
-     * period and a count, counts as malformed: the parser takes it, and the IR of the compiled form
-     * rejects it. A range of business days that holds no day at a "now" reads neither the time part
+     * parse. The repeating interval of the parser, a duration, a period and a count, also counts as
+     * well-formed: the compiled form parses it on every evaluation. A range of business days that
+     * holds no day at a "now" reads neither the time part
      * nor the text after the first ';' of the list there, see {@link #hasBusinessDayRange}, so the
      * parser may return no interval at that "now" for an expression that the compiled form rejects
      * as it compiles.

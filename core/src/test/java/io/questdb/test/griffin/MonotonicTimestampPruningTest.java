@@ -74,6 +74,9 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             "$yesterday..$tomorrow",
             "$todayT00:30;3h",
             "$todayT01:30;15m",
+            "$todayT01:30:00Z;15m",
+            "$todayT01:30:00+01:00;15m",
+            "$todayT01:30;15m;1d;2",
             "$todayT[01:15,01:45];10m",
             "[$yesterday..$tomorrow]T01:30;1h",
             "[$yesterday, $tomorrow]",
@@ -1128,12 +1131,14 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrInEveryContext() throws Exception {
-        // The static inversion consumes the literal wherever a query holds it, see
-        // testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion: it selects the 120
-        // minutes from 14:00 to 15:59 on Friday 2025-01-24, 60 of each symbol. The table has the
-        // 2,880 minutes of 2025-01-24 and 2025-01-25, 1,440 of each symbol. The literal that the
-        // parse at compile time leaves with two intervals fails in each, as in() cannot run it.
+    public void testInBareTickCalendarLiteralParsedOnEvaluationInEveryContext() throws Exception {
+        // A bare date-variable literal with a parser-accepted ISO 'Z' time parses on every
+        // evaluation (single duration, matching bind variables) and inverts dynamically across every
+        // SQL context: on Friday 2025-01-24, XNYS trades 14:30-21:00Z, so 15:00:00Z#XNYS;1h selects
+        // [15:00:00Z, 16:00:00Z], which dateadd('h', 1, ts) inverts to [14:00:00Z, 15:00:00Z] (61
+        // minutes: 30 of 'a' and 31 of 'b'). A two-slot literal selects two intervals (122 minutes).
+        // A malformed literal such as a trailing empty slot or a shadowed invalid timezone fails in
+        // every context instead of falling back to a frozen compile-time parse.
         useTickCalendar();
         assertMemoryLeak(() -> {
             execute("""
@@ -1148,25 +1153,27 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             execute("INSERT INTO ctxi SELECT ts, s, v FROM ctx");
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try {
-                // ? stands for the predicate
+                // ? stands for the predicate; [1] is expected for oneInterval, [2] for twoIntervals
                 final String[][] contexts = {
-                        {"WITH c AS (SELECT * FROM ctx WHERE ?) SELECT count() FROM c", "count\n120\n"},
-                        {"SELECT count() FROM (SELECT * FROM ctx WHERE ?)", "count\n120\n"},
-                        {"SELECT count() FROM (SELECT * FROM ctx WHERE ?) a JOIN ctx b ON a.s = b.s", "count\n172800\n"},
-                        {"SELECT count() FROM ctx a JOIN (SELECT * FROM ctx WHERE ?) b ON a.s = b.s", "count\n172800\n"},
-                        {"SELECT count(), max(b.ts) FROM (SELECT * FROM ctx WHERE ?) a ASOF JOIN ctx b", "count\tmax\n120\t2025-01-24T15:59:00.000000Z\n"},
-                        {"SELECT count(), max(b.ts) FROM ctx a ASOF JOIN (SELECT * FROM ctx WHERE ?) b", "count\tmax\n2880\t2025-01-24T15:59:00.000000Z\n"},
-                        {"SELECT count() FROM (SELECT ts FROM ctx WHERE ? UNION ALL SELECT ts FROM ctx)", "count\n3000\n"},
-                        {"SELECT ts, count() FROM ctx WHERE ? SAMPLE BY 1h", "ts\tcount\n2025-01-24T14:00:00.000000Z\t60\n2025-01-24T15:00:00.000000Z\t60\n"},
-                        {"SELECT s, ts FROM (SELECT * FROM ctx WHERE ? LATEST ON ts PARTITION BY s) ORDER BY s", "s\tts\na\t2025-01-24T15:59:00.000000Z\nb\t2025-01-24T15:58:00.000000Z\n"},
-                        {"SELECT count(), max(rn) FROM (SELECT ts, row_number() OVER (ORDER BY ts) rn FROM ctx WHERE ?)", "count\tmax\n120\t120\n"},
-                        {"SELECT ts FROM ctx WHERE ? ORDER BY ts LIMIT -1", "ts\n2025-01-24T15:59:00.000000Z\n"},
+                        {"WITH c AS (SELECT * FROM ctx WHERE ?) SELECT count() FROM c", "count\n61\n", "count\n122\n"},
+                        {"SELECT count() FROM (SELECT * FROM ctx WHERE ?)", "count\n61\n", "count\n122\n"},
+                        {"SELECT count() FROM (SELECT * FROM ctx WHERE ?) a JOIN ctx b ON a.s = b.s", "count\n87840\n", "count\n175680\n"},
+                        {"SELECT count() FROM ctx a JOIN (SELECT * FROM ctx WHERE ?) b ON a.s = b.s", "count\n87840\n", "count\n175680\n"},
+                        {"SELECT count(), max(b.ts) FROM (SELECT * FROM ctx WHERE ?) a ASOF JOIN ctx b", "count\tmax\n61\t2025-01-24T15:00:00.000000Z\n", "count\tmax\n122\t2025-01-24T18:00:00.000000Z\n"},
+                        {"SELECT count(), max(b.ts) FROM ctx a ASOF JOIN (SELECT * FROM ctx WHERE ?) b", "count\tmax\n2880\t2025-01-24T15:00:00.000000Z\n", "count\tmax\n2880\t2025-01-24T18:00:00.000000Z\n"},
+                        {"SELECT count() FROM (SELECT ts FROM ctx WHERE ? UNION ALL SELECT ts FROM ctx)", "count\n2941\n", "count\n3002\n"},
+                        {"SELECT ts, count() FROM ctx WHERE ? SAMPLE BY 1h", "ts\tcount\n2025-01-24T14:00:00.000000Z\t60\n2025-01-24T15:00:00.000000Z\t1\n", "ts\tcount\n2025-01-24T14:00:00.000000Z\t60\n2025-01-24T15:00:00.000000Z\t1\n2025-01-24T17:00:00.000000Z\t60\n2025-01-24T18:00:00.000000Z\t1\n"},
+                        {"SELECT s, ts FROM (SELECT * FROM ctx WHERE ? LATEST ON ts PARTITION BY s) ORDER BY s", "s\tts\na\t2025-01-24T14:59:00.000000Z\nb\t2025-01-24T15:00:00.000000Z\n", "s\tts\na\t2025-01-24T17:59:00.000000Z\nb\t2025-01-24T18:00:00.000000Z\n"},
+                        {"SELECT count(), max(rn) FROM (SELECT ts, row_number() OVER (ORDER BY ts) rn FROM ctx WHERE ?)", "count\tmax\n61\t61\n", "count\tmax\n122\t122\n"},
+                        {"SELECT ts FROM ctx WHERE ? ORDER BY ts LIMIT -1", "ts\n2025-01-24T15:00:00.000000Z\n", "ts\n2025-01-24T18:00:00.000000Z\n"},
                         // a symbol without an index, and one with an index
-                        {"SELECT count() FROM ctx WHERE s = 'a' AND ?", "count\n60\n"},
-                        {"SELECT count() FROM ctxi WHERE s = 'a' AND ?", "count\n60\n"}
+                        {"SELECT count() FROM ctx WHERE s = 'a' AND ?", "count\n30\n", "count\n60\n"},
+                        {"SELECT count() FROM ctxi WHERE s = 'a' AND ?", "count\n30\n", "count\n60\n"}
                 };
                 final String oneInterval = "$todayT15:00:00Z#XNYS;1h";
                 final String twoIntervals = "$todayT[15:00:00Z,18:00:00Z]#XNYS;1h";
+                final String trailingEmpty = "$todayT[15:00,]#XNYS;1h";
+                final String shadowedBogus = "$todayT[15:00@UTC]@Bogus#XNYS;1h";
                 for (String[] context : contexts) {
                     assertQuery(context[0].replace("?", "dateadd('h', 1, ts) IN '" + oneInterval + "'"))
                             .noLeakCheck()
@@ -1174,25 +1181,32 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             .inferTimestamp()
                             .sizeMayVary()
                             .returns(context[1]);
-                    final String failing = context[0].replace("?", "dateadd('h', 1, ts) IN '" + twoIntervals + "'");
-                    assertExceptionNoLeakCheck(failing, failing.indexOf("'" + twoIntervals), "Invalid time in time list: 15:00:00Z");
+                    assertQuery(context[0].replace("?", "dateadd('h', 1, ts) IN '" + twoIntervals + "'"))
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .inferTimestamp()
+                            .sizeMayVary()
+                            .returns(context[2]);
+                    final String failingTrailing = context[0].replace("?", "dateadd('h', 1, ts) IN '" + trailingEmpty + "'");
+                    assertExceptionNoLeakCheck(failingTrailing, failingTrailing.indexOf("'" + trailingEmpty), "Empty element in time list");
+                    final String failingBogus = context[0].replace("?", "dateadd('h', 1, ts) IN '" + shadowedBogus + "'");
+                    assertExceptionNoLeakCheck(failingBogus, failingBogus.indexOf("'" + shadowedBogus), "invalid timezone: Bogus");
                 }
                 // the scan of the symbol filter, and of the index, reads the inverted interval only
                 for (String table : new String[]{"ctx", "ctxi"}) {
                     assertQuery("SELECT * FROM " + table + " WHERE s = 'a' AND dateadd('h', 1, ts) IN '" + oneInterval + "'")
                             .noLeakCheck()
-                            .assertsPlanContaining("intervals: [(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:59:59.999999Z\")]");
+                            .assertsPlanContaining("intervals: [(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:00:00.000000Z\")]");
                 }
                 // EXPLAIN compiles the query without running it
-                final String explain = "EXPLAIN SELECT * FROM ctx WHERE dateadd('h', 1, ts) IN '" + twoIntervals + "'";
-                assertExceptionNoLeakCheck(explain, explain.indexOf("'$"), "Invalid time in time list: 15:00:00Z");
-                // the literal that SQL parses when the query runs adds the duration to the minute at
-                // 14:30 once, from 14:30 to 15:30, which the static inversion of the other literal holds
+                final String explain = "EXPLAIN SELECT * FROM ctx WHERE dateadd('h', 1, ts) IN '" + trailingEmpty + "'";
+                assertExceptionNoLeakCheck(explain, explain.indexOf("'$"), "Empty element in time list");
+                // intersection of [14:30:00, 15:30:59.999999] and [14:00:00, 15:00:00]
                 assertQuery("SELECT count(), min(ts), max(ts) FROM ctx WHERE ts IN '$todayT[14:30@UTC]#XNYS;1h' AND dateadd('h', 1, ts) IN '" + oneInterval + "'")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .returns("count\tmin\tmax\n61\t2025-01-24T14:30:00.000000Z\t2025-01-24T15:30:00.000000Z\n");
+                        .returns("count\tmin\tmax\n31\t2025-01-24T14:30:00.000000Z\t2025-01-24T15:00:00.000000Z\n");
             } finally {
                 setCurrentMicros(-1);
             }
@@ -1200,29 +1214,36 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrInView() throws Exception {
-        // A view compiles its query for each query of the view, and the static inversion parses the
-        // literal again each time, with the clock of that query: the 120 minutes from 14:00 to 15:59
-        // on Friday 2025-01-24, before and after the engine releases what it holds, and those of
-        // Monday 2025-01-27, when that query runs then, see
-        // testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion. A view with the literal that
-        // the parse leaves with two intervals fails to create.
+    public void testInBareTickCalendarLiteralParsedOnEvaluationInView() throws Exception {
+        // A view holding a parser-accepted ISO 'Z' literal (one or two intervals) evaluates against
+        // the clock of each run: 61 minutes on Friday, 0 on Saturday (no XNYS session), 61 on Monday.
+        // A view with a malformed literal (trailing empty slot or shadowed invalid timezone) fails
+        // to create.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createMinuteTables();
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try {
                 execute("CREATE VIEW vc AS (SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h')");
+                execute("CREATE VIEW vc2 AS (SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00:00Z,18:00:00Z]#XNYS;1h')");
                 drainViewQueue();
-                final String friday = "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z\n";
+                final String friday = "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n";
+                final String fridayTwo = "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T18:00:00.000000Z\n";
                 assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc", friday);
+                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc2", fridayTwo);
                 engine.releaseInactive();
                 assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc", friday);
+                setCurrentMicros(parseMicros("2025-01-25T12:00:00.000000Z"));
+                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc", "count\tmin\tmax\n0\t\t\n");
+                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc2", "count\tmin\tmax\n0\t\t\n");
                 setCurrentMicros(parseMicros("2025-01-27T12:00:00.000000Z"));
-                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc", "count\tmin\tmax\n120\t2025-01-27T14:00:00.000000Z\t2025-01-27T15:59:00.000000Z\n");
+                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc", "count\tmin\tmax\n61\t2025-01-27T14:00:00.000000Z\t2025-01-27T15:00:00.000000Z\n");
+                assertMinuteRows("SELECT count(), min(ts), max(ts) FROM vc2", "count\tmin\tmax\n122\t2025-01-27T14:00:00.000000Z\t2025-01-27T18:00:00.000000Z\n");
                 setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
-                final String create = "CREATE VIEW vc2 AS (SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00:00Z,18:00:00Z]#XNYS;1h')";
-                assertExceptionNoLeakCheck(create, create.indexOf("'$"), "Invalid time in time list: 15:00:00Z");
+                final String createTrailing = "CREATE VIEW vc_bad1 AS (SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00,]#XNYS;1h')";
+                assertExceptionNoLeakCheck(createTrailing, createTrailing.indexOf("'$"), "Empty element in time list");
+                final String createBogus = "CREATE VIEW vc_bad2 AS (SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]@Bogus#XNYS;1h')";
+                assertExceptionNoLeakCheck(createBogus, createBogus.indexOf("'$"), "invalid timezone: Bogus");
             } finally {
                 setCurrentMicros(-1);
             }
@@ -1230,57 +1251,51 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion() throws Exception {
-        // g(ts) IN a bare date variable literal with a tick calendar and a duration whose time the IR
-        // rejects, such as 15:00:00Z, runs on the static inversion of the parse of the literal as the
-        // query compiles. That parse keeps making each time slot as wide as the duration before the
-        // tick calendar cuts it, and the calendar extends what it keeps by the duration again: the
-        // inversion takes a single interval only, and the residual in() cannot run such a literal,
-        // so a parse with other intervals would turn rows into errors. On Friday 2025-01-24, XNYS
-        // trades from 14:30 to 21:00Z, so 15:00:00Z;1h is [15:00, 16:00) cut by the session, then an
-        // hour longer: the 120 minutes from 15:00 to 16:59, which the chains that add an hour select
-        // an hour earlier. The bind variables of these literals select what the tick calendar keeps
-        // of the point in time, see testInBareTickCalendarLiteralWithoutIrAppliesDurationOnce.
+    public void testInBareTickCalendarLiteralParsedOnEvaluationInvertsDynamically() throws Exception {
+        // g(ts) IN a date-variable literal with a parser-accepted time override (ISO 'Z', 'UTC'
+        // with duration, numeric offset) or a repeating interval suffix parses on every evaluation
+        // and inverts dynamically via TimestampMonotonicInverter: exact chains eliminate the
+        // residual filter, apply the tick calendar duration once, and match bind variables on every
+        // chain and precision.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createMinuteTables();
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try {
-                // literal, first and last minute that the chains select, and the minutes after them
+                // literal, first timestamp, last timestamp, row count (unshifted)
                 final String[][] cases = {
-                        {"$todayT15:00:00Z#XNYS;1h", "15:00", "16:59", "120"},
-                        {"$todayT15:00:00UTC#XNYS;1h", "15:00", "16:59", "120"},
-                        // 14:00Z, a window from 14:00 cut at 14:30
-                        {"$todayT15:00:00+01:00#XNYS;1h", "14:30", "15:59", "90"},
-                        {"$todayT14:00:00Z#XNYS;1h", "14:30", "15:59", "90"},
-                        {"$todayT15:00:00Z#XNYS;30m", "15:00", "15:59", "60"},
+                        {"$todayT15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
+                        {"$todayT15:00:00UTC#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
+                        // 16:00:00+01:00 = 15:00:00Z (in XNYS session)
+                        {"$todayT16:00:00+01:00#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
+                        {"$todayT15:00:00Z#XNYS;30m", "2025-01-24T15:00", "2025-01-24T15:30", "31"},
                         // after midnight
-                        {"$todayT20:30:00Z#XNYS;4h", "20:30", "00:59", "270"},
-                        // two windows that the duration joins
-                        {"$todayT[15:00:00Z,17:00:00Z]#XNYS;1h", "15:00", "18:59", "240"},
-                        // the weekend after the Friday has no session
-                        {"$today..$today+2dT15:00:00Z#XNYS;1h", "15:00", "16:59", "120"},
-                        // time slots with zones of their own, beside a timezone of the list that the IR rejects
-                        {"$todayT[15:00@UTC]@Bogus#XNYS;1h", "15:00", "16:59", "120"},
-                        {"$todayT[15:00@UTC,16:30@UTC]@Bogus#XNYS;1h", "15:00", "18:29", "210"},
-                        {"$todayT[15:00@UTC,17:00@UTC]@Bogus#XNYS;1h", "15:00", "18:59", "240"},
-                        {"$todayT[15:00@UTC,16:00@UTC]:[00,30]@Bogus#XNYS;1h", "15:00", "18:00", "181"},
-                        // an empty slot after the last, which the IR rejects
-                        {"$todayT[15:00,]#XNYS;1h", "15:00", "16:59", "120"},
-                        {"$todayT[15:00,16:30,]#XNYS;1h", "15:00", "18:29", "210"},
+                        {"$todayT20:30:00Z#XNYS;4h", "2025-01-24T20:30", "2025-01-25T00:30", "241"},
+                        // two separate intervals
+                        {"$todayT[15:00:00Z,17:00:00Z]#XNYS;1h", "2025-01-24T15:00", "2025-01-24T18:00", "122"},
+                        {"$todayT[15:00:00Z,18:00:00Z]#XNYS;1h", "2025-01-24T15:00", "2025-01-24T19:00", "122"},
+                        // the weekend after Friday has no session
+                        {"$today..$today+2dT15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
                         // without a tick calendar, as a date list, without a duration, and with a day filter
-                        {"$todayT15:00:00Z;1h", "15:00", "15:59", "60"},
-                        {"[$today]T15:00:00Z#XNYS;1h", "15:00", "16:00", "61"},
-                        {"$todayT15:00:00Z#XNYS", "15:00", "15:00", "1"},
-                        {"$todayT15:00:00Z#Fri;1h", "15:00", "15:59", "60"}
+                        {"$todayT15:00:00Z;1h", "2025-01-24T15:00", "2025-01-24T15:59", "60"},
+                        {"$todayT15:00:00+01:00;1h", "2025-01-24T14:00", "2025-01-24T14:59", "60"},
+                        {"[$today]T15:00:00Z#XNYS;1h", "2025-01-24T15:00", "2025-01-24T16:00", "61"},
+                        {"$todayT15:00:00Z#XNYS", "2025-01-24T15:00", "2025-01-24T15:00", "1"},
+                        {"$todayT15:00:00Z#Fri;1h", "2025-01-24T15:00", "2025-01-24T15:59", "60"},
+                        // zero/empty duration keeps the point itself
+                        {"$todayT15:00:00Z#XNYS;0h", "2025-01-24T15:00", "2025-01-24T15:00", "1"},
+                        {"$todayT15:00:00Z#XNYS;", "2025-01-24T15:00", "2025-01-24T15:00", "1"},
+                        // repeating intervals
+                        {"$todayT15:00;1h;1d;1", "2025-01-24T15:00", "2025-01-24T15:59", "60"},
+                        {"$todayT15:00;1h;1d;2", "2025-01-24T15:00", "2025-01-25T15:59", "120"},
+                        {"[$today]T15:00;1h;1d;2", "2025-01-24T15:00", "2025-01-25T15:59", "120"},
+                        {"$todayT15:00:00Z;1h;1d;2", "2025-01-24T15:00", "2025-01-25T15:59", "120"}
                 };
                 for (String[] c : cases) {
-                    final long first = parseMicros("2025-01-24T" + c[1] + ":00.000000Z");
-                    final long last = parseMicros((c[2].startsWith("00") ? "2025-01-25T" : "2025-01-24T") + c[2] + ":00.000000Z");
+                    final long first = parseMicros(c[1] + ":00.000000Z");
+                    final long last = parseMicros(c[2] + ":00.000000Z");
                     final String unshifted = "count\tmin\tmax\n" + c[3] + '\t' + formatMicros(first) + '\t' + formatMicros(last) + '\n';
                     final String shifted = "count\tmin\tmax\n" + c[3] + '\t' + formatMicros(first - 3_600_000_000L) + '\t' + formatMicros(last - 3_600_000_000L) + '\n';
-                    // the inversion consumes the predicate: the scan reads the rows of the interval
-                    // and no filter remains, as for every chain below
                     final String query = "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '" + c[0] + "'";
                     assertQuery(query)
                             .noLeakCheck()
@@ -1288,8 +1303,11 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             .expectSize()
                             .withPlanContaining("filter: null", "Interval forward scan on: m")
                             .returns(shifted);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, c[0]);
+                    assertMinuteRows("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN $1", shifted);
                     assertMinuteRows("SELECT count(), min(ts), max(ts) FROM m WHERE ts + 3_600_000_000L IN '" + c[0] + "'", shifted);
-                    for (String chain : new String[]{"timestamp_floor('m', ts)", "to_timezone(ts, 'UTC')", "ts::timestamp_ns"}) {
+                    for (String chain : new String[]{"timestamp_floor('m', ts)", "to_timezone(ts, 'UTC')", "ts::timestamp_ns", "ts"}) {
                         assertMinuteRows("SELECT count(), min(ts), max(ts) FROM m WHERE " + chain + " IN '" + c[0] + "'", unshifted);
                     }
                     assertMinuteRows(
@@ -1297,20 +1315,42 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             shifted.replace(":00.000000Z", ":00.000000000Z")
                     );
                 }
-                // the interval of 15:00:00Z;1h moves back an hour
+                bindVariableService.clear();
+                // the inverted interval of 15:00:00Z#XNYS;1h moves back an hour
                 assertQuery("SELECT * FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'")
                         .noLeakCheck()
-                        .assertsPlanContaining("intervals: [(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:59:59.999999Z\")]");
-                // a duration of zero or less leaves an interval that ends before it starts, which
-                // the inversion turns into no row at all
-                for (String literal : new String[]{"$todayT15:00:00Z#XNYS;0h", "$todayT15:00:00Z#XNYS;", "$todayT15:00:00Z#XNYS;-1h"}) {
+                        .assertsPlanContaining("intervals: [(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:00:00.000000Z\")]");
+                // points outside the XNYS session and negative durations return 0 rows dynamically
+                for (String literal : new String[]{
+                        "$todayT15:00:00+01:00#XNYS;1h",
+                        "$todayT14:00:00Z#XNYS;1h",
+                        "$todayT09:00:00Z#XNYS;1h",
+                        "$todayT15:00:00Z#XNYS;-1h"
+                }) {
                     assertQuery("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '" + literal + "'")
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining("Empty table")
+                            .withPlanContaining("filter: null", "Interval forward scan on: m")
                             .returns("count\tmin\tmax\n0\t\t\n");
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, literal);
+                    assertMinuteRows("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN $1", "count\tmin\tmax\n0\t\t\n");
                 }
+                bindVariableService.clear();
+                // non-exact inversion, NOT IN, and OR work with parser-accepted literals too
+                assertMinuteRows(
+                        "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('M', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'",
+                        "count\tmin\tmax\n0\t\t\n"
+                );
+                assertMinuteRows(
+                        "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) NOT IN '$todayT15:00:00Z#XNYS;1h'",
+                        "count\tmin\tmax\n7139\t2025-01-24T00:00:00.000000Z\t2025-01-28T23:59:00.000000Z\n"
+                );
+                assertMinuteRows(
+                        "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h' OR v = -1",
+                        "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n"
+                );
                 // a filter beside the inverted predicate, with the JIT on and off
                 final int jitMode = sqlExecutionContext.getJitMode();
                 try {
@@ -1318,7 +1358,11 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                         sqlExecutionContext.setJitMode(mode);
                         assertMinuteRows(
                                 "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h' AND v > 0",
-                                "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z\n"
+                                "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n"
+                        );
+                        assertMinuteRows(
+                                "SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00;1h;1d;2' AND v > 0",
+                                "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-25T14:59:00.000000Z\n"
                         );
                     }
                 } finally {
@@ -1328,55 +1372,73 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 execute("CREATE TABLE e (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 assertMinuteRows("SELECT count(), min(ts), max(ts) FROM e WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'", "count\tmin\tmax\n0\t\t\n");
             } finally {
+                bindVariableService.clear();
                 setCurrentMicros(-1);
             }
         });
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversionErrors() throws Exception {
-        // The static inversion takes only a parse with a single interval, and in() fails a literal
-        // whose time the IR rejects, so g(ts) IN such a literal fails where the parse as the query
-        // compiles has no interval or several, or fails itself, see
-        // testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion. Each error points at the
-        // literal, and the table then keeps answering.
+    public void testInMalformedDateVariableLiteralNeverFallsBackToStaticInversion() throws Exception {
+        // A date-variable literal that compileTickExpr() rejects must NEVER fall back to
+        // compile-time static parsing in analyzeMonotonicTimestampInInterval(): returning false
+        // leaves it to the residual in() filter so every monotonic wrapper fails at compile time
+        // with the same error as plain ts IN, rather than silently freezing a cached plan.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createMinuteTables();
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try {
                 final String select = "SELECT count(), min(ts), max(ts) FROM m WHERE ";
-                final String[][] cases = {
-                        // two intervals
-                        {"dateadd('h', 1, ts) IN '$todayT[15:00:00Z,18:00:00Z]#XNYS;1h'", "Invalid time in time list: 15:00:00Z"},
-                        {"dateadd('h', 1, ts) IN '$todayT[15:00@UTC,18:00@UTC]@Bogus#XNYS;1h'", "invalid timezone: Bogus"},
-                        // none, as 09:00Z lies before the session
-                        {"dateadd('h', 1, ts) IN '$todayT09:00:00Z#XNYS;1h'", "Invalid time override: 09:00:00Z"},
-                        // four, from Tuesday to Friday
-                        {"dateadd('h', 1, ts) IN '$today-3d..$todayT15:00:00Z#XNYS;1h'", "Invalid time override: 15:00:00Z"},
-                        // a parse that fails
-                        {"dateadd('h', 1, ts) IN '$todayT[15..16]:00@Bogus#XNYS;1h'", "invalid timezone: Bogus"},
-                        {"dateadd('h', 1, ts) IN '$todayT25:00:00Z#XNYS;1h'", "Invalid time override: 25:00:00Z"},
-                        {"dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1x'", "Invalid time override: 15:00:00Z"},
-                        // an inversion that is not exact keeps in(), and so do NOT IN and OR
-                        {"dateadd('M', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'", "Invalid time override: 15:00:00Z"},
-                        {"dateadd('h', 1, ts) NOT IN '$todayT15:00:00Z#XNYS;1h'", "Invalid time override: 15:00:00Z"},
-                        {"dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h' OR v = -1", "Invalid time override: 15:00:00Z"},
-                        {"ts IN '$todayT15:00:00Z#XNYS;1h'", "Invalid time override: 15:00:00Z"}
+                final String[][] malformedCases = {
+                        // trailing empty slots in time lists
+                        {"$todayT[15:00,];1h", "Empty element in time list"},
+                        {"$todayT[15:00, ];1h", "Empty element in time list"},
+                        {"$todayT[15:00,]#XNYS;1h", "Empty element in time list"},
+                        {"$todayT[15:00,16:30,]#XNYS;1h", "Empty element in time list"},
+                        {"[$today]T[15:00,];1h", "Empty element in time list"},
+                        {"$todayT[15:00:00Z,];1h", "Empty element in time list"},
+                        // shadowed invalid global timezone
+                        {"$todayT[15:00@UTC]@Bogus;1h", "invalid timezone: Bogus"},
+                        {"$todayT[15:00@UTC]@Bogus#XNYS;1h", "invalid timezone: Bogus"},
+                        {"$todayT[15:00@UTC,16:30@UTC]@Bogus#XNYS;1h", "invalid timezone: Bogus"},
+                        {"$todayT[15:00@UTC,16:00@UTC]:[00,30]@Bogus#XNYS;1h", "invalid timezone: Bogus"},
+                        {"$todayT[15..16]:00@Bogus#XNYS;1h", "invalid timezone: Bogus"},
+                        {"[$today@UTC]@Bogus", "invalid timezone: Bogus"},
+                        // space-separated time after date list
+                        {"[$today] 15:00", "Expected 'T' time override"},
+                        // invalid times and durations
+                        {"$todayT25:00:00Z#XNYS;1h", "Invalid time override: 25:00:00Z"},
+                        {"$todayT15:00:00Z#XNYS;1x", "Invalid duration unit: x"},
+                        {"$todayT15:00:00UTC", "Invalid time override: 15:00:00UTC"},
+                        {"[$today]T15:00:00UTC#XNYS;1h", "Invalid time override: 15:00:00UTC"},
+                        {"$today;1h;1d", "Invalid interval format: 2025-01-24;1h;1d"}
                 };
-                final String oneInterval = select + "dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'";
-                final String friday = "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z\n";
-                for (String[] c : cases) {
-                    final String sql = select + c[0];
-                    // the error points at the literal, which starts with its date variable
-                    assertExceptionNoLeakCheck(sql, sql.indexOf("'$"), c[1]);
-                    assertMinuteRows(oneInterval, friday);
+                final String[] wrappers = {
+                        "dateadd('h', 1, ts)",
+                        "ts + 3_600_000_000L",
+                        "timestamp_floor('m', ts)",
+                        "to_timezone(ts, 'UTC')",
+                        "ts::timestamp_ns",
+                        "dateadd('M', 1, ts)",
+                        "ts"
+                };
+                final String healthy = select + "dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'";
+                final String friday = "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n";
+                for (String[] c : malformedCases) {
+                    for (String wrapper : wrappers) {
+                        final String sql = select + wrapper + " IN '" + c[0] + "'";
+                        assertExceptionNoLeakCheck(sql, sql.indexOf("'" + c[0]), c[1]);
+                    }
+                    final String nanoSql = "SELECT count(), min(ts), max(ts) FROM mn WHERE dateadd('h', 1, ts) IN '" + c[0] + "'";
+                    assertExceptionNoLeakCheck(nanoSql, nanoSql.indexOf("'" + c[0]), c[1]);
+                    assertMinuteRows(healthy, friday);
                 }
-                // Saturday 2025-01-25 has no session
+                // Saturday 2025-01-25 has no XNYS session, so the valid ISO 'Z' literal returns 0 rows
                 setCurrentMicros(parseMicros("2025-01-25T12:00:00.000000Z"));
-                assertExceptionNoLeakCheck(oneInterval, oneInterval.indexOf("'$"), "Invalid time override: 15:00:00Z");
+                assertMinuteRows(healthy, "count\tmin\tmax\n0\t\t\n");
                 setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
-                assertMinuteRows(oneInterval, friday);
+                assertMinuteRows(healthy, friday);
             } finally {
                 setCurrentMicros(-1);
             }
@@ -1384,15 +1446,11 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrNearDst() throws Exception {
-        // The static inversion takes the literal through a function of a timezone near a change of
-        // its clocks, when the inversion is exact, Pacific/Auckland at UTC+13 on 2025-04-04 and
-        // 2025-04-05, before it moves to UTC+12 on 2025-04-06. On Friday 2025-04-04, XNYS trades from
-        // 13:30 to 20:00Z. The parse at compile time makes the hour 13 and the point 13:30:00Z
-        // ten-minute windows, the session keeps 13:30 to 13:40 of them, ten minutes longer: 13:30 to
-        // 13:49:59, 13:30 local time is 00:30Z, and a row every ten seconds gives 120 rows. The bind
-        // variable keeps the hour, which holds the point, cut at 13:30 and ten minutes longer,
-        // 13:30 to 14:09:59: 240 rows.
+    public void testInBareTickCalendarLiteralParsedOnEvaluationNearDst() throws Exception {
+        // A parser-accepted ISO 'Z' time in a time list near a DST boundary (Pacific/Auckland at
+        // UTC+13 on 2025-04-04, moving to UTC+12 on 2025-04-06) inverts dynamically and matches the
+        // bind variable: on Friday 2025-04-04, XNYS trades 13:30-20:00Z, the hour 13 holds the point
+        // 13:30:00Z, cut at 13:30 and extended by 10m -> [13:30:00, 14:09:59.999999] -> 240 rows.
         useTickCalendar();
         assertMemoryLeak(() -> {
             execute("""
@@ -1404,21 +1462,22 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             setCurrentMicros(parseMicros("2025-04-04T12:00:00.000000Z"));
             try {
                 final String literal = "$todayT[13,13:30:00Z]#XNYS;10m";
+                final String expectedToTz = "count\tmin\tmax\n240\t2025-04-04T00:30:00.000000Z\t2025-04-04T01:09:50.000000Z\n";
                 assertQuery("SELECT count(), min(ts), max(ts) FROM a WHERE to_timezone(ts, 'Pacific/Auckland') IN '" + literal + "'")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("filter: null", "intervals: [(\"2025-04-04T00:30:00.000000Z\",\"2025-04-04T00:49:59.999999Z\")]")
-                        .returns("count\tmin\tmax\n120\t2025-04-04T00:30:00.000000Z\t2025-04-04T00:49:50.000000Z\n");
+                        .withPlanContaining("filter: null", "intervals: [(\"2025-04-04T00:30:00.000000Z\",\"2025-04-04T01:09:59.999999Z\")]")
+                        .returns(expectedToTz);
                 assertMinuteRows(
                         "SELECT count(), min(ts), max(ts) FROM a WHERE to_utc(ts, 'Pacific/Auckland') IN '" + literal + "'",
-                        "count\tmin\tmax\n120\t2025-04-05T02:30:00.000000Z\t2025-04-05T02:49:50.000000Z\n"
+                        "count\tmin\tmax\n240\t2025-04-05T02:30:00.000000Z\t2025-04-05T03:09:50.000000Z\n"
                 );
                 bindVariableService.clear();
                 bindVariableService.setStr(0, literal);
                 assertMinuteRows(
                         "SELECT count(), min(ts), max(ts) FROM a WHERE to_timezone(ts, 'Pacific/Auckland') IN $1",
-                        "count\tmin\tmax\n240\t2025-04-04T00:30:00.000000Z\t2025-04-04T01:09:50.000000Z\n"
+                        expectedToTz
                 );
             } finally {
                 bindVariableService.clear();
@@ -1428,32 +1487,47 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInBareTickCalendarLiteralRejectedByIrStaysFrozen() throws Exception {
-        // The static inversion parses the literal once, as the query compiles, so a factory that a
-        // cache or a prepared statement holds keeps selecting the rows of that day: the 120 minutes
-        // from 14:00 to 15:59 on Friday 2025-01-24, on that Friday, on Saturday 2025-01-25 and on
-        // Monday 2025-01-27. A literal that SQL parses when the query runs selects the rows of the
-        // day of each run: the minute at 15:00, an hour longer, from 14:00 to 15:00, none on the
-        // Saturday, which has no session.
+    public void testInBareTickCalendarLiteralParsedOnEvaluationFollowsDayChange() throws Exception {
+        // Held factories for parser-accepted ISO 'Z' literals, repeating interval literals, and
+        // per-slot timezone literals all re-evaluate against the clock on every run across day
+        // boundaries (Friday -> Saturday -> Monday) instead of freezing to the compile-time day.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createMinuteTables();
             setCurrentMicros(parseMicros("2025-01-24T12:00:00.000000Z"));
             try (
-                    RecordCursorFactory frozen = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
-                    RecordCursorFactory perRun = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]#XNYS;1h'")
+                    RecordCursorFactory isoZ = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00:00Z#XNYS;1h'");
+                    RecordCursorFactory isoZList = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00:00Z,17:00:00Z]#XNYS;1h'");
+                    RecordCursorFactory slotTz = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT[15:00@UTC]#XNYS;1h'");
+                    RecordCursorFactory repeating = select("SELECT count(), min(ts), max(ts) FROM m WHERE dateadd('h', 1, ts) IN '$todayT15:00;1h;1d;1'")
             ) {
-                final String friday = "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z\n";
                 final String[][] days = {
-                        // now, the rows of the literal that runs on the static inversion, of the other
-                        {"2025-01-24T12:00:00.000000Z", friday, "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n"},
-                        {"2025-01-25T12:00:00.000000Z", friday, "count\tmin\tmax\n0\t\t\n"},
-                        {"2025-01-27T12:00:00.000000Z", friday, "count\tmin\tmax\n61\t2025-01-27T14:00:00.000000Z\t2025-01-27T15:00:00.000000Z\n"}
+                        // now, isoZ / slotTz, isoZList, repeating
+                        {
+                                "2025-01-24T12:00:00.000000Z",
+                                "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n",
+                                "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T17:00:00.000000Z\n",
+                                "count\tmin\tmax\n60\t2025-01-24T14:00:00.000000Z\t2025-01-24T14:59:00.000000Z\n"
+                        },
+                        {
+                                "2025-01-25T12:00:00.000000Z",
+                                "count\tmin\tmax\n0\t\t\n",
+                                "count\tmin\tmax\n0\t\t\n",
+                                "count\tmin\tmax\n60\t2025-01-25T14:00:00.000000Z\t2025-01-25T14:59:00.000000Z\n"
+                        },
+                        {
+                                "2025-01-27T12:00:00.000000Z",
+                                "count\tmin\tmax\n61\t2025-01-27T14:00:00.000000Z\t2025-01-27T15:00:00.000000Z\n",
+                                "count\tmin\tmax\n122\t2025-01-27T14:00:00.000000Z\t2025-01-27T17:00:00.000000Z\n",
+                                "count\tmin\tmax\n60\t2025-01-27T14:00:00.000000Z\t2025-01-27T14:59:00.000000Z\n"
+                        }
                 };
                 for (String[] day : days) {
                     setCurrentMicros(parseMicros(day[0]));
-                    assertFactory(frozen).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[1]);
-                    assertFactory(perRun).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[2]);
+                    assertFactory(isoZ).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[1]);
+                    assertFactory(isoZList).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[2]);
+                    assertFactory(slotTz).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[1]);
+                    assertFactory(repeating).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(day[3]);
                 }
             } finally {
                 setCurrentMicros(-1);
@@ -1468,10 +1542,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
         // keeps its own extent, the tick calendar keeps what its sessions hold of it, and the
         // duration extends that by an hour, once. On Friday 2025-01-24, XNYS trades from 14:30 to
         // 21:00Z. dateadd('h', 1, ts) selects the rows an hour before the intervals: the scan reads
-        // the intervals an hour earlier, also two of them, and no filter remains. A bind variable
-        // selects the same rows, also for the literals that the IR rejects, which run on the static
-        // inversion as the query compiles, see
-        // testInBareTickCalendarLiteralRejectedByIrKeepsStaticInversion.
+        // the intervals an hour earlier, also two of them, and no filter remains. Literals and bind
+        // variables select the exact same rows, and shadowed invalid timezones fail on both.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createMinuteTables();
@@ -1501,6 +1573,24 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                 "$todayT[15:00@UTC,17:00@UTC]#XNYS;1h",
                                 "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T17:00:00.000000Z\n",
                                 "[(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:00:59.999999Z\"),(\"2025-01-24T16:00:00.000000Z\",\"2025-01-24T17:00:59.999999Z\")]"
+                        },
+                        // ISO 'Z' and numeric offset forms apply the duration once, matching bind variables
+                        {
+                                "$todayT15:00:00Z#XNYS;1h",
+                                "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n",
+                                "[(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:00:00.000000Z\")]"
+                        },
+                        {"$todayT15:00:00+01:00#XNYS;1h", "count\tmin\tmax\n0\t\t\n", null},
+                        {
+                                "$todayT[15:00:00Z,17:00:00Z]#XNYS;1h",
+                                "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T17:00:00.000000Z\n",
+                                "[(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T15:00:00.000000Z\"),(\"2025-01-24T16:00:00.000000Z\",\"2025-01-24T17:00:00.000000Z\")]"
+                        },
+                        // the point and nothing after it
+                        {
+                                "$todayT15:00:00Z#XNYS;0h",
+                                "count\tmin\tmax\n1\t2025-01-24T14:00:00.000000Z\t2025-01-24T14:00:00.000000Z\n",
+                                "[(\"2025-01-24T14:00:00.000000Z\",\"2025-01-24T14:00:00.000000Z\")]"
                         }
                 };
                 for (String[] literal : literals) {
@@ -1514,25 +1604,12 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     bindVariableService.setStr(0, literal[0]);
                     assertMinuteRows(select + "$1", literal[1]);
                 }
-                // the bind variables of the literals that the IR rejects
-                final String[][] bindValues = {
-                        // the point 15:00:00Z, an hour longer
-                        {"$todayT15:00:00Z#XNYS;1h", "count\tmin\tmax\n61\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:00:00.000000Z\n"},
-                        // 14:00Z lies before the session
-                        {"$todayT15:00:00+01:00#XNYS;1h", "count\tmin\tmax\n0\t\t\n"},
-                        {"$todayT[15:00:00Z,17:00:00Z]#XNYS;1h", "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T17:00:00.000000Z\n"},
-                        {"$todayT[15:00@UTC,16:30@UTC]@Bogus#XNYS;1h", "count\tmin\tmax\n122\t2025-01-24T14:00:00.000000Z\t2025-01-24T16:30:00.000000Z\n"},
-                        // the point and nothing after it
-                        {"$todayT15:00:00Z#XNYS;0h", "count\tmin\tmax\n1\t2025-01-24T14:00:00.000000Z\t2025-01-24T14:00:00.000000Z\n"}
-                };
-                for (String[] bindValue : bindValues) {
-                    bindVariableService.clear();
-                    bindVariableService.setStr(0, bindValue[0]);
-                    assertMinuteRows(select + "$1", bindValue[1]);
-                }
-                // the literal of the first of those runs on the static inversion and keeps its rows
+                // a shadowed invalid timezone fails both as a literal and as a bind variable
+                final String shadowedBogus = "$todayT[15:00@UTC,16:30@UTC]@Bogus#XNYS;1h";
+                assertExceptionNoLeakCheck(select + "'" + shadowedBogus + "'", select.length(), "invalid timezone: Bogus");
                 bindVariableService.clear();
-                assertMinuteRows(select + "'$todayT15:00:00Z#XNYS;1h'", "count\tmin\tmax\n120\t2025-01-24T14:00:00.000000Z\t2025-01-24T15:59:00.000000Z\n");
+                bindVariableService.setStr(0, shadowedBogus);
+                assertExceptionNoLeakCheck(select + "$1", select.length(), "invalid timezone: Bogus");
             } finally {
                 bindVariableService.clear();
                 setCurrentMicros(-1);
