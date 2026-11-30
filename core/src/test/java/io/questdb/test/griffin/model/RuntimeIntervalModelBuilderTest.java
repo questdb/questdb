@@ -35,12 +35,15 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.IntervalBoundSource;
 import io.questdb.griffin.IntervalExtractor;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalOperation;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.engine.functions.bool.BetweenTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.IntervalConstant;
@@ -612,7 +615,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         builder.failNextReservation = true;
 
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            applySearch(builder, IntervalOperation.UNION, intervals, 0);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -621,7 +624,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        applySearch(builder, IntervalOperation.UNION, intervals, 0);
         Assert.assertEquals(dynamicSize + 1, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 4, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -639,7 +642,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         builder.intersectRuntimeTimestamp(adopted, 11);
 
         final String intervals = "2024-01-06#workday";
-        builder.intersectIntervals(intervals, 0, intervals.length(), 0);
+        applySearch(builder, IntervalOperation.INTERSECT, intervals, 0);
         Assert.assertTrue(builder.isEmptySet());
         Assert.assertEquals(1, adopted.closeCount);
 
@@ -659,7 +662,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         // 2018-01-01 is a Monday, so January 2018 holds 23 workdays, one union interval each
         final String intervals = "2018-01#workday";
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            applySearch(builder, IntervalOperation.UNION, intervals, 0);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -670,7 +673,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        applySearch(builder, IntervalOperation.UNION, intervals, 0);
         Assert.assertEquals(dynamicSize + 23, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 23 * 4, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -704,7 +707,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         final String intervals = "2018-01-[10,15]T10:30;1h";
         try {
-            builder.unionIntervals(intervals, 0, intervals.length(), 0);
+            applySearch(builder, IntervalOperation.UNION, intervals, 0);
             Assert.fail("injected reservation failure expected");
         } catch (RuntimeException e) {
             Assert.assertSame(builder.reservationFailure, e);
@@ -713,7 +716,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(staticSize, builder.staticIntervalsSize());
         Assert.assertEquals(0, adopted.closeCount);
 
-        builder.unionIntervals(intervals, 0, intervals.length(), 0);
+        applySearch(builder, IntervalOperation.UNION, intervals, 0);
         Assert.assertEquals(dynamicSize + 2, builder.dynamicRangeSize());
         Assert.assertEquals(staticSize + 8, builder.staticIntervalsSize());
         RuntimeIntrinsicIntervalModel model = builder.build();
@@ -913,7 +916,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
         builder.clear();
         builder.intersectEmpty();
-        builder.unionIntervals("2024-01-01", 0, 10, 0);
+        applySearch(builder, IntervalOperation.UNION, "2024-01-01", 0);
         Assert.assertFalse(builder.isEmptySet());
         Assert.assertEquals(new LongList(new long[]{1_704_067_200_000_000L, 1_704_153_599_999_999L}), builder.getStaticIntervals());
 
@@ -1096,11 +1099,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             builder.intersectRuntimeTimestamp(adopted, 11);
             final int staticSize = builder.staticIntervalsSize();
             final int dynamicSize = builder.dynamicRangeSize();
-            switch (operation) {
-                case IntervalOperation.INTERSECT -> builder.intersectIntervals(intervals, 0, intervals.length(), 0);
-                case IntervalOperation.SUBTRACT -> builder.subtractIntervals(intervals, 0, intervals.length(), 0);
-                default -> builder.unionIntervals(intervals, 0, intervals.length(), 0);
-            }
+            applySearch(builder, operation, intervals, 0);
             final LongList encoded = builder.staticIntervals();
             final int first = staticSize;
             final int second = staticSize + IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
@@ -1174,19 +1173,11 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
                     }
                     parsedCopy.clear();
                     parsedCopy.add(parsed);
+                    applySearch(text, operation, tick, 0);
                     switch (operation) {
-                        case IntervalOperation.INTERSECT -> {
-                            text.intersectIntervals(tick, 0, tick.length(), 0);
-                            list.intersectIntervals(parsedCopy);
-                        }
-                        case IntervalOperation.SUBTRACT -> {
-                            text.subtractIntervals(tick, 0, tick.length(), 0);
-                            list.subtractIntervals(parsedCopy);
-                        }
-                        default -> {
-                            text.unionIntervals(tick, 0, tick.length(), 0);
-                            list.unionIntervals(parsedCopy);
-                        }
+                        case IntervalOperation.INTERSECT -> list.intersectIntervals(parsedCopy);
+                        case IntervalOperation.SUBTRACT -> list.subtractIntervals(parsedCopy);
+                        default -> list.unionIntervals(parsedCopy);
                     }
                     Assert.assertEquals(label, parsed, parsedCopy);
                     Assert.assertEquals(label, text.getStaticIntervals(), list.getStaticIntervals());
@@ -1368,6 +1359,59 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         PositionsExposingBuilder builder = new PositionsExposingBuilder();
         builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, null);
         return builder;
+    }
+
+    /**
+     * Applies to the builder, as interval extraction applies an interval IN over a TIMESTAMP key, the intervals the
+     * text spells, see {@link IntervalSearch}: the compiled expression of text with a date variable, the parsed
+     * intervals of any other, and, for text that holds no instant, which no row matches, no interval.
+     */
+    private static void applySearch(RuntimeIntervalModelBuilder builder, short operation, CharSequence text, int position) throws SqlException {
+        applySearch(builder, operation, ColumnType.TIMESTAMP, new DefaultCairoConfiguration("."), text, position);
+    }
+
+    /**
+     * Applies the search of the text over a key of {@code keyType}, see {@link #applySearch(RuntimeIntervalModelBuilder, short, CharSequence, int)}.
+     */
+    static void applySearch(
+            RuntimeIntervalModelBuilder builder,
+            short operation,
+            int keyType,
+            CairoConfiguration configuration,
+            CharSequence text,
+            int position
+    ) throws SqlException {
+        final IntervalSearch search = IntervalSearch.parse(keyType, configuration, text, false, position);
+        if (search == null) {
+            if (operation == IntervalOperation.INTERSECT) {
+                builder.intersectEmpty();
+            }
+            return;
+        }
+        final CompiledTickExpression compiledExpr = search.getCompiledExpr();
+        switch (operation) {
+            case IntervalOperation.INTERSECT -> {
+                if (compiledExpr != null) {
+                    builder.intersectCompiledTickExpr(compiledExpr);
+                } else {
+                    builder.intersectIntervals(search.getIntervals());
+                }
+            }
+            case IntervalOperation.SUBTRACT -> {
+                if (compiledExpr != null) {
+                    builder.subtractCompiledTickExpr(compiledExpr);
+                } else {
+                    builder.subtractIntervals(search.getIntervals());
+                }
+            }
+            default -> {
+                if (compiledExpr != null) {
+                    builder.unionCompiledTickExpr(compiledExpr);
+                } else {
+                    builder.unionIntervals(search.getIntervals());
+                }
+            }
+        }
     }
 
     private static ReservationFailingBuilder newFailingBuilder() {
