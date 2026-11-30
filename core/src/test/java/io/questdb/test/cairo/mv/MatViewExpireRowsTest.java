@@ -1489,6 +1489,16 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     {"d < to_str(now(), 'yyyy')", "2\n"},
                     {"d < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"d BETWEEN to_str(now(), 'yyyy') AND '2025'", "1\n2\n3\n"},
+                    // and epoch milliseconds and a PostgreSQL date with a zone name as DATE text always has
+                    {"d < left('1704153600000' || to_str(now(), 'yyyy'), 13)", "2\n3\n"},
+                    {"d < left('1704153600000' || to_str(now(), 'yyyy'), 13)::varchar", "2\n3\n"},
+                    {"d < (now()::long / 1000)::string", "2\n"},
+                    {"d < left('2024-01-02 UTC' || to_str(now(), 'yyyy'), 14)", "2\n3\n"},
+                    {"d < left('2024.5' || to_str(now(), 'yyyy'), 6)", "1\n2\n3\n"},
+                    {"d = left('2024-W01' || to_str(now(), 'yyyy'), 8)", "2\n3\n"},
+                    {"d < '1704153600000'", "2\n3\n"},
+                    {"d < '2024-01-02 UTC'", "2\n3\n"},
+                    {"d = '2024-W01'", "2\n3\n"},
                     {"dateadd('d', 1, to_str(now(), 'yyyy')) > ts", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'yyyy')", "1\n2\n3\n"},
@@ -1518,6 +1528,10 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM base WHERE d < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n3\n");
             final String dateText = "SELECT k FROM base WHERE d < to_str(now(), 'dd/MM/yyyy')";
             assertExceptionNoLeakCheck(dateText, dateText.indexOf("to_str"), "inconvertible value: `");
+            assertQuery("SELECT k FROM base WHERE d < left('1704153600000' || to_str(now(), 'yyyy'), 13)").noLeakCheck().returns("k\n1\n");
+            assertQuery("SELECT k FROM base WHERE d < left('2024-01-02 UTC' || to_str(now(), 'yyyy'), 14)").noLeakCheck().returns("k\n1\n");
+            final String rejectedDateText = "SELECT k FROM base WHERE d < left('2024.5' || to_str(now(), 'yyyy'), 6)";
+            assertExceptionNoLeakCheck(rejectedDateText, rejectedDateText.indexOf("left"), "inconvertible value: `2024.5` [STRING -> DATE]");
             assertQuery("SELECT k FROM base WHERE dateadd('d', 1, to_str(now(), 'yyyy')) > ts").noLeakCheck().returns("k\n");
             final String inText = "SELECT k FROM base WHERE ts IN to_str(now(), 'dd/MM/yyyy')";
             assertExceptionNoLeakCheck(inText, inText.indexOf("to_str"), "Invalid date");

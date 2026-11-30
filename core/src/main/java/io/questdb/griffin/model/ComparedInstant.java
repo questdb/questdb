@@ -40,13 +40,15 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * Text spells an instant as a timestamp literal does ({@link TimestampDriver#parseFloorLiteral}): a year, a month, a
  * date, or a date and a time to any fraction of a second, in UTC or at a zone offset, or an ISO week. A bare number
- * spells only the year of its four digits, so no text reads as an epoch number, and NULL text reads as NULL. The text
- * reads at the precision a TIMESTAMP literal is typed at, whatever the operand's: in nanoseconds when it spells a
- * fraction finer than microseconds that the nanosecond range holds, otherwise in microseconds, see
- * {@link FunctionResolver#getAdaptiveTimestampType}. A comparison reads the instant at its operand's precision as
- * {@link io.questdb.griffin.TemporalReading} says, from the last operand value not after it, {@link #getFloor}, and the
- * first not before it, {@link #getCeil}; a TIMESTAMP_NS operand cannot hold an instant outside its range, see
- * {@link TimestampDriver#ceilFrom}.
+ * of four digits spells the year, and NULL text reads as NULL. The text reads at the precision a TIMESTAMP literal is
+ * typed at, whatever the operand's: in nanoseconds when it spells a fraction finer than microseconds that the
+ * nanosecond range holds, otherwise in microseconds, see {@link FunctionResolver#getAdaptiveTimestampType}. Text
+ * compared with a TIMESTAMP spells an instant only so. Text compared with a DATE that spells no timestamp literal
+ * spells, in milliseconds, the instant DATE text has always spelled, see
+ * {@link TimestampDriver#parseImplicitCast(CharSequence)}: an epoch number of milliseconds, or a PostgreSQL date with a
+ * zone name. A comparison reads the instant at its operand's precision as {@link io.questdb.griffin.TemporalReading}
+ * says, from the last operand value not after it, {@link #getFloor}, and the first not before it, {@link #getCeil}; a
+ * TIMESTAMP_NS operand cannot hold an instant outside its range, see {@link TimestampDriver#ceilFrom}.
  */
 public final class ComparedInstant {
     private int type;
@@ -98,9 +100,15 @@ public final class ComparedInstant {
         if (text == null) {
             return ofNull(driver);
         }
-        type = FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
-        value = ColumnType.getTimestampDriver(type).parseFloorLiteral(text);
-        return this;
+        final int literalType = FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
+        try {
+            return of(ColumnType.getTimestampDriver(literalType).parseFloorLiteral(text), literalType);
+        } catch (NumericException e) {
+            if (driver.getTimestampType() != ColumnType.DATE) {
+                throw e;
+            }
+        }
+        return of(driver.parseImplicitCast(text), ColumnType.DATE);
     }
 
     /**

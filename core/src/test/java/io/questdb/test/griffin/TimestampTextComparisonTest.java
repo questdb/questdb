@@ -27,12 +27,17 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Test;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 
 /**
  * A comparison of a TIMESTAMP with text that does not parse as a timestamp means the same, and fails with the same
@@ -175,19 +180,10 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                         cases.add(BindVarTuple.ok("epoch microseconds", "v\n", bindVariableService -> bindText(bindVariableService, textType, 0, "1704844800000000")));
                         cases.add(BindVarTuple.ok("date", "v\n2\n", bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01-11")));
                         assertQuery("SELECT v FROM xd WHERE d IN $1").noLeakCheck().assertBinds(cases);
-                        // a comparison reads text as the literal does, which spells no epoch number
-                        final String equality = "SELECT v FROM xd WHERE d = $1";
-                        final ObjList<BindVarTuple> compared = new ObjList<>();
-                        compared.add(BindVarTuple.fails("epoch milliseconds", equality.indexOf("$1"),
-                                "inconvertible value: `1704844800000` [" + textType + " -> DATE]",
-                                bindVariableService -> bindText(bindVariableService, textType, 0, "1704844800000")));
-                        compared.add(BindVarTuple.fails("epoch microseconds", equality.indexOf("$1"),
-                                "inconvertible value: `1704844800000000` [" + textType + " -> DATE]",
-                                bindVariableService -> bindText(bindVariableService, textType, 0, "1704844800000000")));
-                        compared.add(BindVarTuple.ok("date", "v\n2\n", bindVariableService -> bindText(bindVariableService, textType, 0, "2024-01-11")));
-                        assertQuery(equality).noLeakCheck().assertBinds(compared);
-                        assertQuery("SELECT v FROM xd WHERE d = '1704844800000'").noLeakCheck().fails(equality.indexOf("$1"), "Invalid date [str=1704844800000]");
+                        assertQuery("SELECT v FROM xd WHERE d = $1").noLeakCheck().assertBinds(cases);
                     }
+                    assertQuery("SELECT v FROM xd WHERE d = '1704844800000'").noLeakCheck().returns("v\n1\n");
+                    assertQuery("SELECT v FROM xd WHERE d = '1704844800000000'").noLeakCheck().returns("v\n");
                     assertQuery("SELECT v FROM xd WHERE d IN NULL::VARCHAR").noLeakCheck().returns("v\n3\n");
                     assertQuery("SELECT v FROM xd WHERE d NOT IN NULL::VARCHAR").noLeakCheck().returns("v\n1\n2\n");
                     for (String text : new String[]{"' 1704844800000000'", "'1704844800000000@+01:00'"}) {
@@ -707,6 +703,11 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                     "2024-01-02T10:11:12.1234567891", "2024-01-02 UTC", "2024-01-02 Europe/London", "2024-01-02 10:11:12 UTC",
                     "2024-01-02 10:11:12.123 UTC"
             };
+            // the rejected texts a DATE reads as epoch milliseconds or as a PostgreSQL date with a zone name
+            final ObjList<String> dateForms = new ObjList<>(
+                    "0", "-1", "123", "12345", "20240102", "1704844800000", "1704844800000000", "1704844800000000000",
+                    "2024-01-02 UTC", "2024-01-02 Europe/London"
+            );
             final String[] predicates = {
                     "# = :s", "# != :s", "# < :s", "# <= :s", "# > :s", "# >= :s", ":s < #", ":s >= #",
                     "# BETWEEN :s AND '2030'", "# BETWEEN '2030' AND :s", "# BETWEEN '1960' AND :s", "# NOT BETWEEN :s AND '2030'"
@@ -726,7 +727,11 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 }
                             }
                             for (String text : rejected) {
-                                assertLiteralAndRuntimeTextFail(sql, column, text, literalTextError(column, predicate, text));
+                                if (column.equals("d") && dateForms.contains(text)) {
+                                    assertRuntimeTextReadsAsLiteral(sql, text);
+                                } else {
+                                    assertLiteralAndRuntimeTextFail(sql, column, text, literalTextError(column, predicate, text));
+                                }
                             }
                         }
                     }
@@ -766,6 +771,94 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                         for (String textType : TEXT_TYPES) {
                             final ObjList<BindVarTuple> cases = new ObjList<>();
                             cases.add(BindVarTuple.ok("year", filter[1], texts(textType, "2024", null)));
+                            assertQuery(sql).noLeakCheck().sizeMayVary().assertBinds(cases);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testDateTextReadsEpochAndZoneFormsAfterTimestampLiteral() throws Exception {
+        // Text compared with a DATE that spells no timestamp literal reads as DATE text always has: as an epoch number of
+        // milliseconds, or as a PostgreSQL date with a zone name. The literal and the text bound as STRING or VARCHAR
+        // keep the rows a model of the comparison keeps, and fail alike for text that spells no DATE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, v INT)");
+            final String[] rows = {
+                    "1969-12-31T23:59:59.999Z", "1970-01-01T00:00:00.000Z", "1970-01-01T00:00:02.024Z", "2024-01-01T00:00:00.000Z",
+                    "2024-01-01T23:00:00.000Z", "2024-01-02T00:00:00.000Z", "2024-01-02T10:11:12.123Z", "2024-01-10T00:00:00.000Z", null
+            };
+            final long[] values = new long[rows.length];
+            final StringBuilder insert = new StringBuilder("INSERT INTO t VALUES ");
+            for (int i = 0; i < rows.length; i++) {
+                values[i] = rows[i] == null ? Numbers.LONG_NULL : Instant.parse(rows[i]).toEpochMilli();
+                insert.append(i == 0 ? "" : ", ").append('(').append(rows[i] == null ? "NULL" : "'" + rows[i] + "'").append(", ").append(i).append(')');
+            }
+            execute(insert.toString());
+            final long epoch = 1_704_844_800_000L;
+            final String[] texts = {
+                    "1704844800000", "1_704_844_800_000", "1704844800000L", "0", "-1", "2024", "2024-01-02 UTC", "2024-01-02 Europe/Berlin",
+                    "2024-01-02 10:11:12UTC", "2024-01-02 10:11:12.123UTC", "2024-W01", "2024-W01-2", "9223372036854775807",
+                    "-9223372036854775807", "-9223372036854775808", null
+            };
+            final long[] instants = {
+                    epoch, epoch, epoch, 0, -1, Instant.parse("2024-01-01T00:00:00Z").toEpochMilli(), Instant.parse("2024-01-02T00:00:00Z").toEpochMilli(),
+                    ZonedDateTime.of(2024, 1, 2, 0, 0, 0, 0, ZoneId.of("Europe/Berlin")).toInstant().toEpochMilli(),
+                    Instant.parse("2024-01-02T10:11:12Z").toEpochMilli(), Instant.parse("2024-01-02T10:11:12.123Z").toEpochMilli(),
+                    Instant.parse("2024-01-01T00:00:00Z").toEpochMilli(), Instant.parse("2024-01-02T00:00:00Z").toEpochMilli(),
+                    Long.MAX_VALUE, Long.MIN_VALUE + 1, Numbers.LONG_NULL, Numbers.LONG_NULL
+            };
+            final String[] rejected = {
+                    "9223372036854775808", "-9223372036854775809", "1704844800000_", "2024.5", "2024-01-02 Mars/Olympus",
+                    "2024-01-02 10:11:12 UTC"
+            };
+            final String[] predicates = {
+                    "d = :s", "d != :s", "d < :s", "d <= :s", "d > :s", "d >= :s", ":s < d", ":s >= d",
+                    "d BETWEEN :s AND '2024-01-05'", "d BETWEEN '2024-01-05' AND :s"
+            };
+            final long bound = Instant.parse("2024-01-05T00:00:00Z").toEpochMilli();
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String predicate : predicates) {
+                        final String sql = "SELECT v FROM t WHERE " + predicate;
+                        final int position = sql.indexOf(":s");
+                        final String[] expected = new String[texts.length];
+                        for (int i = 0; i < texts.length; i++) {
+                            if (predicate.contains("BETWEEN") && isBeyondTimestamp(instants[i])) {
+                                continue;
+                            }
+                            final StringBuilder kept = new StringBuilder("v\n");
+                            for (int row = 0; row < values.length; row++) {
+                                if (isKeptByDateComparison(predicate, values[row], instants[i], bound)) {
+                                    kept.append(row).append('\n');
+                                }
+                            }
+                            expected[i] = kept.toString();
+                            assertQuery(sql.replace(":s", texts[i] == null ? "NULL" : "'" + texts[i] + "'"))
+                                    .noLeakCheck()
+                                    .sizeMayVary()
+                                    .returns(expected[i]);
+                        }
+                        for (String text : rejected) {
+                            assertQuery(sql.replace(":s", "'" + text + "'")).noLeakCheck().fails(position, "Invalid date [str=" + text + "]");
+                        }
+                        for (String textType : TEXT_TYPES) {
+                            final ObjList<BindVarTuple> cases = new ObjList<>();
+                            for (int i = 0; i < texts.length; i++) {
+                                if (expected[i] != null) {
+                                    cases.add(BindVarTuple.ok(String.valueOf(texts[i]), expected[i], texts(textType, texts[i], null)));
+                                }
+                            }
+                            for (String text : rejected) {
+                                cases.add(BindVarTuple.fails(text, position, "inconvertible value: `" + text + "` [" + textType + " -> DATE]",
+                                        texts(textType, text, null)));
+                            }
                             assertQuery(sql).noLeakCheck().sizeMayVary().assertBinds(cases);
                         }
                     }
@@ -1166,6 +1259,30 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             assertQuery(sql).noLeakCheck().sizeMayVary().returns(expected);
             assertQuery(limited).noLeakCheck().sizeMayVary().returns(expected);
         }
+    }
+
+    /**
+     * Whether a DATE of {@code millis} lies beyond the TIMESTAMP range, which BETWEEN compares a DATE in.
+     */
+    private static boolean isBeyondTimestamp(long millis) {
+        return millis != Numbers.LONG_NULL && Math.abs(millis) > Long.MAX_VALUE / 1_000;
+    }
+
+    /**
+     * Whether the DATE comparison {@code predicate} of the column with {@code :s} keeps a row holding {@code value}, both
+     * in milliseconds: =, <= and >= match NULL with NULL, and no other comparison keeps a NULL.
+     */
+    private static boolean isKeptByDateComparison(String predicate, long value, long text, long bound) {
+        final boolean isNull = value == Numbers.LONG_NULL || text == Numbers.LONG_NULL;
+        return switch (predicate) {
+            case "d = :s" -> value == text;
+            case "d != :s" -> value != text;
+            case "d < :s" -> !isNull && value < text;
+            case "d <= :s", ":s >= d" -> value == text || !isNull && value < text;
+            case "d > :s", ":s < d" -> !isNull && value > text;
+            case "d >= :s" -> value == text || !isNull && value > text;
+            default -> !isNull && Math.min(text, bound) <= value && value <= Math.max(text, bound);
+        };
     }
 
     /**

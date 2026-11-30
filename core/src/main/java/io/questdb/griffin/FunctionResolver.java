@@ -698,7 +698,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     if (sigArgTypeTag == ColumnType.TIMESTAMP) {
                         final CharSequence timestampStr = arg.getStrA(null);
                         try {
-                            args.set(k, timestampConstant(timestampStr, sigArgType));
+                            args.set(k, comparedTimestampConstant(timestampStr, sigArgType, comparedType(candidate, args, k)));
                         } catch (NumericException e) {
                             assert argPositions != null;
                             throw timestampTextError.timestampTextError(name, k, timestampStr, argPositions.getQuick(k));
@@ -1799,6 +1799,21 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         } catch (NumericException e) {
             throw SqlException.invalidDate(str, position);
         }
+    }
+
+    /**
+     * The constant text a TIMESTAMP parameter receives converts to, see {@link #timestampConstant}, but for text the
+     * call compares with a DATE that spells no timestamp literal: the DATE it spells by the rule the comparison reads
+     * text by, see {@link ComparedInstant#ofText}.
+     */
+    private Function comparedTimestampConstant(CharSequence text, int sigArgType, int comparedType) throws NumericException {
+        if (comparedType == ColumnType.DATE) {
+            final ComparedInstant instant = comparedInstant.ofText(MillisTimestampDriver.INSTANCE, text);
+            if (instant.getType() == ColumnType.DATE) {
+                return DateConstant.newInstance(instant.getValue());
+            }
+        }
+        return timestampConstant(text, sigArgType);
     }
 
     private static void putArgType(ObjList<Function> args, int i, SqlException ex) {

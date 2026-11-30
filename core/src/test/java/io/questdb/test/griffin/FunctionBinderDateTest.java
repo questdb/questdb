@@ -130,12 +130,16 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
                 }
 
-                // text over a DATE key reads a number as epoch milliseconds, at the microseconds a DATE widens to
+                // text over a DATE key reads a number as epoch milliseconds, as a comparison with a DATE reads it: a point,
+                // which the list compares as a value
                 arguments.setQuick(0, literal("d"));
                 arguments.setQuick(3, constant("'1707523200000'", 31));
                 final FunctionExpression dates = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                final ConstantExpression epoch = (ConstantExpression) dates.argumentAt(3);
+                Assert.assertNull(epoch.getIntervalSearch());
                 // 2024-02-10
-                assertElementIntervals(dates.argumentAt(3), ColumnType.TIMESTAMP_MICRO, 1_707_523_200_000_000L, 1_707_523_200_000_000L);
+                Assert.assertEquals(ColumnType.DATE, epoch.getDataType());
+                Assert.assertEquals(1_707_523_200_000L, epoch.getLongValue());
                 try (Function function = binder.instantiate(dates, input, sqlExecutionContext)) {
                     function.init(null, sqlExecutionContext);
                     Assert.assertTrue(function.getBool(dateRecord(1, 1_705_280_399_999L)));
