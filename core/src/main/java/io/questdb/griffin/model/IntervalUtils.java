@@ -26,7 +26,6 @@ package io.questdb.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarService;
@@ -50,7 +49,6 @@ import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -668,19 +666,6 @@ public final class IntervalUtils {
     // Checks if the timestamp is in the intervals, both sides inclusive.
     public static boolean isInIntervals(LongList intervals, long timestamp) {
         return findInterval(intervals, timestamp) != -1;
-    }
-
-    /**
-     * Whether text compared with values of the driver's precision spells a timestamp, at the precision
-     * {@link #timestampTextType} gives it, rather than intervals.
-     */
-    public static boolean isTimestampText(TimestampDriver timestampDriver, CharSequence text) {
-        try {
-            parseTimestampText(timestampTextType(timestampDriver, text), text);
-            return true;
-        } catch (NumericException e) {
-            return false;
-        }
     }
 
     /**
@@ -1332,37 +1317,6 @@ public final class IntervalUtils {
         return ColumnType.getTimestampDriver(textTimestampType).parseFloorLiteral(text);
     }
 
-    /**
-     * {@link #parseTimestampText(int, CharSequence)} for text a comparison with values of the driver's precision reads
-     * at runtime. Text that spells no timestamp fails with {@code inconvertible value}, from {@code fromType}, the
-     * text's SQL type, to the driver's type, at {@code position}.
-     */
-    public static long parseTimestampText(
-            TimestampDriver timestampDriver,
-            int textTimestampType,
-            @Nullable CharSequence text,
-            int fromType,
-            int position
-    ) {
-        try {
-            return parseTimestampText(textTimestampType, text);
-        } catch (NumericException e) {
-            throw ImplicitCastException.inconvertibleValue(text, fromType, timestampDriver.getTimestampType()).position(position);
-        }
-    }
-
-    /**
-     * {@link #parseTimestampText(TimestampDriver, int, CharSequence, int, int)} for VARCHAR text.
-     */
-    public static long parseTimestampText(TimestampDriver timestampDriver, int textTimestampType, @Nullable Utf8Sequence text, int position) {
-        try {
-            return ColumnType.getTimestampDriver(textTimestampType).parseFloorLiteral(text);
-        } catch (NumericException e) {
-            throw ImplicitCastException.inconvertibleValue(text, ColumnType.VARCHAR, timestampDriver.getTimestampType()).position(position);
-        }
-    }
-
-
     public static void replaceHiLoInterval(long lo, long hi, int period, char periodType, int periodCount, short operation, LongList out) {
         int lastIndex = out.size() - 4;
         out.setQuick(lastIndex, lo);
@@ -1430,13 +1384,6 @@ public final class IntervalUtils {
         return text == null || ColumnType.isTimestampNano(timestampDriver.getTimestampType())
                 ? timestampDriver.getTimestampType()
                 : FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
-    }
-
-    /**
-     * {@link #timestampTextType(TimestampDriver, CharSequence)} for VARCHAR text.
-     */
-    public static int timestampTextType(TimestampDriver timestampDriver, @Nullable Utf8Sequence text) {
-        return timestampTextType(timestampDriver, text == null ? null : text.asAsciiCharSequence());
     }
 
 

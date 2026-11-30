@@ -66,6 +66,44 @@ import static io.questdb.test.griffin.FunctionBindingHarness.parameter;
 
 public class FunctionBinderDateTest extends AbstractCairoTest {
     @Test
+    public void testInDeclaresMembershipAndTemporalReadings() {
+        // every IN holds when its key matches any element, and the IN over a TIMESTAMP or DATE key compares each element
+        // with the key, reading it exactly, and searches the intervals of its text; a comparison is no membership test
+        final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList("in");
+        Assert.assertTrue(overloads.size() > 1);
+        int temporalCount = 0;
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            final FunctionFactory factory = overloads.getQuick(i).getFactory();
+            Assert.assertTrue(factory.getSignature(), factory.isMembershipTest());
+            if (factory.isIntervalSearch()) {
+                temporalCount++;
+                Assert.assertEquals(-1, factory.getComparedTimestampIndex(0));
+                for (int index = 1; index < 4; index++) {
+                    Assert.assertEquals(0, factory.getComparedTimestampIndex(index));
+                    Assert.assertEquals(TemporalReading.EXACT, factory.getTemporalReading(index));
+                }
+            } else {
+                Assert.assertEquals(factory.getSignature(), -1, factory.getComparedTimestampIndex(1));
+            }
+        }
+        Assert.assertEquals(1, temporalCount);
+        Assert.assertFalse(comparisonFactory("=", ColumnType.TIMESTAMP, 2).isMembershipTest());
+        final ObjList<FunctionFactoryDescriptor> equalities = engine.getFunctionFactoryCache().getOverloadList("=");
+        boolean isSymbolTimestampFound = false;
+        for (int i = 0, n = equalities.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = equalities.getQuick(i);
+            if (overload.getSigArgCount() == 2 && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0)) == ColumnType.SYMBOL
+                    && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == ColumnType.TIMESTAMP) {
+                // the symbol is compared with the timestamp, which the binder checks it spells
+                Assert.assertEquals(1, overload.getFactory().getComparedTimestampIndex(0));
+                Assert.assertEquals(0, overload.getFactory().getComparedTimestampIndex(1));
+                isSymbolTimestampFound = true;
+            }
+        }
+        Assert.assertTrue(isSymbolTimestampFound);
+    }
+
+    @Test
     public void testFormatterWorkersKeepSeparateBuffersAndFullPrecision() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());

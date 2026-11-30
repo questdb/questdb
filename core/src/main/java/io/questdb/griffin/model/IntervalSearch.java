@@ -26,9 +26,11 @@ package io.questdb.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
+import io.questdb.std.NumericException;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -36,10 +38,14 @@ import org.jetbrains.annotations.Nullable;
  * The intervals an interval IN searches, {@code key IN '<interval>'}, or a text element of an IN list over timestamps
  * that spells intervals rather than a timestamp, parsed once from the constant text at the key's precision: the
  * intervals themselves, or the compiled tick expression of a text with a date variable, which yields them for each
- * "now". The binder parses the text, and the Java filter, the JIT, interval extraction and the parquet row-group
- * pushdown all read the result, so they search the same intervals. Every function and interval model built from the
- * binding shares the result and reads it without changing it.
+ * "now". The binder parses the text, and the Java filter, interval extraction and the parquet row-group pushdown all
+ * read the result, so they search the same intervals; the JIT reads the search of an interval IN and leaves a list
+ * element that searches intervals to the Java filter. Every function and interval model built from the binding shares
+ * the result and reads it without changing it.
  * <p>
+ * The only element of an IN, when it is STRING or VARCHAR text, reads as intervals, see {@link #isSingleIntervalText},
+ * and a text element of a list, a SYMBOL included, reads as the instant it spells, else as intervals, see
+ * {@link #parseElement}: the binder reads a constant element so, and the list reads a runtime one so when it runs.
  * Text over a key reads a bare number as an epoch, see {@link #isEpochAllowed}, in the key's unit: milliseconds for a
  * DATE key, as a DATE reads a number, and the key's precision for a TIMESTAMP one.
  */
@@ -55,6 +61,23 @@ public final class IntervalSearch {
     }
 
     /**
+     * Appends to {@code out} the point at which an element of an IN list that spells {@code instant} matches the values
+     * of a key of {@code keyType}, at the precision of the key's intervals, see {@link ColumnType#getTimestampType}:
+     * NULL for NULL, the instant when a key value equals it, and nothing when none does, as the binder drops such an
+     * element.
+     *
+     * @throws io.questdb.cairo.ImplicitCastException when the instant lies outside the range of the key's precision
+     */
+    public static void addInstant(int keyType, ComparedInstant instant, LongList out) {
+        final TimestampDriver keyDriver = keyDriver(keyType);
+        final long ceil = instant.getCeil(keyDriver);
+        if (ceil == instant.getFloor(keyDriver)) {
+            final long point = ColumnType.getTimestampDriver(ColumnType.getTimestampType(keyType)).ceilFrom(ceil, keyDriver.getTimestampType());
+            out.add(point, point);
+        }
+    }
+
+    /**
      * Whether interval text over a key of {@code keyType} may spell an epoch number: a string literal over a TIMESTAMP
      * key reads a bare number as an invalid interval, while folded text, text over a DATE key and text bound later read
      * one as an epoch.
@@ -64,6 +87,31 @@ public final class IntervalSearch {
      */
     public static boolean isEpochAllowed(int keyType, boolean isStringLiteral) {
         return ColumnType.tagOf(keyType) != ColumnType.TIMESTAMP || !isStringLiteral;
+    }
+
+    /**
+     * Whether the element of an IN with {@code argumentCount} arguments, its key included, reads as the intervals it
+     * spells, see {@link #parse}: the only element, of STRING or VARCHAR type, as in {@code ts IN '2024-01'}. Any other
+     * element, the only one of SYMBOL type included, reads as an element of a list, see {@link #parseElement}.
+     */
+    public static boolean isSingleIntervalText(int argumentCount, int elementType) {
+        return argumentCount == 2 && ColumnType.isVarcharOrString(elementType);
+    }
+
+    /**
+     * The driver of the values of a TIMESTAMP, TIMESTAMP_NS or DATE key, which an element of an IN list over the key
+     * reads its instant with, see {@link ComparedInstant#ofText}: milliseconds for a DATE key.
+     */
+    public static TimestampDriver keyDriver(int keyType) {
+        return keyType == ColumnType.DATE ? MillisTimestampDriver.INSTANCE : ColumnType.getTimestampDriver(keyType);
+    }
+
+    /**
+     * The search of the intervals an element of an IN list over a key of {@code keyType} spells, see
+     * {@link #parseElement}, which it copies.
+     */
+    public static IntervalSearch ofElement(int keyType, LongList intervals) {
+        return new IntervalSearch(ColumnType.getTimestampType(keyType), new LongList(intervals), null);
     }
 
     /**
@@ -93,23 +141,43 @@ public final class IntervalSearch {
     }
 
     /**
-     * Parses a text element of an IN list over a key of {@code keyType} that spells intervals rather than a
-     * timestamp; the element matches the union of the intervals, which may be none. Returns null when the text spells
-     * no interval free of date variables.
+     * Reads the text of an element of an IN list over a key of {@code keyType} by the one rule every element of such a
+     * list reads by, whether a literal the binder reads or text the list reads when it runs: the instant the text spells
+     * as a comparison with the key reads it, see {@link ComparedInstant#ofText} with the {@link #keyDriver key's driver},
+     * so a year, a month or an ISO week is the instant it starts at, and over a DATE key an epoch number reads in
+     * milliseconds; any other text spells the intervals {@link #parseIntervals} reads, which the element matches the
+     * union of, which may be none. A date variable spells no element: its intervals would follow the clock, which only a
+     * single interval text does, see {@link #parse}.
      *
      * @param isStringLiteral whether the text is a string literal, see {@link #isEpochAllowed}
+     * @return true when the text spells an instant, which {@code instant} then holds; false when it spells intervals,
+     * which the method appends to {@code out}
+     * @throws SqlException at {@code position} when the text spells neither, with the message of the interval parser
      */
-    public static @Nullable IntervalSearch parseElement(int keyType, CairoConfiguration configuration, CharSequence text, boolean isStringLiteral) {
-        if (DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
-            return null;
-        }
-        final LongList intervals = new LongList();
+    public static boolean parseElement(
+            int keyType,
+            CairoConfiguration configuration,
+            @Nullable CharSequence text,
+            boolean isStringLiteral,
+            int position,
+            ComparedInstant instant,
+            LongList out,
+            StringSink sink
+    ) throws SqlException {
         try {
-            parseIntervals(keyType, configuration, text, isStringLiteral, 0, intervals, new StringSink());
-        } catch (SqlException e) {
-            return null;
+            instant.ofText(keyDriver(keyType), text);
+            return true;
+        } catch (NumericException ignore) {
+            // the text spells no instant, so it reads as intervals
         }
-        return new IntervalSearch(ColumnType.getTimestampType(keyType), intervals, null);
+        assert text != null : "NULL text spells the NULL instant";
+        if (DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
+            throw SqlException.position(position)
+                    .put("date variables are not supported in an element of an IN list, use them in IN with a single interval text: ")
+                    .put(text);
+        }
+        parseIntervals(keyType, configuration, text, isStringLiteral, position, out, sink);
+        return false;
     }
 
     /**
@@ -153,7 +221,7 @@ public final class IntervalSearch {
 
     /**
      * The sorted [lo, hi] pairs of a text without date variables, at least one but for a list element, see
-     * {@link #parseElement}, or null for a text with a date variable. Callers must not modify the list.
+     * {@link #ofElement}, or null for a text with a date variable. Callers must not modify the list.
      */
     public @Nullable LongList getIntervals() {
         return intervals;

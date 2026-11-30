@@ -55,6 +55,11 @@ public class InTimestampIntervalFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isMembershipTest() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

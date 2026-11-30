@@ -139,8 +139,8 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
-     * The intervals the binder parsed from the text of the constant, the right operand of an interval IN, see
-     * {@link #withIntervalSearch}; null for any other constant.
+     * The intervals the binder parsed from the text of the constant, the only text of an interval IN or a text element
+     * of an IN list that spells intervals, see {@link #withIntervalSearch}; null for any other constant.
      */
     public IntervalSearch getIntervalSearch() {
         return intervalSearch;
@@ -499,8 +499,9 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
-     * Records the intervals the text of the constant spells at the precision of the key of the interval IN the
-     * constant is the right operand of, which the Java filter and the JIT read instead of the text.
+     * Records the intervals the text of the constant spells at the precision of the key of the IN the constant is the
+     * only text of, or a list element of, see {@link IntervalSearch}, which the Java filter, interval extraction, the
+     * parquet pushdown and the JIT read instead of the text.
      */
     public ConstantExpression withIntervalSearch(IntervalSearch intervalSearch) {
         this.intervalSearch = intervalSearch;

@@ -205,7 +205,7 @@ public final class ParquetPushdownExtractor {
             collect(call.argumentAt(1), input, sourceIndexes, source);
         } else if (call.isOr()) {
             collectOr(call, input, sourceIndexes, source);
-        } else if ("in".equals(name) && call.getArgumentCount() >= 2) {
+        } else if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
             final int index = sourceIndex(call.argumentAt(0), input, sourceIndexes);
             if (index >= 0) {
                 collectIn(call, source, index);
@@ -228,16 +228,16 @@ public final class ParquetPushdownExtractor {
     }
 
     /**
-     * Collects an IN over the column at {@code index} of {@code source}. Over a TIMESTAMP or DATE column the IN reads
-     * text by its own rule: the binder parsed constant text that spells intervals into them, see
-     * {@link ConstantExpression#getIntervalSearch}, and the IN parses any other text when it runs. The condition reads
-     * those intervals and never the text, so an IN that searches intervals prunes by them, see
-     * {@link #collectIntervalIn}, and an IN over other text is not pushed.
+     * Collects an IN over the column at {@code index} of {@code source}. An IN that searches intervals, see
+     * {@link io.questdb.griffin.FunctionFactory#isIntervalSearch()}, reads text by its own rule: the binder parsed
+     * constant text that spells intervals into them, see {@link ConstantExpression#getIntervalSearch}, and the IN reads
+     * runtime text when it runs. The condition reads those intervals and never the text, so an IN that searches
+     * intervals prunes by them, see {@link #collectIntervalIn}, and an IN over runtime text is not pushed.
      */
     private void collectIn(FunctionExpression call, RecordMetadata source, int index) {
         final int type = source.getColumnType(index);
         final int count = call.getArgumentCount();
-        if (ColumnType.isTimestamp(type) || type == ColumnType.DATE) {
+        if (call.getOverload().getFactory().isIntervalSearch() && (ColumnType.isTimestamp(type) || type == ColumnType.DATE)) {
             boolean hasIntervals = false;
             for (int i = 1; i < count; i++) {
                 final BoundExpression element = call.argumentAt(i);

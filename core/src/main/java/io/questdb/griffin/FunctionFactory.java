@@ -261,14 +261,28 @@ public interface FunctionFactory {
     }
 
     /**
-     * Returns true if a call of the function searches the intervals that a constant text after its TIMESTAMP,
-     * TIMESTAMP_NS or DATE key spells, as {@code ts IN '2024-01'} does. The binder parses such text once, see
-     * {@link io.questdb.griffin.model.IntervalSearch}, and checks that each text element of a longer TIMESTAMP list
-     * spells a timestamp or an interval.
+     * Returns true if a call of the function searches the intervals that text after its TIMESTAMP, TIMESTAMP_NS or DATE
+     * key spells: the only element, of STRING or VARCHAR type, as {@code ts IN '2024-01'} does, or a text element of a
+     * list that spells no instant, as {@code '2024-03#Mon'} in {@code ts IN ('2024-03#Mon', '2024-05-01')} does, see
+     * {@link io.questdb.griffin.model.IntervalSearch#isSingleIntervalText}. The binder parses constant text once, see
+     * {@link io.questdb.griffin.model.IntervalSearch}, and the function reads runtime text by the same rule.
      *
      * @return true if a call of the function searches the intervals of its text
      */
     default boolean isIntervalSearch() {
+        return false;
+    }
+
+    /**
+     * Returns true if a call of the function holds when its first argument matches any of its other arguments, as IN
+     * does: equals one, or lies in one that is an interval. An argument compared with a TIMESTAMP or DATE first argument,
+     * see {@link #getComparedTimestampIndex}, that spells an instant no value of the first argument equals matches no
+     * row, so the binder drops it from the call, where a comparison of two values compares it as a distinct value; a
+     * call left with no argument that can match holds for no row.
+     *
+     * @return true if a call of the function holds when its first argument matches any other
+     */
+    default boolean isMembershipTest() {
         return false;
     }
 

@@ -62,6 +62,15 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
+     * The symbol is compared with the timestamp, which the binder checks it spells, see
+     * {@link FunctionFactory#getComparedTimestampIndex}.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        return 1 - index;
+    }
+
+    /**
      * The factory whose functions read a symbol that spells no timestamp as NULL, which an EXPIRE ROWS policy binds,
      * see {@link FunctionFactory#getPolicyVariant}. It reads any other symbol as this factory's functions do.
      */

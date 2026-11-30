@@ -1592,6 +1592,29 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testDateInElementsReadMilliseconds() throws Exception {
+        // A number over a DATE key is a DATE in milliseconds, as the Java filter and the parquet pushdown read it.
+        serialize("adate IN (1577836800000, 0)");
+        assertIR("(i64 1577836800000L)(i64 adate)(=)(i64 0L)(i64 adate)(=)(||)(ret)");
+        // So is an epoch number in text, also where a day filter rebuilds the text: 2020-01-01 is a Wednesday.
+        serialize("adate IN '1577836800000#Wed'");
+        assertIR("(i64 1577836800000L)(i64 adate)(=)(ret)");
+        serialize("adate IN ('1577836800000', '2020-01-02')");
+        assertIR("(i64 1577836800000L)(i64 adate)(=)(i64 1577923200000L)(i64 adate)(=)(||)(ret)");
+    }
+
+    @Test
+    public void testInListElementSearchIsDeclined() throws Exception {
+        // A text element of a list that spells intervals stays with the Java filter, for every key type.
+        for (String key : new String[]{"atimestamp", "atimestampns", "adate"}) {
+            // the position of IN in SELECT * FROM x WHERE <key> IN (...)
+            final int position = "SELECT * FROM x WHERE ".length() + key.length() + 1;
+            assertSerializeDeclined(key + " IN ('2020-01-01', '2020-01-[02..03]')", position, "unsupported JIT filter expression");
+            assertSerializeDeclined(key + " IN ('2020-01-[02..03]'::SYMBOL)", position, "unsupported JIT filter expression");
+        }
+    }
+
+    @Test
     public void testDateInIntervalCountThreshold() throws Exception {
         // The IN list threshold (10 by default) caps the interval count of an unparenthesised IN
         // over a DATE key, as it caps the parenthesised form's.
