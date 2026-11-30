@@ -173,6 +173,41 @@ public class JitFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnColumnNamedAndOverSubQueriesAndJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tb (k INT, \"and\" BOOLEAN)");
+            execute("INSERT INTO tb VALUES (1, true), (2, false)");
+            execute("CREATE TABLE tj (k INT)");
+            execute("INSERT INTO tj VALUES (1), (2)");
+            execute("CREATE VIEW v AS (SELECT a.* FROM tb a JOIN tj b ON a.k = b.k)");
+            drainWalAndViewQueues();
+            final String[] oneRowQueries = {
+                    "SELECT count(*) FROM tb WHERE \"and\"",
+                    "SELECT count(*) FROM (SELECT * FROM tb) x WHERE x.\"and\"",
+                    "SELECT count(*) FROM (SELECT a.* FROM tb a JOIN tj b ON a.k = b.k) x WHERE x.\"and\"",
+                    "SELECT count(*) FROM (SELECT a.* FROM tb a LEFT JOIN tj b ON a.k = b.k) x WHERE x.\"and\"",
+                    "SELECT count(*) FROM (SELECT a.* FROM tb a JOIN tj b ON a.k = b.k) x WHERE x.\"and\" AND x.k > 0",
+                    "WITH x AS (SELECT a.* FROM tb a JOIN tj b ON a.k = b.k) SELECT count(*) FROM x WHERE x.\"and\"",
+                    "SELECT count(*) FROM v WHERE v.\"and\"",
+                    "SELECT count(*) FROM (SELECT k, \"and\" AS flag FROM tb) x WHERE x.flag",
+                    "SELECT count(*) FROM tb a JOIN tj b ON a.k = b.k AND \"and\""
+            };
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode = SqlJitMode.JIT_MODE_DISABLED; mode >= SqlJitMode.JIT_MODE_ENABLED; mode--) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String query : oneRowQueries) {
+                        assertQuery(query).noLeakCheck().inferRandomAccess().expectSize().returns("count\n1\n");
+                    }
+                    assertQuery("SELECT count(*) FROM (SELECT a.* FROM tb a CROSS JOIN tj b) x WHERE x.\"and\"").noLeakCheck().inferRandomAccess().expectSize().returns("count\n2\n");
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
+            }
+        });
+    }
+
+    @Test
     public void testIntervalInJitParityForDateAndTimestamps() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

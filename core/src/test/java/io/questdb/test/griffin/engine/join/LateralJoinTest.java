@@ -8057,6 +8057,106 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralCorrelatedUnionCountBranchKeepsZeroCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (4, 4)");
+            execute("INSERT INTO t VALUES (1), (1)");
+            final String[] joins = {"JOIN", "LEFT JOIN", "CROSS JOIN"};
+            final boolean[] isSizeKnown = {true, false, true};
+            for (int i = 0; i < joins.length; i++) {
+                final String join = joins[i];
+                assertQuery("SELECT o.id, l.c FROM o " + join + " LATERAL (" +
+                        "SELECT count(*) c FROM t WHERE t.x = o.k UNION ALL SELECT 7L c FROM t WHERE t.x = o.k" +
+                        ") l ORDER BY o.id, l.c")
+                        .noLeakCheck()
+                        .expectSize(isSizeKnown[i])
+                        .returns("""
+                                id\tc
+                                1\t2
+                                1\t7
+                                1\t7
+                                4\t0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralOuterJoinOverCorrelatedScalarAggregateKeepsUnmatchedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT)");
+            execute("CREATE TABLE trades (id INT, x INT)");
+            execute("CREATE TABLE refunds (id INT, k INT)");
+            execute("INSERT INTO orders VALUES (1, 1), (2, 2)");
+            execute("INSERT INTO trades VALUES (10, 1)");
+            execute("INSERT INTO refunds VALUES (100, 1), (101, 2)");
+            final String body = "SELECT t.c, r.id rid FROM (SELECT count(*)::int c FROM trades WHERE x = o.k) t %s refunds r ON t.c = r.k";
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("RIGHT JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            """);
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("FULL JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\t0\tnull
+                            """);
+            execute("INSERT INTO refunds VALUES (102, 0)");
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("RIGHT JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\tnull\t102
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\t0\t102
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralWithoutOnKeepsOuterRowsOfEmptyUncorrelatedBody() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE t1 (k INT)");
+            for (String on : new String[]{"", " ON true"}) {
+                assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT a.k FROM t1 a) l" + on + " ORDER BY o.id")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\tnull
+                                2\tnull
+                                """);
+            }
+            execute("INSERT INTO t1 VALUES (5)");
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT a.k FROM t1 a) l ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t5
+                            2\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testLeftLateralWindowFunctionBodyNotCompensated() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
