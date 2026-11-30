@@ -133,15 +133,6 @@ final class PhysicalChoiceVerifier {
         return PhysicalProperties.rowBoundScan(plan) != null || PhysicalProperties.rowBoundLimit(plan) < Long.MAX_VALUE;
     }
 
-    private static boolean isBounded(SortPlan.Algorithm algorithm) {
-        return algorithm == SortPlan.Algorithm.LIMITED || algorithm == SortPlan.Algorithm.PRESORTED_LIMITED
-                || isCopiedLimited(algorithm) || isTopK(algorithm);
-    }
-
-    private static boolean isCopiedLimited(SortPlan.Algorithm algorithm) {
-        return algorithm == SortPlan.Algorithm.COPIED_LIMITED || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED;
-    }
-
     /**
      * Whether the join step records the input it hashes as operator planning settles it, see
      * {@link JoinInput#getBuildSide}: none for a step that is not a light hash join or for a LEFT or RIGHT one, and the
@@ -153,8 +144,8 @@ final class PhysicalChoiceVerifier {
      * input bounds it too, see {@link PhysicalProperties#hasRuntimeLimitsOf}. Where the row counts of tables give the
      * rows of both inputs, see {@link PhysicalProperties#rowCountScan}, one never holds more rows than the other, so it
      * leaves the choice to execution, {@link BuildSide#SMALLER}, only where such LIMITs differ between them. A step
-     * whose slave has a column no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}, and no random access
-     * hashes its master and streams the slave.
+     * whose slave nothing else carries hashes its master and streams the slave, see
+     * {@link OperatorPlanning#isMasterBuildForced}.
      */
     private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step) {
         if (!step.isAlgorithmDecided()) {
@@ -181,9 +172,8 @@ final class PhysicalChoiceVerifier {
                     || PhysicalProperties.rowCountScan(slave) == null
                     || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
             case SLAVE -> !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
-            case MASTER -> isMasterRandomAccess && (isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
-                    || PhysicalProperties.supportsRandomAccess(slave) != PhysicalProperties.Capability.YES
-                    && PlanToFactoryRules.copyRejectedColumn(slave.getOutput()) >= 0);
+            case MASTER -> isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
+                    || position > 0 && OperatorPlanning.isMasterBuildForced(join, position, step);
         };
     }
 
@@ -257,16 +247,17 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether a step of the join under a MASTER_SUFFIX LIMIT may let its smaller input drive it although the master's
-     * parallel filter returns the last rows of the master, whose suffix the LIMIT reads in master order.
+     * Whether a step of the join under a MASTER_SUFFIX LIMIT may emit its rows in another order than its master's, see
+     * {@link JoinInput#isMasterOrderLost}, although the master's parallel filter returns the last rows of the master,
+     * whose suffix the LIMIT reads in master order.
      */
-    private static boolean isMasterSuffixDrivenBySmaller(JoinPlan join) {
+    private static boolean isMasterSuffixOrderLost(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         if (PhysicalProperties.implementsLimit(ordered.getQuick(0).getInput()) == PhysicalProperties.Capability.NO) {
             return false;
         }
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            if (ordered.getQuick(i).isSmallerDriven()) {
+            if (ordered.getQuick(i).isMasterOrderLost()) {
                 return true;
             }
         }
@@ -402,11 +393,6 @@ final class PhysicalChoiceVerifier {
         return index >= 0 && input.getOutput().getColumnId(index) == columnId;
     }
 
-    private static boolean isTopK(SortPlan.Algorithm algorithm) {
-        return algorithm == SortPlan.Algorithm.LONG_TOP_K || algorithm == SortPlan.Algorithm.PARALLEL_TOP_K
-                || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K;
-    }
-
     /**
      * Whether a derived capability fails an input requirement: it is absent, or, once every physical choice is
      * recorded, the plan cannot confirm it.
@@ -455,14 +441,19 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Checks how the node reads its inputs, see {@link PlanToFactoryRules#inputAccess}: an input it decided to read by
-     * row id has random access, of its own or from its copy, and one it reads again
-     * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator builds into the node's factory
-     * carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
+     * Checks how the node reads its inputs: an input whose rows its algorithm copies, see
+     * {@link PlanToFactoryRules#isInputRowCopied}, has only columns a copy holds, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}; an input it decided to read by row id, see
+     * {@link PlanToFactoryRules#inputAccess}, has random access, of its own or from its copy; and one it reads again
+     * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator
+     * builds into the node's factory carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
      */
     private static String inputReads(LogicalPlan plan, boolean isPlanned) {
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
+            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input.getOutput()) >= 0) {
+                return PlanVerifier.INPUT_COPY;
+            }
             switch (PlanToFactoryRules.inputAccess(plan, i)) {
                 case BY_ROW_ID -> {
                     if (isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
@@ -637,13 +628,22 @@ final class PhysicalChoiceVerifier {
         return isValid ? null : PlanVerifier.DOMAIN_READ_ALGORITHM;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a fill: it reads the rows of a SAMPLE BY cursor exactly where
+     * its input is one that fills no bucket, reads the buckets in the order its input delivers only where the plan
+     * proves that order, and records how it sorts them, by row id of its input or by copies of its rows, exactly where
+     * it sorts them; {@link #inputReads} checks what each read needs of the input.
+     */
     static String fill(FillPlan fill, boolean isPlanned) {
         final FillPlan.Algorithm algorithm = fill.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final int inputTimestampIndex = PhysicalProperties.timestampIndex(fill.getChild());
-        if ((algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS) != OperatorPlanning.isSampleByRowsFill(fill)) {
+        final SortPlan.Algorithm sortAlgorithm = fill.getSortAlgorithm();
+        if ((algorithm == FillPlan.Algorithm.SAMPLE_BY_ROWS) != OperatorPlanning.isSampleByRowsFill(fill)
+                || (algorithm == FillPlan.Algorithm.SORTED) != (sortAlgorithm != null)
+                || sortAlgorithm != null && sortAlgorithm != SortPlan.Algorithm.LIGHT && sortAlgorithm != SortPlan.Algorithm.MATERIALIZED) {
             return PlanVerifier.FILL_ALGORITHM;
         }
         if (inputTimestampIndex == PhysicalProperties.UNKNOWN_TIMESTAMP) {
@@ -731,9 +731,7 @@ final class PhysicalChoiceVerifier {
             case SPLICE -> joinType == JoinKind.SPLICE;
             case MARKOUT -> position > 0 && PhysicalProperties.isMarkoutEligible(join, position, step, OrderProof.NONE);
             case NESTED_LOOP -> step.isNestedLoop();
-            case HASH -> joinType.isRelational() && step.isKeyed()
-                    && (PlanToFactoryRules.isSlaveEmptied(step) || PlanToFactoryRules.copyRejectedColumn(step.getInput().getOutput()) < 0);
-            case LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
+            case HASH, LIGHT_HASH -> joinType.isRelational() && step.isKeyed();
         };
         if (!isValid) {
             return PlanVerifier.JOIN_ALGORITHM;
@@ -804,24 +802,24 @@ final class PhysicalChoiceVerifier {
         final boolean isInput = OperatorPlanning.isInputLimit(sort != null ? sort.getChild() : limited);
         if ((application == LimitPlan.Application.INPUT) != isInput || isInput && !isScanLimited(sort != null ? sort.getChild() : limited, limit)
                 || (application == LimitPlan.Application.MASTER_SUFFIX) != (PlanToFactoryRules.masterSuffixScan(limit) != null)
-                || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixDrivenBySmaller(PlanToFactoryRules.masterSuffixJoin(limit))) {
+                || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixOrderLost(PlanToFactoryRules.masterSuffixJoin(limit))) {
             return PlanVerifier.LIMIT_APPLICATION;
         }
         final SortPlan.Algorithm algorithm = sort != null ? sort.getAlgorithm() : null;
-        if ((application == LimitPlan.Application.SORT) != isBounded(algorithm)) {
+        if ((application == LimitPlan.Application.SORT) != (algorithm != null && algorithm.isBounded())) {
             return PlanVerifier.LIMIT_APPLICATION;
         }
         if (sort == null || application != LimitPlan.Application.SORT) {
             return null;
         }
-        if (isCopiedLimited(algorithm)) {
+        if (algorithm.isRowCopied()) {
             return PhysicalProperties.supportsRandomAccess(sort.getChild()) == PhysicalProperties.Capability.YES
                     || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED && (!PhysicalProperties.isCopiedPresorted(sort, OrderProof.NONE)
                     || sort.isScanAgainstOrder() != PhysicalProperties.isScanAgainstOrder(sort))
                     ? PlanVerifier.LIMIT_APPLICATION : null;
         }
         return algorithm == SortPlan.Algorithm.PRESORTED_LIMITED && !PhysicalProperties.isTimestampOrdered(sort, OrderProof.NONE)
-                || isTopK(algorithm) && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
+                || algorithm.isTopK() && !OperatorPlanning.isTopKCount(limit.getLo(), limit.getHi())
                 ? PlanVerifier.LIMIT_APPLICATION : null;
     }
 
@@ -895,14 +893,12 @@ final class PhysicalChoiceVerifier {
      * Checks the merge operator planning records for a set operation: only a UNION ALL merges its branches, by the
      * column {@link PhysicalProperties#mergeColumnIndex} names, in the order the plan proves its left branch emits, see
      * {@link PhysicalProperties#orderOf}, and its right branch too, unless the merge sorts that branch, which only a merge
-     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows, by row id or by copies of rows whose
-     * columns a copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}.
+     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows, by row id or by copies of the rows.
      */
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
         if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
-                || rightSort != null && rightSort.isRowCopied() && PlanToFactoryRules.copyRejectedColumn(operation.getRight().getOutput()) >= 0) {
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
             return PlanVerifier.SET_OPERATION_MERGE;
         }
         if (!operation.isMerged()) {
@@ -922,9 +918,7 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the algorithm operator planning records for a sort: one that builds no sort is the one the input delivers,
      * see {@link PhysicalProperties#deliveredSortAlgorithm}, which declares the sort's designated timestamp only for a
-     * consumer that requires it; one that keeps copies of the rows reads an input whose columns a copy holds, see
-     * {@link PlanToFactoryRules#copyRejectedColumn}; a bounded one sorts under a LIMIT, and the filtered parallel top-K
-     * steals a filter.
+     * consumer that requires it; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
      */
     static String sort(SortPlan sort, boolean isPlanned) {
         final SortPlan.Algorithm algorithm = sort.getAlgorithm();
@@ -933,8 +927,7 @@ final class PhysicalChoiceVerifier {
         }
         return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
                 algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
-                || algorithm.isRowCopied() && PlanToFactoryRules.copyRejectedColumn(sort.getChild().getOutput()) >= 0
-                || isBounded(algorithm) && !sort.isLimited()
+                || algorithm.isBounded() && !sort.isLimited()
                 || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;
     }
@@ -972,7 +965,6 @@ final class PhysicalChoiceVerifier {
         }
         return (algorithm == WindowPlan.Algorithm.STREAMING) != isStreamed
                 || algorithm == WindowPlan.Algorithm.CACHED_LIGHT && !OperatorPlanning.isCachedLightShape(window)
-                || algorithm == WindowPlan.Algorithm.CACHED && PlanToFactoryRules.copyRejectedColumn(window.getChild().getOutput()) >= 0
                 ? PlanVerifier.WINDOW_ALGORITHM : null;
     }
 

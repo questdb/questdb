@@ -460,8 +460,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     /**
      * Reads a dynamic bound at the precision of the intervals into {@link #dynamicCeil} and {@link #dynamicFloor}, the
      * first and the last value of that precision not before and not after the instant the bound spells: a sub-query's
-     * timestamp, or a function's from its ceiling to its value, see {@link Function#getTimestampCeil}, as text a
-     * comparison reads at the precision of the designated timestamp spells them.
+     * timestamp, or a function's from its ceiling to its value, see {@link TimestampDriver#ceilOf}, as text a comparison
+     * reads at the precision of the designated timestamp spells them.
      */
     private void readDynamicBound(Function dynamicFunction, int functionType, SqlExecutionContext sqlExecutionContext, int positionIndex)
             throws SqlException {
@@ -477,7 +477,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
         final int valueType = ColumnType.getTimestampType(functionType);
         final long value = dynamicFunction.getTimestamp(null);
-        dynamicCeil = timestampDriver.ceilFrom(dynamicFunction.getTimestampCeil(value), valueType);
+        dynamicCeil = timestampDriver.ceilOf(dynamicFunction, value, valueType);
         dynamicFloor = timestampDriver.floorFrom(value, valueType);
     }
 

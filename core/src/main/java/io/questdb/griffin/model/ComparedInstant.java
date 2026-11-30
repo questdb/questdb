@@ -25,34 +25,75 @@
 package io.questdb.griffin.model;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * An instant a comparison compares with a TIMESTAMP or DATE operand, at the precision that spells it, which may be finer
- * than the operand's. {@link #ofText} reads text by the one rule every such comparison reads text by: the binder reads a
- * text literal by it, a DATE parameter reads a text literal by it, and the conversion of runtime-constant text reads its
- * text by it once per cursor, see {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}, so a text and
- * the same text bound at runtime read alike.
+ * than the operand's. {@link #ofText} is the one rule by which a comparison reads text: the binder reads a text constant
+ * by it once, the conversion of the text a comparison reads, see
+ * {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}, reads runtime-constant text by it once per
+ * cursor and the text of a column on every row, and a CASE over a TIMESTAMP or DATE key reads its WHEN text by it, so a
+ * literal, a bind variable, a constant a rewrite substitutes and a column read alike. A caller reads text for an operand
+ * at the driver of the operand's type, see {@link #getDriver}.
  * <p>
  * Text spells an instant as a timestamp literal does ({@link TimestampDriver#parseFloorLiteral}): a year, a month, a
  * date, or a date and a time to any fraction of a second, in UTC or at a zone offset, or an ISO week. A bare number
  * of four digits spells the year, and NULL text reads as NULL. The text reads at the precision a TIMESTAMP literal is
  * typed at, whatever the operand's: in nanoseconds when it spells a fraction finer than microseconds that the
- * nanosecond range holds, otherwise in microseconds, see {@link FunctionResolver#getAdaptiveTimestampType}. Text
- * compared with a TIMESTAMP spells an instant only so. Text compared with a DATE that spells no timestamp literal
- * spells, in milliseconds, the instant DATE text has always spelled, see
- * {@link TimestampDriver#parseImplicitCast(CharSequence)}: an epoch number of milliseconds, or a PostgreSQL date with a
- * zone name. A comparison reads the instant at its operand's precision as {@link io.questdb.griffin.TemporalReading}
- * says, from the last operand value not after it, {@link #getFloor}, and the first not before it, {@link #getCeil}; a
- * TIMESTAMP_NS operand cannot hold an instant outside its range, see {@link TimestampDriver#ceilFrom}.
+ * nanosecond range holds, otherwise in microseconds, see {@link #getAdaptiveTimestampType}. Text compared with a
+ * TIMESTAMP spells an instant only so. Text compared with a DATE that spells no timestamp literal spells, in
+ * milliseconds, the instant DATE text has always spelled, see {@link TimestampDriver#parseImplicitCast(CharSequence)}:
+ * an epoch number of milliseconds, or a PostgreSQL date with a zone name. A comparison reads the instant at its
+ * operand's precision as {@link io.questdb.griffin.TemporalReading} says, from the last operand value not after it,
+ * {@link #getFloor}, and the first not before it, {@link #getCeil}; a TIMESTAMP_NS operand cannot hold an instant
+ * outside its range, see {@link TimestampDriver#ceilFrom}. Reading text allocates nothing: text that spells no instant
+ * throws the flyweight {@link NumericException}.
  */
 public final class ComparedInstant {
+    private static final int FIRST_NANO_YEAR = 1677;
+    private static final int LAST_NANO_YEAR = 2262;
     private int type;
     private long value;
+
+    /**
+     * The precision a timestamp literal is typed at: TIMESTAMP_NS when the text spells a fraction finer than
+     * microseconds that the nanosecond range holds, otherwise {@code type}.
+     */
+    public static int getAdaptiveTimestampType(@Nullable CharSequence text, int type) {
+        final int year = extractYear(text);
+        if (text == null || !isNanoText(text, year)) {
+            return type;
+        }
+        if (isEdgeNanoYear(year)) {
+            try {
+                NanosTimestampDriver.INSTANCE.parseFloorLiteral(text);
+            } catch (NumericException e) {
+                return type;
+            }
+        }
+        return ColumnType.TIMESTAMP_NANO;
+    }
+
+    /**
+     * The driver of the precision of a TIMESTAMP or DATE operand: milliseconds for a DATE.
+     */
+    public static TimestampDriver getDriver(int operandType) {
+        return operandType == ColumnType.DATE ? MillisTimestampDriver.INSTANCE : ColumnType.getTimestampDriver(operandType);
+    }
+
+    /**
+     * Whether the nanosecond range does not hold every instant of the year.
+     */
+    public static boolean isBeyondNanoRange(int year) {
+        return year <= FIRST_NANO_YEAR || year >= LAST_NANO_YEAR;
+    }
 
     /**
      * The first value at the driver's precision not before the instant; NULL for NULL.
@@ -92,6 +133,13 @@ public final class ComparedInstant {
     }
 
     /**
+     * NULL, at the driver's type.
+     */
+    public ComparedInstant ofNull(TimestampDriver driver) {
+        return of(Numbers.LONG_NULL, driver.getTimestampType());
+    }
+
+    /**
      * The instant text that a comparison compares with values of the driver's type spells, see the class comment.
      *
      * @throws NumericException when the text spells no instant
@@ -100,9 +148,18 @@ public final class ComparedInstant {
         if (text == null) {
             return ofNull(driver);
         }
-        final int literalType = FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
+        final int year = extractYear(text);
         try {
-            return of(ColumnType.getTimestampDriver(literalType).parseFloorLiteral(text), literalType);
+            if (isNanoText(text, year)) {
+                try {
+                    return of(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
+                } catch (NumericException e) {
+                    if (!isEdgeNanoYear(year)) {
+                        throw e;
+                    }
+                }
+            }
+            return of(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
         } catch (NumericException e) {
             if (driver.getTimestampType() != ColumnType.DATE) {
                 throw e;
@@ -112,9 +169,92 @@ public final class ComparedInstant {
     }
 
     /**
-     * NULL, at the driver's type.
+     * {@link #ofText(TimestampDriver, CharSequence)} for VARCHAR text.
+     *
+     * @throws NumericException when the text spells no instant
      */
-    public ComparedInstant ofNull(TimestampDriver driver) {
-        return of(Numbers.LONG_NULL, driver.getTimestampType());
+    public ComparedInstant ofText(TimestampDriver driver, @Nullable Utf8Sequence text) throws NumericException {
+        if (text == null) {
+            return ofNull(driver);
+        }
+        // the digits, dots, spaces and T the precision reads are ASCII, which no byte of a multi-byte character spells
+        final CharSequence ascii = text.asAsciiCharSequence();
+        final int year = extractYear(ascii);
+        try {
+            if (isNanoText(ascii, year)) {
+                try {
+                    return of(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
+                } catch (NumericException e) {
+                    if (!isEdgeNanoYear(year)) {
+                        throw e;
+                    }
+                }
+            }
+            return of(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
+        } catch (NumericException e) {
+            if (driver.getTimestampType() != ColumnType.DATE) {
+                throw e;
+            }
+        }
+        return of(driver.parseImplicitCast(text), ColumnType.DATE);
+    }
+
+    /**
+     * The year the first four consecutive digits within the first ten characters spell, or -1.
+     */
+    private static int extractYear(@Nullable CharSequence text) {
+        if (text == null || text.length() < 4) {
+            return -1;
+        }
+        int digitCount = 0;
+        for (int i = 0, n = Math.min(text.length(), 10); i < n; i++) {
+            final char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                digitCount = 0;
+            } else if (++digitCount == 4) {
+                return (text.charAt(i - 3) - '0') * 1000 + (text.charAt(i - 2) - '0') * 100 + (text.charAt(i - 1) - '0') * 10 + c - '0';
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Whether the nanosecond range holds only part of the year.
+     */
+    private static boolean isEdgeNanoYear(int year) {
+        return year == FIRST_NANO_YEAR || year == LAST_NANO_YEAR;
+    }
+
+    /**
+     * Whether text in {@code year} spells a fraction of a second finer than microseconds in a year the nanosecond range
+     * holds, at least in part: more than six digits after the last dot, which no space or {@code T} follows.
+     */
+    private static boolean isNanoText(CharSequence text, int year) {
+        if (year < FIRST_NANO_YEAR || year > LAST_NANO_YEAR) {
+            return false;
+        }
+        int lastDot = -1;
+        for (int i = text.length() - 1; i > -1; i--) {
+            final char c = text.charAt(i);
+            if (c == '.') {
+                lastDot = i;
+                break;
+            }
+            if (c == ' ' || c == 'T') {
+                return false;
+            }
+        }
+        if (lastDot < 0) {
+            return false;
+        }
+        int digitCount = 0;
+        for (int i = lastDot + 1, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                break;
+            }
+            digitCount++;
+        }
+        return digitCount > 6;
     }
 }

@@ -265,7 +265,8 @@ final class SampleByBinder {
      * value where INSERT fails. A value the fill reads as it is, a numeric widening, keeps its type; any other pair
      * converts through its implicit cast function, such as INT to DECIMAL, or else folds through
      * {@link GroupByUtils#foldFillConstant}. STRING, VARCHAR and SYMBOL columns read any text value as it is. An array
-     * value stays as bound and its consumer casts it.
+     * value, which no constant holds, binds as the cast to the column's type that its implicit cast function performs,
+     * so the generator only instantiates it.
      */
     private BoundExpression bindFillConstant(
             BoundExpression value,
@@ -320,7 +321,8 @@ final class SampleByBinder {
                 }
             }
             if (ColumnType.isArray(targetType)) {
-                return value;
+                return fillType == targetType ? value : ctx.functionBinder.bindCall("cast", value.getPosition(), value,
+                        ctx.planNodes.types.next().of(targetType, value.getPosition()), ctx.emptySchema, executionContext);
             }
             return ctx.functionBinder.constant(fill, value.getPosition());
         } finally {

@@ -109,7 +109,7 @@ public class TimestampMonotonicInverter extends UntypedFunction {
      * empty case relies on the enclosing {@code INTERSECT_INTERVALS} to reduce the
      * result to the empty set. A NULL bound of a negated comparison matches every
      * row instead. A bound reads from its ceiling to its value at the output's
-     * precision, see {@link Function#getTimestampCeil}: an inclusive lower bound from
+     * precision, see {@link TimestampDriver#ceilOf}: an inclusive lower bound from
      * the first value not before it, a strict one past the last value not after it,
      * and an upper bound the other way round, so text the comparison reads exactly
      * bounds no value it does not spell.
@@ -227,7 +227,7 @@ public class TimestampMonotonicInverter extends UntypedFunction {
                 return Numbers.LONG_NULL;
             }
             final int timestampType = ColumnType.getTimestampType(type);
-            resolvedCeil = timestampDriver.ceilFrom(f.getTimestampCeil(v), timestampType);
+            resolvedCeil = timestampDriver.ceilOf(f, v, timestampType);
             return timestampDriver.floorFrom(v, timestampType);
         }
         // int and long bounds both read as long: IntFunction.getLong() widens and

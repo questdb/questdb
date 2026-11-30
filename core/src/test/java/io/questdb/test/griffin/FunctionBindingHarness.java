@@ -42,6 +42,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.bind.FunctionBinder;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.ExpressionNode;
@@ -234,6 +235,10 @@ public final class FunctionBindingHarness implements Closeable {
 
     public BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return binder.bindCall(name, position, base, input, executionContext);
+    }
+
+    public BoundExpression bindComparedValue(BoundExpression value, int operandType, TemporalReading reading) throws SqlException {
+        return binder.bindComparedValue(value, operandType, reading);
     }
 
     public ObjList<BoundExpression> getCallArguments() {

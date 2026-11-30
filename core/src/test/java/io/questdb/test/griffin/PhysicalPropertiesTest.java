@@ -213,7 +213,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                     final JoinInput step = join.getOrderedInputs().getQuick(1);
                     Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
                     Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
-                    Assert.assertFalse(step.isSmallerDriven());
+                    Assert.assertFalse(step.isMasterOrderLost());
                 });
             }
             final String emptyMaster = """

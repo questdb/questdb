@@ -27,7 +27,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TimestampDriver;
@@ -53,6 +52,7 @@ import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
@@ -233,6 +233,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     private final ObjObjHashMap<BoundExpression, CharSequence> constantTokens = new ObjObjHashMap<>();
     // List to collect predicates from AND chains for reordering
     private final ObjList<BoundExpression> collectedPredicates = new ObjList<>();
+    private final ComparedInstant comparedInstant = new ComparedInstant();
     // Memoizes containsFloatExpression() for the current predicate. See arithExprTypeCache.
     private final ObjIntHashMap<BoundExpression> containsFloatCache = new ObjIntHashMap<>(16, 0.5, NOT_CACHED);
     // Memoizes containsNarrowIntegerValue() for the current predicate. See arithExprTypeCache.
@@ -506,7 +507,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                     return false;
                 }
                 if (ColumnType.isTimestamp(type) && type != timestampType && (constant.getTimestampText() == null
-                        || FunctionResolver.getAdaptiveTimestampType(constant.getTimestampText(), timestampType) != timestampType
+                        || ComparedInstant.getAdaptiveTimestampType(constant.getTimestampText(), timestampType) != timestampType
                         || !isTimestampConvertible(constant.getLongValue(), type, timestampType))) {
                     return false;
                 }
@@ -4794,30 +4795,21 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
 
         if (Chars.isQuoted(token)) {
-            if (ColumnType.isTimestamp(predicateContext.columnType)) {
+            if (ColumnType.isTimestamp(predicateContext.columnType) || predicateContext.columnType == ColumnType.DATE) {
                 // The IR compares raw I8 values at the column's precision, so it takes only a
-                // literal that precision represents exactly.
-                final TimestampDriver driver = ColumnType.getTimestampDriver(predicateContext.columnType);
+                // literal that precision represents exactly, read as every comparison reads text.
+                final TimestampDriver driver = ComparedInstant.getDriver(predicateContext.columnType);
                 final CharSequence literal = GenericLexer.unquote(token);
                 final long value;
                 try {
-                    value = IntervalUtils.parseCeilLiteral(driver, literal);
-                    if (value != IntervalUtils.parseFloorLiteral(driver, literal)) {
+                    value = comparedInstant.ofText(driver, literal).getCeil(driver);
+                    if (value != comparedInstant.getFloor(driver)) {
                         throw SqlException.position(position).put("unsupported mixed-precision timestamp constant: ").put(token);
                     }
                 } catch (NumericException e) {
                     throw SqlException.invalidDate(token, position);
                 }
                 putOperand(offset, IMM, I8_TYPE, value);
-                return;
-            } else if (predicateContext.columnType == ColumnType.DATE) {
-                try {
-                    // This is a hack for DATA column type. We use a TIMESTAMP specific driver to
-                    // do the work and then derive millis
-                    putOperand(offset, IMM, I8_TYPE, MicrosTimestampDriver.INSTANCE.toDate(MicrosTimestampDriver.INSTANCE.parseQuotedLiteral(token)));
-                } catch (NumericException e) {
-                    throw SqlException.invalidDate(token, position);
-                }
                 return;
             } else if (predicateContext.columnType == ColumnType.IPv4) {
                 try {

@@ -1061,16 +1061,18 @@ public final class PhysicalProperties {
 
     /**
      * True when the input of a markout horizon sort, see {@link SortPlan#isMarkoutHorizon}, delivers the horizon order:
-     * the step of the join under the projections that compute the sort's key, which the {@code markout_horizon} hint
-     * names, runs the markout join, see {@link JoinInput.Algorithm#MARKOUT}. Any other algorithm emits the rows in no
-     * more than the order of the master. Adds to {@code proof}, when true, the steps of the join.
+     * the step the {@code markout_horizon} hint names, see {@link JoinInput#getMarkoutTimestampColumnId}, is the last
+     * step of the join under the projections that compute the sort's key and runs the markout join, see
+     * {@link JoinInput.Algorithm#MARKOUT}. Any other algorithm emits the rows in no more than the order of the master.
+     * Adds to {@code proof}, when true, the steps of the join.
      */
     private static boolean isMarkoutHorizonDelivered(SortPlan sort, OrderProof proof) {
         if (!sort.isMarkoutHorizon() || !(LogicalPlans.skipProjects(sort.getChild()) instanceof JoinPlan join)) {
             return false;
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        if (ordered.getQuick(ordered.size() - 1).getAlgorithm() != JoinInput.Algorithm.MARKOUT) {
+        final JoinInput last = ordered.getQuick(ordered.size() - 1);
+        if (last.getMarkoutTimestampColumnId() < 0 || last.getAlgorithm() != JoinInput.Algorithm.MARKOUT) {
             return false;
         }
         proof.addSteps(join, ordered.size());
@@ -1131,12 +1133,12 @@ public final class PhysicalProperties {
             if (joinType.isRelational()) {
                 final Capability isMarkout = markout(step);
                 final boolean isMasterNullExtended = joinType.isMasterNulling();
-                final boolean isSwappable = step.isSmallerDriven();
+                final boolean isMasterOrderLost = step.isMasterOrderLost();
                 final boolean isKeyed = step.isKeyed();
-                final Capability isJoinFollowingAdvice = isSwappable ? Capability.NO : isKeyed ? (isMasterNullExtended ? Capability.NO : isFollowingAdvice)
-                                                                                       : isMasterNullExtended ? capability(derive(step.getInput(), null), ORDER_ADVICE) : isFollowingAdvice;
+                final Capability isJoinFollowingAdvice = isMasterOrderLost ? Capability.NO : isKeyed ? (isMasterNullExtended ? Capability.NO : isFollowingAdvice)
+                                                                                             : isMasterNullExtended ? capability(derive(step.getInput(), null), ORDER_ADVICE) : isFollowingAdvice;
                 properties = joined(choose(isMarkout, Capability.YES, isJoinFollowingAdvice),
-                        choose(isMarkout, direction, isKeyed && isMasterNullExtended || isSwappable ? ScanDirection.OTHER : direction));
+                        choose(isMarkout, direction, isKeyed && isMasterNullExtended || isMasterOrderLost ? ScanDirection.OTHER : direction));
             } else {
                 properties = joined(isFollowingAdvice, direction);
             }
@@ -1253,7 +1255,7 @@ public final class PhysicalProperties {
 
     /**
      * Whether the step emits its rows in the order of its master, with the master's values: any step that neither
-     * NULL-extends its master nor lets the smaller input drive it, see {@link JoinInput#isSmallerDriven}, except a
+     * NULL-extends its master nor may emit its rows in another order, see {@link JoinInput#isMasterOrderLost}, except a
      * markout join, which emits them by the master's timestamp plus each offset. A SPLICE or key-less RIGHT or FULL step
      * still reports the direction of its timestamp, see {@link #join}, but the rows it NULL-extends break the order of
      * every master column.
@@ -1262,7 +1264,7 @@ public final class PhysicalProperties {
         if (step.getAlgorithm() == null) {
             return Capability.UNKNOWN;
         }
-        return Capability.of(step.getAlgorithm() != JoinInput.Algorithm.MARKOUT && !step.getJoinType().isMasterNulling() && !step.isSmallerDriven());
+        return Capability.of(step.getAlgorithm() != JoinInput.Algorithm.MARKOUT && !step.getJoinType().isMasterNulling() && !step.isMasterOrderLost());
     }
 
     private static int pageFrames(ScanPlan scan) {

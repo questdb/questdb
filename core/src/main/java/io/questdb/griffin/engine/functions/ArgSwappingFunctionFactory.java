@@ -112,7 +112,6 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 
-
     @Override
     public boolean supportImplicitCastCharToStr() {
         return delegate.supportImplicitCastCharToStr();

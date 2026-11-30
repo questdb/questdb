@@ -40,6 +40,7 @@ public final class FillPlan extends ForwardingPlan {
     private BoundExpression offset;
     private char periodUnit;
     private int periodUnitPosition;
+    private SortPlan.Algorithm sortAlgorithm;
     private long stride;
     private int timestampColumnId = -1;
     private BoundExpression timezone;
@@ -58,6 +59,7 @@ public final class FillPlan extends ForwardingPlan {
         offset = null;
         periodUnit = 0;
         periodUnitPosition = 0;
+        sortAlgorithm = null;
         stride = 0;
         timestampColumnId = -1;
         timezone = null;
@@ -106,6 +108,16 @@ public final class FillPlan extends ForwardingPlan {
 
     public int getPeriodUnitPosition() {
         return periodUnitPosition;
+    }
+
+    /**
+     * How a fill that sorts its buckets, see {@link Algorithm#SORTED}, sorts them, which operator planning records: by
+     * row id of its input, {@link SortPlan.Algorithm#LIGHT}, or by copies of its rows,
+     * {@link SortPlan.Algorithm#MATERIALIZED}; null for a fill of another algorithm and before planning.
+     */
+    public SortPlan.Algorithm getSortAlgorithm() {
+        checkPhysicalRead("FillPlan.sortAlgorithm");
+        return sortAlgorithm;
     }
 
     public IntList getSourceColumnIds() {
@@ -157,7 +169,15 @@ public final class FillPlan extends ForwardingPlan {
     }
 
     public void setAlgorithm(Algorithm algorithm) {
+        setAlgorithm(algorithm, null);
+    }
+
+    /**
+     * Records the algorithm and, for a fill that sorts its buckets, the sort, see {@link #getSortAlgorithm}.
+     */
+    public void setAlgorithm(Algorithm algorithm, SortPlan.Algorithm sortAlgorithm) {
         this.algorithm = algorithm;
+        this.sortAlgorithm = sortAlgorithm;
     }
 
     public void setFrom(BoundExpression from) {
@@ -194,6 +214,7 @@ public final class FillPlan extends ForwardingPlan {
         visitor.fact("algorithm", algorithm);
         visitor.fact("periodUnit", periodUnit);
         visitor.fact("periodUnitPosition", periodUnitPosition);
+        visitor.fact("sortAlgorithm", sortAlgorithm);
         visitor.fact("stride", stride);
     }
 

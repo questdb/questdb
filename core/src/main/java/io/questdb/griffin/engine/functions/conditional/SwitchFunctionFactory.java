@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.conditional;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
@@ -54,6 +53,7 @@ import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
@@ -74,7 +74,6 @@ import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 public class SwitchFunctionFactory implements FunctionFactory {
     private static final IntMethod GET_BYTE = SwitchFunctionFactory::getByte;
@@ -292,7 +291,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             return keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT ? null : Constants.getNullConstant(keyType);
         }
         if (isTemporal(keyType) && isTemporal(constantType) && keyType != constantType) {
-            final TimestampDriver driver = keyType == ColumnType.DATE ? MillisTimestampDriver.INSTANCE : ColumnType.getTimestampDriver(keyType);
+            final TimestampDriver driver = ComparedInstant.getDriver(keyType);
             if (!driver.isExactFrom(value, constantType)) {
                 return null;
             }
@@ -313,8 +312,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
 
     /**
      * The constant the switch looks the key up by for a WHEN constant, or null when no key value equals the WHEN
-     * constant. Integer and temporal constants, and timestamp text for a temporal key, convert exactly, as = compares
-     * them; a NULL matches no BOOLEAN, BYTE or SHORT key; any other constant takes the CASE value cast. The key is of
+     * constant. Integer and temporal constants convert exactly, as = compares them, and text for a temporal key reads by
+     * the rule = reads it by, see {@link ComparedInstant#ofText}; a NULL matches no BOOLEAN, BYTE or SHORT key; any other constant takes the CASE value cast. The key is of
      * the lookup type, which differs from the key type only for a FLOAT key, looked up as DOUBLE. Throws the error of
      * the lookup when the key type has none or the constant does not convert to it.
      */
@@ -367,14 +366,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
             }
             if (isTemporal(keyType) && ColumnType.isVarcharOrString(constantType)) {
                 final CharSequence text = constant.getStrA(null);
-                try (Function timestamp = parseTimestamp(text)) {
-                    if (timestamp != null) {
-                        return getIntegralKey(keyType, timestamp.getType(), timestamp.getTimestamp(null));
-                    }
-                }
-                if (text != null) {
+                final ComparedInstant instant;
+                try {
+                    instant = new ComparedInstant().ofText(ComparedInstant.getDriver(keyType), text);
+                } catch (NumericException e) {
                     throw ImplicitCastException.inconvertibleValue(text, constantType, keyType).position(position);
                 }
+                return getIntegralKey(keyType, instant.getType(), instant.getValue());
             } else if ((keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT) && isText(constantType) && constant.getStrA(null) == null) {
                 return null;
             }
@@ -429,18 +427,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
             case ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> true;
             default -> false;
         };
-    }
-
-    /**
-     * The TIMESTAMP constant text converts to when = compares it with a TIMESTAMP or DATE, or null when the text
-     * spells no timestamp.
-     */
-    private static @Nullable Function parseTimestamp(@Nullable CharSequence text) {
-        try {
-            return FunctionResolver.timestampConstant(text, ColumnType.TIMESTAMP_MICRO);
-        } catch (NumericException e) {
-            return null;
-        }
     }
 
     private static void readKey(int keyType, Function key) {

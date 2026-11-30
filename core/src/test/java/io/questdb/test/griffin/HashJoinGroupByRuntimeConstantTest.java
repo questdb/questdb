@@ -103,8 +103,9 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     @Test
     public void testProjectedConstantTextComparesAsLiteral() throws Exception {
         // The fused plan reads a text constant that a projection over the join computes in place of the projected
-        // column; compared with a DATE, TIMESTAMP or TIMESTAMP_NS, the text reads as the same text written there as a
-        // literal, text finer than the column included, rather than truncated to the column's precision.
+        // column, and the plan the fusion is off for reads the column on every row; compared with a DATE, TIMESTAMP or
+        // TIMESTAMP_NS, the text reads in both as the same text written there as a literal, text finer than the column
+        // included, rather than truncated to the column's precision.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE p (id INT, d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -130,27 +131,32 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
             };
             final String[] joins = {"JOIN", "LEFT JOIN"};
             final SqlExecutionContextImpl context = bindingContext();
-            for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
-                context.setJitMode(jit);
-                for (String[] text : texts) {
-                    final String start = "'" + text[1] + "'";
-                    final String end = "'" + text[2] + "'";
-                    for (String predicate : predicates) {
-                        final String condition = predicate.replace("#", text[0]);
-                        for (String join : joins) {
-                            final String query = "SELECT g, count() n, sum(CASE WHEN # THEN 1 ELSE 0 END) k FROM (SELECT r.g, p.d, p.t2, p.tn~ FROM r "
-                                    + join + " p ON r.id = p.id) ORDER BY g";
-                            final String substituted = query.replace("~", ", " + start + " s, " + end + " e")
-                                    .replace("#", condition.replace(":s", "s").replace(":e", "e"));
-                            final String literal = query.replace("~", "").replace("#", condition.replace(":s", start).replace(":e", end));
-                            final String expected;
-                            try (RecordCursorFactory factory = engine.select(literal, context)) {
-                                expected = result(factory, context);
-                            }
-                            try (RecordCursorFactory factory = engine.select(substituted, context)) {
-                                assertFusedPlan(substituted, factory, context);
-                                Assert.assertEquals(substituted, expected, result(factory, context));
-                                Assert.assertEquals(substituted, expected, result(factory, context));
+            for (boolean isFused : new boolean[]{true, false}) {
+                context.setParallelHashJoinGroupByEnabled(isFused);
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    context.setJitMode(jit);
+                    for (String[] text : texts) {
+                        final String start = "'" + text[1] + "'";
+                        final String end = "'" + text[2] + "'";
+                        for (String predicate : predicates) {
+                            final String condition = predicate.replace("#", text[0]);
+                            for (String join : joins) {
+                                final String query = "SELECT g, count() n, sum(CASE WHEN # THEN 1 ELSE 0 END) k FROM (SELECT r.g, p.d, p.t2, p.tn~ FROM r "
+                                        + join + " p ON r.id = p.id) ORDER BY g";
+                                final String literal = query.replace("~", "").replace("#", condition.replace(":s", start).replace(":e", end));
+                                final String expected;
+                                try (RecordCursorFactory factory = engine.select(literal, context)) {
+                                    expected = result(factory, context);
+                                }
+                                for (String cast : new String[]{"", "::VARCHAR"}) {
+                                    final String substituted = query.replace("~", ", " + start + cast + " s, " + end + cast + " e")
+                                            .replace("#", condition.replace(":s", "s").replace(":e", "e"));
+                                    try (RecordCursorFactory factory = engine.select(substituted, context)) {
+                                        Assert.assertEquals(substituted, isFused, plan(factory, context).contains("Hash Join Group By"));
+                                        Assert.assertEquals(substituted, expected, result(factory, context));
+                                        Assert.assertEquals(substituted, expected, result(factory, context));
+                                    }
+                                }
                             }
                         }
                     }

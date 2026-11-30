@@ -24,7 +24,14 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -69,6 +76,49 @@ public class SampleByBindValidationTest extends AbstractCairoTest {
             {"SELECT ts, sum(x) s FROM t SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR TIME ZONE rnd_str('a')", "rnd_str",
                     "timezone must be a constant expression of STRING or CHAR type"},
     };
+
+    @Test
+    public void testArrayFillValueBindsItsCast() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            final int arrayType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+            final String[] fills = {"'{9.0}'", "ARRAY[9.0]"};
+            for (String fill : fills) {
+                final boolean isCast = fill.indexOf('\'') == 0;
+                final String calendar = "SELECT ts, array_elem_sum(arr) a FROM t SAMPLE BY 1h FILL(" + fill + ")";
+                final String firstObservation = calendar + " ALIGN TO FIRST OBSERVATION";
+                final String linear = "SELECT ts, sum(x) s, array_elem_sum(arr) a FROM t SAMPLE BY 1h FILL(LINEAR, " + fill + ")";
+                for (String sql : new String[]{calendar, firstObservation}) {
+                    PlanShape.assertPlanned(engine, sqlExecutionContext, sql, FillPlan.class,
+                            plan -> assertFillValue(plan.getValues().getQuick(0), arrayType, isCast));
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .returns("""
+                                    ts	a
+                                    2024-01-01T00:00:00.000000Z	[1.0]
+                                    2024-01-01T01:00:00.000000Z	[9.0]
+                                    2024-01-01T02:00:00.000000Z	[9.0]
+                                    2024-01-01T03:00:00.000000Z	[2.0]
+                                    """);
+                }
+                PlanShape.assertPlanned(engine, sqlExecutionContext, linear, SampleByPlan.class,
+                        plan -> assertFillValue(plan.getFillValues().getQuick(1), arrayType, isCast));
+                assertQuery(linear)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts	s	a
+                                2024-01-01T00:00:00.000000Z	1.0	[1.0]
+                                2024-01-01T01:00:00.000000Z	1.3333333333333333	[9.0]
+                                2024-01-01T02:00:00.000000Z	1.6666666666666667	[9.0]
+                                2024-01-01T03:00:00.000000Z	2.0	[2.0]
+                                """);
+            }
+        });
+    }
 
     @Test
     public void testErrorInCreateView() throws Exception {
@@ -181,6 +231,11 @@ public class SampleByBindValidationTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z	[2.0]
                             """);
         });
+    }
+
+    private static void assertFillValue(BoundExpression value, int type, boolean isCast) {
+        Assert.assertEquals(ColumnType.nameOf(type), ColumnType.nameOf(value.getDataType()));
+        Assert.assertEquals(isCast, value instanceof FunctionExpression call && Chars.equals("cast", call.getName()));
     }
 
     private static void createTable() throws Exception {

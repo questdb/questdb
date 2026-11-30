@@ -26,7 +26,6 @@ package io.questdb.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
@@ -69,7 +68,7 @@ public final class IntervalSearch {
      * @throws io.questdb.cairo.ImplicitCastException when the instant lies outside the range of the key's precision
      */
     public static void addInstant(int keyType, ComparedInstant instant, LongList out) {
-        final TimestampDriver keyDriver = keyDriver(keyType);
+        final TimestampDriver keyDriver = ComparedInstant.getDriver(keyType);
         final long ceil = instant.getCeil(keyDriver);
         if (ceil == instant.getFloor(keyDriver)) {
             final long point = ColumnType.getTimestampDriver(ColumnType.getTimestampType(keyType)).ceilFrom(ceil, keyDriver.getTimestampType());
@@ -96,14 +95,6 @@ public final class IntervalSearch {
      */
     public static boolean isSingleIntervalText(int argumentCount, int elementType) {
         return argumentCount == 2 && ColumnType.isVarcharOrString(elementType);
-    }
-
-    /**
-     * The driver of the values of a TIMESTAMP, TIMESTAMP_NS or DATE key, which an element of an IN list over the key
-     * reads its instant with, see {@link ComparedInstant#ofText}: milliseconds for a DATE key.
-     */
-    public static TimestampDriver keyDriver(int keyType) {
-        return keyType == ColumnType.DATE ? MillisTimestampDriver.INSTANCE : ColumnType.getTimestampDriver(keyType);
     }
 
     /**
@@ -143,8 +134,8 @@ public final class IntervalSearch {
     /**
      * Reads the text of an element of an IN list over a key of {@code keyType} by the one rule every element of such a
      * list reads by, whether a literal the binder reads or text the list reads when it runs: the instant the text spells
-     * as a comparison with the key reads it, see {@link ComparedInstant#ofText} with the {@link #keyDriver key's driver},
-     * so a year, a month or an ISO week is the instant it starts at, and over a DATE key an epoch number reads in
+     * as a comparison with the key reads it, see {@link ComparedInstant#ofText} with {@link ComparedInstant#getDriver the
+     * key's driver}, so a year, a month or an ISO week is the instant it starts at, and over a DATE key an epoch number reads in
      * milliseconds; any other text spells the intervals {@link #parseIntervals} reads, which the element matches the
      * union of, which may be none. A date variable spells no element: its intervals would follow the clock, which only a
      * single interval text does, see {@link #parse}.
@@ -165,7 +156,7 @@ public final class IntervalSearch {
             StringSink sink
     ) throws SqlException {
         try {
-            instant.ofText(keyDriver(keyType), text);
+            instant.ofText(ComparedInstant.getDriver(keyType), text);
             return true;
         } catch (NumericException ignore) {
             // the text spells no instant, so it reads as intervals

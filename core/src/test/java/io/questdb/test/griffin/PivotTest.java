@@ -4429,6 +4429,18 @@ public class PivotTest extends AbstractSqlParserTest {
                 assertQuery("SELECT * FROM tt PIVOT (count() c FOR " + key + " IN ('2024-01' AS a) GROUP BY g)")
                         .expectSize()
                         .returns(one.replace("\tc", "\ta_c"));
+                // SYMBOL and VARCHAR text reads as STRING text does
+                for (String cast : new String[]{"::SYMBOL", "::VARCHAR"}) {
+                    assertQuery("SELECT * FROM tt PIVOT (count() c FOR " + key + " IN ('2024-01'" + cast + " AS a) GROUP BY g)")
+                            .expectSize()
+                            .returns(one.replace("\tc", "\ta_c"));
+                    assertQuery("SELECT * FROM tt PIVOT (count() FOR " + key + " IN ('2024-01'" + cast + " AS a, '2024-02'" + cast + " AS b) GROUP BY g)")
+                            .expectSize()
+                            .returns("""
+                                    g\ta\tb
+                                    g1\t1\t0
+                                    """);
+                }
                 assertQuery("SELECT g, count() c FROM tt WHERE " + key + " = '2024-01' GROUP BY g")
                         .expectSize()
                         .returns(one);
@@ -4467,6 +4479,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 final String count = "SELECT * FROM tt PIVOT (count() FOR " + key + " IN ('2024-01', '2024-01-01;1d'))";
                 assertQuery(count).fails(count.lastIndexOf("'2024"), intervalError);
             }
+            // a DATE key reads the epoch milliseconds and zone names = reads: 1704067200000 is 2024-01-01
+            assertQuery("SELECT * FROM tt PIVOT (count() c FOR dt IN ('1704067200000' AS a, '2024-01-05 10:00:00UTC' AS b) GROUP BY g)")
+                    .expectSize()
+                    .returns("""
+                            g\ta_c\tb_c
+                            g1\t1\t1
+                            """);
+            assertQuery("SELECT g, count(CASE WHEN dt = '1704067200000' THEN 1 END) a_c, count(CASE WHEN dt = '2024-01-05 10:00:00UTC' THEN 1 END) b_c "
+                    + "FROM tt WHERE dt = '1704067200000' OR dt = '2024-01-05 10:00:00UTC' GROUP BY g")
+                    .expectSize()
+                    .returns("""
+                            g\ta_c\tb_c
+                            g1\t1\t1
+                            """);
             assertQuery("SELECT * FROM tt PIVOT (count() FOR ts IN (SELECT '2024-01' FROM long_sequence(1)))")
                     .noRandomAccess()
                     .expectSize()

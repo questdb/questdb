@@ -30,7 +30,6 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TimestampDriver;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
@@ -669,24 +668,6 @@ public final class IntervalUtils {
     }
 
     /**
-     * The first value at the driver's precision that is not before a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseCeilLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.ceilFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
-    }
-
-    /**
-     * The last value at the driver's precision that is not after a timestamp literal, which may be
-     * finer than the driver.
-     */
-    public static long parseFloorLiteral(TimestampDriver timestampDriver, CharSequence literal) throws NumericException {
-        final int textTimestampType = timestampTextType(timestampDriver, literal);
-        return timestampDriver.floorFrom(parseTimestampText(textTimestampType, literal), textTimestampType);
-    }
-
-    /**
      * Parses a TICK (Temporal Interval Calendar Kit) interval string with bracket expansion,
      * timezone support, and duration suffixes. This method is the main entry point for parsing
      * complex interval expressions that can expand to multiple disjoint time intervals.
@@ -1306,17 +1287,6 @@ public final class IntervalUtils {
         }
     }
 
-    /**
-     * The value of text compared with values of another precision, at the precision the text spells; NULL for NULL
-     * text.
-     *
-     * @param textTimestampType the precision the text spells, {@link #timestampTextType}
-     * @throws NumericException when the text spells no timestamp
-     */
-    public static long parseTimestampText(int textTimestampType, @Nullable CharSequence text) throws NumericException {
-        return ColumnType.getTimestampDriver(textTimestampType).parseFloorLiteral(text);
-    }
-
     public static void replaceHiLoInterval(long lo, long hi, int period, char periodType, int periodCount, short operation, LongList out) {
         int lastIndex = out.size() - 4;
         out.setQuick(lastIndex, lo);
@@ -1372,18 +1342,6 @@ public final class IntervalUtils {
     public static void subtract(LongList intervals, int divider) {
         IntervalUtils.invert(intervals, divider);
         IntervalUtils.intersectInPlace(intervals, divider);
-    }
-
-    /**
-     * The precision text compared with values of the driver's precision spells, at which
-     * {@link #parseTimestampText} parses it: the driver's for NULL text and for a nanosecond driver, otherwise
-     * nanoseconds when the text spells a fraction finer than microseconds in the nanosecond range, else
-     * microseconds.
-     */
-    public static int timestampTextType(TimestampDriver timestampDriver, @Nullable CharSequence text) {
-        return text == null || ColumnType.isTimestampNano(timestampDriver.getTimestampType())
-                ? timestampDriver.getTimestampType()
-                : FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
     }
 
 
@@ -4395,7 +4353,7 @@ public final class IntervalUtils {
             return false;
         }
         try {
-            return FunctionResolver.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
+            return ComparedInstant.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
         } catch (NumericException e) {
             return true;
         }

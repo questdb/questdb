@@ -669,11 +669,19 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testFillInputOrderWithoutProvenBucketOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (s STRING, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            assertAlgorithmContradicts("SELECT g1.ts, g1.sym, first(g1.x) f FROM grouped g1 ASOF JOIN grouped g2 SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR",
-                    FillPlan.class, fill -> {
-                        Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
-                        fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
-                    }, PlanVerifier.FILL_ALGORITHM);
+            final String sorted = "SELECT g1.ts, g1.sym, first(g1.x) f FROM grouped g1 ASOF JOIN grouped g2 SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR";
+            assertAlgorithmContradicts(sorted, FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
+            }, PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts("SELECT ts, sym, first(x) f FROM grouped SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR", FillPlan.class, fill -> {
+                Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm());
+                Assert.assertNull(fill.getSortAlgorithm());
+                fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER, SortPlan.Algorithm.LIGHT);
+            }, PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts(sorted, FillPlan.class, fill -> fill.setAlgorithm(FillPlan.Algorithm.SORTED, null), PlanVerifier.FILL_ALGORITHM);
+            assertAlgorithmContradicts(sorted, FillPlan.class,
+                    fill -> fill.setAlgorithm(FillPlan.Algorithm.SORTED, SortPlan.Algorithm.LIMITED), PlanVerifier.FILL_ALGORITHM);
         });
     }
 
@@ -772,7 +780,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             ) {
                 final JoinInput step = find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getQuick(1);
                 Assert.assertEquals(BuildSide.FIXED_MASTER, step.getBuildSide());
-                Assert.assertFalse(step.isSmallerDriven());
+                Assert.assertFalse(step.isMasterOrderLost());
             }
             // A FULL join hashes the smaller input at execution, as its master supports random access; a master fixed by
             // a consumer is for INNER joins only.
@@ -802,7 +810,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             // Both tables bound their inputs, and the master supports random access, so the plan picks the input to hash.
             assertAlgorithmContradicts("SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k", JoinPlan.class, join -> {
                 final JoinInput step = join.getOrderedInputs().getQuick(1);
-                Assert.assertTrue(step.isSmallerDriven());
+                Assert.assertTrue(step.isMasterOrderLost());
                 Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
                 step.setBuildSide(BuildSide.SMALLER);
             }, PlanVerifier.JOIN_BUILD_SIDE);
@@ -810,7 +818,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertAlgorithmContradicts("SELECT a.x, l.x FROM bs_a a JOIN (SELECT x::INT k, x::INT x FROM long_sequence(3)) l ON a.k = l.k",
                     JoinPlan.class, join -> {
                         final JoinInput step = join.getOrderedInputs().getQuick(1);
-                        Assert.assertTrue(step.isSmallerDriven());
+                        Assert.assertTrue(step.isMasterOrderLost());
                         Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
                         step.setBuildSide(BuildSide.SLAVE);
                     }, PlanVerifier.JOIN_BUILD_SIDE);
@@ -869,7 +877,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             ) {
                 final LogicalPlan plan = compiler.getPlanForTesting();
                 final JoinInput step = find(plan, JoinPlan.class).getOrderedInputs().getQuick(1);
-                Assert.assertTrue(step.isSmallerDriven());
+                Assert.assertTrue(step.isMasterOrderLost());
                 Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
@@ -1140,13 +1148,20 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testJoinHashCopiesCursorColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
-            assertAlgorithmContradicts("SELECT a.x, s.x sx, s.r FROM t a JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x",
-                    JoinPlan.class, join -> {
-                        final JoinInput step = join.getOrderedInputs().getQuick(1);
-                        Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
-                        step.setAlgorithm(JoinInput.Algorithm.HASH);
-                        step.setBuildSide(null);
-                    }, PlanVerifier.JOIN_ALGORITHM);
+            final String sql = "SELECT a.x, s.x sx, s.r FROM t a JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x";
+            assertAlgorithmContradicts(sql, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
+                step.setAlgorithm(JoinInput.Algorithm.HASH);
+                step.setBuildSide(null);
+            }, PlanVerifier.INPUT_COPY);
+            assertAlgorithmContradicts(sql, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(BuildSide.MASTER, step.getBuildSide());
+                step.setJoinType(JoinKind.ASOF);
+                step.setAlgorithm(JoinInput.Algorithm.FULL_FAT_TEMPORAL);
+                step.setBuildSide(null);
+            }, PlanVerifier.INPUT_COPY);
         });
     }
 
@@ -1624,7 +1639,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertTrue(operation.isMerged());
                 Assert.assertNull(operation.getRightBranchSort());
                 operation.setMerge(true, SortPlan.Algorithm.MATERIALIZED);
-            }, PlanVerifier.SET_OPERATION_MERGE);
+            }, PlanVerifier.INPUT_COPY);
         });
     }
 
@@ -1670,7 +1685,21 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertAlgorithmContradicts("SELECT * FROM (SELECT ts, x, pg_catalog.pg_class() r FROM t) ORDER BY ts", SortPlan.class, sort -> {
                 Assert.assertEquals(SortPlan.Algorithm.INPUT_ORDER, sort.getAlgorithm());
                 sort.setAlgorithm(SortPlan.Algorithm.MATERIALIZED);
-            }, PlanVerifier.SORT_ALGORITHM);
+            }, PlanVerifier.INPUT_COPY);
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT * FROM (SELECT ts, x, pg_catalog.pg_class() r FROM t) ORDER BY ts DESC LIMIT 2",
+                            sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final LimitPlan limit = find(plan, LimitPlan.class);
+                final SortPlan sort = find(plan, SortPlan.class);
+                Assert.assertNotEquals(SortPlan.Algorithm.COPIED_LIMITED, sort.getAlgorithm());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                limit.setApplication(LimitPlan.Application.SORT);
+                sort.setAlgorithm(SortPlan.Algorithm.COPIED_LIMITED);
+                assertFails(plan, PlanVerifier.INPUT_COPY, "SortPlan");
+            }
         });
     }
 
@@ -1831,7 +1860,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     WindowPlan.class, window -> {
                         Assert.assertEquals(WindowPlan.Algorithm.CACHED_LIGHT, window.getAlgorithm());
                         window.setAlgorithm(WindowPlan.Algorithm.CACHED);
-                    }, PlanVerifier.WINDOW_ALGORITHM);
+                    }, PlanVerifier.INPUT_COPY);
         });
     }
 

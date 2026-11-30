@@ -663,7 +663,7 @@ public final class ParquetRowGroupFilter {
     /**
      * Writes the two bounds of a BETWEEN over a TIMESTAMP or DATE column of {@code driver}'s precision, which BETWEEN
      * takes in either order: the first value not before the lower bound and the last one not after the upper bound, each
-     * read from its ceiling to its value, see {@link Function#getTimestampCeil}. False, writing nothing, when a value is
+     * read from its ceiling to its value, see {@link TimestampDriver#ceilOf}. False, writing nothing, when a value is
      * of another type.
      */
     private static boolean putSymmetricBounds(MemoryCARWImpl filterValues, ObjList<Function> valueFunctions, TimestampDriver driver) {
@@ -680,7 +680,7 @@ public final class ParquetRowGroupFilter {
             if (value == Numbers.LONG_NULL) {
                 return false;
             }
-            lo = Math.min(lo, driver.ceilFrom(f.getTimestampCeil(value), valueType));
+            lo = Math.min(lo, driver.ceilOf(f, value, valueType));
             hi = Math.max(hi, driver.floorFrom(value, valueType));
         }
         filterValues.putLong(lo);
@@ -696,8 +696,7 @@ public final class ParquetRowGroupFilter {
     private static long temporalBound(Function value, TimestampDriver driver, TemporalReading reading) {
         final int valueType = ColumnType.getTimestampType(value.getType());
         final long timestamp = value.getTimestamp(null);
-        return reading == TemporalReading.CEIL ? driver.ceilFrom(value.getTimestampCeil(timestamp), valueType)
-                : driver.floorFrom(timestamp, valueType);
+        return reading == TemporalReading.CEIL ? driver.ceilOf(value, timestamp, valueType) : driver.floorFrom(timestamp, valueType);
     }
 
     private static long encodeColumnCountAndOp(int columnIndex, int count, int op) {

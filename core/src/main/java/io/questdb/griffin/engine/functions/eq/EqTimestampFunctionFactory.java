@@ -108,13 +108,17 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         // FunctionResolver.functionToConstant does when folding).
         if (left.isConstant() && right.isConstant()) {
             long leftVal = left.getTimestamp(null);
-            long rightVal = right.getTimestamp(null);
+            long leftCeil = left.getTimestampCeil(leftVal);
+            final long rightVal = right.getTimestamp(null);
+            final long rightCeil = right.getTimestampCeil(rightVal);
             if (leftType != rightType) {
-                leftVal = ColumnType.getTimestampDriver(timestampType).from(leftVal, leftType);
+                final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+                leftVal = driver.from(leftVal, leftType);
+                leftCeil = driver.from(leftCeil, leftType);
             }
             Misc.free(left);
             Misc.free(right);
-            return BooleanConstant.of(leftVal == rightVal);
+            return BooleanConstant.of(isEqual(leftVal, leftCeil, rightVal, rightCeil));
         }
 
         if (leftType == rightType) {
@@ -133,11 +137,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
                 right = tmpFn;
             }
             if (left.isConstant()) {
-                long leftValue = left.getTimestamp(null);
+                final long leftValue = left.getTimestamp(null);
+                final long leftCeil = left.getTimestampCeil(leftValue);
                 if (right.isRuntimeConstant()) {
-                    return new LeftConstRightRunTimeConstFunc(left, right, leftValue);
+                    return new LeftConstRightRunTimeConstFunc(left, right, leftValue, leftCeil);
                 }
-                return new LeftConstFunc(left, right, leftValue);
+                return new LeftConstFunc(left, right, leftValue, leftCeil);
             }
             if (left.isRuntimeConstant()) {
                 if (right.isRuntimeConstant()) {
@@ -152,11 +157,13 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         // is known ahead of time so the cast / precision conversion is not repeated.
         TimestampDriver targetDriver = ColumnType.getTimestampDriver(timestampType);
         if (left.isConstant()) {
-            long leftValue = targetDriver.from(left.getTimestamp(null), leftType);
+            final long leftTimestamp = left.getTimestamp(null);
+            final long leftValue = targetDriver.from(leftTimestamp, leftType);
+            final long leftCeil = targetDriver.from(left.getTimestampCeil(leftTimestamp), leftType);
             if (right.isRuntimeConstant()) {
-                return new LeftConstRightRunTimeConstFunc(left, right, leftValue);
+                return new LeftConstRightRunTimeConstFunc(left, right, leftValue, leftCeil);
             }
-            return new LeftConstFunc(left, right, leftValue);
+            return new LeftConstFunc(left, right, leftValue, leftCeil);
         }
         if (left.isRuntimeConstant()) {
             if (right.isConstant()) {
@@ -176,6 +183,19 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         return new LeftConvertFunc(left, right, targetDriver, leftType);
     }
 
+    /**
+     * Whether two values, each read as the values from its ceiling to its value, see
+     * {@link Function#getTimestampCeil}, are equal: text that spells an instant no value of the operand's type holds
+     * equals none of them.
+     */
+    private static boolean isEqual(long leftValue, long leftCeil, long rightValue, long rightCeil) {
+        return Math.max(leftCeil, rightCeil) <= Math.min(leftValue, rightValue);
+    }
+
+    /**
+     * Compares two values it reads on every row, each from its ceiling to its value, which text a column holds may
+     * spell, see {@link #isEqual}.
+     */
     private static class Func extends AbstractEqBinaryFunction {
         public Func(Function left, Function right) {
             super(left, right);
@@ -183,31 +203,38 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (left.getTimestamp(rec) == right.getTimestamp(rec));
+            final long leftValue = left.getTimestamp(rec);
+            final long rightValue = right.getTimestamp(rec);
+            return negated != isEqual(leftValue, left.getTimestampCeil(leftValue), rightValue, right.getTimestampCeil(rightValue));
         }
     }
 
     private static class LeftConstFunc extends AbstractEqBinaryFunction {
+        private final long ceil;
         private final long value;
 
-        public LeftConstFunc(Function left, Function right, long value) {
+        public LeftConstFunc(Function left, Function right, long value, long ceil) {
             super(left, right);
             this.value = value;
+            this.ceil = ceil;
         }
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != (value == right.getTimestamp(rec));
+            final long rightValue = right.getTimestamp(rec);
+            return negated != isEqual(value, ceil, rightValue, right.getTimestampCeil(rightValue));
         }
     }
 
     private static class LeftConstRightRunTimeConstFunc extends AbstractEqBinaryFunction {
+        private final long leftCeil;
         private final long leftValue;
         private boolean isEqual;
 
-        public LeftConstRightRunTimeConstFunc(Function left, Function right, long leftValue) {
+        public LeftConstRightRunTimeConstFunc(Function left, Function right, long leftValue, long leftCeil) {
             super(left, right);
             this.leftValue = leftValue;
+            this.leftCeil = leftCeil;
         }
 
         @Override
@@ -219,7 +246,7 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             final long rightValue = right.getTimestamp(null);
-            isEqual = right.getTimestampCeil(rightValue) <= leftValue && leftValue <= rightValue;
+            isEqual = isEqual(leftValue, leftCeil, rightValue, right.getTimestampCeil(rightValue));
         }
     }
 

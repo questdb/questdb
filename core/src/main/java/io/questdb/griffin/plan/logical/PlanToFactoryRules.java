@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -84,18 +85,13 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The index of the first column of the schema a copy of the rows cannot hold, such as a RECORD; -1 when a copy
-     * holds every column.
+     * The index of the first column of the schema a copy of the rows cannot hold, such as a RECORD, see
+     * {@link RecordSinkFactory#isSupportedColumnType}; -1 when a copy holds every column. A factory that keeps copies
+     * of the rows of an input, see {@link #isInputRowCopied}, reads only an input whose columns a copy holds.
      */
     public static int copyRejectedColumn(OutputSchema schema) {
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            final int type = schema.getColumnType(i);
-            final boolean isCopied = RecordValueSinkFactory.isSupportedColumnType(type) || switch (ColumnType.tagOf(type)) {
-                case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY, ColumnType.ARRAY, ColumnType.INTERVAL,
-                     ColumnType.NULL -> true;
-                default -> false;
-            };
-            if (!isCopied) {
+            if (!RecordSinkFactory.isSupportedColumnType(schema.getColumnType(i))) {
                 return i;
             }
         }
@@ -113,14 +109,17 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The index, in the output of the temporal join step's slave, of the first column the full-fat ASOF or LT join
-     * cannot carry: a column that is not a slave key, which the join stores in its map value, of a type the map value
-     * cannot hold, such as a variable-size type. -1 when the join carries every slave column.
+     * The index, in the output of the temporal join step's slave, of the first column a copy of the slave rows holds,
+     * see {@link #copyRejectedColumn}, but the map value of the full-fat ASOF or LT join does not: a column that is not
+     * a slave key, which the join stores in its map value, of a type such as a variable-size one. -1 when the map value
+     * holds every such column. The full-fat join keeps copies of the slave rows, see {@link #isInputRowCopied}, so it
+     * carries no column a copy cannot hold either.
      */
     public static int fullFatTemporalRejectedColumn(JoinInput step) {
         final OutputSchema slave = step.getInput().getOutput();
         for (int i = 0, n = slave.getColumnCount(); i < n; i++) {
-            if (!RecordValueSinkFactory.isSupportedColumnType(slave.getColumnType(i)) && !step.hasKeyOn(slave.getColumnId(i))) {
+            final int type = slave.getColumnType(i);
+            if (!RecordValueSinkFactory.isSupportedColumnType(type) && RecordSinkFactory.isSupportedColumnType(type) && !step.hasKeyOn(slave.getColumnId(i))) {
                 return i;
             }
         }
@@ -287,16 +286,17 @@ public final class PlanToFactoryRules {
      * decides whether the input needs random access and whether the factory reads a copy of its rows, see
      * {@link LogicalPlan#getOutputCopy()}. A join reads its master by row id for a first step that reads its master so,
      * see {@link #isMasterReadByRowId}, its slave by row id for a SPLICE, light temporal or light hash step, unless the
-     * light hash step hashes its master and streams its slave, see {@link BuildSide#MASTER}, and, before
-     * operator planning decides the step, for an ASOF or LT step over a slave column its full-fat join cannot carry, see
-     * {@link #fullFatTemporalRejectedColumn}; it reads an input again for each row of another for a nested loop, see
-     * {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again, see
-     * {@link JoinInput#isMasterRewound()}, unless a rewind does not read that input again, see
+     * light hash step hashes its master and streams its slave, see {@link BuildSide#MASTER}, and, before operator
+     * planning decides the step, for an ASOF or LT step over a slave column its full-fat join cannot carry, see
+     * {@link #isFullFatTemporalRejected}; it reads an input again for each row of
+     * another for a nested loop, see {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again,
+     * see {@link JoinInput#isMasterRewound()}, unless a rewind does not read that input again, see
      * {@link #isSlaveRereadOnRewind}. A sort whose algorithm keeps row ids, see {@link SortPlan.Algorithm#isInputReadByRowId},
      * reads its input by row id, as a UNION ALL reads its right input when it sorts that branch so; a light cached
      * window and a time-series DISTINCT read their input by row id. A serial HORIZON JOIN, or the aggregate that builds
      * one, see {@link #horizonRead}, reads the master by row id; a fill reads its input by row id for PREV values, see
-     * {@link #isPrevRowRead}, and the base of a SAMPLE BY with keys once more; a LATEST BY that does not scan a table
+     * {@link #isPrevRowRead}, or for the light sort of its buckets, see {@link FillPlan#getSortAlgorithm}, and the base
+     * of a SAMPLE BY with keys once more; a LATEST BY that does not scan a table
      * reads its base once more or by row id; a LIMIT operator that may count from the last row reads its input once
      * more. The other consumers read as far as operator planning decided them. Before operator planning decides, a
      * join step that may read by row id, as above, a HORIZON JOIN, the aggregate that builds one and a fill that reads
@@ -330,7 +330,7 @@ public final class PlanToFactoryRules {
             case FillPlan fill -> switch (fill.isPhysicalFactReadable() ? fill.getAlgorithm() : null) {
                 case SAMPLE_BY_ROWS ->
                         isKeyedSampleBy((SampleByPlan) fill.getChild()) ? InputAccess.REREAD : InputAccess.ONCE;
-                case SORTED -> InputAccess.ONCE;
+                case SORTED -> isInputReadByRowId(fill.getSortAlgorithm()) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
                 case INPUT_ORDER -> isPrevRowRead(fill) ? InputAccess.BY_ROW_ID : InputAccess.ONCE;
                 case null -> isPrevRowRead(fill) ? InputAccess.MAYBE_BY_ROW_ID : InputAccess.ONCE;
             };
@@ -381,6 +381,25 @@ public final class PlanToFactoryRules {
                     project.getChild().getOutputCopy() != null;
             case AggregatePlan aggregate when horizonRead(aggregate) != null ->
                     aggregate.getChild().getOutputCopy() != null;
+            default -> false;
+        };
+    }
+
+    /**
+     * True when the factory of the plan, by the algorithm operator planning records, keeps copies of the rows of its
+     * input {@code index}, see {@link #accessedInput}, which hold only the columns a copy holds, see
+     * {@link #copyRejectedColumn}: a sort whose algorithm copies the rows, see {@link SortPlan.Algorithm#isRowCopied},
+     * as does a UNION ALL that sorts its right branch so and a fill that sorts its buckets so; the cached window, see
+     * {@link WindowPlan.Algorithm#CACHED}; and a join that keeps the rows of a slave, the full-fat hash join of a slave
+     * it does not empty, see {@link #isSlaveEmptied}, and the full-fat ASOF or LT join.
+     */
+    public static boolean isInputRowCopied(LogicalPlan plan, int index) {
+        return switch (plan) {
+            case SortPlan sort -> isRowCopied(sort.getAlgorithm());
+            case SetOperationPlan operation -> index == 1 && isRowCopied(operation.getRightBranchSort());
+            case FillPlan fill -> fill.isPhysicalFactReadable() && isRowCopied(fill.getSortAlgorithm());
+            case WindowPlan window -> window.getAlgorithm() == WindowPlan.Algorithm.CACHED;
+            case JoinPlan join -> index > 0 && isSlaveRowCopied(join.getOrderedInputs().getQuick(index));
             default -> false;
         };
     }
@@ -516,13 +535,12 @@ public final class PlanToFactoryRules {
     /**
      * True when the factory of the relational join step at {@code position} of the join's ordered inputs can keep its
      * master's designated timestamp: the join leads with its first input, see {@link LogicalPlans#isFirstInputLeading},
-     * and the step neither null-extends its master nor drives the join with the smaller input. A markout step
-     * designates none.
+     * and the step neither null-extends its master nor may emit its rows in another order than its master's, see
+     * {@link JoinInput#isMasterOrderLost}. A markout step designates none.
      */
     public static boolean isMasterTimestampKept(JoinPlan join, int position) {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
-        return LogicalPlans.isFirstInputLeading(join) && !step.getJoinType().isMasterNulling()
-                && !step.isSmallerDriven();
+        return LogicalPlans.isFirstInputLeading(join) && !step.getJoinType().isMasterNulling() && !step.isMasterOrderLost();
     }
 
     /**
@@ -1012,8 +1030,25 @@ public final class PlanToFactoryRules {
                 && limit.getHi() == null && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) == 1;
     }
 
+    /**
+     * True when the full-fat ASOF or LT join cannot carry the slave of the temporal step: its map value cannot hold a
+     * slave column, see {@link #fullFatTemporalRejectedColumn}, or no copy holds one, see {@link #copyRejectedColumn}.
+     */
+    private static boolean isFullFatTemporalRejected(JoinInput step) {
+        return fullFatTemporalRejectedColumn(step) >= 0 || copyRejectedColumn(step.getInput().getOutput()) >= 0;
+    }
+
     private static boolean isInputReadByRowId(@Nullable SortPlan.Algorithm algorithm) {
         return algorithm != null && algorithm.isInputReadByRowId();
+    }
+
+    private static boolean isRowCopied(@Nullable SortPlan.Algorithm algorithm) {
+        return algorithm != null && algorithm.isRowCopied();
+    }
+
+    private static boolean isSlaveRowCopied(JoinInput step) {
+        final JoinInput.Algorithm algorithm = step.getAlgorithm();
+        return algorithm == JoinInput.Algorithm.HASH && !isSlaveEmptied(step) || algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL;
     }
 
     private static InputAccess joinInputAccess(ObjList<JoinInput> ordered, int index) {
@@ -1031,7 +1066,7 @@ public final class PlanToFactoryRules {
         final JoinInput.Algorithm algorithm = step.getAlgorithm();
         if (algorithm != null ? algorithm == JoinInput.Algorithm.SPLICE || algorithm == JoinInput.Algorithm.TEMPORAL
                                 || algorithm == JoinInput.Algorithm.LIGHT_HASH && !(step.isAlgorithmDecided() && step.getBuildSide() == BuildSide.MASTER)
-                : joinType == JoinKind.SPLICE || (joinType == JoinKind.ASOF || joinType == JoinKind.LT) && fullFatTemporalRejectedColumn(step) >= 0) {
+                : joinType == JoinKind.SPLICE || (joinType == JoinKind.ASOF || joinType == JoinKind.LT) && isFullFatTemporalRejected(step)) {
             return algorithm != null ? InputAccess.BY_ROW_ID : InputAccess.MAYBE_BY_ROW_ID;
         }
         return step.isSlaveRewound() || isSlaveRereadOnRewind(step) && isMasterRewoundAfter(ordered, index) ? InputAccess.REWOUND : InputAccess.ONCE;

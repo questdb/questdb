@@ -239,6 +239,7 @@ public class LtTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
             final IntList positions = new IntList();
             positions.add(0);
             positions.add(0);
+            parser.getFunctionResolver().convertTemporalText(descriptor, args, positions);
             try (Function function = parser.getFunctionResolver().createFunction(descriptor, 0, "<", args, positions, sqlExecutionContext)) {
                 function.init(null, sqlExecutionContext);
                 for (int i = 0; i < 1_000; i++) {

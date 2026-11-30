@@ -258,8 +258,8 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Whether the value is spelled from literals, bind variables, operators, casts and runtime-constant
-     * functions only. A constant folded from a call counts as that call.
+     * Whether the value is spelled from literals, bind variables, operators, casts, the conversions of text the resolver
+     * inserts and runtime-constant functions only. A constant folded from a call counts as that call.
      */
     private static boolean isConstantSpelling(BoundExpression expression) {
         if (expression instanceof ConstantExpression constant) {
@@ -267,7 +267,7 @@ final class FilterPushdown implements OptimiserPass {
         }
         if (expression instanceof FunctionExpression call) {
             final String name = call.getName();
-            if (!OperatorExpression.getRegistry().isOperator(name) && !"cast".equals(name)
+            if (!OperatorExpression.getRegistry().isOperator(name) && !"cast".equals(name) && !call.isConversion()
                     && !call.getOverload().getFactory().isRuntimeConstant()) {
                 return false;
             }

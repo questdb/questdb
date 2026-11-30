@@ -57,11 +57,14 @@ import io.questdb.std.ObjectPool;
  * instants and exact arguments, and any other call is exact when every argument is exact or reads no column.</li>
  * </ul>
  * Every call over the column binds again over the branch's column through {@link OptimiserContext#bindCall}, as the
- * same SQL would bind at the branch's precision, over the arguments the SQL spells rather than the conversions the
- * call's binding inserted for the operation's column, so a comparison with a constant of the operation's precision takes
- * the binder's exact rounding: a lower bound rounds up and an upper bound down, an equality with a value the branch
- * cannot hold folds to false and its negation to true, and an IN element the branch cannot hold drops out. Bind
- * variables and runtime constants stay as they are; the comparison rounds them the same way when it evaluates them.
+ * same SQL would bind at the branch's precision, so a comparison with a constant of the operation's precision takes the
+ * binder's exact rounding: a lower bound rounds up and an upper bound down, an equality with a value the branch cannot
+ * hold folds to false and its negation to true, and an IN element the branch cannot hold drops out. A conversion the
+ * call's binding inserted for the operation's column gives way to the column it converts, see {@link #spelledArgument};
+ * a value keeps what the binding made of it at the operation's type: a constant rounded to the operation's precision,
+ * which rounds again to the branch's as the comparison reads it, and the conversion of runtime-constant text, which
+ * reads the text by the rule a comparison with the operation's type reads it by, so the branch keeps the rows and
+ * fails on the text the conjunct above the set keeps and fails on, although a DATE reads text that a TIMESTAMP rejects.
  * Parts that read no column are copied, so the branch filter shares no description with the conjunct.
  */
 final class BranchPrecisionRewrite {
@@ -73,12 +76,8 @@ final class BranchPrecisionRewrite {
     private static final int NOT_EXACT = 0;
     // The expression reads no column.
     private static final int VALUE = 3;
-    // the arguments of the one call that binds at a time
-    private final ObjList<BoundExpression> callArguments = new ObjList<>();
     private final ObjectPool<ColumnExpression> columns;
     private final OptimiserContext context;
-    // the rebuilt arguments of the calls being rebuilt, a stack
-    private final ObjList<BoundExpression> rebuiltArguments = new ObjList<>();
     private int branchColumnId;
     private int branchType;
     private int columnId;
@@ -114,15 +113,6 @@ final class BranchPrecisionRewrite {
         return ComparisonOperator.of(name) != null || SqlKeywords.isInKeyword(name) || SqlKeywords.isBetweenKeyword(name);
     }
 
-    /**
-     * The argument as the SQL spells it: a conversion the binding inserted for it, see
-     * {@link FunctionExpression#isConversion()}, gives way to the argument it converts. The call decided the conversion
-     * for the operation's column, so the call bound again over the branch's column decides it for that column.
-     */
-    private static BoundExpression spelledArgument(FunctionExpression call, int index) {
-        final BoundExpression argument = call.argumentAt(index);
-        return argument instanceof FunctionExpression conversion && conversion.isConversion() ? conversion.argumentAt(0) : argument;
-    }
 
     // A cast to DATE or a timestamp; a cast returns its target type.
     private static boolean isTemporalCast(FunctionExpression call) {
@@ -163,6 +153,17 @@ final class BranchPrecisionRewrite {
         };
     }
 
+    /**
+     * The argument as the call over the branch's column reads it: a conversion the binding inserted for the operation's
+     * column, see {@link FunctionExpression#isConversion()}, gives way to the column it converts, since the call bound
+     * again over the branch's column decides the conversion for that column; a conversion of a value stays.
+     */
+    private BoundExpression spelledArgument(FunctionExpression call, int index) {
+        final BoundExpression argument = call.argumentAt(index);
+        return argument instanceof FunctionExpression conversion && conversion.isConversion() && LogicalPlans.readsColumn(conversion, columnId)
+                ? conversion.argumentAt(0) : argument;
+    }
+
     private int classifyCall(FunctionExpression call) {
         boolean hasInstant = false;
         boolean isExact = true;
@@ -200,8 +201,8 @@ final class BranchPrecisionRewrite {
 
     /**
      * The expression over the branch's column: the column itself, a copy of a part that reads no column, or a call
-     * bound again over its rebuilt arguments. A call's arguments wait on {@link #rebuiltArguments} until the last of
-     * them is rebuilt, as rebuilding one binds the calls beneath it.
+     * bound again over its rebuilt arguments, which wait on {@link OptimiserContext#getCallArguments} until the last of
+     * them is rebuilt, as rebuilding one binds the calls beneath it above them.
      */
     private BoundExpression rebuild(BoundExpression expression, OutputSchema output) throws SqlException {
         if (expression instanceof ColumnExpression column) {
@@ -210,19 +211,16 @@ final class BranchPrecisionRewrite {
         if (!(expression instanceof FunctionExpression call) || !LogicalPlans.readsColumn(call, columnId)) {
             return context.getRewriter().copy(expression);
         }
-        final int mark = rebuiltArguments.size();
+        final ObjList<BoundExpression> arguments = context.getCallArguments();
+        final int base = arguments.size();
         try {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                rebuiltArguments.add(rebuild(spelledArgument(call, i), output));
+                final BoundExpression argument = rebuild(spelledArgument(call, i), output);
+                arguments.add(argument);
             }
-            callArguments.clear();
-            for (int i = mark, n = rebuiltArguments.size(); i < n; i++) {
-                callArguments.add(rebuiltArguments.getQuick(i));
-            }
-            return context.bindCall(call.getName(), call.getPosition(), callArguments, output);
+            return context.bindCall(call.getName(), call.getPosition(), base, output);
         } finally {
-            callArguments.clear();
-            rebuiltArguments.setPos(mark);
+            arguments.setPos(base);
         }
     }
 }

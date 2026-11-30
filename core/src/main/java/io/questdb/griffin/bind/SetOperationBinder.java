@@ -26,7 +26,9 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.std.IntList;
@@ -36,6 +38,15 @@ import io.questdb.std.IntList;
  */
 final class SetOperationBinder {
     private SetOperationBinder() {
+    }
+
+    /**
+     * The position of the expression that computes the column at {@code index} of the set operation: of the select list
+     * of its leading branch, see {@link LogicalPlans#leadingBranch}, else the position of the left branch.
+     */
+    private static int keyPosition(SetOperationPlan plan, int index) {
+        return LogicalPlans.leadingBranch(plan.getLeft()) instanceof ProjectPlan project
+                ? project.getExpressions().getQuick(index).getPosition() : plan.getPosition();
     }
 
     private static void validateCasts(OutputSchema branch, IntList targetTypes, int position) throws SqlException {
@@ -56,7 +67,9 @@ final class SetOperationBinder {
 
     /**
      * Resolves the output column types into {@code targetTypes} and records on the plan whether it casts its branches,
-     * their cast types and its SYMBOL columns.
+     * their cast types and its SYMBOL columns. An operation that keys the rows of its inputs, see
+     * {@link io.questdb.griffin.plan.logical.SetOperationKind#isRowKeyed}, rejects a column a map key cannot hold, see
+     * {@link #keyPosition}.
      */
     static void resolveTypes(SetOperationPlan plan, IntList targetTypes) throws SqlException {
         final OutputSchema left = plan.getLeft().getOutput();
@@ -81,6 +94,11 @@ final class SetOperationBinder {
         if (plan.isCastRequired()) {
             validateCasts(left, targetTypes, plan.getPosition());
             validateCasts(right, targetTypes, plan.getRightPosition());
+        }
+        if (plan.getOperation().isRowKeyed()) {
+            for (int i = 0, n = targetTypes.size(); i < n; i++) {
+                BindContext.validateKeyType(targetTypes.getQuick(i), keyPosition(plan, i));
+            }
         }
     }
 }

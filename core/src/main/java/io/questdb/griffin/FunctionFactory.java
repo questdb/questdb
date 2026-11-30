@@ -50,11 +50,27 @@ public interface FunctionFactory {
      * The argument a comparison of TIMESTAMP or DATE values compares argument {@code index} with, or -1 when the call
      * compares that argument with no such operand, as any call other than a comparison or BETWEEN. Text, and a value
      * finer than the operand, reaches the comparison at the operand's precision, read as {@link #getTemporalReading}
-     * says: {@link FunctionResolver#convertTemporalText} converts runtime-constant text so, and the binder converts
-     * constants so.
+     * says: the binder reads a constant so where it binds the call, and the conversion of any other text, which
+     * {@link FunctionResolver#convertTemporalText} decides for the binder, for a rewrite of a bound call, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and for a caller that builds the call itself,
+     * reads it so, once or on every row.
      */
     default int getComparedTimestampIndex(int index) {
         return -1;
+    }
+
+    /**
+     * How the constness of a call of the scalar function the factory builds follows from the constness of its
+     * arguments, see {@link Constness}. Every function the factory builds is at least as constant as its declaration
+     * says of the arguments it receives, and may be more, as a factory that folds its call is. A rewrite that puts a
+     * constant or a runtime constant in place of an argument of a bound call reads it, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against the function
+     * built from the rewritten call. The default follows the arguments, or, for a factory that builds runtime-constant
+     * functions, see {@link #isRuntimeConstant}, holds the call runtime constant over them; a random or stateful
+     * function, and one whose value changes from row to row by itself, declares {@link Constness#ROW}.
+     */
+    default Constness getConstness() {
+        return isRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ARGUMENTS;
     }
 
     /**
@@ -403,6 +419,40 @@ public interface FunctionFactory {
 
     default boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
         return true;
+    }
+
+    /**
+     * How the constness of a call follows from the constness of its arguments, see {@link #getConstness}.
+     */
+    enum Constness {
+        /**
+         * Constant over constants, runtime constant over constants and runtime constants one at least, and neither
+         * over any other argument; constant without arguments.
+         */
+        ARGUMENTS,
+        /**
+         * Runtime constant over constants and runtime constants, as {@code now()} is, and neither over any other
+         * argument.
+         */
+        RUNTIME_CONSTANT,
+        /**
+         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are.
+         */
+        ROW;
+
+        /**
+         * The constness, {@link BoundExpression#CONSTANT}, {@link BoundExpression#RUNTIME_CONSTANT} or neither, of a
+         * call over arguments that are all constant, {@code isEveryArgumentConstant}, or all constant or runtime
+         * constant, {@code isEveryArgumentFixed}.
+         */
+        public int flagsOf(boolean isEveryArgumentConstant, boolean isEveryArgumentFixed) {
+            return switch (this) {
+                case ARGUMENTS -> isEveryArgumentConstant ? BoundExpression.CONSTANT
+                        : isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case RUNTIME_CONSTANT -> isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case ROW -> 0;
+            };
+        }
     }
 
     /**

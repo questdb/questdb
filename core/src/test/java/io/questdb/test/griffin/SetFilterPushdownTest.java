@@ -702,8 +702,8 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_000, 1_000_000, 1_001_000, 999_999, 1_000_000, 1_000_001},
                     {0, 1_000_000, 1_000_000, 999_999, 1_000_000, 1_000_001}
             };
-            // the column type of the first branch, which converts the text first
-            final String[] firstTypes = {"DATE", "DATE", "TIMESTAMP", "TIMESTAMP", "DATE"};
+            // the column type of the set, which reads the text in every branch as the filter above the set reads it
+            final String[] setTypes = {"TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMP_NS", "TIMESTAMP_NS", "TIMESTAMP_NS"};
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
                 for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
@@ -717,11 +717,12 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                         for (long c : new long[]{999_999, Numbers.LONG_NULL}) {
                             assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000, true);
                         }
-                        assertInvalidTextFails(sets[i], firstTypes[i]);
+                        assertInvalidTextFails(sets[i], setTypes[i]);
                     }
                 }
-                // the filter binds into the DATE branch, where the JIT compiles no comparison with converted text, so
-                // the branch filters in Java
+                // the filter binds into the DATE branch over the text the set's type reads, where the JIT compiles no
+                // comparison with converted text, so the branch filters in Java; under a TIMESTAMP_NS set the branch
+                // compares its DATE at that precision
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                 bindVariableService.clear();
                 bindVariableService.setStr(0, "2024-01-01T00:00:00.000999500Z");
@@ -751,7 +752,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                                 Interval forward scan on: lp_sp_micro
                                                   intervals: [("2024-01-01T00:00:00.001000Z","MAX")]
                                         Async Filter workers: 1
-                                          filter: d>=$0::string
+                                          filter: d::timestamp_ns>=$0::string
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_sp_dates
@@ -766,7 +767,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 Union All
-                                    Filter filter: c>=$0::string
+                                    Filter filter: c::timestamp_ns>=$0::string
                                         VirtualRecord
                                           functions: [ts::date,id]
                                             PageFrame
@@ -1040,25 +1041,37 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     }
 
     /**
-     * Text that spells no instant fails where the first branch of the set converts it, at the text: a comparison names
-     * the branch's type, and an IN list, which reads a DATE key in microseconds, names TIMESTAMP.
+     * Text that spells no instant fails where the first branch of the set reads it, at the text, as the filter above the
+     * set fails: a comparison reads the text by the rule of the set's type, which it names, in every branch, and an IN
+     * list, which reads a DATE key in microseconds, names TIMESTAMP. A DATE branch so rejects the epoch milliseconds and
+     * zone names it would read on its own.
      */
-    private void assertInvalidTextFails(String set, String firstType) throws Exception {
+    private void assertInvalidTextFails(String set, String setType) throws Exception {
         final String[] predicates = {"c >= $1", "c = $1", "NOT c < $1", "c BETWEEN $2 AND $1", "c IN ($2, $1)"};
         final String[] textTypes = {"STRING", "VARCHAR"};
-        for (String textType : textTypes) {
-            bindVariableService.clear();
-            if (textType.equals("STRING")) {
-                bindVariableService.setStr(0, "no instant");
-                bindVariableService.setStr(1, "2024-01-01T00:00:00.000Z");
-            } else {
-                bindVariableService.setVarchar(0, new Utf8String("no instant"));
-                bindVariableService.setVarchar(1, new Utf8String("2024-01-01T00:00:00.000Z"));
-            }
-            for (String predicate : predicates) {
-                final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
-                final String type = predicate.contains(" IN ") ? "TIMESTAMP" : firstType;
-                assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `no instant` [" + textType + " -> " + type + ']');
+        for (String text : new String[]{"no instant", "1704067200000", "2024-01-01 UTC"}) {
+            for (String textType : textTypes) {
+                bindVariableService.clear();
+                if (textType.equals("STRING")) {
+                    bindVariableService.setStr(0, text);
+                    bindVariableService.setStr(1, "2024-01-01T00:00:00.000Z");
+                } else {
+                    bindVariableService.setVarchar(0, new Utf8String(text));
+                    bindVariableService.setVarchar(1, new Utf8String("2024-01-01T00:00:00.000Z"));
+                }
+                for (String predicate : predicates) {
+                    if (predicate.contains(" IN ") && !text.equals("no instant")) {
+                        continue;
+                    }
+                    final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
+                    final String type = predicate.contains(" IN ") ? "TIMESTAMP" : setType;
+                    final String message = "inconvertible value: `" + text + "` [" + textType + " -> " + type + ']';
+                    assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), message);
+                    if (!predicate.contains(" IN ")) {
+                        final String fenced = "SELECT id FROM (SELECT * FROM " + set + " LIMIT 100) WHERE " + predicate + " ORDER BY id";
+                        assertExceptionNoLeakCheck(fenced, fenced.indexOf("$1"), message);
+                    }
+                }
             }
         }
     }
