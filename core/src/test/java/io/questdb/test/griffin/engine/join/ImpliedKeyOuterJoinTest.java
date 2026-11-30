@@ -717,6 +717,171 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupByOverImpliedKeyOuterJoinDoesNotFuse() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(sqlExecutionContext.isParallelHashJoinGroupByEnabled());
+            execute("CREATE TABLE a (w INT)");
+            execute("INSERT INTO a VALUES (null), (null), (null), (null), (1), (7)");
+            execute("CREATE TABLE b (k INT, u INT)");
+            execute("INSERT INTO b VALUES (1, 2), (7, 3)");
+
+            // No row of b passes b.u > 4, so every row of a is NULL-extended and WHERE a.w = b.k
+            // keeps only the 4 NULL rows. A fused outer join would emit all 6 rows of a.
+            assertQuery("SELECT count() FROM a LEFT JOIN b ON b.u > 4 WHERE a.w = b.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            assertQuery("SELECT a.w, count() FROM a LEFT JOIN b ON b.u > 4 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            null\t4
+                            """);
+
+            // Wrapped pure projection subquery above the join.
+            assertQuery("""
+                    SELECT w, count()
+                    FROM (SELECT a.w FROM a LEFT JOIN b ON b.u > 4 WHERE a.w = b.k)
+                    GROUP BY w
+                    ORDER BY w
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            null\t4
+                            """);
+
+            // RIGHT JOIN with |build| <= |probe| would otherwise qualify for fused GROUP BY.
+            assertQuery("SELECT count() FROM b RIGHT JOIN a ON b.u > 4 WHERE b.k = a.w")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            assertQuery("SELECT a.w, count() FROM b RIGHT JOIN a ON b.u > 4 WHERE b.k = a.w GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            null\t4
+                            """);
+
+            // Constant ON (table-less, usedSources == 0): every row of a matches b on ON true, so
+            // NULL rows are not NULL-extended and fail a.w = b.k.
+            assertQuery("SELECT a.w, count() FROM a LEFT JOIN b ON true WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            1\t1
+                            7\t1
+                            """);
+
+            assertQuery("SELECT a.w, count() FROM a LEFT JOIN b ON 1 = 1 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            1\t1
+                            7\t1
+                            """);
+
+            // When b has an ON-matching row with non-matching key k=99, no row of a is NULL-extended.
+            execute("CREATE TABLE b2 (k INT, u INT)");
+            execute("INSERT INTO b2 VALUES (99, 10)");
+            assertQuery("SELECT count() FROM a LEFT JOIN b2 b ON b.u > 4 WHERE a.w = b.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            count
+                            0
+                            """);
+
+            assertQuery("SELECT a.w, count() FROM a LEFT JOIN b2 b ON b.u > 4 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("w\tcount\n");
+
+            // Non-null probe rows still drop when b has only non-matching k=99.
+            execute("CREATE TABLE a_nn (w INT)");
+            execute("INSERT INTO a_nn VALUES (1), (7)");
+            assertQuery("SELECT a.w, count() FROM a_nn a LEFT JOIN b2 b ON b.u > 4 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("w\tcount\n");
+
+            // When b has an ON-matching row with k=1, only a.w = 1 survives (both LEFT and RIGHT).
+            execute("CREATE TABLE b3 (k INT, u INT)");
+            execute("INSERT INTO b3 VALUES (1, 10)");
+            assertQuery("SELECT a.w, count() FROM a LEFT JOIN b3 b ON b.u > 4 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            1\t1
+                            """);
+
+            assertQuery("SELECT a.w, count() FROM b3 b RIGHT JOIN a ON b.u > 4 WHERE b.k = a.w GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            1\t1
+                            """);
+
+            // Non-nullable 0-sentinel SHORT key.
+            execute("CREATE TABLE a_s (w SHORT)");
+            execute("INSERT INTO a_s VALUES (0), (0), (1), (7)");
+            execute("CREATE TABLE b_s (k SHORT, u INT)");
+            execute("INSERT INTO b_s VALUES (1, 2), (7, 3)");
+            assertQuery("SELECT a.w, count() FROM a_s a LEFT JOIN b_s b ON b.u > 4 WHERE a.w = b.k GROUP BY a.w ORDER BY a.w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            w\tcount
+                            0\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testGuardsStayingNestedLoop() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w INT, wd DOUBLE, wf FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -821,6 +986,73 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             ax\tbu\tdv
                             5\t3\t10
                             7\t4\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testLimitScanPushdownBlockedOnImpliedKeyLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_lim (x INT, w INT)");
+            // First two rows pass a.x > 0 but are dropped by implied-key LEFT JOIN; next four survive.
+            execute("INSERT INTO a_lim VALUES (1, 1), (2, 7), (3, null), (4, null), (5, null), (6, null)");
+            execute("CREATE TABLE a_lim_rev (x INT, w INT)");
+            // Last two rows pass a.x > 0 but are dropped by implied-key LEFT JOIN; first four survive.
+            execute("INSERT INTO a_lim_rev VALUES (1, null), (2, null), (3, null), (4, null), (5, 1), (6, 7)");
+            execute("CREATE TABLE b (k INT, u INT)");
+            execute("INSERT INTO b VALUES (1, 2), (7, 3)");
+
+            assertQuery("SELECT a.x, a.w, b.k FROM a_lim a LEFT JOIN b ON b.u > 4 WHERE a.x > 0 AND a.w = b.k LIMIT 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .sizeMayVary()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "filter: 0<x")
+                    .withPlanNotContaining("limit: 2")
+                    .returns("""
+                            x\tw\tk
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            """);
+
+            assertQuery("SELECT a.x, a.w, b.k FROM a_lim_rev a LEFT JOIN b ON b.u > 4 WHERE a.x > 0 AND a.w = b.k LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .sizeMayVary()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
+                    .withPlanNotContaining("limit: 2")
+                    .returns("""
+                            x\tw\tk
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            """);
+
+            // UNNEST + implied-key LEFT JOIN must not push a fan-out negative LIMIT into the master scan.
+            execute("CREATE TABLE a_arr (x INT, w INT, arr DOUBLE[])");
+            execute("INSERT INTO a_arr VALUES"
+                    + " (1, null, ARRAY[1.0, 2.0]),"
+                    + " (2, null, ARRAY[3.0]),"
+                    + " (3, 1, ARRAY[4.0, 5.0]),"
+                    + " (4, 7, ARRAY[6.0, 7.0])");
+            assertQuery("""
+                    SELECT a.x, a.w, u.v, b.k
+                    FROM a_arr a
+                    CROSS JOIN UNNEST(a.arr) u(v)
+                    LEFT JOIN b ON b.u > 4
+                    WHERE a.x > 0 AND a.w = b.k
+                    LIMIT -2
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .sizeMayVary()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
+                    .withPlanNotContaining("fan-out limit:")
+                    .returns("""
+                            x\tw\tv\tk
+                            1\tnull\t2.0\tnull
+                            2\tnull\t3.0\tnull
                             """);
         });
     }

@@ -301,6 +301,12 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.country in ('ES','IT')", true);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r full join p on r.plant_id=p.plant_id", false);
+            // Implied-key outer joins absorb a WHERE equality into JoinContext and must reject fused GROUP BY.
+            assertCandidate("select count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on true where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id and p.installed_kwp > 1 group by r.plant_id", false);
         });
     }
 

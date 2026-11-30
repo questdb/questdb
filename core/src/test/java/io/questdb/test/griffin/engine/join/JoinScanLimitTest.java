@@ -262,11 +262,13 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             createTables();
             final String nestedLoop = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND w.k > 0";
             final String notNull = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND w.k IS NOT NULL";
-            for (String sql : new String[]{LEFT_WHERE_W, nestedLoop, notNull}) {
+            final String impliedKey = "SELECT t.id, w.k FROM t LEFT JOIN w ON w.k > 0 WHERE t.x > 1 AND t.k = w.k";
+            for (String sql : new String[]{LEFT_WHERE_W, nestedLoop, notNull, impliedKey}) {
                 assertWhereLimits(sql, HEADER, ROWS);
                 assertNoScanLimit(sql + " LIMIT 2", "filter: 1<x");
             }
             assertNoScanLimit(nestedLoop + " LIMIT -2", "Nested Loop Left Join");
+            assertNoScanLimit(impliedKey + " LIMIT -2", "impliedKey: true");
         });
     }
 

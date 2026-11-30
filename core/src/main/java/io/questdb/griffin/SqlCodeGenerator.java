@@ -2247,7 +2247,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (joinModel.getPostJoinWhereClause() != null) {
                 return true;
             }
-            if (i > 0 && !isRowKeepingJoin(joinModel.getJoinType())) {
+            if (i > 0 && !isRowKeepingJoin(joinModel)) {
                 return true;
             }
         }
@@ -2276,7 +2276,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (i > 0) {
                 if (joinModel.getJoinType() == JOIN_UNNEST) {
                     unnestCount++;
-                } else if (!isRowKeepingJoin(joinModel.getJoinType())) {
+                } else if (!isRowKeepingJoin(joinModel)) {
                     return false;
                 }
             }
@@ -2285,9 +2285,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // Returns true for a join that returns at least one row for each row that it reads, in the order that it
-    // reads them, see hasLimitBlockingJoin()
-    private static boolean isRowKeepingJoin(int joinType) {
-        return switch (joinType) {
+    // reads them, see hasLimitBlockingJoin(). An implied-key outer join absorbed a WHERE equality into the join
+    // and drops unmatched master rows whose implied key does not match the slave NULL sentinel.
+    private static boolean isRowKeepingJoin(IQueryModel joinModel) {
+        if (joinModel.isImpliedKeyOuterJoin()) {
+            return false;
+        }
+        return switch (joinModel.getJoinType()) {
             case IQueryModel.JOIN_LEFT_OUTER, IQueryModel.JOIN_CROSS_LEFT, IQueryModel.JOIN_ASOF,
                  IQueryModel.JOIN_LT, IQueryModel.JOIN_WINDOW, IQueryModel.JOIN_CROSS -> true;
             default -> false;

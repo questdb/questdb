@@ -329,6 +329,11 @@ public final class HashJoinGroupByCandidate {
                 && joinType != IQueryModel.JOIN_RIGHT_OUTER) {
             return null;
         }
+        // An implied-key outer join absorbed a WHERE equality into JoinContext and must drop
+        // unmatched non-null-key rows; the fused plan applies ordinary outer-join NULL extension.
+        if (slave.isImpliedKeyOuterJoin()) {
+            return null;
+        }
         // A residual may be extracted only when it depends on the physical build alone.
         JoinContext joinContext = slave.getJoinContext();
         if (joinContext == null || joinContext.aNames.size() == 0) {
