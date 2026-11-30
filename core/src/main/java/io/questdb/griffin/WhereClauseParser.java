@@ -346,7 +346,14 @@ public final class WhereClauseParser implements Mutable {
 
         IntrinsicModel model = models.next();
         int timestampType = timestampTypeOf(m, reader);
-        model.of(timestampType, partitionByOf(reader), executionContext.getCairoEngine().getConfiguration(), !executionContext.isBackgroundJob());
+        model.of(
+                timestampType,
+                partitionByOf(reader),
+                executionContext.getCairoEngine().getConfiguration(),
+                !executionContext.isBackgroundJob(),
+                executionContext.allowNonDeterministicFunctions(),
+                executionContext.isLiveViewCompile()
+        );
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
         try {
 
@@ -798,7 +805,14 @@ public final class WhereClauseParser implements Mutable {
         // Create a temporary model to extract intervals from the inner predicate
         IntrinsicModel tempModel = models.next();
         int timestampType = timestampTypeOf(m, reader);
-        tempModel.of(timestampType, partitionByOf(reader), executionContext.getCairoEngine().getConfiguration(), !executionContext.isBackgroundJob());
+        tempModel.of(
+                timestampType,
+                partitionByOf(reader),
+                executionContext.getCairoEngine().getConfiguration(),
+                !executionContext.isBackgroundJob(),
+                executionContext.allowNonDeterministicFunctions(),
+                executionContext.isLiveViewCompile()
+        );
 
         // Process the inner predicate recursively
         final boolean isNestedAndOffset = isInsideAndOffset;
@@ -1860,6 +1874,11 @@ public final class WhereClauseParser implements Mutable {
             }
             final TimestampDriver outDriver = ColumnType.getTimestampDriver(outType);
             if (DateExpressionEvaluator.containsDateVariable(inArg.token, 1, inArg.token.length() - 1)) {
+                if (!executionContext.allowNonDeterministicFunctions()) {
+                    // Leave as a residual filter so InTimestampTimestampFunctionFactory validates
+                    // and rejects the date variable with the standard non-deterministic error.
+                    return false;
+                }
                 CompiledTickExpression tickExpr = null;
                 try {
                     tickExpr = IntervalUtils.compileTickExpr(

@@ -33,15 +33,23 @@ import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.lv.LiveViewRefreshSqlExecutionContext;
+import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
+import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateVariableExpr;
 import io.questdb.griffin.model.IntervalUtils;
@@ -50,7 +58,9 @@ import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
@@ -529,6 +539,210 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                             nineAm, nineAm + minute, tenAm, tenAm + minute
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testParseTickExprDisallowsDateVariablesWhenFlagged() {
+        // Contexts that disallow non-deterministic functions (materialized/live view refresh) pass
+        // TICK_CHECK_NO_DATE_VARIABLES: every date-variable form fails with the canonical variable
+        // name, static expressions keep parsing, and malformed '$bogus' keeps its own error.
+        final int disallowChecks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT | IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES;
+        for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+            final long now = driver.parseFloorLiteral("2024-01-02T12:00:00.000000Z");
+            final String[][] rejected = {
+                    {"$today", "$today"},
+                    {"$TODAY", "$today"},
+                    {"$now - 1h..$now", "$now"},
+                    {"[$yesterday, 2024-01-02]", "$yesterday"},
+                    {"[2024-01-02, $tomorrow]", "$tomorrow"},
+                    {"[$today..$today + 1d]", "$today"}
+            };
+            for (String[] c : rejected) {
+                TestUtils.assertEquals(
+                        c[0],
+                        "error: non-deterministic date variable cannot be used here: " + c[1],
+                        parse(driver, c[0], now, disallowChecks)
+                );
+            }
+            TestUtils.assertEquals(
+                    "static date",
+                    parse(driver, "2024-01-02", now, IntervalUtils.TICK_CHECK_ALL),
+                    parse(driver, "2024-01-02", now, disallowChecks)
+            );
+            TestUtils.assertEquals(
+                    "static list",
+                    parse(driver, "[2024-01-01, 2024-01-02]T09:00;1h", now, IntervalUtils.TICK_CHECK_ALL),
+                    parse(driver, "[2024-01-01, 2024-01-02]T09:00;1h", now, disallowChecks)
+            );
+            TestUtils.assertEquals(
+                    "malformed $bogus keeps its own error",
+                    "error: Unknown date variable: $bogus",
+                    parse(driver, "$bogus", now, disallowChecks)
+            );
+        }
+    }
+
+    @Test
+    public void testRuntimeConstDateVariableDisallowedInViewRefresh() throws Exception {
+        // Both RuntimeIntervalModel.parseStrInterval (ts IN :p) and
+        // InTimestampRuntimeConstIntervalFunction enforce TICK_CHECK_NO_DATE_VARIABLES whenever
+        // allowNonDeterministicFunctions() is false: lenient refresh contexts treat a date-variable
+        // runtime constant as NULL (never matching 1970-01-01), non-lenient contexts fail with
+        // SqlException, and static dates, EXPIRE ROWS policies, or user contexts keep working.
+        assertMemoryLeak(() -> {
+            final long jan2Noon = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+            final long epochRow = MicrosFormatUtils.parseTimestamp("1970-01-01T01:00:00.000000Z");
+            final long jan2Row = MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000000Z");
+            setCurrentMicros(jan2Noon);
+            try {
+                execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("CREATE TABLE other (ts TIMESTAMP) TIMESTAMP(ts)");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('1970-01-01T01:00:00.000000Z'),
+                        ('2024-01-02T01:00:00.000000Z')
+                        """);
+
+                try (
+                        TableReader otherReader = getReader("other");
+                        MatViewRefreshSqlExecutionContext mvRefresh = new MatViewRefreshSqlExecutionContext(engine, 1);
+                        LiveViewRefreshSqlExecutionContext lvRefresh = new LiveViewRefreshSqlExecutionContext(engine, 1);
+                        SqlExecutionContextImpl strictDisallowed = new SqlExecutionContextImpl(engine, 1);
+                        SqlExecutionContextImpl userContext = new SqlExecutionContextImpl(engine, 1)
+                ) {
+                    mvRefresh.of(otherReader);
+                    strictDisallowed.with(securityContext, new BindVariableServiceImpl(configuration));
+                    strictDisallowed.setAllowNonDeterministicFunction(false);
+                    userContext.with(securityContext, new BindVariableServiceImpl(configuration));
+                    userContext.initNow();
+
+                    // 1. RuntimeIntervalModel.parseStrInterval via SQL bind variable on designated ts.
+                    final String inQuery = "SELECT count() FROM t WHERE ts IN :p";
+                    final String notInQuery = "SELECT count() FROM t WHERE ts NOT IN :p";
+                    for (SqlExecutionContextImpl refreshCtx : new SqlExecutionContextImpl[]{mvRefresh, lvRefresh}) {
+                        refreshCtx.getBindVariableService().clear();
+                        refreshCtx.getBindVariableService().setStr("p", "$today");
+                        try (RecordCursorFactory factory = select(inQuery, refreshCtx)) {
+                            assertFactory(factory).withContext(refreshCtx).noRandomAccess().expectSize().returns("count\n0\n");
+                        }
+                        try (RecordCursorFactory factory = select(notInQuery, refreshCtx)) {
+                            assertFactory(factory).withContext(refreshCtx).noRandomAccess().expectSize().returns("count\n2\n");
+                        }
+
+                        refreshCtx.getBindVariableService().clear();
+                        refreshCtx.getBindVariableService().setStr("p", "2024-01-02");
+                        try (RecordCursorFactory factory = select(inQuery, refreshCtx)) {
+                            assertFactory(factory).withContext(refreshCtx).noRandomAccess().expectSize().returns("count\n1\n");
+                        }
+                        try (RecordCursorFactory factory = select(notInQuery, refreshCtx)) {
+                            assertFactory(factory).withContext(refreshCtx).noRandomAccess().expectSize().returns("count\n1\n");
+                        }
+                    }
+
+                    strictDisallowed.getBindVariableService().setStr("p", "$today");
+                    try (RecordCursorFactory factory = select(inQuery, strictDisallowed)) {
+                        try (RecordCursor ignore = factory.getCursor(strictDisallowed)) {
+                            Assert.fail(inQuery);
+                        } catch (SqlException e) {
+                            TestUtils.assertEquals("non-deterministic date variable cannot be used here: $today", e.getFlyweightMessage());
+                            Assert.assertEquals(inQuery.indexOf(":p"), e.getPosition());
+                        }
+                    }
+
+                    userContext.getBindVariableService().setStr("p", "$today");
+                    try (RecordCursorFactory factory = select(inQuery, userContext)) {
+                        assertFactory(factory).withContext(userContext).noRandomAccess().expectSize().returns("count\n1\n");
+                    }
+
+                    // 2. InTimestampRuntimeConstIntervalFunction via deterministic runtime-constant StrFunction.
+                    final long[] currentTs = new long[1];
+                    final String[] currentExpr = new String[1];
+                    final TimestampFunction tsArg = new TimestampFunction(ColumnType.TIMESTAMP_MICRO) {
+                        @Override
+                        public long getTimestamp(Record rec) {
+                            return currentTs[0];
+                        }
+                    };
+                    final StrFunction runtimeConstArg = new StrFunction() {
+                        @Override
+                        public CharSequence getStrA(Record rec) {
+                            return currentExpr[0];
+                        }
+
+                        @Override
+                        public CharSequence getStrB(Record rec) {
+                            return currentExpr[0];
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+                    };
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(tsArg);
+                    args.add(runtimeConstArg);
+                    final IntList argPositions = new IntList();
+                    argPositions.add(0);
+                    argPositions.add(17);
+
+                    final InTimestampTimestampFunctionFactory factory = new InTimestampTimestampFunctionFactory();
+                    try (
+                            Function inFn = factory.newInstance(0, args, argPositions, configuration, userContext);
+                            Function notInFn = factory.newInstance(0, args, argPositions, configuration, userContext)
+                    ) {
+                        ((NegatableBooleanFunction) notInFn).setNegated();
+                        for (SqlExecutionContextImpl refreshCtx : new SqlExecutionContextImpl[]{mvRefresh, lvRefresh}) {
+                            currentExpr[0] = "$today";
+                            inFn.init(null, refreshCtx);
+                            notInFn.init(null, refreshCtx);
+                            currentTs[0] = epochRow;
+                            Assert.assertFalse(inFn.getBool(null));
+                            Assert.assertTrue(notInFn.getBool(null));
+                            currentTs[0] = jan2Row;
+                            Assert.assertFalse(inFn.getBool(null));
+                            Assert.assertTrue(notInFn.getBool(null));
+
+                            currentExpr[0] = "2024-01-02";
+                            inFn.init(null, refreshCtx);
+                            notInFn.init(null, refreshCtx);
+                            currentTs[0] = epochRow;
+                            Assert.assertFalse(inFn.getBool(null));
+                            Assert.assertTrue(notInFn.getBool(null));
+                            currentTs[0] = jan2Row;
+                            Assert.assertTrue(inFn.getBool(null));
+                            Assert.assertFalse(notInFn.getBool(null));
+                        }
+
+                        currentExpr[0] = "$today";
+                        try {
+                            inFn.init(null, strictDisallowed);
+                            Assert.fail("expected SqlException for strict disallowed context");
+                        } catch (SqlException e) {
+                            TestUtils.assertEquals("non-deterministic date variable cannot be used here: $today", e.getFlyweightMessage());
+                            Assert.assertEquals(17, e.getPosition());
+                        }
+
+                        inFn.init(null, userContext);
+                        currentTs[0] = epochRow;
+                        Assert.assertFalse(inFn.getBool(null));
+                        currentTs[0] = jan2Row;
+                        Assert.assertTrue(inFn.getBool(null));
+
+                        // EXPIRE ROWS policies remain exempt even if allowNonDeterministicFunctions() is false.
+                        ((ExpiryPolicyFunction) inFn).setExpiryPolicy(true);
+                        strictDisallowed.initNow();
+                        inFn.init(null, strictDisallowed);
+                        currentTs[0] = epochRow;
+                        Assert.assertFalse(inFn.getBool(null));
+                        currentTs[0] = jan2Row;
+                        Assert.assertTrue(inFn.getBool(null));
+                    }
+                }
+            } finally {
+                setCurrentMicros(-1);
             }
         });
     }

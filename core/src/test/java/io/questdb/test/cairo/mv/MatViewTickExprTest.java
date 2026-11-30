@@ -40,6 +40,7 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
+import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -95,16 +96,13 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBareDateVariableTickCalendarDurationInRefresh() throws Exception {
-        // A materialized view filtered by a bare date variable expression with a tick calendar and
-        // a duration that SQL parses when the query runs, the time list slot at 15:00 with a
-        // timezone of its own, refreshes to what the tick calendar keeps of the minute at 15:00,
-        // an hour longer: the half hours from 15:00 to 16:00 of Friday 2025-01-24, which XNYS
-        // trades on from 14:30 to 21:00Z, and which the test calendar is the only one of 2025 to
-        // hold of the days that the view selects. A refresh resolves the date variables against the
-        // "now" of its context, the clock or the start of the epoch, see
-        // testRowValueDateVariableResolvesLikeLiteral: $today is 2025-01-24 at the clock, and
-        // $today + 20112d at the start of the epoch.
+    public void testBareDateVariableTickCalendarDurationInViews() throws Exception {
+        // A view filtered by a bare date variable expression with a tick calendar and a duration
+        // that SQL parses when the query runs, the time list slot at 15:00 with a timezone of its
+        // own, selects what the tick calendar keeps of the minute at 15:00, an hour longer: the
+        // half hours from 15:00 to 16:00 of Friday 2025-01-24, which XNYS trades on from 14:30 to
+        // 21:00Z. A materialized view rejects date-variable literals as non-deterministic, while
+        // the static-date equivalent refreshes to the same rows.
         factoryProvider = new DefaultFactoryProvider() {
             @Override
             public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
@@ -116,25 +114,32 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 1_800_000_000L), 1 FROM long_sequence(48)");
             drainWalQueue();
-            execute("""
-                    CREATE MATERIALIZED VIEW mv AS (
-                        SELECT ts, count() c FROM base
-                        WHERE ts IN '$todayT[15:00@UTC]#XNYS;1h' OR ts IN '$today + 20112dT[15:00@UTC]#XNYS;1h'
-                        SAMPLE BY 30m
-                    )
-                    """);
+            final String dateVarMv = "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() c FROM base WHERE ts IN '$todayT[15:00@UTC]#XNYS;1h' SAMPLE BY 30m)";
+            assertExceptionNoLeakCheck(dateVarMv, dateVarMv.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
+            Assert.assertNull(engine.getTableTokenIfExists("mv_bad"));
+
+            execute("CREATE VIEW v AS (SELECT ts, count() c FROM base WHERE ts IN '$todayT[15:00@UTC]#XNYS;1h' SAMPLE BY 30m)");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() c FROM base WHERE ts IN '2025-01-24T[15:00@UTC]#XNYS;1h' SAMPLE BY 30m)");
             drainWalAndMatViewQueues();
+            drainViewQueue();
+            final String expected = """
+                    ts\tc
+                    2025-01-24T15:00:00.000000Z\t1
+                    2025-01-24T15:30:00.000000Z\t1
+                    2025-01-24T16:00:00.000000Z\t1
+                    """;
+            assertQuery("v")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .returns(expected);
             assertQuery("mv")
                     .noLeakCheck()
                     .inferRandomAccess()
                     .inferTimestamp()
                     .sizeMayVary()
-                    .returns("""
-                            ts\tc
-                            2025-01-24T15:00:00.000000Z\t1
-                            2025-01-24T15:30:00.000000Z\t1
-                            2025-01-24T16:00:00.000000Z\t1
-                            """);
+                    .returns(expected);
         });
     }
 
@@ -162,13 +167,13 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             Assert.assertNull(engine.getTableTokenIfExists("v"));
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
 
-            for (String sql : creates) {
-                execute(sql.replace("?", "[$today..$today + 0bd@+00:00]"));
-            }
-            drainWalAndMatViewQueues();
+            final String validMv = creates[1].replace("?", "[$today..$today + 0bd@+00:00]");
+            assertExceptionNoLeakCheck(validMv, validMv.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
+            Assert.assertNull(engine.getTableTokenIfExists("mv"));
+
+            execute(creates[0].replace("?", "[$today..$today + 0bd@+00:00]"));
             drainViewQueue();
             Assert.assertNotNull(engine.getTableTokenIfExists("v"));
-            Assert.assertNotNull(engine.getTableTokenIfExists("mv"));
             assertQuery("v")
                     .noLeakCheck()
                     .inferRandomAccess()
@@ -212,9 +217,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             }
 
             final String wellFormed = "[$today + 570m..$now@+00:00]";
+            final String mvCreate = "CREATE MATERIALIZED VIEW mv AS (" + matViewSql.replace("?", wellFormed) + ")";
+            assertExceptionNoLeakCheck(mvCreate, mvCreate.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
+            Assert.assertNull(engine.getTableTokenIfExists("mv"));
+
             execute("CREATE VIEW v AS (" + viewSql.replace("?", wellFormed) + ")");
-            execute("CREATE MATERIALIZED VIEW mv AS (" + matViewSql.replace("?", wellFormed) + ")");
-            drainWalAndMatViewQueues();
             drainViewQueue();
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
             engine.releaseInactive();
@@ -226,20 +233,7 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             ) {
                 restarted.load();
                 restarted.buildViewGraphs();
-                drainWalAndMatViewQueues(restarted);
                 drainViewQueue(restarted);
-                restarted.execute("REFRESH MATERIALIZED VIEW mv FULL", restartedContext);
-                drainWalAndMatViewQueues(restarted);
-                assertQuery("SELECT view_name, view_status FROM materialized_views()")
-                        .withEngine(restarted)
-                        .withContext(restartedContext)
-                        .noLeakCheck()
-                        .inferRandomAccess()
-                        .sizeMayVary()
-                        .returns("""
-                                view_name\tview_status
-                                mv\tvalid
-                                """);
                 // the query of the view runs at 12:00
                 restartedContext.initNow();
                 assertQuery("v")
@@ -353,17 +347,22 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMonotonicChainLiteralRefreshesLikeTimestampLiteral() throws Exception {
-        // A refresh of a view filtered by a function of the timestamp IN a date variable literal,
-        // whose interval scan selects the rows without a row filter, selects the rows that the same
-        // literal on the timestamp itself selects, whichever day "$today" is in a refresh, see
-        // testRowValueDateVariableResolvesLikeLiteral
+    public void testMonotonicChainLiteralRejectedInMatViewAndWorksInView() throws Exception {
+        // A view filtered by a function of the timestamp IN a date variable literal selects the
+        // same rows as the same literal on the timestamp itself; a materialized view rejects all
+        // three as non-deterministic at the literal.
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
             execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE MATERIALIZED VIEW literal_view AS (SELECT ts, count() c FROM base WHERE ts IN '$today' SAMPLE BY 1h)");
-            execute("CREATE MATERIALIZED VIEW floor_view AS (SELECT ts, count() c FROM base WHERE timestamp_floor('h', ts) IN '$today' SAMPLE BY 1h)");
-            execute("CREATE MATERIALIZED VIEW zone_view AS (SELECT ts, count() c FROM base WHERE to_timezone(ts, 'UTC') IN '$today' SAMPLE BY 1h)");
+            for (String expr : new String[]{"ts", "timestamp_floor('h', ts)", "to_timezone(ts, 'UTC')"}) {
+                final String mvSql = "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() c FROM base WHERE " + expr + " IN '$today' SAMPLE BY 1h)";
+                assertExceptionNoLeakCheck(mvSql, mvSql.indexOf("'$today'"), "non-deterministic function cannot be used in materialized view: $today");
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("mv_bad"));
+
+            execute("CREATE VIEW literal_view AS (SELECT ts, count() c FROM base WHERE ts IN '$today' SAMPLE BY 1h)");
+            execute("CREATE VIEW floor_view AS (SELECT ts, count() c FROM base WHERE timestamp_floor('h', ts) IN '$today' SAMPLE BY 1h)");
+            execute("CREATE VIEW zone_view AS (SELECT ts, count() c FROM base WHERE to_timezone(ts, 'UTC') IN '$today' SAMPLE BY 1h)");
             // a row on the first day of the epoch, on the day before the clock, and on the day of the clock
             execute("""
                     INSERT INTO base VALUES
@@ -371,25 +370,16 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                     ('2024-01-01T23:00:00.000000Z', 1),
                     ('2024-01-02T08:00:00.000000Z', 1)
                     """);
-            drainWalAndMatViewQueues();
-            assertQuery("SELECT view_name, view_status FROM materialized_views() ORDER BY view_name")
+            drainWalQueue();
+            drainViewQueue();
+            assertQuery("literal_view")
                     .noLeakCheck()
                     .inferRandomAccess()
+                    .inferTimestamp()
                     .sizeMayVary()
                     .returns("""
-                            view_name\tview_status
-                            floor_view\tvalid
-                            literal_view\tvalid
-                            zone_view\tvalid
-                            """);
-            // whichever day "$today" is in a refresh, it holds one of the rows
-            assertQuery("SELECT count() FROM floor_view")
-                    .noLeakCheck()
-                    .inferRandomAccess()
-                    .sizeMayVary()
-                    .returns("""
-                            count
-                            1
+                            ts\tc
+                            2024-01-02T08:00:00.000000Z\t1
                             """);
             assertSqlCursors("literal_view", "floor_view");
             assertSqlCursors("literal_view", "zone_view");
@@ -422,16 +412,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPointInTimeRangeElementDayFilterInRefreshAcrossRestart() throws Exception {
-        // A refresh resolves $now against the "now" of its context, see
-        // testRowValueDateVariableResolvesLikeLiteral: the clock, Sunday 2025-01-19 at 12:00, or the
-        // start of the epoch, Thursday 1970-01-01 at 00:00, and base has a row in the two hours
-        // after each. A range between two points in time keeps its interval only when it starts on
-        // a day of the day filter of its element, so of the materialized views over those two hours
-        // with the day filters #Thu and #Sun, the one with the day of the "now" of the refresh holds
-        // the row after that "now", and the other none: one row between them, on the day of the day
-        // filter of its view, before a restart and after it, when the database parses the stored
-        // text of the views again. A refresh that ignored the day filters would put the row in both.
+    public void testPointInTimeRangeElementDayFilterInViewsAcrossRestart() throws Exception {
+        // A range between two points in time keeps its interval only when it starts on a day of the
+        // day filter of its element: on Sunday 2025-01-19 at 12:00, v_sun holds the row at 13:00
+        // and v_thu none, before and after a restart. Materialized views reject date-variable
+        // literals as non-deterministic.
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-19T12:00:00.000000Z"));
             execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -441,17 +426,19 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                     ('2025-01-19T13:00:00.000000Z', 1)
                     """);
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW mv_thu AS (SELECT ts, count() c FROM base WHERE ts IN '[$now..$now + 2h#Thu]' SAMPLE BY 1h)");
-            execute("CREATE MATERIALIZED VIEW mv_sun AS (SELECT ts, count() c FROM base WHERE ts IN '[$now..$now + 2h#Sun]' SAMPLE BY 1h)");
-            drainWalAndMatViewQueues();
-            // the rows of both views by whether each is on the day of the day filter of its view;
-            // day_of_week() numbers Monday 1 and Sunday 7
+            for (String day : new String[]{"Thu", "Sun"}) {
+                final String mvSql = "CREATE MATERIALIZED VIEW mv_" + day + " AS (SELECT ts, count() c FROM base WHERE ts IN '[$now..$now + 2h#" + day + "]' SAMPLE BY 1h)";
+                assertExceptionNoLeakCheck(mvSql, mvSql.indexOf('\''), "non-deterministic function cannot be used in materialized view: $now");
+            }
+            execute("CREATE VIEW v_thu AS (SELECT ts, count() c FROM base WHERE ts IN '[$now..$now + 2h#Thu]' SAMPLE BY 1h)");
+            execute("CREATE VIEW v_sun AS (SELECT ts, count() c FROM base WHERE ts IN '[$now..$now + 2h#Sun]' SAMPLE BY 1h)");
+            drainViewQueue();
             final String rowsByFilterDay = """
                     SELECT day_of_week(ts) = filter_day is_on_filter_day, count(), sum(c)
                     FROM (
-                        SELECT ts, c, 4 filter_day FROM mv_thu
+                        SELECT ts, c, 4 filter_day FROM v_thu
                         UNION ALL
-                        SELECT ts, c, 7 filter_day FROM mv_sun
+                        SELECT ts, c, 7 filter_day FROM v_sun
                     )
                     """;
             final String oneRowOnFilterDay = """
@@ -471,21 +458,8 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             ) {
                 restarted.load();
                 restarted.buildViewGraphs();
-                drainWalAndMatViewQueues(restarted);
-                restarted.execute("REFRESH MATERIALIZED VIEW mv_thu FULL", restartedContext);
-                restarted.execute("REFRESH MATERIALIZED VIEW mv_sun FULL", restartedContext);
-                drainWalAndMatViewQueues(restarted);
-                assertQuery("SELECT view_name, view_status FROM materialized_views() ORDER BY view_name")
-                        .withEngine(restarted)
-                        .withContext(restartedContext)
-                        .noLeakCheck()
-                        .inferRandomAccess()
-                        .sizeMayVary()
-                        .returns("""
-                                view_name\tview_status
-                                mv_sun\tvalid
-                                mv_thu\tvalid
-                                """);
+                drainViewQueue(restarted);
+                restartedContext.initNow();
                 assertQuery(rowsByFilterDay)
                         .withEngine(restarted)
                         .withContext(restartedContext)
@@ -590,19 +564,22 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                             "2025-01-18T19:00:00.000000Z\t1\n2025-01-19T05:00:00.000000Z\t1\n2025-01-19T10:00:00.000000Z\t1\n2025-01-19T11:00:00.000000Z\t1\n"
                     }
             };
-            // the literal of a materialized view, its rows on the Thursday, and the literal of its
-            // twin, which has the suffix on the list
+            // date-variable literals are rejected in materialized views, while static-date
+            // equivalents refresh identically across a restart
+            final String[][] rejectedMatViews = {
+                    {"[$now..$now + 2h#Thu, $now + 24h..$now + 26h#Thu]", "$now"},
+                    {"[$now..$now + 2h@UTC-05#Thu]", "$now"},
+                    {"[$today..$tomorrow@UTC+05#Thu]", "$today"}
+            };
+            for (String[] mv : rejectedMatViews) {
+                final String sql = "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() c FROM base WHERE ts IN '" + mv[0] + "' SAMPLE BY 1h)";
+                assertExceptionNoLeakCheck(sql, sql.indexOf('\''), "non-deterministic function cannot be used in materialized view: " + mv[1]);
+            }
             final String[][] matViews = {
                     {
-                            "[$now..$now + 2h#Thu, $now + 24h..$now + 26h#Thu]",
-                            "1970-01-01T01:00:00.000000Z\t1\n",
-                            "[$now..$now + 2h, $now + 24h..$now + 26h]#Thu"
-                    },
-                    {"[$now..$now + 2h@UTC-05#Thu]", "1970-01-01T06:00:00.000000Z\t1\n", "[$now..$now + 2h]@UTC-05#Thu"},
-                    {
-                            "[$today..$tomorrow@UTC+05#Thu]",
-                            "1970-01-01T01:00:00.000000Z\t1\n1970-01-01T06:00:00.000000Z\t1\n",
-                            "[$today..$tomorrow]@UTC+05#Thu"
+                            "[2025-01-19@UTC+05#Sun]",
+                            "2025-01-18T19:00:00.000000Z\t1\n2025-01-19T05:00:00.000000Z\t1\n2025-01-19T10:00:00.000000Z\t1\n2025-01-19T11:00:00.000000Z\t1\n",
+                            "[2025-01-19]@UTC+05#Sun"
                     }
             };
             for (int i = 0; i < views.length; i++) {
@@ -692,41 +669,138 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRowValueDateVariableResolvesLikeLiteral() throws Exception {
-        // A refresh resolves the date variables of a value of a row against the "now" of its
-        // context, as it resolves those of a literal, not against the clock of the machine, so
-        // that every refresh, and every replica, gets the same rows
+    public void testRowValueDateVariableActsAsNullInMatViewRefresh() throws Exception {
+        // Materialized views forbid clock-dependent functions (including date-variable TICK
+        // literals). When a row value supplies a TICK expression at refresh time, static dates
+        // match normally while date variables ($today, $now, $yesterday, $tomorrow) are disallowed
+        // under the refresh context's non-determinism guard and treated leniently as NULL (matching
+        // unparseable row values): IN matches no row (never fabricating 1970-01-01 matches), NOT IN
+        // matches the row, and the view stays valid. A user's own SELECT resolves date variables
+        // against the query's "now".
         assertMemoryLeak(() -> {
-            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
-            execute("CREATE TABLE base (ts TIMESTAMP, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE MATERIALIZED VIEW literal_view AS (SELECT ts, count() c FROM base WHERE ts IN '$today' SAMPLE BY 1h)");
-            execute("CREATE MATERIALIZED VIEW row_value_view AS (SELECT ts, count() c FROM base WHERE ts IN s SAMPLE BY 1h)");
-            // one row on the day of the clock of the machine, and one on the first day of the epoch
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
+            execute("CREATE TABLE base (ts TIMESTAMP, ts2 TIMESTAMP, s STRING, vc VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base_ns (ts TIMESTAMP_NS, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // Every literal date-variable form is rejected at CREATE MATERIALIZED VIEW.
+            final String[][] rejectedMvs = {
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$today' SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts NOT IN '$yesterday' SAMPLE BY 1h)", "$yesterday"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts != '$tomorrow' SAMPLE BY 1h)", "$tomorrow"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$TODAY' SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN concat('$', 'today') SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$today' OR ts IN '$yesterday' SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '2024-01-01' AND ts IN '2024-01-02' AND ts IN '$now' SAMPLE BY 1h)", "$now"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts2 IN '$today' SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$now - 1h..$now' OR v < 0 SAMPLE BY 1h)", "$now"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE timestamp_floor('h', ts) IN '$today' SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN (SELECT ts FROM base WHERE ts2 IN '$today') SAMPLE BY 1h)", "$today"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, ts IN '$today' matched FROM base)", "$today"}
+            };
+            for (String[] mv : rejectedMvs) {
+                final String sql = mv[0];
+                final int pos = sql.contains("concat(") ? sql.indexOf("concat(") : sql.indexOf("'$");
+                assertExceptionNoLeakCheck(sql, pos, "non-deterministic function cannot be used in materialized view: " + mv[1]);
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("bad"));
+
+            // Row-value forms stay accepted for deterministic static values.
+            execute("CREATE MATERIALIZED VIEW mv_in AS (SELECT ts, count() c FROM base WHERE ts IN s SAMPLE BY 1h)");
+            execute("CREATE MATERIALIZED VIEW mv_not_in AS (SELECT ts, count() c FROM base WHERE ts NOT IN s SAMPLE BY 1h)");
+            execute("CREATE MATERIALIZED VIEW mv_vc AS (SELECT ts, count() c FROM base WHERE ts IN vc SAMPLE BY 1h)");
+            execute("CREATE MATERIALIZED VIEW mv_pass AS (SELECT ts, s FROM base WHERE ts IN s)");
+            execute("CREATE MATERIALIZED VIEW mv_ts2 AS (SELECT ts, count() c FROM base WHERE ts2 IN s SAMPLE BY 1h)");
+            execute("CREATE MATERIALIZED VIEW mv_ts2_not_in AS (SELECT ts, count() c FROM base WHERE ts2 NOT IN s SAMPLE BY 1h)");
+            execute("CREATE MATERIALIZED VIEW mv_ns AS (SELECT ts, count() c FROM base_ns WHERE ts IN s SAMPLE BY 1h)");
+
             execute("""
                     INSERT INTO base VALUES
-                    ('1970-01-01T01:00:00.000000Z', '$today'),
-                    ('2024-01-02T08:00:00.000000Z', '$today')
+                    ('1970-01-01T01:00:00.000000Z', '1970-01-01T01:00:00.000000Z', '$today', '$today', 1),
+                    ('1970-01-01T02:00:00.000000Z', '1970-01-01T02:00:00.000000Z', '$now - 1h..$now', '$now - 1h..$now', 1),
+                    ('2024-01-02T01:00:00.000000Z', '2024-01-02T01:00:00.000000Z', '$today', '$today', 1),
+                    ('2024-01-02T02:00:00.000000Z', '2024-01-02T02:00:00.000000Z', '[2024-01-02, $today]', '[2024-01-02, $today]', 1),
+                    ('2024-01-02T03:00:00.000000Z', '2024-01-02T03:00:00.000000Z', '2024-01-02', '2024-01-02', 1)
+                    """);
+            execute("""
+                    INSERT INTO base_ns VALUES
+                    ('1970-01-01T01:00:00.000000000Z', '$today'),
+                    ('2024-01-02T01:00:00.000000000Z', '$today'),
+                    ('2024-01-02T03:00:00.000000000Z', '2024-01-02')
                     """);
             drainWalAndMatViewQueues();
+
             assertQuery("SELECT view_name, view_status FROM materialized_views() ORDER BY view_name")
                     .noLeakCheck()
                     .inferRandomAccess()
                     .sizeMayVary()
                     .returns("""
                             view_name\tview_status
-                            literal_view\tvalid
-                            row_value_view\tvalid
+                            mv_in\tvalid
+                            mv_not_in\tvalid
+                            mv_ns\tvalid
+                            mv_pass\tvalid
+                            mv_ts2\tvalid
+                            mv_ts2_not_in\tvalid
+                            mv_vc\tvalid
                             """);
-            // whichever day "$today" is in a refresh, it is one of the two days
-            assertQuery("SELECT count() FROM row_value_view")
+
+            // Only the static '2024-01-02' row matches; no 1970-01-01 fabrication.
+            final String expectedStatic = """
+                    ts\tc
+                    2024-01-02T03:00:00.000000Z\t1
+                    """;
+            assertQuery("mv_in").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedStatic);
+            assertQuery("mv_vc").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedStatic);
+            assertQuery("mv_ts2").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedStatic);
+            assertQuery("mv_pass").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns("""
+                    ts\ts
+                    2024-01-02T03:00:00.000000Z\t2024-01-02
+                    """);
+            assertQuery("mv_ns").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns("""
+                    ts\tc
+                    2024-01-02T03:00:00.000000000Z\t1
+                    """);
+            // NOT IN is the exact negation of IN: all date-variable rows match, static match excluded.
+            final String expectedNotIn = """
+                    ts\tc
+                    1970-01-01T01:00:00.000000Z\t1
+                    1970-01-01T02:00:00.000000Z\t1
+                    2024-01-02T01:00:00.000000Z\t1
+                    2024-01-02T02:00:00.000000Z\t1
+                    """;
+            assertQuery("mv_not_in").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedNotIn);
+            assertQuery("mv_ts2_not_in").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedNotIn);
+
+            // Incremental insert + full refresh preserve the same deterministic result.
+            execute("""
+                    INSERT INTO base VALUES
+                    ('1970-01-01T04:00:00.000000Z', '1970-01-01T04:00:00.000000Z', '$today', '$today', 1),
+                    ('2024-01-02T04:00:00.000000Z', '2024-01-02T04:00:00.000000Z', '2024-01-02', '2024-01-02', 1)
+                    """);
+            drainWalAndMatViewQueues();
+            final String expectedAfterInc = """
+                    ts\tc
+                    2024-01-02T03:00:00.000000Z\t1
+                    2024-01-02T04:00:00.000000Z\t1
+                    """;
+            assertQuery("mv_in").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedAfterInc);
+            execute("REFRESH MATERIALIZED VIEW mv_in FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("mv_in").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expectedAfterInc);
+
+            // User's own SELECT still resolves '$today' against the query clock (2024-01-02).
+            assertQuery("SELECT ts, count() c FROM base WHERE ts IN s SAMPLE BY 1h")
                     .noLeakCheck()
                     .inferRandomAccess()
+                    .inferTimestamp()
                     .sizeMayVary()
                     .returns("""
-                            count
-                            1
+                            ts\tc
+                            2024-01-02T01:00:00.000000Z\t1
+                            2024-01-02T02:00:00.000000Z\t1
+                            2024-01-02T03:00:00.000000Z\t1
+                            2024-01-02T04:00:00.000000Z\t1
                             """);
-            assertSqlCursors("literal_view", "row_value_view");
         });
     }
 
@@ -782,15 +856,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testStaticDateTickCalendarDurationInRefresh() throws Exception {
-        // A materialized view filtered by a literal with a fixed date, a date variable, a tick calendar
-        // and a duration refreshes to what the tick calendar keeps of the own extent of the fixed date,
-        // extended by the duration once: the half hours from 14:30 to 21:30 of Friday 2025-01-24, which
-        // XNYS trades on from 14:30 to 21:00Z. A refresh resolves the date variables against the "now"
-        // of its context, the clock or the start of the epoch, see
-        // testRowValueDateVariableResolvesLikeLiteral: $today is Monday 2025-01-27 at the clock, and
-        // $today + 20115d at the start of the epoch, which holds the same half hours of the Monday, so the
-        // view holds the 30 half hours of both days at either "now".
+    public void testStaticDateTickCalendarDurationInViews() throws Exception {
+        // A view filtered by a literal with a fixed date, a date variable, a tick calendar and a
+        // duration selects the 30 half hours of both 2025-01-24 and $today (2025-01-27). A
+        // materialized view rejects the date-variable literal as non-deterministic, while the
+        // static-date equivalent refreshes to the same 30 half hours.
         factoryProvider = new DefaultFactoryProvider() {
             @Override
             public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
@@ -802,22 +872,28 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 1_800_000_000L), 1 FROM long_sequence(192)");
             drainWalQueue();
-            execute("""
-                    CREATE MATERIALIZED VIEW mv AS (
-                        SELECT ts, count() c FROM base
-                        WHERE ts IN '[$today, 2025-01-24]#XNYS;1h' OR ts IN '[$today + 20115d, 2025-01-24]#XNYS;1h'
-                        SAMPLE BY 30m
-                    )
-                    """);
+            final String dateVarMv = "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() c FROM base WHERE ts IN '[$today, 2025-01-24]#XNYS;1h' SAMPLE BY 30m)";
+            assertExceptionNoLeakCheck(dateVarMv, dateVarMv.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
+            Assert.assertNull(engine.getTableTokenIfExists("mv_bad"));
+
+            execute("CREATE VIEW v AS (SELECT ts, count() c FROM base WHERE ts IN '[$today, 2025-01-24]#XNYS;1h' SAMPLE BY 30m)");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() c FROM base WHERE ts IN '[2025-01-27, 2025-01-24]#XNYS;1h' SAMPLE BY 30m)");
             drainWalAndMatViewQueues();
+            drainViewQueue();
+            final String expected = """
+                    count\tmin\tmax\tsum
+                    30\t2025-01-24T14:30:00.000000Z\t2025-01-27T21:30:00.000000Z\t30
+                    """;
+            assertQuery("SELECT count(), min(ts), max(ts), sum(c) FROM v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
             assertQuery("SELECT count(), min(ts), max(ts), sum(c) FROM mv")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .returns("""
-                            count\tmin\tmax\tsum
-                            30\t2025-01-24T14:30:00.000000Z\t2025-01-27T21:30:00.000000Z\t30
-                            """);
+                    .returns(expected);
         });
     }
 
@@ -1038,11 +1114,12 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             execute("CREATE VIEW v1 AS (SELECT ts, v FROM base WHERE ts IN '$today + 570m..$now')");
             execute("CREATE VIEW v2 AS (SELECT ts, v FROM base WHERE ts IN '$today + 570m..$now' AND v > 0)");
             execute("CREATE VIEW v3 AS (SELECT ts, v FROM base WHERE now() IN '$today + 570m..$now')");
-            execute("CREATE MATERIALIZED VIEW mv1 AS (SELECT ts, count() c FROM base WHERE ts IN '$today + 570m..$now' SAMPLE BY 1h)");
-            execute("CREATE MATERIALIZED VIEW mv2 AS (SELECT ts, count() c FROM base WHERE ts IN '$today + 570m..$now' AND v > 0 SAMPLE BY 1h)");
+            final String mv1Sql = "CREATE MATERIALIZED VIEW mv1 AS (SELECT ts, count() c FROM base WHERE ts IN '$today + 570m..$now' SAMPLE BY 1h)";
+            final String mv2Sql = "CREATE MATERIALIZED VIEW mv2 AS (SELECT ts, count() c FROM base WHERE ts IN '$today + 570m..$now' AND v > 0 SAMPLE BY 1h)";
+            assertExceptionNoLeakCheck(mv1Sql, mv1Sql.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
+            assertExceptionNoLeakCheck(mv2Sql, mv2Sql.indexOf('\''), "non-deterministic function cannot be used in materialized view: $today");
             execute("ALTER VIEW v1 AS (SELECT ts, v FROM base WHERE ts IN '$today + 570m..$now' AND v > 0)");
             execute("CREATE VIEW v4 AS (SELECT ts, v FROM base)");
-            drainWalAndMatViewQueues();
             drainViewQueue();
             for (String view : new String[]{"v1", "v2", "v3"}) {
                 assertViewFails(view, RANGE_ORDER_ERROR);
@@ -1092,22 +1169,7 @@ public class MatViewTickExprTest extends AbstractCairoTest {
             ) {
                 restarted.load();
                 restarted.buildViewGraphs();
-                drainWalAndMatViewQueues(restarted);
                 drainViewQueue(restarted);
-                restarted.execute("REFRESH MATERIALIZED VIEW mv1 FULL", restartedContext);
-                restarted.execute("REFRESH MATERIALIZED VIEW mv2 FULL", restartedContext);
-                drainWalAndMatViewQueues(restarted);
-                assertQuery("SELECT view_name, view_status FROM materialized_views() ORDER BY view_name")
-                        .withEngine(restarted)
-                        .withContext(restartedContext)
-                        .noLeakCheck()
-                        .inferRandomAccess()
-                        .sizeMayVary()
-                        .returns("""
-                                view_name\tview_status
-                                mv1\tvalid
-                                mv2\tvalid
-                                """);
                 // the query of the view runs at 12:00
                 restartedContext.initNow();
                 assertQuery("v1")
@@ -1298,10 +1360,24 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                 assertExceptionNoLeakCheck(createWithExpiry, createWithExpiry.indexOf("mv"), error);
             }
 
-            // with the well-formed literal, each view holds the row
+            // A well-formed date-variable literal is accepted in a view, and rejected as
+            // non-deterministic in a materialized view.
+            final String wellFormedMv = "CREATE MATERIALIZED VIEW mv_wf AS (" + matViewSql.replace("?", wellFormedLiteral) + ")";
+            final String wellFormedVar = DateExpressionEvaluator.firstDateVariableName(
+                    wellFormedLiteral, 0, wellFormedLiteral.length()
+            );
+            assertExceptionNoLeakCheck(
+                    wellFormedMv,
+                    wellFormedMv.indexOf('\''),
+                    "non-deterministic function cannot be used in materialized view: " + wellFormedVar
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("mv_wf"));
+
+            // Create valid views (and static materialized views whose SQL we rewrite below to
+            // simulate legacy stored definitions from an older build).
             for (int i = 0; i < storedLiterals.length; i++) {
                 execute("CREATE VIEW v" + i + " AS (" + viewSql.replace("?", wellFormedLiteral) + ")");
-                execute("CREATE MATERIALIZED VIEW mv" + i + " AS (" + matViewSql.replace("?", wellFormedLiteral) + ")");
+                execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT ts, count() c FROM base SAMPLE BY 1h)");
             }
             drainWalAndMatViewQueues();
             drainViewQueue();
@@ -1312,15 +1388,6 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                         .inferTimestamp()
                         .sizeMayVary()
                         .returns("ts\tv\n" + expectedViewRow + "\n");
-                // whichever "now" the refresh resolves against
-                assertQuery("SELECT count(), sum(c) FROM mv" + i)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns("""
-                                count\tsum
-                                1\t1
-                                """);
             }
 
             // the definitions that an older build stored
@@ -1342,7 +1409,7 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                 final StringBuilder statuses = new StringBuilder("view_name\tview_status\n");
                 for (int i = 0; i < storedLiterals.length; i++) {
                     restarted.execute("REFRESH MATERIALIZED VIEW mv" + i + " FULL", restartedContext);
-                    statuses.append("mv").append(i).append("\tvalid\n");
+                    statuses.append("mv").append(i).append("\tinvalid\n");
                 }
                 drainWalAndMatViewQueues(restarted);
                 assertQuery("SELECT view_name, view_status FROM materialized_views() ORDER BY view_name")
@@ -1353,16 +1420,6 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .returns(statuses);
                 for (int i = 0; i < storedLiterals.length; i++) {
-                    assertQuery("SELECT count() FROM mv" + i)
-                            .withEngine(restarted)
-                            .withContext(restartedContext)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .returns("""
-                                    count
-                                    0
-                                    """);
                     try (RecordCursorFactory ignore = restarted.select("SELECT * FROM v" + i, restartedContext)) {
                         Assert.fail("compiled: v" + i);
                     } catch (SqlException e) {

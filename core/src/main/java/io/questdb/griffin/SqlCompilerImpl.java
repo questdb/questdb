@@ -5748,6 +5748,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw CairoException.viewDoesNotExist(viewToken.getTableName());
         }
 
+        compileViewContext.initNow();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.generateExecutionModel(viewDefinition.getViewSql(), compileViewContext);
         } catch (SqlException | CairoException e) {

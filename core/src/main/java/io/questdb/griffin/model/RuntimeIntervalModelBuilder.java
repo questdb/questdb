@@ -89,6 +89,8 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     private CairoConfiguration configuration;
     private boolean intervalApplied = false;
     private boolean isBetweenBoundaryFunctionConsumed;
+    private boolean isLiveViewCompile;
+    private boolean isNonDeterministicAllowed = true;
     // Set by applyOffset when shifting a boundary wraps past the end of the timestamp range in
     // the direction the open sentinels cannot absorb. Read and reset per source interval by the
     // shift loop, which declines the whole pushdown when it sees it.
@@ -231,6 +233,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      */
     public void intersectIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
         if (isEmptySet()) {
+            if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
+                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+            }
             return;
         }
 
@@ -452,7 +457,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void of(int timestampType, int partitionBy, CairoConfiguration configuration) {
-        of(timestampType, partitionBy, configuration, false);
+        of(timestampType, partitionBy, configuration, false, true, false);
     }
 
     /**
@@ -463,10 +468,23 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      *                            not fail on a "now" that has moved on since
      */
     public void of(int timestampType, int partitionBy, CairoConfiguration configuration, boolean isTickExprValidated) {
+        of(timestampType, partitionBy, configuration, isTickExprValidated, true, false);
+    }
+
+    public void of(
+            int timestampType,
+            int partitionBy,
+            CairoConfiguration configuration,
+            boolean isTickExprValidated,
+            boolean isNonDeterministicAllowed,
+            boolean isLiveViewCompile
+    ) {
         this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
         this.partitionBy = partitionBy;
         this.configuration = configuration;
         this.isTickExprValidated = isTickExprValidated;
+        this.isNonDeterministicAllowed = isNonDeterministicAllowed;
+        this.isLiveViewCompile = isLiveViewCompile;
     }
 
     public void setBetweenBoundary(long timestamp) {
@@ -625,6 +643,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      */
     public void subtractIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
         if (isEmptySet()) {
+            if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
+                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+            }
             return;
         }
 
@@ -938,6 +959,15 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                 Misc.free(compiled);
                 throw th;
             }
+        }
+        if (!isExpiryPolicy && !isNonDeterministicAllowed) {
+            Misc.free(compiled);
+            final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, lo, lim);
+            throw SqlException.nonDeterministicColumn(
+                    position,
+                    dateVar != null ? dateVar : "$now",
+                    isLiveViewCompile ? "live view" : "materialized view"
+            );
         }
         return compiled;
     }

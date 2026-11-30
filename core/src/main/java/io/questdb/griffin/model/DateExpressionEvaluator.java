@@ -216,6 +216,24 @@ public class DateExpressionEvaluator {
     }
 
     /**
+     * Returns the canonical lowercase name ({@code "$now"}, {@code "$today"}, {@code "$tomorrow"},
+     * or {@code "$yesterday"}) of the first date variable in seq[lo..lim), or {@code null} when it
+     * holds none. Zero-allocation.
+     */
+    public static String firstDateVariableName(CharSequence seq, int lo, int lim) {
+        final int idx = indexOfDateVariable(seq, lo, lim);
+        if (idx < 0) {
+            return null;
+        }
+        return switch (seq.charAt(idx + 1) | 32) {
+            case 'n' -> "$now";
+            case 'y' -> "$yesterday";
+            case 't' -> (seq.charAt(idx + 3) | 32) == 'd' ? "$today" : "$tomorrow";
+            default -> null;
+        };
+    }
+
+    /**
      * Returns true if {@code seq} contains a date variable ({@code $now}, {@code $today},
      * {@code $yesterday}, {@code $tomorrow}) at any position, as recognised by
      * {@link #isDateVariable(CharSequence, int, int)}.

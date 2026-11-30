@@ -65,6 +65,12 @@ public final class IntervalUtils {
      */
     public static final int TICK_CHECK_INTERVAL_LIMIT = 1 << 1;
     /**
+     * Makes {@link #parseTickExpr} fail on date variables ({@code $now}, {@code $today},
+     * {@code $yesterday}, {@code $tomorrow}), for contexts that disallow non-deterministic
+     * functions such as materialized and live view refreshes.
+     */
+    public static final int TICK_CHECK_NO_DATE_VARIABLES = 1 << 2;
+    /**
      * Makes {@link #parseTickExpr} fail on a date variable range that starts after it ends.
      * Without it, such a range adds no interval.
      */
@@ -3704,6 +3710,12 @@ public final class IntervalUtils {
                 int resolvedElementEnd = elementEnd;
 
                 if (seq.charAt(elementStart) == '$') {
+                    if ((checks & TICK_CHECK_NO_DATE_VARIABLES) != 0
+                            && DateExpressionEvaluator.containsDateVariable(seq, elementStart, elementEnd)) {
+                        final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, elementStart, elementEnd);
+                        throw SqlException.$(errorPos, "non-deterministic date variable cannot be used here: ")
+                                .put(dateVar != null ? dateVar : "$now");
+                    }
                     // Check for range operator (..) in element - e.g., "$today..$today+5d"
                     int rangeOpPos = findRangeOperator(seq, elementStart, elementEnd);
 

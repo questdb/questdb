@@ -230,6 +230,24 @@ public class IntrinsicModel implements Mutable {
         this.runtimeIntervalBuilder.of(timestampType, partitionBy, configuration, isTickExprValidated);
     }
 
+    public void of(
+            int timestampType,
+            int partitionBy,
+            CairoConfiguration configuration,
+            boolean isTickExprValidated,
+            boolean isNonDeterministicAllowed,
+            boolean isLiveViewCompile
+    ) {
+        this.runtimeIntervalBuilder.of(
+                timestampType,
+                partitionBy,
+                configuration,
+                isTickExprValidated,
+                isNonDeterministicAllowed,
+                isLiveViewCompile
+        );
+    }
+
     public void setBetweenBoundary(long timestamp) {
         runtimeIntervalBuilder.setBetweenBoundary(timestamp);
         if (runtimeIntervalBuilder.isEmptySet()) {

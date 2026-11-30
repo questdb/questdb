@@ -157,6 +157,7 @@ public class ViewCompilerJob implements Job, QuietCloseable {
             return;
         }
 
+        executionContext.initNow();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final ViewMetadata viewMetadata = compileViewMetadata(engine, executionContext, viewToken, viewDefinition.getViewSql(), compiler);
             // view went from invalid to valid state

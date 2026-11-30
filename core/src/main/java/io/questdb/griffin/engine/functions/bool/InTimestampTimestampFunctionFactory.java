@@ -122,6 +122,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                             throw th;
                         }
                     }
+                    if (!sqlExecutionContext.allowNonDeterministicFunctions()) {
+                        Misc.free(compiled);
+                        final String dateVar = DateExpressionEvaluator.firstDateVariableName(right, 0, right.length());
+                        throw SqlException.nonDeterministicColumn(
+                                argPositions.getQuick(1),
+                                dateVar != null ? dateVar : "$now",
+                                sqlExecutionContext.isLiveViewCompile() ? "live view" : "materialized view"
+                        );
+                    }
                     return new EqTimestampCompiledTickExprFunction(args.getQuick(0), compiled);
                 }
                 final EqTimestampStrConstantFunction func = new EqTimestampStrConstantFunction(
@@ -262,6 +271,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -387,8 +401,13 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             now = executionContext.getNow(timestampDriver.getTimestampType());
             // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction
             isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
-            // the interval limit still applies, as nothing checked the value before
-            checks = isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
+            // the interval limit still applies, as nothing checked the value before;
+            // contexts that disallow non-deterministic functions (materialized/live view refresh)
+            // have no query "now" and must not resolve date variables against epoch 0
+            final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
+                    ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                    : 0;
+            checks = (isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars;
         }
 
         @Override
@@ -560,7 +579,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     final boolean isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
                     final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
                     final long now = executionContext.getNow(driver.getTimestampType());
-                    final int checks = isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
+                    final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
+                            ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                            : 0;
+                    final int checks = (isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars;
                     try {
                         IntervalUtils.parseTickExprAndIntersect(driver, configuration, intervalFunc.getStrA(null), intervals, intervalFuncPos, sink, now, checks);
                     } catch (SqlException e) {

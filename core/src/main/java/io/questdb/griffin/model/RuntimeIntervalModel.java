@@ -565,7 +565,11 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     ) throws SqlException {
         final int outStart = outIntervals.size();
         final int functionPosition = (int) IntervalUtils.decodeIntervalLo(intervals, index);
-        final boolean isFunctionLenient = isLenient || IntervalUtils.decodeIntervalHi(intervals, index) != 0;
+        final boolean isExpiryPolicy = IntervalUtils.decodeIntervalHi(intervals, index) != 0;
+        final boolean isFunctionLenient = isLenient || isExpiryPolicy;
+        final int disallowDateVars = !isExpiryPolicy && !sqlExecutionContext.allowNonDeterministicFunctions()
+                ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                : 0;
         try {
             IntervalUtils.parseTickExprAndIntersect(
                     timestampDriver,
@@ -575,7 +579,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     functionPosition,
                     sink,
                     now,
-                    isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL
+                    (isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars
             );
             return true;
         } catch (SqlException e) {
