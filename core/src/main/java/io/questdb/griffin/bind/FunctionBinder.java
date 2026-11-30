@@ -312,8 +312,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * Reads {@code value} as a comparison that reads it as {@code reading} says reads it when it compares it with a
      * TIMESTAMP or DATE operand of {@code operandType}: STRING, VARCHAR or SYMBOL text by the rule a comparison reads text
      * by, see {@link ComparedInstant#ofText}, constant text once, here, as the constant of the operand's type the
-     * comparison reads, and other text as its conversion, see {@link TemporalTextFunctionFactory}; any other value as it
-     * is. The binder reads the text arguments of a comparison so, and a caller that compares values with an operand by a
+     * comparison reads, and other text as its conversion, see {@link TemporalTextFunctionFactory}. The binder reads the text arguments of a comparison so, and a caller that compares values with an operand by a
      * plan of its own, as PIVOT does, reads its values through it.
      *
      * @return the value read, or null for constant text an {@link TemporalReading#EXACT} reading finds equal to no value
@@ -322,9 +321,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     public @Nullable BoundExpression bindComparedValue(BoundExpression value, int operandType, TemporalReading reading) throws SqlException {
         final int type = value.getDataType();
-        if (!isCaseText(type)) {
-            return value;
-        }
+        assert isCaseText(type) : "text expected";
         final int position = value.getPosition();
         if (!(value instanceof ConstantExpression constant)) {
             return ctx.planNodes.functions.next().ofConversion(TemporalTextFunctionFactory.of(type, operandType, reading), value,

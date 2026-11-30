@@ -44,7 +44,9 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -153,8 +155,9 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             Assert.assertEquals(0, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(false, false));
             Assert.assertEquals(0, FunctionFactory.Constness.ROW.flagsOf(true, true));
             final String[][] declarations = {
-                    {"+", "ARGUMENTS"}, {"now", "RUNTIME_CONSTANT"}, {"today", "RUNTIME_CONSTANT"}, {"rnd_int", "ROW"},
-                    {"systimestamp", "ROW"}, {"sysdate", "ROW"}, {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}
+                    {"+", "ARGUMENTS"}, {"now", "RUNTIME_CONSTANT"}, {"today", "RUNTIME_CONSTANT"}, {"tomorrow", "RUNTIME_CONSTANT"},
+                    {"yesterday", "RUNTIME_CONSTANT"}, {"interval", "RUNTIME_CONSTANT"}, {"systimestamp", "ROW"}, {"sysdate", "ROW"},
+                    {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}
             };
             for (String[] declaration : declarations) {
                 final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(declaration[0]);
@@ -162,6 +165,20 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                     Assert.assertEquals(declaration[0], declaration[1], overloads.getQuick(i).getFactory().getConstness().name());
                 }
             }
+            // every random function is of the row
+            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<CharSequence> names = factories.keys();
+            int randomCount = 0;
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (Chars.startsWith(names.getQuick(i), "rnd_")) {
+                    final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
+                    for (int k = 0, m = overloads.size(); k < m; k++) {
+                        Assert.assertEquals(names.getQuick(i).toString(), FunctionFactory.Constness.ROW, overloads.getQuick(k).getFactory().getConstness());
+                        randomCount++;
+                    }
+                }
+            }
+            Assert.assertTrue(randomCount > 40);
             final OutputSchema input = new OutputSchema().add(21, "i", ColumnType.INT, true);
             final FunctionFactoryDescriptor overclaiming = new FunctionFactoryDescriptor(new FunctionFactory() {
                 @Override

@@ -149,6 +149,73 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testComparedValueReadsAsTheComparisonReads() throws Exception {
+        // the binder's one step reads constant text as the constant of the operand's type a comparison of each reading
+        // reads, text an equality finds equal to no value as no value, and other text as its conversion
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema().add(75, "s", ColumnType.STRING, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final BoundExpression half = binder.bind(constant("'2024-01-02T00:00:00.0005Z'"), input, null, sqlExecutionContext);
+                final long day = 1_704_153_600_000L;
+                Assert.assertEquals(day + 1, ((ConstantExpression) binder.bindComparedValue(half, ColumnType.DATE, TemporalReading.CEIL)).getLongValue());
+                Assert.assertEquals(day, ((ConstantExpression) binder.bindComparedValue(half, ColumnType.DATE, TemporalReading.FLOOR)).getLongValue());
+                Assert.assertNull(binder.bindComparedValue(half, ColumnType.DATE, TemporalReading.EXACT));
+                final ConstantExpression micros = (ConstantExpression) binder.bindComparedValue(half, ColumnType.TIMESTAMP_MICRO, TemporalReading.EXACT);
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, micros.getDataType());
+                Assert.assertEquals(day * 1_000 + 500, micros.getLongValue());
+                final BoundExpression none = binder.bindComparedValue(binder.bind(cast(constant("null"), "string"), input, null, sqlExecutionContext), ColumnType.DATE,
+                        TemporalReading.EXACT);
+                Assert.assertEquals(Numbers.LONG_NULL, ((ConstantExpression) none).getLongValue());
+                final FunctionExpression column = (FunctionExpression) binder.bindComparedValue(binder.bind(literal("s", 4), input, null, sqlExecutionContext),
+                        ColumnType.TIMESTAMP_NANO, TemporalReading.EXACT);
+                Assert.assertTrue(column.isConversion());
+                Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.TIMESTAMP_NANO, TemporalReading.EXACT), column.getOverload());
+                final String[][] errors = {{"'abc'", "TIMESTAMP", "invalid timestamp"}, {"'abc'", "DATE", "Invalid date [str=abc]"},
+                        {"'1677-01-01'", "TIMESTAMP_NS", "[TIMESTAMP -> TIMESTAMP_NS]"}};
+                for (String[] error : errors) {
+                    try {
+                        binder.bindComparedValue(binder.bind(constant(error[0], 3), input, null, sqlExecutionContext), ColumnType.typeOf(error[1]),
+                                TemporalReading.EXACT);
+                        Assert.fail(error[0]);
+                    } catch (SqlException e) {
+                        Assert.assertEquals(3, e.getPosition());
+                        TestUtils.assertContains(e.getFlyweightMessage(), error[2]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConstantTextConvertsWhereItIsBuilt() throws Exception {
+        // a conversion reads constant text where it is built, failing there, or reading text it rejects as NULL as a
+        // policy variant
+        assertMemoryLeak(() -> {
+            final FunctionFactoryDescriptor ceil = TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.TIMESTAMP_NANO, TemporalReading.CEIL);
+            final FunctionFactoryDescriptor lenient = ceil.getPolicyVariant();
+            final String[][] texts = {{"abc", "Invalid date [str=abc]"}, {"1677-01-01", "[TIMESTAMP -> TIMESTAMP_NS]"}};
+            for (String[] text : texts) {
+                try {
+                    TemporalTextFunctionFactory.convert(ceil, new StrConstant(text[0]), ColumnType.TIMESTAMP_NANO, 9).close();
+                    Assert.fail(text[0]);
+                } catch (SqlException e) {
+                    Assert.assertEquals(9, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), text[1]);
+                }
+                try (Function function = TemporalTextFunctionFactory.convert(lenient, new StrConstant(text[0]), ColumnType.TIMESTAMP_NANO, 9)) {
+                    Assert.assertTrue(function.isConstant());
+                    Assert.assertEquals(Numbers.LONG_NULL, function.getTimestamp(null));
+                }
+            }
+            try (Function function = TemporalTextFunctionFactory.convert(ceil, new StrConstant("2024-01-02"),
+                    ColumnType.TIMESTAMP_NANO, 9)) {
+                Assert.assertTrue(function.isConstant());
+                Assert.assertEquals(1_704_153_600_000_000_000L, function.getTimestamp(null));
+            }
+        });
+    }
+
+    @Test
     public void testPolicySubstitutionConvertsLeniently() throws Exception {
         // runtime-constant text a substitution places in a parameter of a call an EXPIRE ROWS policy states converts
         // through the policy variant, which reads text that spells no value as NULL text, where a query's conversion

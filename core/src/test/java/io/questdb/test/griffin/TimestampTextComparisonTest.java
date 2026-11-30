@@ -293,6 +293,21 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
         Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, varchar.ofText(NanosTimestampDriver.INSTANCE, new Utf8String("2262-04-11T23:47:16.854775808Z")).getType());
         Assert.assertEquals(1_704_844_800_000L, varchar.ofText(MillisTimestampDriver.INSTANCE, new Utf8String("1704844800000")).getValue());
         Assert.assertEquals(ColumnType.DATE, varchar.getType());
+        // a TIMESTAMP literal types at nanoseconds only for a fraction finer than microseconds the nanosecond range holds
+        final String[][] literals = {
+                {"2024-01-02T10:11:12.123456789Z", "TIMESTAMP_NS"}, {"2024-01-02T10:11:12.123456Z", "TIMESTAMP"},
+                {"2262-04-11T23:47:16.854775807Z", "TIMESTAMP_NS"}, {"2262-04-11T23:47:16.854775808Z", "TIMESTAMP"},
+                {"1677-09-21T00:12:43.145224193Z", "TIMESTAMP_NS"}, {"1677-09-21T00:12:43.145224192Z", "TIMESTAMP"},
+                {"1600-01-01T00:00:00.000000001Z", "TIMESTAMP"}, {"2024-01-02 10:11:12.1234567 UTC", "TIMESTAMP"}, {"", "TIMESTAMP"}
+        };
+        for (String[] literal : literals) {
+            Assert.assertEquals(literal[0], ColumnType.typeOf(literal[1]), ComparedInstant.getAdaptiveTimestampType(literal[0], ColumnType.TIMESTAMP_MICRO));
+        }
+        Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, ComparedInstant.getAdaptiveTimestampType(null, ColumnType.TIMESTAMP_MICRO));
+        Assert.assertTrue(ComparedInstant.isBeyondNanoRange(1677));
+        Assert.assertTrue(ComparedInstant.isBeyondNanoRange(2262));
+        Assert.assertFalse(ComparedInstant.isBeyondNanoRange(1678));
+        Assert.assertFalse(ComparedInstant.isBeyondNanoRange(2261));
     }
 
     @Test
