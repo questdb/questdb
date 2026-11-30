@@ -1920,6 +1920,38 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshDoesNotWaitOnListedViewWal() throws Exception {
+        // A view in cairo.wal.apply.suspended.tables does not apply its WAL, so REFRESH INCREMENTAL and FULL do not
+        // wait for a pending ALTER ... AS, as on a view whose WAL is suspended, and leave the wait to the refresh job.
+        // Once the list no longer holds the view, its WAL applies the definition, and the FULL refresh runs the new SQL.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("MANUAL");
+            execute(ALTER_PREFIX + "AS (" + TEN_TIMES_MAX_SQL + ")");
+            Assert.assertTrue(viewState().getPendingDefinitionSeqTxn() > -1);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, viewToken().getDirName());
+            armNoWaitGuard();
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(VIEW_SQL, viewDefinition().getMatViewSql());
+                assertViewRows(VIEW_ROWS);
+            } finally {
+                viewState().setOnDefinitionWaitForTesting(null);
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            }
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(TEN_TIMES_MAX_SQL, viewDefinition().getMatViewSql());
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t10.0
+                    2024-01-01T01:00:00.000000Z\tb\t20.0
+                    """);
+            assertViewStatus("valid", "");
+        });
+    }
+
+    @Test
     public void testRefusedAlterKeepsColumnMapping() throws Exception {
         // An ALTER ... AS that passes its validation and is then refused leaves materialized_views() with the column
         // mapping of the view's SQL: the view latch busy past the statement timeout, a cancel while the statement waits

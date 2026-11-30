@@ -2629,6 +2629,44 @@ public class MatViewResumeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResumeOnListedViewWalRefuses() throws Exception {
+        // A view in cairo.wal.apply.suspended.tables does not apply its WAL, so RESUME refuses at once, as on a view
+        // whose WAL is suspended, with unapplied view WAL or without, and names the list entry, which RESUME WAL does
+        // not lift. The refusal for a suspended view that the list does not hold names RESUME WAL alone.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("IMMEDIATE");
+            invalidate("test invalidation");
+            final String dirName = viewToken().getDirName();
+            final String refusal = "materialized view WAL is suspended, remove " + dirName
+                    + " from cairo.wal.apply.suspended.tables and run ALTER MATERIALIZED VIEW price_1h RESUME WAL first";
+            viewState().setOnResumeWalWaitForTesting(() -> {
+                throw new AssertionError("RESUME waited for the view's WAL");
+            });
+            try {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, "other~99");
+                execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+                assertExceptionNoLeakCheck(RESUME_SQL, VIEW_NAME_POSITION, "materialized view WAL is suspended, run ALTER MATERIALIZED VIEW price_1h RESUME WAL first");
+                execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, dirName);
+                Assert.assertFalse(hasUnappliedViewWal());
+                assertExceptionNoLeakCheck(RESUME_SQL, VIEW_NAME_POSITION, refusal);
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra DOUBLE");
+                Assert.assertTrue(hasUnappliedViewWal());
+                assertExceptionNoLeakCheck(RESUME_SQL, VIEW_NAME_POSITION, refusal);
+            } finally {
+                viewState().setOnResumeWalWaitForTesting(null);
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            }
+            Assert.assertFalse(viewState().isLocked());
+            assertViewStatus("invalid", "test invalidation");
+            drainWalAndMatViewQueues();
+            assertResumeSucceeds();
+            assertViewStatus("valid", "");
+        });
+    }
+
+    @Test
     public void testResumeOnSuspendedViewWalRefuses() throws Exception {
         assertMemoryLeak(() -> {
             createBaseWithRefreshedView("IMMEDIATE");

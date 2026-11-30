@@ -68,10 +68,10 @@ import org.jetbrains.annotations.Nullable;
  * <ol>
  *     <li>it does nothing on a valid view;</li>
  *     <li>it waits until the view's own WAL is applied, without holding the view latch and within the statement
- *     timeout, so that it can follow a view column change directly, and refuses a view whose WAL is suspended, and with
- *     "retry later" when a role switch waits for the role-switch read lock that the statement holds. A WAL tracker of
- *     the view that no WAL check has initialised since the start of the node it initialises itself, as the check
- *     does;</li>
+ *     timeout, so that it can follow a view column change directly, and refuses a view whose WAL apply is suspended,
+ *     see {@link MatViewBacklog#isViewWalSuspended(CairoEngine, TableToken, SeqTxnTracker)}, and with "retry later"
+ *     when a role switch waits for the role-switch read lock that the statement holds. A WAL tracker of the view that
+ *     no WAL check has initialised since the start of the node it initialises itself, as the check does;</li>
  *     <li>it refuses at once while a FULL refresh is pending, which recovers the view itself; otherwise it takes the
  *     view latch, polling it within the statement timeout while another holder has it, and refuses with "retry
  *     later" when the timeout expires first, or when a role switch waits for the role-switch read lock that the
@@ -163,9 +163,8 @@ public final class MatViewResume {
         // read from the tracker once it is initialised, see initViewTxnTracker()
         long targetSeqTxn = -1;
         while (true) {
-            if (viewSeqTracker.isSuspended()) {
-                throw SqlException.$(viewNamePosition, "materialized view WAL is suspended, run ALTER MATERIALIZED VIEW ")
-                        .put(viewToken.getTableName()).put(" RESUME WAL first");
+            if (MatViewBacklog.isViewWalSuspended(engine, viewToken, viewSeqTracker)) {
+                throw MatViewAlter.putResumeWalHint(SqlException.$(viewNamePosition, "materialized view WAL is suspended, "), engine, viewToken);
             }
             if (viewSeqTracker.isDropped()) {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());

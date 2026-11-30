@@ -142,10 +142,11 @@ public final class MatViewAlter {
     /**
      * Waits until the view's WAL is applied up to the pending definition event of an {@code ALTER MATERIALIZED VIEW ...
      * AS}, see {@link MatViewState#getPendingDefinitionSeqTxn()}, so that a REFRESH issued right after the statement
-     * runs the new SQL. Returns at once with no such statement pending, and when the view's WAL is suspended or
-     * dropped, which leaves REFRESH as it was before the statement. Honours the statement timeout and cancellation, as
-     * RESUME's wait for the view's WAL does, and refuses with "retry later" once a role switch waits for the
-     * statement's role-switch read hold, see {@link #refuseOnRoleSwitch}.
+     * runs the new SQL. Returns at once with no such statement pending, and when the view's WAL is dropped or its apply
+     * is suspended, see {@link MatViewBacklog#isViewWalSuspended(CairoEngine, TableToken, SeqTxnTracker)}, which leaves
+     * REFRESH as it was before the statement. Honours the statement timeout and cancellation, as RESUME's wait for the
+     * view's WAL does, and refuses with "retry later" once a role switch waits for the statement's role-switch read
+     * hold, see {@link #refuseOnRoleSwitch}.
      *
      * @param viewNamePosition the position of the view name in the statement, where the refusal points
      * @throws SqlException a role switch waits for the statement
@@ -168,7 +169,7 @@ public final class MatViewAlter {
         final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
         // The applied record, not the tracker's writer txn, which a republish resets long after the event applied.
         while (!viewState.hasAppliedDefinition(pendingSeqTxn)) {
-            if (viewSeqTracker.isSuspended() || viewSeqTracker.isDropped()) {
+            if (MatViewBacklog.isViewWalSuspended(engine, viewToken, viewSeqTracker) || viewSeqTracker.isDropped()) {
                 LOG.info().$("materialized view WAL is suspended, not waiting for its new definition [view=").$(viewToken)
                         .$(", definitionSeqTxn=").$(pendingSeqTxn)
                         .I$();
@@ -299,17 +300,26 @@ public final class MatViewAlter {
     // definition event. RESUME WAL lifts a suspension; a view in the cairo.wal.apply.suspended.tables list also needs
     // its entry, by dir name, out of the list, which RESUME WAL does not lift.
     private static SqlException definitionNotApplied(CairoEngine engine, TableToken viewToken, int viewNamePosition) {
-        final SqlException e = SqlException.$(viewNamePosition, "materialized view WAL is suspended with an earlier ALTER MATERIALIZED VIEW ... AS not applied, ");
-        final ObjHashSet<String> suspendedTables = engine.getConfiguration().getWalApplySuspendedTables();
-        if (suspendedTables != null && suspendedTables.contains(viewToken.getDirName())) {
-            e.put("remove ").put(viewToken.getDirName()).put(" from cairo.wal.apply.suspended.tables and ");
-        }
-        return e.put("run ALTER MATERIALIZED VIEW ").put(viewToken.getTableName()).put(" RESUME WAL first");
+        return putResumeWalHint(
+                SqlException.$(viewNamePosition, "materialized view WAL is suspended with an earlier ALTER MATERIALIZED VIEW ... AS not applied, "),
+                engine,
+                viewToken
+        );
     }
 
     private static SqlException fullRefreshPending(TableToken viewToken, int viewNamePosition) {
         return SqlException.$(viewNamePosition, "materialized view full refresh is pending, retry later [view=")
                 .put(viewToken.getTableName()).put(']');
+    }
+
+    // Appends to a refusal what lifts the suspension of the view's WAL apply: RESUME WAL, after the removal of the view
+    // from the cairo.wal.apply.suspended.tables list, which RESUME WAL does not lift, when the list holds it.
+    static SqlException putResumeWalHint(SqlException e, CairoEngine engine, TableToken viewToken) {
+        final ObjHashSet<String> suspendedTables = engine.getConfiguration().getWalApplySuspendedTables();
+        if (suspendedTables != null && suspendedTables.contains(viewToken.getDirName())) {
+            e.put("remove ").put(viewToken.getDirName()).put(" from cairo.wal.apply.suspended.tables and ");
+        }
+        return e.put("run ALTER MATERIALIZED VIEW ").put(viewToken.getTableName()).put(" RESUME WAL first");
     }
 
     // pg-wire re-executes a prepared statement under the role-switch read lock (PGPipelineEntry.executeFenced()). A role
