@@ -147,14 +147,27 @@ public class AsyncFilterFanOut implements QuietCloseable {
             record.init(task.getFrameMemory());
             long fanOutRowCount = 0;
             long countedRowCount = 0;
-            if (hasDescendingOrder) {
-                for (long i = 0; i < rowCount && fanOutRowCount < rowLimit; i++, countedRowCount++) {
-                    fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
+            Throwable fanOutError = null;
+            // Defer non-fatal per-row evaluation errors onto the task instead of letting them
+            // escape into PageFrameReduceJob: this frame may lie past the LIMIT window (either
+            // because earlier frames already satisfy rowLimit, or because the valid rows counted
+            // ahead of the failing row within this frame satisfy the remaining rows). Throwing
+            // out of reduce() would cancel the whole sequence and discard earlier frames.
+            try {
+                if (hasDescendingOrder) {
+                    for (long i = 0; i < rowCount && fanOutRowCount < rowLimit; i++, countedRowCount++) {
+                        fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
+                    }
+                } else {
+                    for (long i = rowCount - 1; i > -1 && fanOutRowCount < rowLimit; i--, countedRowCount++) {
+                        fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
+                    }
                 }
-            } else {
-                for (long i = rowCount - 1; i > -1 && fanOutRowCount < rowLimit; i--, countedRowCount++) {
-                    fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
+            } catch (Throwable th) {
+                if (isImmediateFailure(th)) {
+                    throw th;
                 }
+                fanOutError = th;
             }
             rows.clear();
             if (countedRows.size() > 0) {
@@ -165,6 +178,9 @@ public class AsyncFilterFanOut implements QuietCloseable {
                 ownerCountedRowCount += countedRowCount;
             } else {
                 workerCountedRowCounts[slot] += countedRowCount;
+            }
+            if (fanOutError != null) {
+                task.setDeferredError(fanOutError);
             }
         } finally {
             if (slot != -1) {
@@ -251,5 +267,15 @@ public class AsyncFilterFanOut implements QuietCloseable {
             return rowFanOut;
         }
         return 0;
+    }
+
+    private static boolean isImmediateFailure(Throwable th) {
+        if (th instanceof Error) {
+            return true;
+        }
+        if (th instanceof CairoException ce) {
+            return ce.isInterruption() || ce.isCancellation() || ce.isOutOfMemory() || ce.isCritical();
+        }
+        return false;
     }
 }

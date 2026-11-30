@@ -248,6 +248,197 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testErrorOutsideLimitWindowMultiFrame() throws Exception {
+        // Older rows in an earlier partition (dispatched concurrently behind the newest partition)
+        // have incompatible array/matrix shapes for t.a * t.b, ARRAY[t.a, t.b], and matmul().
+        // LIMIT -10 is satisfied by the newer partition alone, so out-of-window worker errors must
+        // never fail the query or poison the newer frame; widening the LIMIT past the newer rows
+        // must still report the exact error.
+        withPool(context -> {
+            createErrorMultiFrameTables();
+            final String mulSql = "SELECT t.id, u.v FROM te t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String arraySql = "SELECT t.id, u.v FROM te t, UNNEST(ARRAY[t.a, t.b]) u(v) WHERE t.x > 10";
+            final String matmulSql = "SELECT t.id, u.v FROM tm t, UNNEST(matmul(t.m, t.n)) u(v) WHERE t.x > 10";
+
+            final String expectedMul = """
+                    id\tv
+                    10\t16.0
+                    10\t27.0
+                    11\t18.0
+                    11\t30.0
+                    12\t20.0
+                    12\t33.0
+                    13\t22.0
+                    13\t36.0
+                    14\t24.0
+                    14\t39.0
+                    """;
+            final String expectedArray = """
+                    id\tv
+                    10\t[8.0,9.0]
+                    10\t[2.0,3.0]
+                    11\t[9.0,10.0]
+                    11\t[2.0,3.0]
+                    12\t[10.0,11.0]
+                    12\t[2.0,3.0]
+                    13\t[11.0,12.0]
+                    13\t[2.0,3.0]
+                    14\t[12.0,13.0]
+                    14\t[2.0,3.0]
+                    """;
+            final String expectedMatmul = """
+                    id\tv
+                    5\t[7.0]
+                    6\t[9.0]
+                    7\t[11.0]
+                    8\t[13.0]
+                    9\t[15.0]
+                    10\t[17.0]
+                    11\t[19.0]
+                    12\t[21.0]
+                    13\t[23.0]
+                    14\t[25.0]
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, mulSql + " LIMIT -10", expectedMul);
+                assertGatedRows(context, arraySql + " LIMIT -10", expectedArray);
+                assertGatedRows(context, matmulSql + " LIMIT -10", expectedMatmul);
+                for (int i = 0; i < 30; i++) {
+                    assertRows(context, mulSql + " LIMIT -10", expectedMul);
+                }
+                for (int i = 0; i < 20; i++) {
+                    assertRows(context, arraySql + " LIMIT -10", expectedArray);
+                    assertRows(context, matmulSql + " LIMIT -10", expectedMatmul);
+                }
+                assertFails(context, mulSql + " LIMIT -25", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                assertFails(context, arraySql + " LIMIT -25", "array shapes don't match");
+                assertFails(context, matmulSql + " LIMIT -13", "left array row length doesn't match right array column length");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowParquetPartitions() throws Exception {
+        // Both multi-frame and partial-frame out-of-window UNNEST errors over Parquet partitions
+        // must succeed when LIMIT -10 is met before the bad rows, and still throw when widened.
+        withPool(context -> {
+            createErrorMultiFrameTables();
+            createErrorPartialFrameTable();
+            execute("ALTER TABLE te CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+            execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+
+            final String mulSql = "SELECT t.id, u.v FROM te t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String expectedMul = """
+                    id\tv
+                    10\t16.0
+                    10\t27.0
+                    11\t18.0
+                    11\t30.0
+                    12\t20.0
+                    12\t33.0
+                    13\t22.0
+                    13\t36.0
+                    14\t24.0
+                    14\t39.0
+                    """;
+            final String expectedPartial = """
+                    id\tv
+                    7\t14.0
+                    8\t16.0
+                    9\t18.0
+                    10\t20.0
+                    11\t22.0
+                    12\t24.0
+                    13\t26.0
+                    14\t28.0
+                    15\t30.0
+                    16\t32.0
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, mulSql + " LIMIT -10", expectedMul);
+                assertGatedRows(context, partialSql + " LIMIT -10", expectedPartial);
+                for (int i = 0; i < 10; i++) {
+                    assertRows(context, mulSql + " LIMIT -10", expectedMul);
+                    assertRows(context, partialSql + " LIMIT -10", expectedPartial);
+                }
+                assertFails(context, mulSql + " LIMIT -25", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowPartialFrame() throws Exception {
+        // Frame 0 (Day 2) has 6 compatible 1-element rows; Frame 1 (Day 1) has 2 older failing
+        // rows, empty/NULL rows, and 6 newer compatible rows. Counting Frame 1 independently up to
+        // rowLimit=10 reaches the failing older rows, but Frame 0 + the 4 newest rows of Frame 1
+        // already satisfy LIMIT -10. Must succeed on 4 workers, and still fail when widened to
+        // LIMIT -13.
+        final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+        final String expectedPartial = """
+                id\tv
+                7\t14.0
+                8\t16.0
+                9\t18.0
+                10\t20.0
+                11\t22.0
+                12\t24.0
+                13\t26.0
+                14\t28.0
+                15\t30.0
+                16\t32.0
+                """;
+        withPool(context -> {
+            createErrorPartialFrameTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, partialSql + " LIMIT -10", expectedPartial);
+                for (int i = 0; i < 20; i++) {
+                    assertRows(context, partialSql + " LIMIT -10", expectedPartial);
+                }
+                assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowPartialFrameSingleWorker() throws Exception {
+        // Zero speculative dispatch (1 worker, dispatchLimit = 1): exercises local reduction of
+        // Frame 1 after Frame 0 already yielded 6 rows.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+        final String expectedPartial = """
+                id\tv
+                7\t14.0
+                8\t16.0
+                9\t18.0
+                10\t20.0
+                11\t22.0
+                12\t24.0
+                13\t26.0
+                14\t28.0
+                15\t30.0
+                16\t32.0
+                """;
+        assertMemoryLeak(() -> {
+            createErrorPartialFrameTable();
+            try (SqlExecutionContextImpl singleContext = new SqlExecutionContextImpl(engine, 1)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    singleContext.setJitMode(jitMode);
+                    assertRows(singleContext, partialSql + " LIMIT -10", expectedPartial);
+                    assertFails(singleContext, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testForeignQueryThreadCounts() throws Exception {
         // No worker runs, and the owner of query A waits until a thread takes a copy of A, so the frames of A wait
         // in the reduce queue until the query thread of query B steals them, as it waits for its own frames: B
@@ -525,6 +716,20 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         }
     }
 
+    private void assertFails(SqlExecutionContextImpl context, String sql, String expectedError) {
+        try (
+                RecordCursorFactory factory = select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            Assert.fail("expected query to fail: " + sql);
+        } catch (Throwable e) {
+            TestUtils.assertContains(e.getMessage(), expectedError);
+        }
+    }
+
     // gates the read on a worker taking a copy, see FanOutGatedStrategy
     private void assertGatedFactoryRows(RecordCursorFactory factory, SqlExecutionContextImpl context, String expected) throws Exception {
         final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
@@ -552,6 +757,53 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .returns(expected);
+    }
+
+    private static void createErrorMultiFrameTables() throws SqlException {
+        execute("CREATE TABLE te (id INT, x INT, a DOUBLE[], b DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO te VALUES
+                (1, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T01:00:00.000000Z'),
+                (2, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T02:00:00.000000Z')
+                """);
+        for (int i = 1; i <= 12; i++) {
+            execute("INSERT INTO te VALUES ("
+                    + (i + 2) + ", 20, ARRAY[" + i + ".0, " + (i + 1) + ".0], ARRAY[2.0, 3.0], '2024-01-02T00:"
+                    + String.format("%02d", i) + ":00.000000Z')");
+        }
+
+        execute("CREATE TABLE tm (id INT, x INT, m DOUBLE[][], n DOUBLE[][], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO tm VALUES
+                (1, 20, ARRAY[[1.0, 2.0]], ARRAY[[1.0]], '2024-01-01T01:00:00.000000Z'),
+                (2, 20, ARRAY[[1.0, 2.0]], ARRAY[[1.0]], '2024-01-01T02:00:00.000000Z')
+                """);
+        for (int i = 1; i <= 12; i++) {
+            execute("INSERT INTO tm VALUES ("
+                    + (i + 2) + ", 20, ARRAY[[" + i + ".0, 1.0]], ARRAY[[2.0], [1.0]], '2024-01-02T00:"
+                    + String.format("%02d", i) + ":00.000000Z')");
+        }
+    }
+
+    private static void createErrorPartialFrameTable() throws SqlException {
+        execute("CREATE TABLE tp (id INT, x INT, a DOUBLE[], b DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO tp VALUES
+                (1, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T00:01:00.000000Z'),
+                (2, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T00:02:00.000000Z'),
+                (3, 20, ARRAY[]::DOUBLE[], ARRAY[]::DOUBLE[], '2024-01-01T00:03:00.000000Z'),
+                (4, 20, NULL, NULL, '2024-01-01T00:04:00.000000Z')
+                """);
+        for (int id = 5; id <= 10; id++) {
+            execute("INSERT INTO tp VALUES ("
+                    + id + ", 20, ARRAY[" + id + ".0], ARRAY[2.0], '2024-01-01T01:"
+                    + String.format("%02d", id) + ":00.000000Z')");
+        }
+        for (int id = 11; id <= 16; id++) {
+            execute("INSERT INTO tp VALUES ("
+                    + id + ", 20, ARRAY[" + id + ".0], ARRAY[2.0], '2024-01-02T01:"
+                    + String.format("%02d", id) + ":00.000000Z')");
+        }
     }
 
     // rows 1 to 5 hold the element of their id, the rest empty arrays, written [] and [ ]; 100 rows a day make

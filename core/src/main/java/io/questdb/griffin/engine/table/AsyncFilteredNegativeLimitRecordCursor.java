@@ -133,6 +133,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                             .I$();
 
                     if (frameLimit > -1) {
+                        frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
                         frameSequence.await();
                     }
                     frameSequence.reset();
@@ -288,7 +289,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                             .$(", cursor=").$(cursor)
                             .I$();
 
-                    if (task.hasError()) {
+                    if (task.hasImmediateError()) {
                         throw task.buildError();
                     }
 
@@ -298,24 +299,33 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                     final long frameRowCount = frameRows.size();
                     frameIndex = task.getFrameIndex();
 
-                    if (frameRowCount > 0 && rowCount < rowLimit + 1 && frameSequence.isActive()) {
-                        // Copy rows into the buffer.
-                        if (isFanOutCounted) {
-                            collectCountedFanOutRows(frameRows, frameRowCount);
-                        } else if (fanOut != null) {
-                            collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
-                        } else if (hasDescendingOrder) {
-                            for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
-                                rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                    if (isReading && frameSequence.isActive()) {
+                        if (frameRowCount > 0 && rowCount < rowLimit + 1) {
+                            // Copy rows into the buffer.
+                            if (isFanOutCounted) {
+                                collectCountedFanOutRows(frameRows, frameRowCount);
+                            } else if (fanOut != null) {
+                                collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
+                            } else if (hasDescendingOrder) {
+                                for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
+                                    rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                                }
+                            } else {
+                                for (long i = frameRowCount - 1; i > -1 && rowCount < rowLimit; i--, rowCount++) {
+                                    rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                                }
                             }
-                        } else {
-                            for (long i = frameRowCount - 1; i > -1 && rowCount < rowLimit; i--, rowCount++) {
-                                rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+
+                            if (isRowLimitReached()) {
+                                frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
                             }
                         }
 
-                        if (isRowLimitReached()) {
+                        // A deferred fan-out error on this sub-frame lies past the valid rows
+                        // collected above: only throw if the LIMIT is still unmet.
+                        if (!isRowLimitReached() && task.hasDeferredFrameError()) {
                             frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                            throw task.buildError();
                         }
                     }
                     if (fanOut != null && isReading) {
