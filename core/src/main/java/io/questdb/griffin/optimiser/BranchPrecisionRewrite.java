@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.TimestampPrecisionUse;
@@ -81,7 +82,6 @@ final class BranchPrecisionRewrite {
     private int branchColumnId;
     private int branchType;
     private int columnId;
-    private boolean isDateBranch;
 
     BranchPrecisionRewrite(OptimiserContext context, ObjectPool<ColumnExpression> columns) {
         this.context = context;
@@ -106,7 +106,6 @@ final class BranchPrecisionRewrite {
         this.columnId = columnId;
         branchColumnId = output.getColumnId(columnIndex);
         branchType = output.getColumnType(columnIndex);
-        isDateBranch = branchType == ColumnType.DATE;
         return classify(conjunct) == EXACT ? rebuild(conjunct, output) : null;
     }
 
@@ -129,6 +128,17 @@ final class BranchPrecisionRewrite {
     private static boolean isTemporalCast(FunctionExpression call) {
         final int target = call.getDataType();
         return SqlKeywords.isCastKeyword(call.getName()) && (target == ColumnType.DATE || ColumnType.isTimestamp(target));
+    }
+
+    /**
+     * Whether the value, which reads no column, compares with an instant at the branch's precision as it does at the
+     * operation's: a DATE or timestamp value, NULL, or text, which a comparison reads at the precision it spells, see
+     * {@link FunctionFactory#getTemporalReading}. A number reads as a raw value of the operand's precision, so it is
+     * not one.
+     */
+    private static boolean isTimestampValue(BoundExpression value) {
+        final int type = value.getDataType();
+        return type == ColumnType.DATE || ColumnType.isTimestamp(type) || ColumnType.isNull(type) || ColumnType.isVarcharOrString(type);
     }
 
     /**
@@ -186,22 +196,6 @@ final class BranchPrecisionRewrite {
             case INVARIANT -> EXACT;
             case DEPENDENT -> NOT_EXACT;
         };
-    }
-
-    /**
-     * Whether the value, which reads no column, compares with an instant at the branch's precision as it does at the
-     * operation's: a DATE or timestamp value, NULL, a text literal, or other text unless the branch reads the column as
-     * DATE, whose typing truncates text to milliseconds. A number reads as a raw value of the operand's precision, so
-     * it is not one.
-     */
-    private boolean isTimestampValue(BoundExpression value) {
-        final int type = value.getDataType();
-        if (type == ColumnType.DATE || ColumnType.isTimestamp(type) || ColumnType.isNull(type)) {
-            return true;
-        }
-        final short tag = ColumnType.tagOf(type);
-        return (tag == ColumnType.STRING || tag == ColumnType.VARCHAR)
-                && (!isDateBranch || value instanceof ConstantExpression constant && constant.isLiteral());
     }
 
     /**

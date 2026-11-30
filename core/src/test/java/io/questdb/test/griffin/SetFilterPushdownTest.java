@@ -24,11 +24,13 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.CursorExpression;
@@ -309,13 +311,13 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             assertMixedFilter(micros, "hour(c) = 0", "id\n1\n2\n3\n11\n12\n13\n", 0);
             assertMixedFilter(micros, "timestamp_floor('T', c) = '2024-01-01T00:00:00.001Z'", "id\n2\n12\n13\n", 0);
             assertMixedFilter(micros, "dateadd('h', 1, c) > '2024-01-01T01:00:00.000999Z'", "id\n2\n3\n12\n13\n", 0);
-            // a text literal IN spans its interval in every branch; computed text stays above the DATE branch
+            // text IN spans its interval in every branch, computed text included
             assertMixedFilter(micros, "c IN '2024-01-01T00:00:00.001'", "id\n2\n12\n13\n", 0);
-            assertMixedFilter(micros, "c IN concat('2024-01-01T00:00:00', '.001')", "id\n2\n12\n13\n", 1);
-            // text that is no literal truncates to milliseconds in a DATE comparison, so it stays above the set
+            assertMixedFilter(micros, "c IN concat('2024-01-01T00:00:00', '.001')", "id\n2\n12\n13\n", 0);
+            // a DATE comparison reads a text parameter at the precision it spells, so it binds into the DATE branch
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-01T00:00:00.000999Z");
-            assertMixedFilter(micros, "c >= $1", "id\n2\n3\n11\n12\n13\n", 1);
+            assertMixedFilter(micros, "c >= $1", "id\n2\n3\n11\n12\n13\n", 0);
             // a DATE parameter is an instant at every precision
             bindVariableService.clear();
             bindVariableService.setDate(0, 1_704_067_200_001L);
@@ -643,7 +645,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-01T00:00:00.000000001Z");
             assertRowsAndIntervalScans("SELECT id FROM " + precisions + " WHERE c>=$1 ORDER BY id", "id\n3\n12\n13\n", 2);
-            assertLogicalResidual("SELECT id FROM " + dates + " WHERE c>=$1 ORDER BY id", "id\n13\n", 1);
+            assertLogicalResidual("SELECT id FROM " + dates + " WHERE c>=$1 ORDER BY id", "id\n13\n", 0);
             assertPrecisionFilter(dates, "{c}>=$1", "13\n");
         });
     }
@@ -684,25 +686,146 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             final String[] sets = {
                     "(SELECT d c,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_micro)",
                     "(SELECT d c,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_nano)",
-                    "(SELECT ts c,id FROM lp_sp_micro UNION ALL SELECT ts,id FROM lp_sp_nano)"
+                    "(SELECT ts c,id FROM lp_sp_micro UNION ALL SELECT ts,id FROM lp_sp_nano)",
+                    "(SELECT ts c,id FROM lp_sp_micro UNION ALL SELECT d,id FROM lp_sp_dates UNION ALL SELECT ts,id FROM lp_sp_nano)",
+                    "(SELECT ts::DATE c,id FROM lp_sp_micro UNION ALL SELECT ts,id FROM lp_sp_nano)"
             };
-            final int[][] ids = {{1, 2, 3, 4, 11, 12, 13}, {1, 2, 3, 4, 21, 22, 23}, {11, 12, 13, 21, 22, 23}};
+            final int[][] ids = {
+                    {1, 2, 3, 4, 11, 12, 13}, {1, 2, 3, 4, 21, 22, 23}, {11, 12, 13, 21, 22, 23}, {1, 2, 3, 4, 11, 12, 13, 21, 22, 23},
+                    {11, 12, 13, 21, 22, 23}
+            };
             // the instants each set returns, in nanoseconds after 2024-01-01, ordered by id
             final long[][] values = {
                     {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_000, 1_000_000, 1_001_000},
                     {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_999, 1_000_000, 1_000_001},
-                    {999_000, 1_000_000, 1_001_000, 999_999, 1_000_000, 1_000_001}
+                    {999_000, 1_000_000, 1_001_000, 999_999, 1_000_000, 1_000_001},
+                    {0, 1_000_000, 2_000_000, Numbers.LONG_NULL, 999_000, 1_000_000, 1_001_000, 999_999, 1_000_000, 1_000_001},
+                    {0, 1_000_000, 1_000_000, 999_999, 1_000_000, 1_000_001}
             };
+            // the column type of the first branch, which converts the text first
+            final String[] firstTypes = {"DATE", "DATE", "TIMESTAMP", "TIMESTAMP", "DATE"};
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
                 for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                     sqlExecutionContext.setJitMode(jit);
                     for (int i = 0; i < sets.length; i++) {
-                        // text at a millisecond, at a microsecond off it, and between microseconds
-                        for (long c : new long[]{1_000_000, 999_000, 1_001_000, 999_999, 1_000_001, 999_500}) {
-                            assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000);
+                        // text at a millisecond, at a microsecond off it, between microseconds, and NULL text
+                        for (long c : new long[]{1_000_000, 999_000, 1_001_000, 999_999, 1_000_001, 999_500, Numbers.LONG_NULL}) {
+                            assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000, false);
                         }
+                        // runtime-constant text finer than every branch, and NULL
+                        for (long c : new long[]{999_999, Numbers.LONG_NULL}) {
+                            assertModelBinds(sets[i], ids[i], values[i], c, 2_000_000, true);
+                        }
+                        assertInvalidTextFails(sets[i], firstTypes[i]);
                     }
+                }
+                // the filter binds into the DATE branch, where the JIT compiles no comparison with converted text, so
+                // the branch filters in Java
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "2024-01-01T00:00:00.000999500Z");
+                assertQuery("SELECT * FROM " + sets[0] + " WHERE c >= $1")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Union All
+                                    SelectedRecord
+                                        Async Filter workers: 1
+                                          filter: d>=$0::string
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_sp_dates
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: lp_sp_micro
+                                          intervals: [("2024-01-01T00:00:00.001000Z","MAX")]
+                                """);
+                assertQuery("SELECT * FROM " + sets[3] + " WHERE c >= $1")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Union All
+                                    Union All
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: lp_sp_micro
+                                                  intervals: [("2024-01-01T00:00:00.001000Z","MAX")]
+                                        Async Filter workers: 1
+                                          filter: d>=$0::string
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_sp_dates
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: lp_sp_nano
+                                          intervals: [("2024-01-01T00:00:00.000999500Z","MAX")]
+                                """);
+                // a DATE the branch computes from its designated timestamp filters above the computation, so the
+                // branch scans every frame
+                assertQuery("SELECT * FROM " + sets[4] + " WHERE c >= $1")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Union All
+                                    Filter filter: c>=$0::string
+                                        VirtualRecord
+                                          functions: [ts::date,id]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_sp_micro
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: lp_sp_nano
+                                          intervals: [("2024-01-01T00:00:00.000999500Z","MAX")]
+                                """);
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeTextPrunesParquetRowGroupsOfDateBranch() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_sp_parquet (d DATE,id INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // a row a millisecond from 2024-01-01 in ten row groups of 100 rows, and a later partition, which stays native
+            execute("INSERT INTO lp_sp_parquet SELECT t::DATE, x::INT + 99, t FROM (SELECT timestamp_sequence('2024-01-01', 1_000) t, x FROM long_sequence(1_000))");
+            execute("INSERT INTO lp_sp_parquet VALUES (NULL, 1_100, '2024-01-02')");
+            execute("ALTER TABLE lp_sp_parquet CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            execute("CREATE TABLE lp_sp_nano (ts TIMESTAMP_NS,id INT) TIMESTAMP(ts)");
+            execute("INSERT INTO lp_sp_nano VALUES ('2024-01-01T00:00:00.199499999Z',21),('2024-01-01T00:00:00.199500000Z',22),('2024-01-01T00:00:00.199500001Z',23)");
+            final String set = "(SELECT d c,id FROM lp_sp_parquet UNION ALL SELECT ts,id FROM lp_sp_nano)";
+            // the instants the set returns, in nanoseconds after 2024-01-01, ordered by id
+            final int[] ids = new int[1_004];
+            final long[] values = new long[1_004];
+            for (int i = 0; i < 3; i++) {
+                ids[i] = 21 + i;
+                values[i] = 199_499_999 + i;
+            }
+            for (int i = 0; i < 1_000; i++) {
+                ids[3 + i] = 100 + i;
+                values[3 + i] = i * 1_000_000L;
+            }
+            ids[1_003] = 1_100;
+            values[1_003] = Numbers.LONG_NULL;
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    // text between the last row of a row group and the first of the next, finer than the DATE column,
+                    // at the first row of a row group, and a nanosecond before it
+                    for (long c : new long[]{199_500_000, 200_000_000, 199_999_999}) {
+                        assertModelBinds(set, ids, values, c, 500_000_000, false);
+                    }
+                    assertModelBinds(set, ids, values, 199_500_000, 500_000_000, true);
+                    // the DATE branch reads the bound at the millisecond the comparison takes, so the pruner drops
+                    // every row group whose rows the filter drops
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01T00:00:00.199500Z");
+                    assertRowGroupsSkipped("SELECT id FROM " + set + " WHERE c >= $1 ORDER BY id",
+                            expectedIds(ids, values, v -> v >= 199_500_000, false), 2);
+                    assertRowGroupsSkipped("SELECT id FROM " + set + " WHERE c < $1 ORDER BY id",
+                            expectedIds(ids, values, v -> v < 199_500_000, false), 8);
                 }
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
@@ -917,44 +1040,85 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     }
 
     /**
-     * Every operator against text bound to {@code $1}, which spells {@code c} nanoseconds after 2024-01-01, as STRING
-     * and as VARCHAR, matched against the same comparison of the instants the set returns, {@code values} in
-     * nanoseconds, and against the set filtered above a fence; {@code $2} spells {@code other}, the other BETWEEN bound,
-     * which BETWEEN takes in either order. A NULL value fails every comparison and passes its negation.
+     * Text that spells no instant fails where the first branch of the set converts it, at the text: a comparison names
+     * the branch's type, and an IN list, which reads a DATE key in microseconds, names TIMESTAMP.
      */
-    private void assertModelBinds(String set, int[] ids, long[] values, long c, long other) throws Exception {
+    private void assertInvalidTextFails(String set, String firstType) throws Exception {
+        final String[] predicates = {"c >= $1", "c = $1", "NOT c < $1", "c BETWEEN $2 AND $1", "c IN ($2, $1)"};
+        final String[] textTypes = {"STRING", "VARCHAR"};
+        for (String textType : textTypes) {
+            bindVariableService.clear();
+            if (textType.equals("STRING")) {
+                bindVariableService.setStr(0, "no instant");
+                bindVariableService.setStr(1, "2024-01-01T00:00:00.000Z");
+            } else {
+                bindVariableService.setVarchar(0, new Utf8String("no instant"));
+                bindVariableService.setVarchar(1, new Utf8String("2024-01-01T00:00:00.000Z"));
+            }
+            for (String predicate : predicates) {
+                final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
+                final String type = predicate.contains(" IN ") ? "TIMESTAMP" : firstType;
+                assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `no instant` [" + textType + " -> " + type + ']');
+            }
+        }
+    }
+
+    /**
+     * Every operator against text {@code $1} gives, which spells {@code c} nanoseconds after 2024-01-01, or is NULL for
+     * {@link Numbers#LONG_NULL}, as a STRING and a VARCHAR parameter, or, when {@code isFormatted}, as runtime-constant
+     * text that {@code to_str} formats from a TIMESTAMP_NS parameter, matched against the same comparison of the
+     * instants the set returns, {@code values} in nanoseconds, and against the set filtered above a fence; {@code $2}
+     * gives {@code other}, the other BETWEEN bound, which BETWEEN takes in either order, and IN element. Text alone
+     * after IN spells the interval of the one nanosecond it spells. NULL equals NULL, so it is also at most and at least
+     * NULL, but it is neither less nor greater than any value, nor between any bounds.
+     */
+    private void assertModelBinds(String set, int[] ids, long[] values, long c, long other, boolean isFormatted) throws Exception {
         final String[] predicates = {
                 "c = $1", "c != $1", "c < $1", "c <= $1", "c > $1", "c >= $1", "$1 < c", "NOT c < $1",
-                "c BETWEEN $1 AND $2", "c BETWEEN $2 AND $1", "c NOT BETWEEN $1 AND $2"
+                "c BETWEEN $1 AND $2", "c BETWEEN $2 AND $1", "c NOT BETWEEN $1 AND $2", "c IN ($1, $2)", "c NOT IN ($2, $1)", "c IN $1"
         };
-        final String[] expected = {
-                expectedIds(ids, values, v -> v == c, false),
-                expectedIds(ids, values, v -> v != c, true),
-                expectedIds(ids, values, v -> v < c, false),
-                expectedIds(ids, values, v -> v <= c, false),
-                expectedIds(ids, values, v -> v > c, false),
-                expectedIds(ids, values, v -> v >= c, false),
-                expectedIds(ids, values, v -> v > c, false),
-                expectedIds(ids, values, v -> v >= c, true),
-                expectedIds(ids, values, v -> Math.min(c, other) <= v && v <= Math.max(c, other), false),
-                expectedIds(ids, values, v -> Math.min(c, other) <= v && v <= Math.max(c, other), false),
-                expectedIds(ids, values, v -> v < Math.min(c, other) || Math.max(c, other) < v, true)
+        final long nul = Numbers.LONG_NULL;
+        final LongPredicate isLess = v -> v != nul && c != nul && v < c;
+        final LongPredicate isGreater = v -> v != nul && c != nul && v > c;
+        final LongPredicate isBetween = v -> v != nul && c != nul && Math.min(c, other) <= v && v <= Math.max(c, other);
+        final LongPredicate[] models = {
+                v -> v == c,
+                v -> v != c,
+                isLess,
+                v -> v == c || isLess.test(v),
+                isGreater,
+                v -> v == c || isGreater.test(v),
+                isGreater,
+                isLess.negate(),
+                isBetween,
+                isBetween,
+                isBetween.negate(),
+                v -> v == c || v == other,
+                v -> v != c && v != other,
+                v -> v == c
         };
-        for (int isVarchar = 0; isVarchar < 2; isVarchar++) {
+        final String text = c == nul ? null : nanos(c).substring(1, 31);
+        final String otherText = nanos(other).substring(1, 31);
+        final String format = ", 'yyyy-MM-ddTHH:mm:ss.SSSUUUNNN')";
+        for (int form = 0, n = isFormatted ? 1 : 2; form < n; form++) {
+            bindVariableService.clear();
+            if (isFormatted) {
+                bindVariableService.setTimestampNano(0, c == nul ? nul : BASE_NANOS + c);
+                bindVariableService.setTimestampNano(1, BASE_NANOS + other);
+            } else if (form == 0) {
+                bindVariableService.setStr(0, text);
+                bindVariableService.setStr(1, otherText);
+            } else {
+                bindVariableService.setVarchar(0, text == null ? null : new Utf8String(text));
+                bindVariableService.setVarchar(1, new Utf8String(otherText));
+            }
             for (int i = 0; i < predicates.length; i++) {
-                bindVariableService.clear();
-                final String text = nanos(c);
-                final String otherText = nanos(other);
-                if (isVarchar == 0) {
-                    bindVariableService.setStr(0, text.substring(1, text.length() - 1));
-                    bindVariableService.setStr(1, otherText.substring(1, otherText.length() - 1));
-                } else {
-                    bindVariableService.setVarchar(0, new Utf8String(text.substring(1, text.length() - 1)));
-                    bindVariableService.setVarchar(1, new Utf8String(otherText.substring(1, otherText.length() - 1)));
-                }
-                final String sql = "SELECT id FROM " + set + " WHERE " + predicates[i] + " ORDER BY id";
-                assertQuery(sql).noLeakCheck().sizeMayVary().returns(expected[i]);
-                assertSqlCursors("SELECT id FROM " + SetOperationClause.fence(set) + " WHERE " + predicates[i] + " ORDER BY id", sql);
+                final String predicate = isFormatted
+                        ? predicates[i].replace("$1", "to_str($1" + format).replace("$2", "to_str($2" + format)
+                        : predicates[i];
+                final String sql = "SELECT id FROM " + set + " WHERE " + predicate + " ORDER BY id";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(expectedIds(ids, values, models[i], models[i].test(nul)));
+                assertSqlCursors("SELECT id FROM " + SetOperationClause.fence(set) + " WHERE " + predicate + " ORDER BY id", sql);
             }
         }
     }
@@ -994,6 +1158,14 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setJitMode(jitMode);
         }
+    }
+
+    // The rows of one pass of the query and the parquet row groups the pass skips.
+    private void assertRowGroupsSkipped(String sql, String expected, int rowGroupsSkipped) throws Exception {
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        printSql(sql);
+        TestUtils.assertEquals(expected, sink);
+        Assert.assertEquals(sql, rowGroupsSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
     }
 
     private void assertUnifiedFilter(String set, String predicate, String expected) throws Exception {
