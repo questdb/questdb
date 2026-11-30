@@ -50,6 +50,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Vect;
 import io.questdb.std.str.StringSink;
@@ -65,6 +66,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     private static final int LIST_VARIABLE = 3;
     private static final FiberLocal<StringSink> VETTED_SINK = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<LongList> VETTED_VALUES = new FiberLocal<>(LongList::new);
+    private final boolean isLenient;
+
+    public InTimestampTimestampFunctionFactory() {
+        this(false);
+    }
+
+    private InTimestampTimestampFunctionFactory(boolean isLenient) {
+        this.isLenient = isLenient;
+    }
 
     public static boolean containsDateVariable(CharSequence seq) {
         return DateExpressionEvaluator.containsDateVariable(seq, 0, seq.length());
@@ -96,6 +106,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             out.clear();
             return false;
         }
+    }
+
+    /**
+     * The factory whose functions read text that spells no timestamp as NULL text, which an EXPIRE ROWS policy binds,
+     * see {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new InTimestampTimestampFunctionFactory(true);
     }
 
     @Override
@@ -209,11 +228,12 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         args.getQuick(0),
                         args.getQuick(1),
                         timestampType,
-                        argPositions.getQuick(1)
+                        argPositions.getQuick(1),
+                        isLenient
                 );
 
             }
-            return new InTimestampManyRuntimeConstantsFunction(new ObjList<>(args), new IntList(argPositions), timestampType);
+            return new InTimestampManyRuntimeConstantsFunction(new ObjList<>(args), new IntList(argPositions), timestampType, isLenient);
         }
 
         if (intervalSearch) {
@@ -221,14 +241,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         // have to copy, args is mutable
-        return new InTimestampVarFunction(new ObjList<>(args), new IntList(argPositions), timestampType);
+        return new InTimestampVarFunction(new ObjList<>(args), new IntList(argPositions), timestampType, isLenient);
     }
 
     /**
      * Adds the element's value at the column's precision; an element no column value equals adds nothing. Text that
-     * spells no timestamp fails at {@code position}, see {@link IntervalUtils#parseTimestampText}.
+     * spells no timestamp fails at {@code position}, see {@link IntervalUtils#parseTimestampText}, or, when
+     * {@code isLenient}, adds what NULL text does.
      */
-    private static void addElement(LongList values, Function func, Record rec, TimestampDriver driver, int position) {
+    private static void addElement(LongList values, Function func, Record rec, TimestampDriver driver, int position, boolean isLenient) {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.DATE -> values.add(driver.fromDate(func.getDate(rec)));
             case ColumnType.TIMESTAMP -> addValue(values, func.getTimestamp(rec), func.getType(), driver);
@@ -236,12 +257,22 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             case ColumnType.STRING, ColumnType.SYMBOL -> {
                 final CharSequence text = func.getStrA(rec);
                 final int textTimestampType = IntervalUtils.timestampTextType(driver, text);
-                addValue(values, IntervalUtils.parseTimestampText(driver, textTimestampType, text, func.getType(), position), textTimestampType, driver);
+                if (isLenient) {
+                    final long value = parseTextQuiet(text, textTimestampType);
+                    addValue(values, value, value == Numbers.LONG_NULL ? driver.getTimestampType() : textTimestampType, driver);
+                } else {
+                    addValue(values, IntervalUtils.parseTimestampText(driver, textTimestampType, text, func.getType(), position), textTimestampType, driver);
+                }
             }
             case ColumnType.VARCHAR -> {
                 final Utf8Sequence text = func.getVarcharA(rec);
                 final int textTimestampType = IntervalUtils.timestampTextType(driver, text);
-                addValue(values, IntervalUtils.parseTimestampText(driver, textTimestampType, text, position), textTimestampType, driver);
+                if (isLenient) {
+                    final long value = parseTextQuiet(text, textTimestampType);
+                    addValue(values, value, value == Numbers.LONG_NULL ? driver.getTimestampType() : textTimestampType, driver);
+                } else {
+                    addValue(values, IntervalUtils.parseTimestampText(driver, textTimestampType, text, position), textTimestampType, driver);
+                }
             }
             default -> values.add(Numbers.LONG_NULL);
         }
@@ -274,7 +305,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         return ColumnType.isVarcharOrString(rightFn.getType());
     }
 
-    private static boolean isElementEqual(Function func, Record rec, long ts, TimestampDriver driver, int position) {
+    /**
+     * Whether the element equals {@code ts}. Text that spells no timestamp fails at {@code position}, or, when
+     * {@code isLenient}, equals what NULL text does.
+     */
+    private static boolean isElementEqual(Function func, Record rec, long ts, TimestampDriver driver, int position, boolean isLenient) {
         return switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.DATE -> driver.fromDate(func.getDate(rec)) == ts;
             case ColumnType.TIMESTAMP -> isValueEqual(func.getTimestamp(rec), func.getType(), ts, driver);
@@ -282,11 +317,19 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             case ColumnType.STRING, ColumnType.SYMBOL -> {
                 final CharSequence text = func.getStrA(rec);
                 final int textTimestampType = IntervalUtils.timestampTextType(driver, text);
+                if (isLenient) {
+                    final long value = parseTextQuiet(text, textTimestampType);
+                    yield isValueEqual(value, value == Numbers.LONG_NULL ? driver.getTimestampType() : textTimestampType, ts, driver);
+                }
                 yield isValueEqual(IntervalUtils.parseTimestampText(driver, textTimestampType, text, func.getType(), position), textTimestampType, ts, driver);
             }
             case ColumnType.VARCHAR -> {
                 final Utf8Sequence text = func.getVarcharA(rec);
                 final int textTimestampType = IntervalUtils.timestampTextType(driver, text);
+                if (isLenient) {
+                    final long value = parseTextQuiet(text, textTimestampType);
+                    yield isValueEqual(value, value == Numbers.LONG_NULL ? driver.getTimestampType() : textTimestampType, ts, driver);
+                }
                 yield isValueEqual(IntervalUtils.parseTimestampText(driver, textTimestampType, text, position), textTimestampType, ts, driver);
             }
             default -> ts == Numbers.LONG_NULL;
@@ -339,6 +382,26 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
+     * The value of the text at the precision it spells, or NULL for text that spells no timestamp. A failed parse
+     * throws only the flyweight {@link NumericException}.
+     */
+    private static long parseTextQuiet(@Nullable CharSequence text, int textTimestampType) {
+        try {
+            return IntervalUtils.parseTimestampText(textTimestampType, text);
+        } catch (NumericException e) {
+            return Numbers.LONG_NULL;
+        }
+    }
+
+    private static long parseTextQuiet(@Nullable Utf8Sequence text, int textTimestampType) {
+        try {
+            return ColumnType.getTimestampDriver(textTimestampType).parseFloorLiteral(text);
+        } catch (NumericException e) {
+            return Numbers.LONG_NULL;
+        }
+    }
+
+    /**
      * Parses the elements of a constant list into its sorted values. When an element is text that spells intervals
      * rather than a timestamp, the list holds instead the union of the element intervals, each value spelling the
      * interval of itself, and the method returns true.
@@ -365,7 +428,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         ColumnType.nameOf(timestampType));
             }
             try {
-                addElement(res, func, null, driver, argPositions.getQuick(i));
+                addElement(res, func, null, driver, argPositions.getQuick(i), false);
             } catch (ImplicitCastException e) {
                 final CharSequence text = func.getStrA(null);
                 if (intervals == null) {
@@ -585,14 +648,16 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             implements MultiArgFunction {
         private final ObjList<Function> args;
         private final TimestampDriver driver;
+        private final boolean isLenient;
         private final IntList positions;
         private final LongList timestampValues;
 
-        public InTimestampManyRuntimeConstantsFunction(ObjList<Function> args, IntList positions, int timestampType) {
+        public InTimestampManyRuntimeConstantsFunction(ObjList<Function> args, IntList positions, int timestampType, boolean isLenient) {
             this.args = args;
             this.positions = positions;
             this.timestampValues = new LongList(args.size());
             this.driver = ColumnType.getTimestampDriver(timestampType);
+            this.isLenient = isLenient;
         }
 
         @Override
@@ -618,7 +683,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             MultiArgFunction.super.init(symbolTableSource, executionContext);
             timestampValues.clear();
             for (int i = 1, n = args.size(); i < n; i++) {
-                addElement(timestampValues, args.getQuick(i), null, driver, positions.getQuick(i));
+                addElement(timestampValues, args.getQuick(i), null, driver, positions.getQuick(i), isLenient);
             }
         }
 
@@ -639,14 +704,16 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private final Function intervalFunc;
         private final int intervalFuncPos;
         private final LongList intervals = new LongList();
+        private final boolean isLenient;
         private final Function left;
         private final StringSink sink = new StringSink();
 
-        public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int timestampType, int intervalFuncPos) {
+        public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int timestampType, int intervalFuncPos, boolean isLenient) {
             this.left = left;
             this.intervalFunc = intervalFunc;
             this.intervalFuncPos = intervalFuncPos;
             this.driver = ColumnType.getTimestampDriver(timestampType);
+            this.isLenient = isLenient;
         }
 
         /**
@@ -681,7 +748,17 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             switch (intervalFunc.getType()) {
                 case ColumnType.STRING:
                 case ColumnType.VARCHAR:
-                    IntervalUtils.parseTickExprAndIntersect(driver, executionContext.getCairoEngine().getConfiguration(), intervalFunc.getStrA(null), intervals, intervalFuncPos, sink);
+                    final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
+                    try {
+                        IntervalUtils.parseTickExprAndIntersect(driver, configuration, intervalFunc.getStrA(null), intervals, intervalFuncPos, sink);
+                    } catch (SqlException e) {
+                        if (!isLenient) {
+                            throw e;
+                        }
+                        // text that spells no interval searches what NULL text does
+                        intervals.clear();
+                        IntervalUtils.parseTickExprAndIntersect(driver, configuration, null, intervals, intervalFuncPos, sink);
+                    }
                     break;
                 default:
                     throw SqlException
@@ -709,12 +786,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     private static class InTimestampVarFunction extends NegatableBooleanFunction implements MultiArgFunction {
         private final ObjList<Function> args;
         private final TimestampDriver driver;
+        private final boolean isLenient;
         private final IntList positions;
 
-        public InTimestampVarFunction(ObjList<Function> args, IntList positions, int timestampType) {
+        public InTimestampVarFunction(ObjList<Function> args, IntList positions, int timestampType, boolean isLenient) {
             this.args = args;
             this.positions = positions;
             this.driver = ColumnType.getTimestampDriver(timestampType);
+            this.isLenient = isLenient;
         }
 
         @Override
@@ -726,7 +805,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             final long ts = args.getQuick(0).getTimestamp(rec);
             for (int i = 1, n = args.size(); i < n; i++) {
-                if (isElementEqual(args.getQuick(i), rec, ts, driver, positions.getQuick(i))) {
+                if (isElementEqual(args.getQuick(i), rec, ts, driver, positions.getQuick(i), isLenient)) {
                     return !negated;
                 }
             }

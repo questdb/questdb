@@ -688,6 +688,11 @@ public final class IntervalExtractor implements Mutable {
                     }
                 }
             } else {
+                if (predicate.isPolicyPredicate() && ColumnType.isVarcharOrString(bound.getDataType())) {
+                    // a policy reads runtime-constant text that spells no interval as NULL text, which its filter
+                    // does and the runtime intervals, which fail on such text, do not
+                    return predicate;
+                }
                 final Function function = bounds.instantiate(bound, input, executionContext);
                 if (ColumnType.isVarcharOrString(bound.getDataType())) {
                     if (negated) {

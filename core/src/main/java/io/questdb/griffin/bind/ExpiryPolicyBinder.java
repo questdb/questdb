@@ -71,9 +71,8 @@ import static io.questdb.std.GenericLexer.unquote;
  *     <li>at DDL only, the keep-filter every read of the view binds, through the read path itself, see
  *     {@link #bindKeepFilter}.</li>
  * </ul>
- * One shape parses text of its own: the cleanup sweep's keep-filter in its strict form, see {@link #bindSweepShape}.
- * The sweep and every read embed the stored text in SQL of their own, and only a parse of such text refuses a text
- * they cannot embed.
+ * One shape parses text of its own: the keep-rows expression in its strict form, see {@link #bindStrictShape}. Every
+ * read embeds the stored text in SQL of its own, and only a parse of such text refuses a text it cannot embed.
  * <p>
  * The classification ({@link ExpiryValidationResult}) comes from the parsed predicate rather than from a bound tree,
  * because binding folds constant subtrees away with the evidence they hold: {@code false AND ts > now()} binds to the
@@ -260,11 +259,11 @@ public final class ExpiryPolicyBinder implements Mutable {
      * aggregate and no bind variables: the stored text is embedded verbatim into every read's generated SQL, so
      * anything that read-path parse would choke on is rejected here. Any parse or bind error is rewritten as a clear
      * "invalid EXPIRE ROWS predicate" positioned at {@code position}. It binds with the planner's binder, as reads and
-     * the cleanup sweep do.
+     * the cleanup sweep, which reads the view through its keep-filter, do.
      * <p>
      * The bare predicate is not what a read binds: a read binds its keep-filter, {@code NOT (<predicate>)} with the
      * negation pushed down, which DDL binds next through the read path itself, see {@link #bindKeepFilter}. This binds
-     * the shape the cleanup sweep compiles, see {@link #bindSweepShape}, and refuses a constant NULL threshold, see
+     * the keep-rows expression in its strict form, see {@link #bindStrictShape}, and refuses a constant NULL threshold, see
      * {@link #rejectNullThreshold}. The caller clears the compiler before, and must not clear it before
      * {@link #bindKeepFilter} reads the parse.
      */
@@ -334,7 +333,7 @@ public final class ExpiryPolicyBinder implements Mutable {
                 || isProvenAdvancingClockExpression(thresholdNode);
         final ExpiryValidationResult result =
                 new ExpiryValidationResult(hasClock, isDeterministic, isMonotonic, referencedColumnIndexes);
-        bindSweepShape(node, predicate, metadata, position, parserCallback, executionContext);
+        bindStrictShape(node, predicate, metadata, position, parserCallback, executionContext);
         rejectNullThreshold(node, metadata, timestampColumn, position, executionContext);
         this.predicate = node;
         return result;
@@ -753,14 +752,11 @@ public final class ExpiryPolicyBinder implements Mutable {
     }
 
     /**
-     * Parses and binds the shape the cleanup sweep compiles and refuses the policy when that fails. The sweep compiles
-     * {@link RowExpiryUtil#buildRowExpiryKeepFilter}, which binds whenever the strict form of
-     * {@link RowExpiryUtil#appendKeepCase} does, so this binds the strict form. Its type rules refuse a cross-type
-     * equality such as {@code s = 12345} on a {@code STRING} column, which binds on its own but casts every value to
-     * {@code INT} once rows are evaluated: every read and every sweep of the view would fail on the first non-numeric
-     * value, with an error that names neither the view's policy nor EXPIRE ROWS. They also refuse cross-type equalities
-     * that only match nothing, such as {@code k = 12345} on a {@code SYMBOL} column, because telling the two apart would
-     * mean evaluating rows.
+     * Parses and binds the strict form of the keep-rows expression, {@link RowExpiryUtil#appendKeepCase}, and refuses
+     * the policy when that fails. Its type rules refuse a cross-type equality such as {@code s = 12345} on a
+     * {@code STRING} column, which binds on its own but reads every value as an {@code INT}, so every value that spells
+     * no number reads as NULL. They also refuse cross-type equalities that only match nothing, such as
+     * {@code k = 12345} on a {@code SYMBOL} column, because telling the two apart would mean evaluating rows.
      * <p>
      * The strict form has to be bound on its own: {@code SqlParser.rewriteCase} turns a {@code CASE} over a
      * {@code <column> = <constant>} into a {@code switch} whose key types and conversions differ from those of the
@@ -768,7 +764,7 @@ public final class ExpiryPolicyBinder implements Mutable {
      * the bind of the bare predicate leaves to generation.
      * <p>
      * The strict form is parsed from its text rather than built from the parsed predicate, and the text round trip is
-     * load-bearing. The sweep and every read embed the stored text verbatim, followed by a closing parenthesis, and a
+     * load-bearing. Every read embeds the stored text verbatim, followed by a closing parenthesis, and a
      * text that ends in a line comment or an open block comment swallows that parenthesis, so every read fails with
      * "unbalanced (". The parse of the predicate alone cannot see that, and the parse of this text refuses it, as it
      * refuses whatever else the embedding breaks. The keep-filter DDL binds next is then safe to build from the parsed
@@ -780,7 +776,7 @@ public final class ExpiryPolicyBinder implements Mutable {
      * acceptance depend on whether the view happens to hold data. Such a predicate fails as a plain
      * {@code WHERE} clause too, so it is wrong in a way the author sees immediately.
      */
-    private void bindSweepShape(
+    private void bindStrictShape(
             ExpressionNode node,
             CharSequence predicate,
             RecordMetadata metadata,
@@ -793,7 +789,7 @@ public final class ExpiryPolicyBinder implements Mutable {
             f = compiler.bindStatementExpression(policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext);
             f = Misc.free(f);
             // A bare <column> = <constant> has to compare values of one kind. A number compared with a text column
-            // reads each value as a number, which fails on the first non-numeric value of a read or a sweep. Text
+            // reads each value as a number, and every value that spells no number as NULL. Text
             // compared with a numeric, CHAR or UUID column has to be a value of the column: otherwise it matches no
             // row, or fails every read, as v = 'abc' does on a DOUBLE column.
             if (node.type == ExpressionNode.OPERATION && node.paramCount == 2 && Chars.equals(node.token, "=")

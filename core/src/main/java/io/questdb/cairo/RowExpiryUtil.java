@@ -162,51 +162,16 @@ public final class RowExpiryUtil {
     }
 
     /**
-     * Builds the keep-rows filter (the rows that have NOT expired) for a scalar-WHEN policy as
-     * {@code CASE WHEN ((<predicate>) AND true) THEN false ELSE true END}, which keeps every row whose
-     * predicate is not TRUE. The predicate is wrapped in parentheses so its internal operator precedence
-     * cannot leak. Applies to any predicate shape, including compound ones and {@code IN}.
-     * <p>
-     * The {@code AND true} keeps the WHEN clause from being a bare {@code <column> = <constant>}.
-     * {@code SqlParser.rewriteCase} compiles a {@code CASE} whose WHEN clauses all have that shape into a
-     * {@code switch} keyed on the column, and {@code switch} converts the constant to the column's type,
-     * narrowing it: {@code f = 0.1} on a {@code FLOAT} column matches {@code (float) 0.1}, and
-     * {@code b = 257} on a {@code BYTE} column matches {@code 1}. Those keys match rows that {@code =}
-     * does not, so a sweep compiled that way deletes rows a read keeps. Under the {@code AND}, the
-     * ordinary comparison evaluates the predicate, exactly as it does for a read.
-     * {@code AndFunctionFactory} drops a constant {@code true} operand when it builds the function, so
-     * the wrapper adds no per-row work.
-     * <p>
-     * The cleanup sweep runs this text. DDL validation binds {@link #appendKeepCase} instead,
-     * whose {@code switch} is stricter about operand types, so every policy it accepts also binds here.
-     * Reads express the same keep set as {@code NOT (<predicate>)} ({@link #appendKeepFilter}),
-     * which the JIT compiler can turn into machine code where a {@code CASE} cannot. Both spellings mean
-     * "the predicate is not TRUE" and keep exactly the same rows, including rows whose operand is NULL;
-     * {@code RowExpiryFuzzTest} checks the sweep against the read for randomised data, which is what holds
-     * the two in step. Reads spell it as {@code NOT} because the planner extracts timestamp intervals out of a
-     * negated comparison, which the sweep has no use for: it classifies partitions on its own.
-     * <p>
-     * A NULL operand follows QuestDB's two-valued comparison semantics: {@code v < 2.0} is FALSE for a
-     * NULL {@code v} and keeps the row, while {@code NOT (v >= 2.0)}, {@code v != 2.0} and
-     * {@code v IS NULL} are TRUE for it, so this sweep deletes it. Spellings that read as the same rule
-     * can thus differ on NULL rows; see {@link #appendKeepFilter} for the full account.
-     */
-    public static String buildRowExpiryKeepFilter(String predicate) {
-        return "CASE WHEN ((" + predicate.trim() + ") AND true) THEN false ELSE true END";
-    }
-
-    /**
      * Appends the keep-rows expression in its bare form, {@code CASE WHEN (<predicate>) THEN false ELSE true END},
      * which has two uses. A window or keep-by policy evaluates it as its {@link #KEEP_COLUMN}, see
      * {@link #appendWindowKeepCase}, since a predicate that holds a window function never takes the {@code switch}
      * form below.
      * <p>
-     * DDL validation binds it over a scalar predicate. This form binds under stricter type rules than
-     * {@link #buildRowExpiryKeepFilter}: {@code SqlParser.rewriteCase} compiles a single-branch
+     * DDL validation binds it over a scalar predicate. This form binds under stricter type rules than the keep-filter,
+     * {@link #appendKeepFilter}: {@code SqlParser.rewriteCase} compiles a single-branch
      * {@code CASE WHEN (<column> = <constant>)} into a {@code switch}, which requires the two operands to have
-     * the same type where {@code =} converts one of them. So a predicate that binds here also binds in
-     * {@link #buildRowExpiryKeepFilter}, while a cross-type equality such as {@code s = 12345} on a
-     * {@code STRING} column binds only there.
+     * the same type where {@code =} converts one of them. So a predicate that binds here also binds as the keep-filter,
+     * while a cross-type equality such as {@code s = 12345} on a {@code STRING} column binds only there.
      * <p>
      * Over a scalar predicate only the bind outcome is meaningful. Evaluated, the {@code switch} narrows the
      * constant to the column's type and matches rows that {@code =} does not, so the survivors of a scalar
@@ -230,10 +195,10 @@ public final class RowExpiryUtil {
      * {@code v} is NULL, while a predicate that is TRUE on a NULL operand expires it. {@code NOT (v >= 2.0)} is such a
      * predicate ({@code NULL >= 2.0} is FALSE, so the {@code NOT} is TRUE), and so are {@code v != 2.0} and
      * {@code v IS NULL}. {@code v < 2.0} and {@code NOT (v >= 2.0)} therefore express DIFFERENT policies for NULL rows
-     * although they read as the same rule, and the expired NULL rows are physically deleted by the cleanup sweep, which
-     * keeps the same rows through a {@code CASE} wrap of its own ({@link #buildRowExpiryKeepFilter} explains why the
-     * sweep spells it differently). {@code MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue} pins
-     * this across the spellings.
+     * although they read as the same rule, and the cleanup sweep, which reads the view through this keep-filter,
+     * physically deletes the expired NULL rows. A row value the policy cannot convert reads as NULL, see
+     * {@code FunctionResolver.convertPolicyText}. {@code MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue}
+     * pins this across the spellings.
      */
     public static void appendKeepFilter(CharSink<?> sink, CharSequence predicate) {
         sink.putAscii("NOT (");

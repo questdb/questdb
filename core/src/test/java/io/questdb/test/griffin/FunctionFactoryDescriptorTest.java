@@ -75,6 +75,27 @@ public class FunctionFactoryDescriptorTest {
     }
 
     @Test
+    public void testPolicyVariants() throws SqlException {
+        // Only the factories whose functions parse the text of an argument themselves have a policy variant; it
+        // keeps the signature, and the variant of a variant is the variant itself.
+        final TreeSet<String> variants = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final FunctionFactoryDescriptor variant = descriptor.getPolicyVariant();
+            if (variant != descriptor) {
+                variants.add(factory.getClass().getSimpleName() + ' ' + factory.getSignature());
+                Assert.assertNotSame(factory, variant.getFactory());
+                Assert.assertSame(factory.getClass(), variant.getFactory().getClass());
+                Assert.assertEquals(factory.getSignature(), variant.getFactory().getSignature());
+                Assert.assertSame(variant, variant.getPolicyVariant());
+                Assert.assertSame(variant.getFactory(), variant.getFactory().getPolicyVariant());
+            }
+        }
+        Assert.assertEquals("[CastStrToDecimalFunctionFactory cast(Sξ), CastVarcharToDecimalFunctionFactory cast(Øξ), "
+                + "EqSymTimestampFunctionFactory =(KN), InTimestampTimestampFunctionFactory in(NV)]", variants.toString());
+    }
+
+    @Test
     public void testSignatureWithArrayAsAFirstArgument() throws SqlException {
         FunctionFactoryDescriptor descriptor = descriptorOf("=(S[]S)");
 

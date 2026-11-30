@@ -59,6 +59,15 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate;
     }
 
+    /**
+     * The policy variant of the delegate with its arguments swapped, see {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() throws SqlException {
+        final FunctionFactory variant = delegate.getPolicyVariant();
+        return variant == delegate ? this : new ArgSwappingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         swapArgTypes(argTypes);

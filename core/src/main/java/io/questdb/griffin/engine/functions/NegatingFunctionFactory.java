@@ -63,6 +63,15 @@ public class NegatingFunctionFactory implements FunctionFactory {
         return delegate;
     }
 
+    /**
+     * The negation of the policy variant of the delegate, see {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() throws SqlException {
+        final FunctionFactory variant = delegate.getPolicyVariant();
+        return variant == delegate ? this : new NegatingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
