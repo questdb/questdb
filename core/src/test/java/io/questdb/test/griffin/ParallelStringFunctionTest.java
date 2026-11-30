@@ -168,6 +168,25 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStringCaseCountInParallelTopK() throws Exception {
+        // 1_000 groups in a sharded map, over the top-K threshold, so the top-K runs on the workers.
+        // Group k holds x = k + 1_000 * j; the CASE keeps j < k - 990: 9, 8 and 7 rows for the top keys.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_TOP_K_THRESHOLD, 10);
+        assertParallel(
+                "SELECT x % 1_000 k, count(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
+                ASYNC_GROUP_BY,
+                true,
+                """
+                        k\tc
+                        999\t9
+                        998\t8
+                        997\t7
+                        """
+        );
+    }
+
+    @Test
     public void testStringCaseReadAsVarcharInAggregateArgument() throws Exception {
         // 200_000 x 'PNP' + 400_000 x 'QQQQ'
         assertParallel(

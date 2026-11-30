@@ -41,31 +41,34 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
     private final StringSink utf16Sink = new StringSink();
     private final Utf8StringSink utf8Sink = new Utf8StringSink();
     private boolean isNull = true;
-    // The value as UTF-16, which every setter computes before execution starts. The getters
-    // only read it, so parallel workers can share this instance, which every clone of a query
-    // function does: the bind variable service owns it. NULL for a NULL or malformed value.
+    // Parallel workers share this instance: the bind variable service owns it, so every clone
+    // of a query function reads it. The first reader of the UTF-16 form decodes it under a lock
+    // and publishes it through this flag. The setters only reset the flag, because most
+    // statements, such as INSERT, never read a VARCHAR value as UTF-16.
+    private volatile boolean isStrDecoded;
+    // The value as UTF-16. NULL for a NULL or malformed value. Valid while isStrDecoded is true.
     private CharSequence strValue;
 
     @Override
     public void clear() {
         isNull = true;
         utf8Sink.clear();
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     @Override
     public CharSequence getStrA(Record rec) {
-        return strValue;
+        return getStr();
     }
 
     @Override
     public CharSequence getStrB(Record rec) {
-        return strValue;
+        return getStr();
     }
 
     @Override
     public int getStrLen(Record rec) {
-        return TableUtils.lengthOf(strValue);
+        return TableUtils.lengthOf(getStr());
     }
 
     @Override
@@ -113,48 +116,48 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             ColumnType.getTimestampDriver(timestampType).append(utf8Sink, value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setUuidValue(long lo, long hi) {
         utf8Sink.clear();
         isNull = !SqlUtil.implicitCastUuidAsStr(lo, hi, utf8Sink);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(boolean value) {
         isNull = false;
         utf8Sink.clear();
         utf8Sink.put(value);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(char value) {
         isNull = false;
         utf8Sink.clear();
         utf8Sink.put(value);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(long l0, long l1, long l2, long l3) {
         isNull = false;
         utf8Sink.clear();
         Numbers.appendLong256(l0, l1, l2, l3, utf8Sink);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(short value) {
         isNull = false;
         utf8Sink.clear();
         utf8Sink.put(value);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(byte value) {
         isNull = false;
         utf8Sink.clear();
         utf8Sink.put((int) value);
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(long value) {
@@ -163,7 +166,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(int value) {
@@ -172,7 +175,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(double value) {
@@ -181,7 +184,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(float value) {
@@ -190,7 +193,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(CharSequence value) {
@@ -201,7 +204,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     public void setValue(Utf8Sequence value) {
@@ -212,7 +215,7 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
             utf8Sink.clear();
             utf8Sink.put(value);
         }
-        updateStrValue();
+        isStrDecoded = false;
     }
 
     @Override
@@ -220,7 +223,17 @@ public class VarcharBindVariable extends VarcharFunction implements Mutable {
         sink.val("?::varchar");
     }
 
-    private void updateStrValue() {
-        strValue = isNull ? null : Utf8s.utf8ToUtf16OrView(utf8Sink, utf16Sink);
+    private synchronized void decodeStr() {
+        if (!isStrDecoded) {
+            strValue = isNull ? null : Utf8s.utf8ToUtf16OrView(utf8Sink, utf16Sink);
+            isStrDecoded = true;
+        }
+    }
+
+    private CharSequence getStr() {
+        if (!isStrDecoded) {
+            decodeStr();
+        }
+        return strValue;
     }
 }

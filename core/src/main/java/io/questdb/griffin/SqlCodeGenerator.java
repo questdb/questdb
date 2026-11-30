@@ -15884,15 +15884,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
 
-            // A non-thread-safe residual needs per-worker filter clones. Without a covering delegate
-            // the adaptive factory cannot expose page frames, so an outer filter would run serially.
-            // Return to the ordinary scan path, which already compiles and owns those worker clones.
-            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && !preparedFilter.isThreadSafe()) {
-                Misc.free(indexDelegate);
-                Misc.free(patternFilter);
-                return null;
-            }
-
             scanDelegate = new PageFrameRecordCursorFactory(
                     configuration,
                     queryMeta,
@@ -15914,12 +15905,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // page-frame filter away on every broad pattern to keep a route only selective patterns take.
             // Instead, filter the scan delegate here and let the adaptive factory filter the index route
             // itself, so the per-open estimate picks between a serial index plan and a parallel scan plan.
-            // Both routes evaluate the very same filter instance, so they cannot diverge on a re-bound
-            // bind variable, and exactly one owner (the async factory) closes it.
+            // The index route and the query thread of the scan route evaluate the very same filter
+            // instance, so they cannot diverge on a re-bound bind variable, and exactly one owner (the
+            // async factory) closes it. When the residual is not thread-safe, the workers of the scan
+            // route evaluate their own clones, which take the prepared key set from that instance.
             boolean isSelfFiltering = false;
-            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isThreadSafe()) {
+            if (coveringDelegate == null && executionContext.isParallelFilterEnabled()) {
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
+                final ObjList<Function> perWorkerFilters = compileWorkerFiltersConditionally(
+                        executionContext,
+                        preparedFilter,
+                        executionContext.getSharedQueryWorkerCount(),
+                        intrinsicModel.filter,
+                        queryMeta
+                );
                 // Until this constructor returns, patternFilter and the unwrapped scanDelegate are both
                 // still held by this method's catch, so a throw strands neither and double-frees neither.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(
@@ -15930,7 +15930,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         preparedFilter,
                         filterUsedColumnIndexes,
                         reduceTaskFactory,
-                        null,
+                        perWorkerFilters,
                         deepClone(expressionNodePool, intrinsicModel.filter),
                         null,
                         0,

@@ -29,6 +29,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
@@ -146,6 +147,31 @@ public class StringFunctionThreadSafetyTest extends BaseFunctionFactoryTest {
                 final Function function = parseFunction((String) c[0], metadata, functionParser);
                 try {
                     Assert.assertEquals((String) c[0], c[1], function.isThreadSafe());
+                } finally {
+                    Misc.free(function);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCountReadsStayThreadSafeOverStringLikeArgument() throws Exception {
+        // the parallel top-K reads count() results from map records without calling the argument
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+            final FunctionParser functionParser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final String[] expressions = {
+                    "count(CASE WHEN x > 0 THEN 'PNP' END)",
+                    "count(CASE WHEN x > 0 THEN 'PNP'::VARCHAR END)",
+                    "count((x > 0)::SYMBOL)",
+            };
+            for (String expression : expressions) {
+                final Function function = parseFunction(expression, metadata, functionParser);
+                try {
+                    // workers still aggregate through their own clones
+                    Assert.assertFalse(expression, function.isThreadSafe());
+                    Assert.assertTrue(expression, ((GroupByFunction) function).isReadThreadSafe());
                 } finally {
                     Misc.free(function);
                 }

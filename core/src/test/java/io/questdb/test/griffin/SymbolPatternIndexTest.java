@@ -3079,8 +3079,68 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT sym, txt FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'")
                     .withPlanContaining("Async Filter workers: 1")
-                    .withPlanNotContaining("AdaptiveSymbolPattern")
+                    // the scan route compiles the worker clones itself, so the index route stays available
+                    .withPlanContaining("AdaptiveSymbolPattern")
                     .returns("sym\ttxt\naa\txxaZbyy\n");
+        });
+    }
+
+    // A string CASE is not thread-safe. Such a residual must cost the query neither its index route
+    // nor the parallel filter of its scan route.
+    @Test
+    public void testStringCaseResidualKeepsBothRoutes() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfFilteringPatternFixture();
+            final String residual = " AND CASE WHEN v % 2 = 0 THEN 'even' ELSE 'odd' END = 'even'";
+
+            assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'c%'" + residual)
+                    .noLeakCheck()
+                    .assertsPlanContaining("AdaptiveSymbolPattern");
+            // 'c' is 1% of the table, under the 5% policy; 'b' is 90% of it
+            assertPatternRoute("t", "sym LIKE 'c%'" + residual, true);
+            assertPatternRoute("t", "sym LIKE 'b%'" + residual, false);
+            // 'c' rows are the multiples of 100; 'b' rows are the 900 non-multiples of 10, 400 of them even
+            assertQuery("SELECT count() FROM t WHERE sym LIKE 'c%'" + residual).noLeakCheck().noRandomAccess().expectSize().returns("count\n10\n");
+            assertQuery("SELECT count() FROM t WHERE sym LIKE 'b%'" + residual).noLeakCheck().noRandomAccess().expectSize().returns("count\n400\n");
+        });
+    }
+
+    // Workers that shared one string CASE would overwrite each other's converted value.
+    @Test
+    public void testStringCaseResidualRunsOnWorkerClones() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, executionContext) -> {
+                        testEngine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+                        testEngine.execute("""
+                                INSERT INTO t SELECT
+                                  timestamp_sequence('2024-01-01T00:00:00.000000Z', 10_000_000),
+                                  CASE WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                                  x
+                                FROM long_sequence(600_000)""", executionContext);
+
+                        // 'b' is 90% of the table, so the estimate picks the scan route. length_bytes()
+                        // reads the STRING CASE as VARCHAR, which converts through the function's sink.
+                        final String query = "SELECT v FROM t WHERE sym LIKE 'b%' AND length_bytes(CASE WHEN v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
+                        try (
+                                RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(executionContext)
+                        ) {
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            // the multiples of 3 up to 600_000 without the multiples of 30
+                            Assert.assertEquals(200_000 - 20_000, count);
+                        }
+                        Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                    },
+                    configuration,
+                    LOG
+            );
         });
     }
 

@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -150,14 +151,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         buildMapConditionally();
         final Function recordFunction = recordFunctions.getQuick(columnIndex);
-        // Only run in parallel when the function is thread-safe. This is a simplified check that won't
-        // pass for functions like count(varchar), but it's good enough for now since it'll pass for
-        // count() and count() over a fixed-size column.
-        //
-        // Later on, we can introduce a special method for GroupByFunction that will stand for aggregation
-        // thread-safety (the current value of the isThreadSafe() flag) while the isThreadSafe() flag
-        // will stand for read thread-safety, just like for non-GROUP BY functions.
-        if (recordFunction.isThreadSafe() && mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
+        if (isReadThreadSafe(recordFunction) && mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
             parallelLongTopK(list, recordFunction);
         } else {
             mapCursor.longTopK(list, recordFunction);
@@ -235,6 +229,14 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         recordA.of(mapCursor.getRecord());
         recordB.of(mapCursor.getRecordB());
         isDataMapBuilt = true;
+    }
+
+    // The parallel top-K only reads the function's result from map records. For a GROUP BY function,
+    // isThreadSafe() stands for aggregation safety and follows the arguments, so ask for read safety.
+    private static boolean isReadThreadSafe(Function recordFunction) {
+        return recordFunction instanceof GroupByFunction groupByFunction
+                ? groupByFunction.isReadThreadSafe()
+                : recordFunction.isThreadSafe();
     }
 
     private void parallelLongTopK(DirectLongLongSortedList destList, Function longFunc) {
@@ -407,7 +409,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     void longTopK(DirectLongLongSortedList list, Function recordFunction, MapRecordCursor sharedMapCursor) {
         final AsyncGroupByAtom atom = frameSequence.getAtom();
-        if (recordFunction.isThreadSafe() && atom.isSharded() && sharedMapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
+        if (isReadThreadSafe(recordFunction) && atom.isSharded() && sharedMapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
             parallelLongTopK(list, recordFunction);
         } else {
             sharedMapCursor.longTopK(list, recordFunction);
