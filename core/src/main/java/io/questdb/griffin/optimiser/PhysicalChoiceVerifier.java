@@ -298,7 +298,7 @@ final class PhysicalChoiceVerifier {
     private static boolean isRecomputedOnRewind(LogicalPlan input, boolean isReadOnceMore) {
         return (isReadOnceMore ? PhysicalProperties.rewindRecomputesUncopied(input) : PhysicalProperties.rewindRecomputes(input))
                 == PhysicalProperties.Capability.YES
-                && PlanToFactoryRules.copyRejectedColumn(input.getOutput()) < 0;
+                && PlanToFactoryRules.copyRejectedColumn(input) < 0;
     }
 
     /**
@@ -454,7 +454,7 @@ final class PhysicalChoiceVerifier {
     private static String inputReads(LogicalPlan plan, boolean isPlanned) {
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
-            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input.getOutput()) >= 0) {
+            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input) >= 0) {
                 return PlanVerifier.INPUT_COPY;
             }
             final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, i);
@@ -501,7 +501,7 @@ final class PhysicalChoiceVerifier {
             case JOIN_RANDOM_ACCESS ->
                     PhysicalProperties.supportsRandomAccessWithoutCopy(plan) == PhysicalProperties.Capability.NO;
         };
-        return isNeeded && PlanToFactoryRules.copyRejectedColumn(plan.getOutput()) < 0 ? null : PlanVerifier.OUTPUT_COPY;
+        return isNeeded && PlanToFactoryRules.copyRejectedColumn(plan) < 0 ? null : PlanVerifier.OUTPUT_COPY;
     }
 
     /**

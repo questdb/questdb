@@ -43,7 +43,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
-import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
@@ -345,7 +344,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         try {
             if (isCopy) {
                 mismatch = physicalPropertyMismatch(plan, factory);
-            } else if (scan != null && scan.getAccessPath() == ScanPlan.AccessPath.EMPTY && !(factory instanceof EmptyTableRecordCursorFactory)) {
+            } else if (scan != null && scan.getAccessPath() == ScanPlan.AccessPath.EMPTY && !factory.isEmpty()) {
                 mismatch = "empty access path differs from the factory";
             } else if (plan.getOutputCopy() != null) {
                 mismatch = !isAgreed(PhysicalProperties.supportsRandomAccessWithoutCopy(plan), factory.recordCursorSupportsRandomAccess())

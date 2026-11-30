@@ -1145,6 +1145,30 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinCopiesEmptyCursorColumnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT a.x, b.x bx, b.r FROM t a ASOF JOIN (SELECT ts, x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t) b",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final JoinInput step = find(plan, JoinPlan.class).getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.TEMPORAL, step.getAlgorithm());
+                Assert.assertEquals(RowCopy.JOIN_RANDOM_ACCESS, step.getInput().getOutputCopy());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
+                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
+                        source.getOrderedColumnIndex());
+                assertFails(plan, PlanVerifier.OUTPUT_COPY, "ProjectPlan");
+            }
+        });
+    }
+
+    @Test
     public void testJoinHashCopiesCursorColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1674,6 +1698,52 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getMessage(), PlanVerifier.SHARED_SOURCE_UNRECORDED);
                     TestUtils.assertContains(e.getMessage(), " at AggregatePlan position ");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testReadAgainRecomputesEmptyCursorColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT * FROM (SELECT s, r FROM (SELECT g.s, information_schema._pg_expandarray(ARRAY[1.0]) r FROM (SELECT ts, sum(x) s FROM t GROUP BY ts) g) LIMIT -1)",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final LogicalPlan buckets = find(plan, JoinPlan.class).getOrderedInputs().getQuick(0).getInput();
+                Assert.assertEquals(RowCopy.REPLAY, buckets.getOutputCopy());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                buckets.setOutputCopy(null);
+                assertFails(plan, PlanVerifier.INPUT_RECOMPUTED, "LimitPlan");
+                final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
+                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
+                        source.getOrderedColumnIndex());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
+    }
+
+    @Test
+    public void testSortCopiesEmptyCursorColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT * FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t) ORDER BY x",
+                            sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                Assert.assertEquals(SortPlan.Algorithm.MATERIALIZED, find(plan, SortPlan.class).getAlgorithm());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
+                Assert.assertTrue(source.isEmpty());
+                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
+                        source.getOrderedColumnIndex());
+                assertFails(plan, PlanVerifier.INPUT_COPY, "SortPlan");
             }
         });
     }

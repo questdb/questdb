@@ -184,6 +184,24 @@ public final class PhysicalProperties {
     }
 
     /**
+     * True when the plan returns no rows, as the factory of a source that holds none proves when the query compiles,
+     * see {@link FunctionSourcePlan#isEmpty}, through the inputs that bound the rows of the plan, see
+     * {@link #boundingInput}, and through a join each of whose rows joins a row of such an input: its first input or
+     * the input of an INNER or CROSS step that no later step emitting rows without a master row follows, see
+     * {@link JoinKind#isMasterNulling}.
+     */
+    public static boolean isKnownEmpty(LogicalPlan plan) {
+        return switch (plan) {
+            case FunctionSourcePlan source -> source.isEmpty();
+            case JoinPlan join -> isJoinKnownEmpty(join);
+            default -> {
+                final LogicalPlan input = boundingInput(plan);
+                yield input != null && isKnownEmpty(input);
+            }
+        };
+    }
+
+    /**
      * True when the relational join step at {@code inputIndex} may run the markout join, see
      * {@link JoinInput.Algorithm#MARKOUT}: the master column its {@code markout_horizon} hint names, see
      * {@link JoinInput#getMarkoutTimestampColumnId}, is the designated timestamp of its master, the first
@@ -1076,6 +1094,20 @@ public final class PhysicalProperties {
     private static Capability isLimitPassedThrough(LimitPlan limit) {
         final LimitPlan.Application application = limit.getApplication();
         return application == null ? Capability.UNKNOWN : Capability.of(application == LimitPlan.Application.INPUT);
+    }
+
+    private static boolean isJoinKnownEmpty(JoinPlan join) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        for (int i = steps.size() - 1; i > 0; i--) {
+            final JoinInput step = steps.getQuick(i);
+            if (!step.getJoinType().isBarrier() && isKnownEmpty(step.getInput())) {
+                return true;
+            }
+            if (step.getJoinType().isMasterNulling()) {
+                return false;
+            }
+        }
+        return isKnownEmpty(steps.getQuick(0).getInput());
     }
 
     /**
