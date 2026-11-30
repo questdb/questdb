@@ -206,8 +206,22 @@ public final class LogicalPlans {
      * sorts and joins.
      */
     public static LogicalPlan columnSource(LogicalPlan plan, int id) {
+        return columnSource(plan, id, false);
+    }
+
+    /**
+     * The plan whose own expression or scan defines the column, see {@link #columnSource(LogicalPlan, int)}, followed
+     * also into the left branch of a set operation, whose column at the same position the operation's column takes
+     * its name and type from, when {@code isLeftBranchFollowed}.
+     */
+    public static LogicalPlan columnSource(LogicalPlan plan, int id, boolean isLeftBranchFollowed) {
         while (true) {
             switch (plan) {
+                case SetOperationPlan operation when isLeftBranchFollowed -> {
+                    final int index = operation.getOutput().getColumnIndexById(id);
+                    plan = operation.getLeft();
+                    id = plan.getOutput().getColumnId(index);
+                }
                 case ProjectPlan project -> {
                     final ColumnExpression column = passedColumn(project, id);
                     if (column == null) {

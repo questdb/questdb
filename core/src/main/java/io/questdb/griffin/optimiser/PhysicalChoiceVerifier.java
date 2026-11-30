@@ -889,12 +889,14 @@ final class PhysicalChoiceVerifier {
      * Checks the merge operator planning records for a set operation: only a UNION ALL merges its branches, by the
      * column {@link PhysicalProperties#mergeColumnIndex} names, in the order the plan proves its left branch emits, see
      * {@link PhysicalProperties#orderOf}, and its right branch too, unless the merge sorts that branch, which only a merge
-     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows.
+     * does and only where {@link OperatorPlanning#isRightBranchSortable} allows, by row id or by copies of rows whose
+     * columns a copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}.
      */
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
         if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
+                || rightSort != null && rightSort.isRowCopied() && PlanToFactoryRules.copyRejectedColumn(operation.getRight().getOutput()) >= 0) {
             return PlanVerifier.SET_OPERATION_MERGE;
         }
         if (!operation.isMerged()) {
@@ -914,7 +916,9 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the algorithm operator planning records for a sort: one that builds no sort is the one the input delivers,
      * see {@link PhysicalProperties#deliveredSortAlgorithm}, which declares the sort's designated timestamp only for a
-     * consumer that requires it; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
+     * consumer that requires it; one that keeps copies of the rows reads an input whose columns a copy holds, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}; a bounded one sorts under a LIMIT, and the filtered parallel top-K
+     * steals a filter.
      */
     static String sort(SortPlan sort, boolean isPlanned) {
         final SortPlan.Algorithm algorithm = sort.getAlgorithm();
@@ -923,6 +927,7 @@ final class PhysicalChoiceVerifier {
         }
         return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
                 algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
+                || algorithm.isRowCopied() && PlanToFactoryRules.copyRejectedColumn(sort.getChild().getOutput()) >= 0
                 || isBounded(algorithm) && !sort.isLimited()
                 || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;

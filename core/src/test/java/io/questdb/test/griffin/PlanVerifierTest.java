@@ -1599,6 +1599,22 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetOperationRightSortCopiesCursorColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("""
+                    SELECT * FROM (
+                        (SELECT ts, x, pg_catalog.pg_class() r FROM t) UNION ALL (SELECT ts, x, pg_catalog.pg_class() r FROM t)
+                    ) ORDER BY ts
+                    """, SetOperationPlan.class, operation -> {
+                Assert.assertTrue(operation.isMerged());
+                Assert.assertNull(operation.getRightBranchSort());
+                operation.setMerge(true, SortPlan.Algorithm.MATERIALIZED);
+            }, PlanVerifier.SET_OPERATION_MERGE);
+        });
+    }
+
+    @Test
     public void testSetOperationShape() {
         final FunctionSourcePlan left = source();
         final FunctionSourcePlan right = source(5, 6);
@@ -1630,6 +1646,17 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getMessage(), " at AggregatePlan position ");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testSortCopiesCursorColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT * FROM (SELECT ts, x, pg_catalog.pg_class() r FROM t) ORDER BY ts", SortPlan.class, sort -> {
+                Assert.assertEquals(SortPlan.Algorithm.INPUT_ORDER, sort.getAlgorithm());
+                sort.setAlgorithm(SortPlan.Algorithm.MATERIALIZED);
+            }, PlanVerifier.SORT_ALGORITHM);
         });
     }
 

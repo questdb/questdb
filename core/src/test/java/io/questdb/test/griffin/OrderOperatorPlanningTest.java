@@ -501,6 +501,54 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLightHashJoinCopiesStreamUnderUncopyableColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT a.x, s.s, s.c FROM t a JOIN (SELECT ts, sum(x) s, current_schemas(true) c FROM t GROUP BY ts) s ON a.ts = s.ts";
+            assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
+                    join -> Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+            assertQuery("SELECT a.x, s.s FROM t a JOIN (SELECT ts, sum(x) s FROM t GROUP BY ts) s ON a.ts = s.ts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            x\ts
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            """);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: s.ts=a.ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                    Hash
+                                        VirtualRecord
+                                          functions: [ts,s,current_schemas()]
+                                            Materialize
+                                                Async Stream Group By workers: 1
+                                                  keys: [ts]
+                                                  values: [sum(x)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            x\ts\tc
+                            1\t1\t{public}
+                            2\t2\t{public}
+                            3\t3\t{public}
+                            4\t4\t{public}
+                            """);
+        });
+    }
+
+    @Test
     public void testLightHashJoinMasterSide() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -1536,6 +1584,116 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSortOfCursorColumnRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT * FROM (SELECT x FROM t) ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            1
+                            2
+                            3
+                            4
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_class() r FROM t) ORDER BY x");
+            assertQuery("SELECT * FROM (SELECT x FROM t) ORDER BY x DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            4
+                            3
+                            2
+                            1
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_class() r FROM t) ORDER BY x DESC");
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_type() r FROM t) ORDER BY x DESC");
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_database() r FROM t) ORDER BY x DESC");
+            assertCursorColumnSortRejected("SELECT pg_catalog.pg_class() r, x FROM t ORDER BY x DESC");
+            assertQuery("SELECT * FROM (SELECT x FROM t) ORDER BY x LIMIT 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            1
+                            2
+                            3
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_class() r FROM t) ORDER BY x LIMIT 3");
+            assertQuery("SELECT * FROM (SELECT x FROM t) ORDER BY x DESC LIMIT 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            4
+                            3
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_class() r FROM t) ORDER BY x DESC LIMIT 2");
+            assertQuery("SELECT * FROM (SELECT x FROM t) ORDER BY x LIMIT -2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            3
+                            4
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT x, pg_catalog.pg_class() r FROM t) ORDER BY x LIMIT -2");
+            assertQuery("SELECT * FROM (SELECT t.x, u.y FROM t JOIN u ON t.x = u.x) ORDER BY y DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            x\ty
+                            1\t12
+                            4\t11
+                            3\t10
+                            2\t9
+                            1\t8
+                            4\t7
+                            3\t6
+                            2\t5
+                            1\t4
+                            4\t3
+                            3\t2
+                            2\t1
+                            """);
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT t.x, u.y, pg_catalog.pg_class() r FROM t JOIN u ON t.x = u.x) ORDER BY y DESC");
+            assertCursorColumnSortRejected("SELECT * FROM (SELECT t.x, u.y, pg_catalog.pg_class() r FROM t JOIN u ON t.x = u.x) ORDER BY y DESC LIMIT 3");
+            assertCursorColumnSortRejected("SELECT * FROM ((SELECT x, pg_catalog.pg_class() r FROM t) UNION ALL (SELECT x, pg_catalog.pg_class() r FROM t)) ORDER BY x");
+            final String expanded = "SELECT * FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0, 2.0]) r FROM t) ORDER BY x DESC";
+            assertException(expanded, expanded.indexOf("information_schema"), "cannot sort rows with a RECORD column [column=r]");
+        });
+    }
+
+    @Test
+    public void testSortOfStreamRowsReadsCopyUnderUncopyableColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT * FROM (SELECT s, c FROM (SELECT ts, sum(x) s, current_schemas(true) c FROM t GROUP BY ts)) ORDER BY s DESC";
+            assertSortAlgorithm(SortPlan.Algorithm.LIGHT, sql);
+            assertQuery("SELECT * FROM (SELECT s FROM (SELECT ts, sum(x) s FROM t GROUP BY ts)) ORDER BY s DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            s
+                            4
+                            3
+                            2
+                            1
+                            """);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            s\tc
+                            4\t{public}
+                            3\t{public}
+                            2\t{public}
+                            1\t{public}
+                            """);
+        });
+    }
+
+    @Test
     public void testSubQueryOrderUnderAggregateAtAnyDepth() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG, b LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2375,6 +2533,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             rows.append(value).append('\n');
         }
         return rows.toString();
+    }
+
+    private static void assertCursorColumnSortRejected(String sql) throws Exception {
+        assertException(sql, sql.indexOf("pg_catalog"), "cannot sort rows with a RECORD column [column=r]");
     }
 
     private static void assertSortAlgorithm(SortPlan.Algorithm expected, String sql) throws Exception {

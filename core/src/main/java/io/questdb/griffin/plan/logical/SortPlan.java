@@ -255,5 +255,13 @@ public final class SortPlan extends ForwardingPlan {
         public boolean isInputReadByRowId() {
             return this == LIGHT || this == LIMITED || this == PRESORTED_LIMITED || this == LONG_TOP_K;
         }
+
+        /**
+         * Whether the algorithm keeps copies of the rows of its input, which hold only the columns a copy can hold, see
+         * {@link PlanToFactoryRules#copyRejectedColumn}: the materialized sort and the copied limited sorts.
+         */
+        public boolean isRowCopied() {
+            return this == MATERIALIZED || this == COPIED_LIMITED || this == PRESORTED_COPIED_LIMITED;
+        }
     }
 }
