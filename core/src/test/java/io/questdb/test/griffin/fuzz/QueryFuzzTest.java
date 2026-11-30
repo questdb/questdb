@@ -486,12 +486,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     // A cursor that streams its result, such as the parallel GROUP BY over time buckets, runs its
-    // reduction again on toTop(), and its workers may then merge FLOAT and DOUBLE partials in another
-    // order. test_latched_counter() holds for its first evaluations alone, so each CASE below returns
-    // one value on the first pass and another on the pass after toTop(): the check takes last-digit
-    // drift in a FLOAT or DOUBLE column and fails any other difference.
+    // reduction again on toTop(), and must reproduce the first pass exactly, FLOAT and DOUBLE values
+    // included. test_latched_counter() holds for its first evaluations alone, so each CASE below
+    // returns one value on the first pass and another on the pass after toTop(): the check fails
+    // every difference, last-digit drift in a FLOAT or DOUBLE column included.
     @Test
-    public void testToTopReiterationToleratesFpDrift() throws Exception {
+    public void testToTopReiterationRejectsFpDrift() throws Exception {
         assertMemoryLeak(() -> {
             final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, false, null, true, new ObjList<>(), null);
             try {
@@ -499,20 +499,20 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         runner,
                         "SELECT CASE WHEN test_latched_counter() THEN 0.30000000000000004 ELSE 0.3 END d FROM long_sequence(1)",
                         1,
-                        false
+                        true
                 );
                 assertToTopReiteration(
                         runner,
                         "SELECT CASE WHEN test_latched_counter() THEN 0.3::FLOAT ELSE 0.30000004::FLOAT END f FROM long_sequence(1)",
                         1,
-                        false
+                        true
                 );
                 // Several rows, each drifting.
                 assertToTopReiteration(
                         runner,
                         "SELECT x, CASE WHEN test_latched_counter() THEN x * 0.1 * (1 + 1e-15) ELSE x * 0.1 END d FROM long_sequence(3)",
                         3,
-                        false
+                        true
                 );
                 // A DOUBLE that moves by more than drift.
                 assertToTopReiteration(
