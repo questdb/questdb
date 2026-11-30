@@ -765,6 +765,71 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
     }
 
     @Test
+    public void testSelectPreparedStatement_mixedTextJoinBindTypeChange() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, mode, _) -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("CREATE TABLE tf_l (sym SYMBOL, id INT)");
+                stmt.execute("CREATE TABLE tf_r (vk VARCHAR, id INT)");
+                stmt.execute("INSERT INTO tf_l VALUES ('5', 1), ('05', 2), ('s2', 3), ('', 4), (NULL, 5)");
+                stmt.execute("INSERT INTO tf_r VALUES ('5', 1), ('05', 2), ('s2', 3), ('', 4), (NULL, 5)");
+            }
+            drainWalQueue();
+
+            final String sql = "SELECT l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = ? ORDER BY lid";
+
+            // First prepare and execute with VARCHAR/STRING bind variable: transitive filter is pushed to r.vk
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
+                explainPs.setString(1, "5");
+                try (ResultSet rs = explainPs.executeQuery()) {
+                    sink.clear();
+                    while (rs.next()) {
+                        sink.put(rs.getString(1)).put('\n');
+                    }
+                    final String plan = sink.toString();
+                    final String expectedFilter = mode == Mode.SIMPLE ? "filter: vk='5'" : "$0::string=vk";
+                    Assert.assertTrue("expected transitive filter [" + expectedFilter + "] in plan:\n" + plan, plan.contains(expectedFilter));
+                }
+            }
+
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setString(1, "5");
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n1,1\n", sink, rs);
+                }
+
+                ps.setString(1, "s2");
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n3,3\n", sink, rs);
+                }
+
+                // Re-executing with an INT parameter on the same SQL must reconcile parameter OIDs
+                // and recompile without the transitive filter rather than failing on 's2' -> INT.
+                ps.setInt(1, 5);
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n1,1\n", sink, rs);
+                }
+            }
+
+            // Fresh prepared statement with INT bind variable must not copy filter to r.vk
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
+                explainPs.setInt(1, 5);
+                try (ResultSet rs = explainPs.executeQuery()) {
+                    sink.clear();
+                    while (rs.next()) {
+                        sink.put(rs.getString(1)).put('\n');
+                    }
+                    final String plan = sink.toString();
+                    Assert.assertFalse("INT bind must not be copied to vk:\n" + plan, plan.contains("vk=$0::int"));
+                    Assert.assertFalse("INT literal must not be copied to vk:\n" + plan, plan.contains("filter: vk=5"));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSelectStarPreparedThenColDropped() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (CallableStatement st1 = connection.prepareCall("create table y as (" +

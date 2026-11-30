@@ -43,6 +43,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -10740,6 +10741,258 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setStr(0, "5");
             assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "sym=$0::string", 2);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextBindVariablesAndCasts() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // STRING bind variable (indexed and named) across mixed text join keys
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "$0::string=vk", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.s WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "s=$0::string", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::string", 1);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = $1 ORDER BY lid", "1\t1\n", "$0::string=vk", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "s2");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.s WHERE l.vk = $1 ORDER BY lid", "3\t3\n", "s=$0::string", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr("k", "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = :k ORDER BY lid", "1\t1\n", ":k::string=vk", 1);
+
+            // Empty string and NULL values on STRING bind variable
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "4\t4\n", "$0::string=vk", 1);
+            bindVariableService.setStr(0, null);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n", "$0::string=vk", 1);
+
+            // VARCHAR bind variable across mixed text join keys
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("5"));
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::varchar", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::varchar", 1);
+            bindVariableService.setVarchar(0, null);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n", "vk=$0::varchar", 1);
+
+            // Regex with STRING and VARCHAR bind variables
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5$");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ ", 1);
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("5$"));
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: vk ~ ", 1);
+
+            // Text casts and constant text expressions across mixed text join keys
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::SYMBOL ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = cast('5' as symbol) ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = '5'::STRING ORDER BY lid", "1\t1\n", "filter: sym='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::CHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = '5'::CHAR ORDER BY lid", "1\t1\n", "filter: sym='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = (2 + 3)::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = E's2' ORDER BY lid", "3\t3\n", "filter: vk='s2'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ '5$'::VARCHAR ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ 5$", 1);
+
+            // Numeric bind variable explicitly cast to text evaluates as text on both sides
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid", "1\t1\n", "vk=$0::int::varchar", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::SYMBOL ORDER BY lid", "1\t1\n", "$0::int::symbol=vk", 1);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextPreparedStatementReexecution() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String query = "SELECT l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            final String plan = queryResult("EXPLAIN " + query);
+            Assert.assertTrue("expected transitive filter on vk in plan:\n" + plan, plan.contains("$0::string=vk"));
+
+            try (RecordCursorFactory factory = select(query)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, "s2");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n3\t3\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, "");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n4\t4\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n", cursor, factory.getMetadata(), true);
+                }
+
+                // Calling setInt without clear() keeps the existing STRING bind variable type ("5")
+                bindVariableService.setInt(0, 5);
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+
+                // Replacing the bind variable with INT under a factory compiled for STRING must not silently misbehave
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 5);
+                try {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                    }
+                    Assert.fail("expected UnsupportedOperationException when bind variable type changes under compiled factory");
+                } catch (UnsupportedOperationException expected) {
+                    // expected: factory compiled with STRING bind rejects INT bind
+                }
+            }
+
+            // Recompiling with INT bind skips the transitive filter and returns the right row
+            assertTransitiveFilter(query, "1\t1\n", "vk=$0::int", 0);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextSkipsNonTextAndUntypedValues() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // Numeric bind variables must still be skipped
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::int", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 5L);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::long", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 5.0);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n2\t2\n", "sym=$0::double", 0);
+
+            // Numeric casts must still be skipped
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::INT ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = cast('5' as int) ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5::LONG ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Constant CHAR(0) has divergent NULL/"\u0000" semantics across text types
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = 0::CHAR ORDER BY lid", "5\t5\n", "sym='", 0);
+
+            // CHAR bind variables and runtime-constant CHAR casts (e.g. $1::CHAR) must be skipped
+            // on mixed text joins because (char) 0 matches both NULL and "\u0000" on non-indexed
+            // SYMBOL and STRING, whereas VARCHAR and indexed SYMBOL match NULL only.
+            execute("CREATE TABLE tf_zero_l (sym SYMBOL, s STRING, vk VARCHAR, id INT)");
+            execute("CREATE TABLE tf_zero_r (sym SYMBOL, sym_idx SYMBOL INDEX, s STRING, vk VARCHAR, id INT)");
+            execute("INSERT INTO tf_zero_l VALUES ('5', '5', '5', 1), (NULL, NULL, NULL, 5)");
+            execute("INSERT INTO tf_zero_r VALUES ('5', '5', '5', '5', 1), (NULL, NULL, NULL, NULL, 5)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "\u0000");
+            execute("INSERT INTO tf_zero_l VALUES ($1, $1, $1, 6)");
+            execute("INSERT INTO tf_zero_r VALUES ($1, $1, $1, $1, 6)");
+            assertQuery("SELECT id, length(sym), length(s), length(vk) FROM tf_zero_l WHERE id = 6")
+                    .noLeakCheck()
+                    .returns("id\tlength\tlength1\tlength2\n6\t1\t1\t1\n");
+            assertQuery("SELECT id, length(sym), length(sym_idx), length(s), length(vk) FROM tf_zero_r WHERE id = 6")
+                    .noLeakCheck()
+                    .returns("id\tlength\tlength1\tlength2\tlength3\n6\t1\t1\t1\t1\n");
+
+            // Non-zero CHAR bind variable skips transitive filter on mixed text joins (equality and regex)
+            bindVariableService.clear();
+            bindVariableService.setChar(0, '5');
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "$0::char=vk", 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::char", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ ", 0);
+
+            // CHAR bind variable = (char) 0 preserves the "\u0000" row across SYMBOL/STRING/VARCHAR,
+            // indexed SYMBOL, and LEFT JOIN
+            bindVariableService.clear();
+            bindVariableService.setChar(0, (char) 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.s = r.vk WHERE l.s = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+            final String indexedSymCharQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.s = r.sym_idx WHERE l.s = $1 ORDER BY lid";
+            final String indexedSymCharPlan = queryResult("EXPLAIN " + indexedSymCharQuery);
+            Assert.assertFalse("CHAR bind must not be copied to indexed sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("sym_idx=$0::char"));
+            Assert.assertFalse("CHAR bind must not be copied to indexed sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("$0::char=sym_idx"));
+            Assert.assertFalse("CHAR bind must not trigger index filter on sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("Index "));
+            assertQuery(indexedSymCharQuery).noLeakCheck().returns("lid\trid\n5\t5\n6\t6\n");
+            assertTransitiveFilter(select + "tf_zero_l l LEFT JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+
+            // Compiling with CHAR bind '5' and re-executing with (char) 0 must preserve the "\u0000" row
+            final String charReexecQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+            bindVariableService.clear();
+            bindVariableService.setChar(0, '5');
+            final String charReexecPlan = queryResult("EXPLAIN " + charReexecQuery);
+            Assert.assertFalse("CHAR bind must not be copied to vk:\n" + charReexecPlan, charReexecPlan.contains("$0::char=vk"));
+            Assert.assertFalse("CHAR bind must not be copied to vk:\n" + charReexecPlan, charReexecPlan.contains("vk=$0::char"));
+            try (RecordCursorFactory factory = select(charReexecQuery)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setChar(0, (char) 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n6\t6\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Runtime-constant CHAR cast ($1::CHAR) skips the transitive filter and preserves the "\u0000" row
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            final String runtimeCharCastQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid";
+            final String runtimeCharCastPlan = queryResult("EXPLAIN " + runtimeCharCastQuery);
+            Assert.assertFalse("runtime-constant CHAR cast must not be copied to vk:\n" + runtimeCharCastPlan, runtimeCharCastPlan.contains("::char=vk"));
+            Assert.assertFalse("runtime-constant CHAR cast must not be copied to vk:\n" + runtimeCharCastPlan, runtimeCharCastPlan.contains("vk=$0::int::char"));
+            assertQuery(runtimeCharCastQuery).noLeakCheck().returns("lid\trid\n5\t5\n6\t6\n");
+            assertTransitiveFilter(select + "tf_zero_l l LEFT JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid", "5\t5\n6\t6\n", "::char=vk", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, '5');
+            try (RecordCursorFactory factory = select(runtimeCharCastQuery)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setInt(0, 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n6\t6\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Untyped / undefined bind variable must be skipped at compile time
+            bindVariableService.clear();
+            final String untypedPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid");
+            Assert.assertFalse("untyped bind variable must not be copied to vk:\n" + untypedPlan, untypedPlan.contains("=vk"));
+            Assert.assertFalse("untyped bind variable must not be copied to vk:\n" + untypedPlan, untypedPlan.contains("filter: vk="));
+
+            bindVariableService.clear();
+            final String untypedCastPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid");
+            Assert.assertFalse("cast over untyped bind variable must not be copied to vk:\n" + untypedCastPlan, untypedCastPlan.contains("=vk"));
+            Assert.assertFalse("cast over untyped bind variable must not be copied to vk:\n" + untypedCastPlan, untypedCastPlan.contains("filter: vk="));
+
+            // Probing a cast over an undefined bind variable must not mutate bindVariableService
+            // before another predicate infers its type (e.g. l.id = $1 infers INT, not DOUBLE).
+            bindVariableService.clear();
+            try (RecordCursorFactory ignored = select(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::INT AND l.id = $1 ORDER BY lid")) {
+                Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            }
         });
     }
 

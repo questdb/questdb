@@ -2071,17 +2071,17 @@ public class SqlOptimiser implements Mutable {
                         // compares the number's text, and a TIMESTAMP column reads a number in its own
                         // unit, and fails when a far date does not fit TIMESTAMP_NS. The derived filter
                         // means the same as the source filter only when both key columns have the same
-                        // type, or when the keys are text and the constant is a string literal. A key of
-                        // any other type joins only with its own type, so one such key proves the first.
-                        // The optimiser does not know the type of a computed key (-1).
+                        // type, or when the keys are text and the constant is a text value (SYMBOL,
+                        // STRING, VARCHAR, or a compile-time constant non-zero CHAR). A key of any other
+                        // type joins only with its own type, so one such key proves the first. The
+                        // optimiser does not know the type of a computed key (-1).
                         final int sourceType = getJoinColumnType(joinModels, sourceIndex, name);
                         final int targetType = getJoinColumnType(joinModels, jc.aIndexes.getQuick(k), jc.aNames.getQuick(k));
                         if ((sourceType != targetType || sourceType < 0)
                                 && isMixedTypeJoinKey(sourceType)
                                 && isMixedTypeJoinKey(targetType)
-                                && !(constNode.type == CONSTANT
-                                && Chars.isQuoted(constNode.token)
-                                && (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)))) {
+                                && !((ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType))
+                                && isTextJoinFilterValue(constNode, sqlExecutionContext))) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -6206,6 +6206,40 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    private boolean hasUndefinedBindOrNonConstantLeaf(
+            ExpressionNode node,
+            @Nullable BindVariableService bindVariableService
+    ) {
+        sqlNodeStack2.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.QUERY || node.type == LITERAL) {
+                sqlNodeStack2.clear();
+                return true;
+            }
+            if (node.type == BIND_VARIABLE) {
+                final Function bind = SqlUtil.getBindVariableFunction(bindVariableService, node.token);
+                if (bind == null || ColumnType.isUndefined(bind.getType())) {
+                    sqlNodeStack2.clear();
+                    return true;
+                }
+            }
+            if (node.lhs != null) {
+                sqlNodeStack2.push(node.lhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                sqlNodeStack2.push(node.args.getQuick(i));
+            }
+            if (node.rhs != null) {
+                node = node.rhs;
+            } else if (!sqlNodeStack2.isEmpty()) {
+                node = sqlNodeStack2.poll();
+            } else {
+                node = null;
+            }
+        }
+        return false;
+    }
+
     private boolean hasUnsupportedFunctionOrOperationInEquals(
             ExpressionNode node,
             int lhsColumnCount,
@@ -6972,6 +7006,59 @@ public class SqlOptimiser implements Mutable {
 
     private boolean isSimpleIntegerColumn(ExpressionNode column, IQueryModel model) {
         return checkSimpleIntegerColumn(column, model) != null;
+    }
+
+    private boolean isTextJoinFilterValue(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == CONSTANT) {
+            final CharSequence token = node.token;
+            if (Chars.isQuoted(token)) {
+                // Single-char literal '\0' (CharConstant.ZERO) has divergent NULL/"\u0000"
+                // semantics across SYMBOL, STRING, VARCHAR and indexed SYMBOL.
+                return token.length() != 3 || token.charAt(1) != 0;
+            }
+            return token != null
+                    && token.length() > 2
+                    && token.charAt(0) == 'E'
+                    && token.charAt(1) == '\''
+                    && token.charAt(token.length() - 1) == '\'';
+        }
+        if (node.type == BIND_VARIABLE) {
+            final Function bind = SqlUtil.getBindVariableFunction(sqlExecutionContext.getBindVariableService(), node.token);
+            // Exclude CHAR bind variables: a CHAR bind can hold (char) 0 at runtime (including on
+            // re-execution), where non-indexed SYMBOL/STRING match both NULL and "\u0000" while
+            // VARCHAR and indexed SYMBOL match NULL only.
+            return bind != null && ColumnType.isSymbolOrStringOrVarchar(bind.getType());
+        }
+        // Reject expressions with undefined bind variables, columns or subqueries before calling
+        // functionParser so probing never mutates bindVariableService or compiles a subquery.
+        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService())) {
+            return false;
+        }
+        Function function = null;
+        try {
+            function = functionParser.parseFunction(
+                    ExpressionNode.deepClone(expressionNodePool, node),
+                    EmptyRecordMetadata.INSTANCE,
+                    sqlExecutionContext
+            );
+            if (function == null || (!function.isConstant() && !function.isRuntimeConstant())) {
+                return false;
+            }
+            final int type = function.getType();
+            if (ColumnType.isSymbolOrStringOrVarchar(type)) {
+                return true;
+            }
+            // Only allow compile-time constant non-zero CHAR; runtime-constant CHAR (e.g. $1::CHAR)
+            // can evaluate to (char) 0 at runtime with divergent NULL/"\u0000" semantics across text types.
+            return type == ColumnType.CHAR && function.isConstant() && function.getChar(null) != 0;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
     }
 
     private boolean isTimestampLiteral(ExpressionNode node, CharSequence timestampColumn) {
