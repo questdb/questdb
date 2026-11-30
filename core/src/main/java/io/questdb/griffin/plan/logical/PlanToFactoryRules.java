@@ -286,7 +286,8 @@ public final class PlanToFactoryRules {
      * How the factory of the plan reads the rows of its input {@code index}, the node {@link #accessedInput} gives, which
      * decides whether the input needs random access and whether the factory reads a copy of its rows, see
      * {@link LogicalPlan#getOutputCopy()}. A join reads its master by row id for a first step that reads its master so,
-     * see {@link #isMasterReadByRowId}, its slave by row id for a SPLICE, light hash or light temporal step, and, before
+     * see {@link #isMasterReadByRowId}, its slave by row id for a SPLICE, light temporal or light hash step, unless the
+     * light hash step hashes its master and streams its slave, see {@link BuildSide#MASTER}, and, before
      * operator planning decides the step, for an ASOF or LT step over a slave column its full-fat join cannot carry, see
      * {@link #fullFatTemporalRejectedColumn}; it reads an input again for each row of another for a nested loop, see
      * {@link JoinInput#isSlaveRewound()}, and before a step that reads its master again, see
@@ -1028,7 +1029,8 @@ public final class PlanToFactoryRules {
         }
         final JoinKind joinType = step.getJoinType();
         final JoinInput.Algorithm algorithm = step.getAlgorithm();
-        if (algorithm != null ? algorithm == JoinInput.Algorithm.SPLICE || algorithm == JoinInput.Algorithm.LIGHT_HASH || algorithm == JoinInput.Algorithm.TEMPORAL
+        if (algorithm != null ? algorithm == JoinInput.Algorithm.SPLICE || algorithm == JoinInput.Algorithm.TEMPORAL
+                                || algorithm == JoinInput.Algorithm.LIGHT_HASH && !(step.isAlgorithmDecided() && step.getBuildSide() == BuildSide.MASTER)
                 : joinType == JoinKind.SPLICE || (joinType == JoinKind.ASOF || joinType == JoinKind.LT) && fullFatTemporalRejectedColumn(step) >= 0) {
             return algorithm != null ? InputAccess.BY_ROW_ID : InputAccess.MAYBE_BY_ROW_ID;
         }

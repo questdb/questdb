@@ -1137,6 +1137,20 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinHashCopiesCursorColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT a.x, s.x sx, s.r FROM t a JOIN (SELECT x, pg_catalog.pg_class() r FROM t) s ON a.x = s.x",
+                    JoinPlan.class, join -> {
+                        final JoinInput step = join.getOrderedInputs().getQuick(1);
+                        Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
+                        step.setAlgorithm(JoinInput.Algorithm.HASH);
+                        step.setBuildSide(null);
+                    }, PlanVerifier.JOIN_ALGORITHM);
+        });
+    }
+
+    @Test
     public void testJoinOrder() {
         final JoinPlan join = join(source(), source(5, 6));
         join.getOrderedInputs().add(join.getInputs().getQuick(0));
@@ -1806,6 +1820,18 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final OutputSchema input = window.getChild().getOutput();
                 window.getSpecs().getQuick(0).getOrderByColumnIds().setQuick(0, input.getColumnId(input.getColumnIndexQuiet("b")));
             }, PlanVerifier.WINDOW_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testWindowCachesUncopyableColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT s, c, row_number() OVER (ORDER BY s DESC) rn FROM (SELECT ts, sum(x) s, current_schemas(true) c FROM t GROUP BY ts)",
+                    WindowPlan.class, window -> {
+                        Assert.assertEquals(WindowPlan.Algorithm.CACHED_LIGHT, window.getAlgorithm());
+                        window.setAlgorithm(WindowPlan.Algorithm.CACHED);
+                    }, PlanVerifier.WINDOW_ALGORITHM);
         });
     }
 
