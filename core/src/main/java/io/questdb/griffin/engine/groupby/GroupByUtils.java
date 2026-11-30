@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
@@ -35,6 +36,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.columns.ArrayColumn;
@@ -63,6 +65,7 @@ import io.questdb.griffin.engine.functions.columns.TimestampColumn;
 import io.questdb.griffin.engine.functions.columns.UuidColumn;
 import io.questdb.griffin.engine.functions.columns.VarcharColumn;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
+import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.griffin.engine.functions.constants.FloatConstant;
@@ -340,6 +343,62 @@ public class GroupByUtils {
     }
 
     /**
+     * Folds the constant fill value {@code fn} of {@code fromType} into a constant of the aggregate's
+     * {@code toType} with the conversion INSERT applies, throwing {@link ImplicitCastException} where INSERT rejects
+     * the value; null when no such conversion exists. Text sources convert through their own getters, which are
+     * INSERT's {@code implicitCastStrAs*} and {@code implicitCastVarcharAs*} parsers. Pairs that have an implicit
+     * cast function, such as INT to DECIMAL, convert through that function instead.
+     */
+    public static @Nullable Function foldFillConstant(Function fn, int fromType, int toType) {
+        final short fromTag = ColumnType.tagOf(fromType);
+        final boolean isText = isTextType(fromType);
+        final boolean isFloat = fromTag == ColumnType.FLOAT;
+        final boolean isDouble = fromTag == ColumnType.DOUBLE;
+        final boolean isString = fromTag == ColumnType.STRING || fromTag == ColumnType.VARCHAR;
+        // FLOAT and DOUBLE use INSERT's separate helpers, which range-check differently.
+        // Integer sources (BYTE to LONG, DATE, TIMESTAMP) read through getLong, where NULL is
+        // LONG_NULL; BYTE and SHORT have no NULL, so INSERT stores 0 there.
+        return switch (ColumnType.tagOf(toType)) {
+            case ColumnType.BYTE -> ByteConstant.newInstance(isText ? fn.getByte(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsByte(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsByte(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsByte(nullAsZero(fn.getLong(null)), fromType));
+            case ColumnType.SHORT -> ShortConstant.newInstance(isText ? fn.getShort(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsShort(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsShort(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsShort(nullAsZero(fn.getLong(null)), fromType));
+            case ColumnType.INT -> IntConstant.newInstance(isText ? fn.getInt(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsInt(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsInt(fn.getDouble(null))
+                        : longAsInt(fn.getLong(null), fromType));
+            // Integer sources widen to LONG and FLOAT without a fold.
+            case ColumnType.LONG -> LongConstant.newInstance(isText ? fn.getLong(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
+                      : SqlUtil.implicitCastDoubleAsLong(fn.getDouble(null)));
+            case ColumnType.FLOAT -> FloatConstant.newInstance(isText ? fn.getFloat(null)
+                    : SqlUtil.implicitCastDoubleAsFloat(fn.getDouble(null)));
+            case ColumnType.DOUBLE -> DoubleConstant.newInstance(fn.getDouble(null));
+            // Only text folds to CHAR: a SHORT reads as the CHAR of its code point without a fold, and a
+            // BYTE does not fill a CHAR.
+            case ColumnType.CHAR -> isString ? CharConstant.newInstance(fn.getChar(null)) : null;
+            // A FLOAT, a digit CHAR and an integer are milliseconds: '5' is 5 ms. DOUBLE does not
+            // convert to DATE.
+            case ColumnType.DATE -> DateConstant.newInstance(
+                    isString || ColumnType.isTimestamp(fromType) ? fn.getDate(null)
+                            : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
+                              : fromTag == ColumnType.CHAR ? SqlUtil.implicitCastCharAsType(fn.getChar(null), toType)
+                                : fn.getLong(null));
+            // Only text converts to IPv4 and LONG256. Only CHAR reaches GEOBYTE: the implicit cast
+            // functions take STRING and VARCHAR.
+            case ColumnType.IPv4 -> IPv4Constant.newInstance(fn.getIPv4(null));
+            case ColumnType.LONG256 -> SqlUtil.implicitCastStrAsLong256(fn.getStrA(null));
+            case ColumnType.GEOBYTE ->
+                    new GeoByteConstant(SqlUtil.implicitCastCharAsGeoHash(fn.getChar(null), toType), toType);
+            default -> null;
+        };
+    }
+
+    /**
      * Frees the projection functions the SAMPLE BY generator assembled exactly once
      * when generation fails after assembly, in Theta(outer + inner) time and constant space by
      * walking the producer's positional correspondence. The first assembly loop adds each parsed
@@ -476,6 +535,15 @@ public class GroupByUtils {
     }
 
     /**
+     * True when a fill value of {@code fillType} must convert before the fill reads it for an aggregate of
+     * {@code targetType}. The fill reads a value through the target's getter, which handles a numeric widening; a
+     * text getter parses on every read and would fail mid-result on bad input, so text always converts.
+     */
+    public static boolean isFillConversionRequired(int fillType, int targetType) {
+        return fillType != targetType && (!ColumnType.isBuiltInWideningCast(fillType, targetType) || isTextType(fillType));
+    }
+
+    /**
      * The constant a FILL(NULL) gap row reads for a column of {@code type}, or null when no NULL constant exists.
      */
     public static @Nullable Function nullFillConstant(int type) {
@@ -538,5 +606,18 @@ public class GroupByUtils {
 
     public static void toTop(ObjList<? extends Function> args) {
         PerWorkerFunctionList.toTop(args);
+    }
+
+    private static boolean isTextType(int columnType) {
+        final short tag = ColumnType.tagOf(columnType);
+        return tag == ColumnType.STRING || tag == ColumnType.VARCHAR || tag == ColumnType.CHAR;
+    }
+
+    private static int longAsInt(long value, int fromType) {
+        return value == Numbers.LONG_NULL ? Numbers.INT_NULL : SqlUtil.implicitCastAsInt(value, fromType);
+    }
+
+    private static long nullAsZero(long value) {
+        return value == Numbers.LONG_NULL ? 0 : value;
     }
 }

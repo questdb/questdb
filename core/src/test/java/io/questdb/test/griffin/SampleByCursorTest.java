@@ -776,7 +776,7 @@ public class SampleByCursorTest extends AbstractCairoTest {
             assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts DESC) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
             assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts DESC) TIMESTAMP(ts) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
             assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY (1.5) h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(55, "unexpected token [h]");
-            assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY 1h FILL('bad') ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(57, "invalid fill value: 'bad'");
+            assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY 1h FILL('bad') ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(57, "inconvertible value: `bad` [STRING -> DOUBLE]");
             assertQuery("SELECT ts,sum(v),count(),max(v) FROM lp_sample_cursor SAMPLE BY 1h FILL(0,0) ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(72, "not enough fill values");
         });
     }

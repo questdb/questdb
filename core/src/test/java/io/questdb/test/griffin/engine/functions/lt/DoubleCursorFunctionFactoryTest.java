@@ -1150,7 +1150,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 );
                 Assert.fail("fill-value parse failure expected");
             } catch (Throwable e) {
-                TestUtils.assertContains(e.getMessage(), "invalid fill value");
+                TestUtils.assertContains(e.getMessage(), "inconvertible value: `abc` [STRING -> DOUBLE]");
             }
         });
     }
