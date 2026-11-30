@@ -226,6 +226,28 @@ public class PGPivotTest extends BasePGTest {
     }
 
     @Test
+    public void testRegularPivotWithTemporalTextBindVariables() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            try (PreparedStatement ps = connection.prepareStatement("CREATE TABLE foo (ts TIMESTAMP, y INT);")) {
+                Assert.assertFalse(ps.execute());
+            }
+            try (PreparedStatement ps = connection.prepareStatement("INSERT INTO foo VALUES ('2024-01-01', 5), (NULL, 6), (NULL, 7);")) {
+                Assert.assertFalse(ps.execute());
+            }
+            // the PIVOT reads the text of a TIMESTAMP key as = does, each time the statement runs; the parser turns
+            // CASE WHEN ts = constant into a switch, which the simple protocol would reach
+            try (PreparedStatement pivot = connection.prepareStatement("SELECT * FROM (foo PIVOT (sum(y) FOR ts IN (? AS a)))");
+                 PreparedStatement reference = connection.prepareStatement("SELECT sum(CASE WHEN ts = ? AND true THEN y END) a FROM foo")) {
+                for (String text : new String[]{"2024-01-01", "not a time", "2024-01-01T00:00:00.000000001", "2024-01-01"}) {
+                    pivot.setString(1, text);
+                    reference.setString(1, text);
+                    Assert.assertEquals(text, pgOutcome(reference), pgOutcome(pivot));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRegularPivotWithBindVariables() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
             try (PreparedStatement ps = connection.prepareStatement("CREATE TABLE foo (x INT, y INT);")) {
@@ -250,6 +272,19 @@ public class PGPivotTest extends BasePGTest {
             }
         });
     }
+
+    /**
+     * The rows the statement returns, without its header, or its error message without the position it reports.
+     */
+    private String pgOutcome(PreparedStatement statement) {
+        try (ResultSet rs = statement.executeQuery()) {
+            sink.clear();
+            printToSink(sink, rs, null);
+            return sink.toString().substring(sink.toString().indexOf('\n') + 1);
+        } catch (SQLException e) {
+            final String message = e.getMessage();
+            final int position = message.indexOf("\n  Position");
+            return position < 0 ? message : message.substring(0, position);
+        }
+    }
 }
-
-

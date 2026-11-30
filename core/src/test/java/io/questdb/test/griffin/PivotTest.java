@@ -4524,6 +4524,11 @@ public class PivotTest extends AbstractSqlParserTest {
                             "SELECT x, " + literalCells + " FROM n WHERE " + key + " = " + literal + " OR " + key + " = '2024-01-01T00:00:00' GROUP BY x ORDER BY x");
                     assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN (" + literal + " AS a) GROUP BY x) ORDER BY x",
                             "SELECT x, " + literalCell + " FROM n WHERE " + key + " = " + literal + " GROUP BY x ORDER BY x");
+                    // = folds over a constant key, which then is the value the text spells
+                    final String constantKey = "'2024-01-01'::TIMESTAMP";
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + constantKey + " IN (" + literal + " AS a, '2024-01-01T00:00:00' AS b))",
+                            "SELECT sum(CASE WHEN " + constantKey + " = " + literal + " AND true THEN x END) a, "
+                                    + "sum(CASE WHEN " + constantKey + " = '2024-01-01T00:00:00' AND true THEN x END) b FROM n");
                     // a value an IN sub-query returns fails at the sub-query
                     final String subquery = "n PIVOT (sum(x) FOR " + key + " IN (SELECT " + literal + " FROM long_sequence(1)))";
                     Assert.assertEquals(subquery, outcome("SELECT " + literalCell + " FROM n").replace("error at " + literal, "error at SELECT"), outcome(subquery));
