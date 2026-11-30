@@ -25,6 +25,8 @@
 package io.questdb.cairo;
 
 import io.questdb.MessageBus;
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
+import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexBwdNullReader;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexFwdNullReader;
@@ -459,6 +461,7 @@ public class TableReader implements Closeable, SymbolTableSource {
             indexReader = null;
         }
         if (indexReader != null) {
+            assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex));
             // Single choke point for refreshing the scoreboard pin on cached
             // readers. TableReader.txn advances through several paths
             // (goActive / reload / ...); setting it here covers all of them.
@@ -1391,6 +1394,20 @@ public class TableReader implements Closeable, SymbolTableSource {
         final int checkIndex = ColumnType.isVarSize(columnType) ? primaryIndex + 1 : primaryIndex;
         final MemoryCMR mem = columns.getQuick(checkIndex);
         return mem != null && mem != NullMemoryCMR.INSTANCE && mem.isOpen();
+    }
+
+    /**
+     * Whether {@code reader} can serve an index of {@code indexType}. A stand-in null reader serves any type: it
+     * holds no files.
+     */
+    private static boolean isReaderOfIndexType(IndexReader reader, byte indexType) {
+        if (reader instanceof AbstractBitmapIndexReader) {
+            return IndexType.isBitmap(indexType);
+        }
+        if (reader instanceof AbstractPostingIndexReader) {
+            return IndexType.isPosting(indexType);
+        }
+        return isStandInNullReader(reader);
     }
 
     /**
@@ -2528,6 +2545,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                 if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
                     IndexReader indexReader = indexReaders.getQuick(primaryIndex);
                     if (indexReader != null) {
+                        assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex));
                         indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
                     }
                 } else {
@@ -2806,6 +2824,12 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 );
                             }
                         }
+                    }
+                } else {
+                    // A closed partition keeps the index readers in its slots for reuse when it reopens, but the
+                    // transition may have given a slot to a column with another index type.
+                    for (int i = 0; i < iterateCount; i++) {
+                        freeIndexReaders(base, i);
                     }
                 }
             } finally {
