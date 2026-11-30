@@ -490,7 +490,8 @@ final class PhysicalChoiceVerifier {
             return null;
         }
         final boolean isNeeded = switch (copy) {
-            case REPLAY -> PhysicalProperties.rewindRecomputesUncopiedWithoutCopy(plan) == PhysicalProperties.Capability.YES;
+            case REPLAY ->
+                    PhysicalProperties.rewindRecomputesUncopiedWithoutCopy(plan) == PhysicalProperties.Capability.YES;
             case RANDOM_ACCESS ->
                     PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES
                             || PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;

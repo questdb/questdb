@@ -59,6 +59,24 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         return "in(Kv)";
     }
 
+    /**
+     * The function matches an integer value by its decimal text, which a STRING IN list rejects, so only a list without
+     * one reads the SYMBOL as its text.
+     */
+    @Override
+    public SymbolRead getSymbolRead(ObjList<Function> args) {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            switch (ColumnType.tagOf(args.getQuick(i).getType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
+                    return SymbolRead.NONE;
+                }
+                default -> {
+                }
+            }
+        }
+        return SymbolRead.KEY_OR_TEXT;
+    }
+
     @Override
     public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
         validateValueTypes(args, argPositions);

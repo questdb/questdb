@@ -180,6 +180,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private FunctionResolver equalityResolver;
     private int executionRequirementPosition = -1;
     private RequirementFact firstNonDeterministicCall;
+    private boolean isSymbolTextDropped;
     private int nonDeterministicCallIndex = -1;
     private FunctionFactoryDescriptor selectedOverload;
 
@@ -541,6 +542,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         nonDeterministicCallIndex = -1;
         cursorFunctionInstantiated = false;
         selectedOverload = null;
+        isSymbolTextDropped = false;
         if (equalityResolver != null) {
             equalityResolver.clear();
         }
@@ -1175,6 +1177,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Whether the last {@link #resolveCastOrOverload} selected the overload over the SYMBOL its first argument is the
+     * text of, which then stands in the argument's place.
+     */
+    public boolean isSymbolTextDropped() {
+        return isSymbolTextDropped;
+    }
+
+    /**
      * Whether an EXPIRE ROWS policy converts any argument of a call of the overload, see {@link #policyTextType}.
      */
     public boolean hasPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args) {
@@ -1327,11 +1337,44 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             int literalPosition,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        return resolveCastOrOverload(name, position, args, argPositions, literal, literalPosition, null, false, sqlExecutionContext);
+    }
+
+    /**
+     * Resolves the call as {@link #resolveCastOrOverload(CharSequence, int, ObjList, IntList, CharSequence, int,
+     * SqlExecutionContext)} does, where its first argument is the text of a SYMBOL, see
+     * {@link FunctionFactory#isSymbolText()}, whose function, or one of its type, {@code symbol} is, or null for any
+     * other first argument: selects an overload over the SYMBOL in place of its text, when one matches whose value over
+     * the SYMBOL, of a static symbol table or not, {@code isSymbolTableStatic}, is its value over the text, see
+     * {@link FunctionFactory#getSymbolRead}, and puts {@code symbol} in the argument's place, see
+     * {@link #isSymbolTextDropped()}. Such an overload compares the SYMBOL's keys where the text would add the hashing
+     * of each row's value. Otherwise it resolves the call over the text, whose type its errors name.
+     */
+    public Function resolveCastOrOverload(
+            CharSequence name,
+            int position,
+            @Nullable @Transient ObjList<Function> args,
+            @Nullable @Transient IntList argPositions,
+            @Nullable CharSequence literal,
+            int literalPosition,
+            @Nullable Function symbol,
+            boolean isSymbolTableStatic,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        isSymbolTextDropped = false;
         do {
             final Function cast = resolveCast(name, args, literal, literalPosition, sqlExecutionContext);
             if (cast != null) {
                 selectedOverload = null;
                 return cast;
+            }
+            if (symbol != null) {
+                assert args != null && args.size() > 0 : "the text of a SYMBOL is the first argument";
+                selectedOverload = selectSymbolOverload(name, args, symbol, isSymbolTableStatic, sqlExecutionContext);
+                if (selectedOverload != null) {
+                    isSymbolTextDropped = true;
+                    return null;
+                }
             }
             selectedOverload = selectOverload(name, position, args, argPositions, sqlExecutionContext);
         } while (selectedOverload == null);
@@ -1363,23 +1406,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
         final int argCount = args == null ? 0 : args.size();
         final boolean isWindowContext = !sqlExecutionContext.getWindowContext().isEmpty();
-        final boolean isOrdering = argCount == 2 && isOrderingOperator(name);
-        argTypes.clear();
-        argTraits.clear();
-        for (int i = 0; i < argCount; i++) {
-            final Function arg = args.getQuick(i);
-            final int type = arg.getType();
-            final boolean isConstant = arg.isConstant();
-            argTypes.add(type);
-            argTraits.add((isConstant ? OverloadResolver.ARG_CONSTANT : 0)
-                    | (arg == CharTypeConstant.INSTANCE ? OverloadResolver.ARG_CHAR_TYPE : 0)
-                    | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i))
-                    ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
-                    | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
-                    | (isConstant && ColumnType.tagOf(type) == ColumnType.STRING && arg.getStrLen(null) > 1 ? OverloadResolver.ARG_MULTI_CHAR : 0));
-        }
-        final FunctionFactoryDescriptor candidateDescriptor = OverloadResolver.resolve(
-                overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
+        final FunctionFactoryDescriptor candidateDescriptor = matchOverload(name, overload, args, isWindowContext);
         if (candidateDescriptor != null) {
             return candidateDescriptor;
         }
@@ -1421,6 +1448,62 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     private static boolean isTemporal(int type) {
         return ColumnType.tagOf(type) == ColumnType.TIMESTAMP || type == ColumnType.DATE;
+    }
+
+    /**
+     * The overload of the named function the argument types and constness match best, see {@link OverloadResolver},
+     * or null when none matches.
+     */
+    private @Nullable FunctionFactoryDescriptor matchOverload(
+            CharSequence name,
+            ObjList<FunctionFactoryDescriptor> overload,
+            @Nullable @Transient ObjList<Function> args,
+            boolean isWindowContext
+    ) {
+        final int argCount = args == null ? 0 : args.size();
+        final boolean isOrdering = argCount == 2 && isOrderingOperator(name);
+        argTypes.clear();
+        argTraits.clear();
+        for (int i = 0; i < argCount; i++) {
+            final Function arg = args.getQuick(i);
+            final int type = arg.getType();
+            final boolean isConstant = arg.isConstant();
+            argTypes.add(type);
+            argTraits.add((isConstant ? OverloadResolver.ARG_CONSTANT : 0)
+                    | (arg == CharTypeConstant.INSTANCE ? OverloadResolver.ARG_CHAR_TYPE : 0)
+                    | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i))
+                    ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
+                    | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
+                    | (isConstant && ColumnType.tagOf(type) == ColumnType.STRING && arg.getStrLen(null) > 1 ? OverloadResolver.ARG_MULTI_CHAR : 0));
+        }
+        return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
+    }
+
+    /**
+     * The overload of the named function that matches the arguments with the SYMBOL {@code symbol} in place of the
+     * first, its text, and whose value over that SYMBOL, of a static symbol table or not, {@code isSymbolTableStatic},
+     * is its value over the text, see {@link FunctionFactory#getSymbolRead}; it puts the SYMBOL in the first argument's
+     * place. Null when none does, which leaves the arguments as they are.
+     */
+    private @Nullable FunctionFactoryDescriptor selectSymbolOverload(
+            CharSequence name,
+            @Transient ObjList<Function> args,
+            Function symbol,
+            boolean isSymbolTableStatic,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(name);
+        if (overload == null) {
+            return null;
+        }
+        final Function text = args.getQuick(0);
+        args.setQuick(0, symbol);
+        final FunctionFactoryDescriptor candidate = matchOverload(name, overload, args, !sqlExecutionContext.getWindowContext().isEmpty());
+        if (candidate != null && candidate.getFactory().getSymbolRead(args).isText(isSymbolTableStatic)) {
+            return candidate;
+        }
+        args.setQuick(0, text);
+        return null;
     }
 
     private static int comparedType(FunctionFactory factory, ObjList<Function> args, int index) {

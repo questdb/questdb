@@ -46,6 +46,11 @@ public class CastSymbolToStrFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isSymbolText() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
