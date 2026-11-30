@@ -82,7 +82,7 @@ final class OrderRequirement implements Mutable {
 
     // A selection or a computing projection reads its input's records by the row ids it hands out, unlike the window
     // and window join factories, which build their own cursors.
-    private static boolean isRandomAccessPassedThrough(ProjectPlan project) {
+    private static boolean isInputRecordRead(ProjectPlan project) {
         final PlanToFactoryRules.ProjectionFactory factory = PlanToFactoryRules.projectionFactory(project);
         return factory == PlanToFactoryRules.ProjectionFactory.SELECTION || factory == PlanToFactoryRules.ProjectionFactory.VIRTUAL;
     }
@@ -301,7 +301,7 @@ final class OrderRequirement implements Mutable {
      * group of an aggregate without keys through projections and filters to a scan.
      */
     void passTo(LogicalPlan plan) {
-        isRandomAccessRequired &= plan instanceof ProjectPlan project && isRandomAccessPassedThrough(project)
+        isRandomAccessRequired &= plan instanceof ProjectPlan project && isInputRecordRead(project)
                 || plan instanceof FilterPlan || plan instanceof LimitPlan || plan instanceof SortPlan
                 || plan instanceof SetOperationPlan operation && !operation.getOperation().isUnion();
         frameReader = !isRandomAccessRequired ? null : switch (plan) {

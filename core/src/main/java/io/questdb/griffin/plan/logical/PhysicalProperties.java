@@ -254,17 +254,6 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the factory of the plan, which passes on the rows of its ordered input, see {@link #isRowPassedThrough},
-     * has random access wherever that input has: any such plan but a computed projection with a function without
-     * random access, see {@link #projectionRandomAccess}.
-     */
-    public static boolean isRandomAccessPassedThrough(LogicalPlan plan) {
-        return isRowPassedThrough(plan) && !(plan instanceof ProjectPlan project
-                && PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
-                && projectionRandomAccess(project) != Capability.YES);
-    }
-
-    /**
      * Whether the plan passes on the rows of its ordered input themselves, see {@link #orderedInput}, which a copy of
      * either holds alike: a filter, a LIMIT the sort under it does not apply, a sort that keeps its input's order and a
      * projection the window factories do not build.
@@ -456,6 +445,25 @@ public final class PhysicalProperties {
                     masterOrder(join, join.getOrderedInputs().size()) == Capability.YES ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
             default -> null;
+        };
+    }
+
+    /**
+     * The input whose random access the factory of the plan's own operator has, null when it has random access of its
+     * own or none: the input of the operators that pass its rows on with its random access, see
+     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
+     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
+     * input of a single-input join.
+     */
+    public static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
+        return switch (plan) {
+            case LatestByPlan latest ->
+                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
+                            ? PlanToFactoryRules.latestByBase(latest) : null;
+            case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
+            case JoinPlan join ->
+                    join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
+            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
         };
     }
 
@@ -1069,6 +1077,17 @@ public final class PhysicalProperties {
         return true;
     }
 
+    /**
+     * Whether the factory of the plan, which passes on the rows of its ordered input, see {@link #isRowPassedThrough},
+     * has random access wherever that input has: any such plan but a computed projection with a function without
+     * random access, see {@link #projectionRandomAccess}.
+     */
+    private static boolean isRandomAccessPassedThrough(LogicalPlan plan) {
+        return isRowPassedThrough(plan) && !(plan instanceof ProjectPlan project
+                && PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
+                && projectionRandomAccess(project) != Capability.YES);
+    }
+
     private static boolean isRuntimeLimit(LimitPlan limit) {
         return !(limit.getLo() instanceof ConstantExpression) || limit.getHi() != null && !(limit.getHi() instanceof ConstantExpression);
     }
@@ -1640,25 +1659,6 @@ public final class PhysicalProperties {
             return scanTableToken(scan);
         }
         return scan.getTableToken().isLiveView() && !scan.isUpdate() ? null : scan.getTableToken();
-    }
-
-    /**
-     * The input whose random access the factory of the plan's own operator has, null when it has random access of its
-     * own or none: the input of the operators that pass its rows on with its random access, see
-     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
-     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
-     * input of a single-input join.
-     */
-    private static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
-        return switch (plan) {
-            case LatestByPlan latest ->
-                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
-                            ? PlanToFactoryRules.latestByBase(latest) : null;
-            case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
-            case JoinPlan join ->
-                    join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
-            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
-        };
     }
 
     /**

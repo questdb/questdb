@@ -40,9 +40,10 @@ import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
-import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PhysicalProperties.Capability;
 import io.questdb.griffin.plan.logical.PhysicalProperties.ScanDirection;
@@ -51,6 +52,7 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.test.AbstractCairoTest;
@@ -311,6 +313,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 Assert.assertEquals(Capability.YES, PhysicalProperties.supportsRandomAccess(plan));
                 Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
                 Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                Assert.assertSame(((SetOperationPlan) plan).getLeft(), PhysicalProperties.randomAccessInput(plan));
             }
         });
     }
@@ -659,6 +662,35 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             3\t1970-01-01T00:00:00.000002Z
                             2\t1970-01-01T00:00:00.000001Z
                             """);
+        });
+    }
+
+    @Test
+    public void testRandomAccessInputFollowsOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            execute("CREATE TABLE u (ts TIMESTAMP, k INT, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, x FROM t WHERE x > 1", FilterPlan.class,
+                    filter -> Assert.assertSame(filter.getChild(), PhysicalProperties.randomAccessInput(filter)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT x, x + 1 y FROM t", ProjectPlan.class,
+                    project -> Assert.assertSame(project.getChild(), PhysicalProperties.randomAccessInput(project)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT x, rnd_long() r FROM t", ProjectPlan.class,
+                    project -> Assert.assertNull(PhysicalProperties.randomAccessInput(project)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t ORDER BY x", SortPlan.class,
+                    sort -> Assert.assertNull(PhysicalProperties.randomAccessInput(sort)));
+            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) EXCEPT (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                    operation -> Assert.assertSame(operation.getLeft(), PhysicalProperties.randomAccessInput(operation)));
+            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) UNION (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                    operation -> Assert.assertNull(PhysicalProperties.randomAccessInput(operation)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT a.ts, b.x FROM t a CROSS JOIN t b", JoinPlan.class,
+                    join -> Assert.assertNull(PhysicalProperties.randomAccessInput(join)));
+            final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
+            assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
+                Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+            });
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                    latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
         });
     }
 
