@@ -426,7 +426,7 @@ public class FillTest extends AbstractCairoTest {
                         Assert.fail(sql);
                     } catch (SqlException e) {
                         Assert.assertEquals(sql.indexOf("'bad'"), e.getPosition());
-                        TestUtils.assertEquals("invalid fill value: 'bad'", e.getFlyweightMessage());
+                        TestUtils.assertEquals("inconvertible value: `bad` [STRING -> DOUBLE]", e.getFlyweightMessage());
                     }
                     try (RecordCursorFactory factory = compiler.compile("SELECT count() FROM lp_fill", sqlExecutionContext).getRecordCursorFactory()) {
                         assertRowsOnly(factory, "count\n4\n");

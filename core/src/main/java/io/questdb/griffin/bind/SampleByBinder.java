@@ -38,16 +38,6 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SubsampleValidator;
-import io.questdb.griffin.engine.functions.constants.BooleanConstant;
-import io.questdb.griffin.engine.functions.constants.ByteConstant;
-import io.questdb.griffin.engine.functions.constants.CharConstant;
-import io.questdb.griffin.engine.functions.constants.DateConstant;
-import io.questdb.griffin.engine.functions.constants.DoubleConstant;
-import io.questdb.griffin.engine.functions.constants.FloatConstant;
-import io.questdb.griffin.engine.functions.constants.IPv4Constant;
-import io.questdb.griffin.engine.functions.constants.IntConstant;
-import io.questdb.griffin.engine.functions.constants.LongConstant;
-import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.engine.window.LiveViewWindowDescription;
@@ -158,8 +148,9 @@ final class SampleByBinder {
     }
 
     /**
-     * True when the FILL value is a minus sign over a numeric literal, which the fill reads as one signed literal, so
-     * that it parses the lowest INT and LONG literals as their NULL and names the signed value in errors.
+     * True when the FILL value is a minus sign over a numeric literal, which the fill names as one signed literal and
+     * broadcasts as a constant. Its value binds as the expression, as INSERT binds it: {@code -2_147_483_648} is the
+     * LONG the minus sign over {@code 2_147_483_648} gives.
      */
     private static boolean isSignedFillLiteral(ExpressionNode expression) {
         final ExpressionNode operand = expression.rhs;
@@ -214,29 +205,9 @@ final class SampleByBinder {
                 period.token.charAt(unitIndex), period.position + unitIndex);
     }
 
-    // Reads the value through the getter SampleByFillRecordCursorFactory's record uses for the target type.
-    private static Function toFillConstant(Function fill, int targetType, CharSequence fillToken, int fillPosition) throws SqlException {
-        try {
-            return switch (ColumnType.tagOf(targetType)) {
-                case ColumnType.BOOLEAN -> BooleanConstant.of(fill.getBool(null));
-                case ColumnType.BYTE -> ByteConstant.newInstance((byte) fill.getInt(null));
-                case ColumnType.SHORT -> ShortConstant.newInstance((short) fill.getInt(null));
-                case ColumnType.CHAR -> CharConstant.newInstance(fill.getChar(null));
-                case ColumnType.INT -> IntConstant.newInstance(fill.getInt(null));
-                case ColumnType.IPv4 -> IPv4Constant.newInstance(fill.getIPv4(null));
-                case ColumnType.LONG -> LongConstant.newInstance(fill.getLong(null));
-                case ColumnType.DATE -> DateConstant.newInstance(fill.getLong(null));
-                case ColumnType.FLOAT -> FloatConstant.newInstance(fill.getFloat(null));
-                case ColumnType.DOUBLE -> DoubleConstant.newInstance(fill.getDouble(null));
-                case ColumnType.LONG256 -> {
-                    fill.getLong256A(null);
-                    yield fill;
-                }
-                default -> fill;
-            };
-        } catch (ImplicitCastException | UnsupportedOperationException e) {
-            throw GroupByUtils.invalidSampleByFillValue(fillToken, fillPosition);
-        }
+    private static SqlException fillTypeMismatch(int position, int fillType, int targetType) {
+        return SqlException.$(position, "fill value of type ").put(ColumnType.nameOf(fillType))
+                .put(" cannot fill column of type ").put(ColumnType.nameOf(targetType));
     }
 
     /**
@@ -290,8 +261,11 @@ final class SampleByBinder {
 
     /**
      * The FILL value as a constant the fill reads for a column of {@code targetType}: a timestamp parses from the
-     * quoted token and a convertible constant takes the target's representation. An array value stays as bound and
-     * its consumer casts it.
+     * quoted token, and any other constant converts as INSERT converts it into a column of that type, failing at the
+     * value where INSERT fails. A value the fill reads as it is, a numeric widening, keeps its type; any other pair
+     * converts through its implicit cast function, such as INT to DECIMAL, or else folds through
+     * {@link GroupByUtils#foldFillConstant}. STRING, VARCHAR and SYMBOL columns read any text value as it is. An array
+     * value stays as bound and its consumer casts it.
      */
     private BoundExpression bindFillConstant(
             BoundExpression value,
@@ -313,41 +287,40 @@ final class SampleByBinder {
                 throw GroupByUtils.invalidSampleByFillValue(fillToken, fillPosition);
             }
         }
-        final int fillType = value.getDataType();
-        if (fillType != ColumnType.UNDEFINED && !ColumnType.isConvertibleFrom(fillType, targetType)) {
-            throw SqlException.$(fillPosition, "fill value of type ").put(ColumnType.nameOf(fillType))
-                    .put(" cannot fill column of type ").put(ColumnType.nameOf(targetType));
-        }
+        // A value read once, at compile time, must be a constant: a bind variable fails here whatever its type.
         if ((value.getFunctionFlags() & BoundExpression.NON_DETERMINISTIC) != 0 || (value.getFunctionFlags() & BoundExpression.CONSTANT) == 0) {
             throw SqlException.$(fillPosition, "fill value must be a constant expression");
         }
+        final int fillType = value.getDataType();
+        if (!ColumnType.isConvertibleFrom(fillType, targetType)) {
+            throw fillTypeMismatch(fillPosition, fillType, targetType);
+        }
         Function fill = ctx.functionInstantiator.instantiate(value, ctx.emptySchema, executionContext);
         try {
-            if (ColumnType.tagOf(targetType) == ColumnType.UUID) {
-                validateUuidFill(fill, fillToken, fillPosition);
-            }
-            // An implicit cast factory turns e.g. INT into DECIMAL; without it the
-            // fill record would call a getter the value's function does not implement.
-            if (fillType != targetType && !ColumnType.isBuiltInWideningCast(fillType, targetType)) {
-                final Function source = fill;
-                fill = null;
-                final Function cast;
+            if (GroupByUtils.isFillConversionRequired(fillType, targetType)) {
                 try {
-                    cast = functionResolver.createImplicitCast(fillPosition, source, targetType, executionContext);
+                    if (ColumnType.tagOf(targetType) == ColumnType.UUID) {
+                        validateUuidFill(fill);
+                    }
+                    final Function source = fill;
+                    // createImplicitCast frees the source when it fails
+                    fill = null;
+                    final Function cast = functionResolver.createImplicitCast(fillPosition, source, targetType, executionContext);
+                    fill = cast == null ? source : cast;
+                    if (cast == null && !ColumnType.isVarcharOrString(targetType) && !ColumnType.isSymbol(targetType)) {
+                        final Function folded = GroupByUtils.foldFillConstant(source, fillType, targetType);
+                        if (folded == null) {
+                            throw fillTypeMismatch(fillPosition, fillType, targetType);
+                        }
+                        fill = folded;
+                        Misc.free(source);
+                    }
                 } catch (ImplicitCastException e) {
-                    throw GroupByUtils.invalidSampleByFillValue(fillToken, fillPosition);
+                    throw SqlException.$(fillPosition, e.getFlyweightMessage());
                 }
-                fill = cast == null ? source : cast;
             }
             if (ColumnType.isArray(targetType)) {
                 return value;
-            }
-            if (fill.getType() != ColumnType.NULL && ColumnType.tagOf(fill.getType()) != ColumnType.tagOf(targetType)) {
-                final Function constant = toFillConstant(fill, targetType, fillToken, fillPosition);
-                if (constant != fill) {
-                    Misc.free(fill);
-                    fill = constant;
-                }
             }
             return ctx.functionBinder.constant(fill, value.getPosition());
         } finally {
@@ -356,9 +329,6 @@ final class SampleByBinder {
     }
 
     private BoundExpression bindFillValue(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
-        if (isSignedFillLiteral(expression)) {
-            return ctx.functionBinder.bindLiteral(fillToken(expression), expression.position, executionContext);
-        }
         if (expression.type == ExpressionNode.LITERAL || ctx.isAggregate(expression)) {
             throw GroupByUtils.invalidSampleByFillValue(expression.token, expression.position);
         }
@@ -681,17 +651,16 @@ final class SampleByBinder {
         }
     }
 
-    private void validateUuidFill(Function fill, CharSequence fillToken, int fillPosition) throws SqlException {
-        try {
-            switch (ColumnType.tagOf(fill.getType())) {
-                case ColumnType.STRING, ColumnType.SYMBOL ->
-                        SqlUtil.implicitCastStrAsUuid(fill.getStrA(null), fillUuid);
-                case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsUuid(fill.getVarcharA(null), fillUuid);
-                default -> {
-                }
-            }
-        } catch (ImplicitCastException e) {
-            throw GroupByUtils.invalidSampleByFillValue(fillToken, fillPosition);
+    /**
+     * Parses a text fill value for a UUID column as INSERT does, which rejects text that is not a UUID, where the
+     * implicit cast function would read it as NULL. Only STRING and VARCHAR convert to UUID.
+     */
+    private void validateUuidFill(Function fill) {
+        if (ColumnType.tagOf(fill.getType()) == ColumnType.VARCHAR) {
+            SqlUtil.implicitCastStrAsUuid(fill.getVarcharA(null), fillUuid);
+        } else {
+            assert ColumnType.tagOf(fill.getType()) == ColumnType.STRING : ColumnType.nameOf(fill.getType());
+            SqlUtil.implicitCastStrAsUuid(fill.getStrA(null), fillUuid);
         }
     }
 

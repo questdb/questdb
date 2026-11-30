@@ -358,6 +358,18 @@ public class ViewInvalidationTest extends AbstractViewTest {
     }
 
     @Test
+    public void testPersistedSampleByFillOutOfRangeViewFailsClosedAndCascades() throws Exception {
+        // A FILL constant converts as INSERT converts it into the aggregate's type, so a FLOAT fill outside the
+        // FLOAT range, which older binaries read as NULL, fails at compile time and a stored definition carrying it
+        // must fail visibly.
+        assertPersistedViewFailsClosed(
+                "select ts, k, first(v::float4) c from " + TABLE1 + " sample by 1m fill(1.5)",
+                "select ts, k, first(v::float4) c from " + TABLE1 + " sample by 1m fill(1e300)",
+                "inconvertible value: 1.0E300 [DOUBLE -> FLOAT]"
+        );
+    }
+
+    @Test
     public void testRenamedColumnInsideFunctionInvalidatesView() throws Exception {
         testViewInvalidated(
                 "select ts, k, max(sqrt(v)) as v_max from " + TABLE1 + " where v > 4",
@@ -516,16 +528,22 @@ public class ViewInvalidationTest extends AbstractViewTest {
         }
     }
 
-    /**
-     * Pins the persisted plain-VIEW half of the lateral-guard upgrade contract: a stored definition
-     * this binary rejects must fail <em>closed</em> -- invalid with the same stable message CREATE
-     * surfaces, cascading to dependent views -- rather than compile to something wrong.
-     */
     private void assertPersistedLateralViewFailsClosed(String legacyViewSql, String expectedErrorMessage) throws Exception {
-        // Same column shape as the legacy body, so only the lateral guard can explain the failure.
-        final String benignViewSql = "select t1.ts, t1.k, l.c from " + TABLE1 + " t1 left join lateral ("
-                + "select count() c from " + TABLE2 + " t2 where t2.k = t1.k limit 1) l on true";
+        assertPersistedViewFailsClosed(
+                "select t1.ts, t1.k, l.c from " + TABLE1 + " t1 left join lateral ("
+                        + "select count() c from " + TABLE2 + " t2 where t2.k = t1.k limit 1) l on true",
+                legacyViewSql,
+                expectedErrorMessage
+        );
+    }
 
+    /**
+     * Pins the persisted plain-VIEW half of the upgrade contract: a stored definition this binary
+     * rejects must fail <em>closed</em> -- invalid with the same stable message CREATE surfaces,
+     * cascading to dependent views -- rather than compile to something wrong. The benign definition
+     * has the legacy body's columns, ts, k and c, so only the rejected part can explain the failure.
+     */
+    private void assertPersistedViewFailsClosed(String benignViewSql, String legacyViewSql, String expectedErrorMessage) throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             createTable(TABLE2);
@@ -540,7 +558,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             // vacuous the moment the guard is removed.
             try {
                 execute("CREATE VIEW rejected_view AS (" + legacyViewSql + ")");
-                fail("expected CREATE VIEW to reject the legacy lateral shape");
+                fail("expected CREATE VIEW to reject the legacy shape");
             } catch (SqlException e) {
                 assertContains(e.getFlyweightMessage(), expectedErrorMessage);
             }

@@ -2468,18 +2468,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * The constant the literal text binds as, as in an expression tree: the function resolver parses the text.
-     */
-    ConstantExpression bindLiteral(CharSequence token, int position, SqlExecutionContext executionContext) throws SqlException {
-        final Function function = resolver.createConstant(position, token, executionContext);
-        try {
-            return literal(function, position, token);
-        } finally {
-            Misc.free(function);
-        }
-    }
-
-    /**
      * Binds an expression a clause evaluates once, on its own, see {@link BindingRole#STANDALONE}.
      */
     BoundExpression bindStandalone(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {

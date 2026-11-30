@@ -220,7 +220,7 @@ public class SampleByFillTest extends AbstractCairoTest {
             String sql = "SELECT first(val), ts FROM x SAMPLE BY 1h FILL('a') ALIGN TO CALENDAR";
             assertQuery(sql)
                     .noLeakCheck()
-                    .fails(sql.indexOf("'a'"), "invalid fill value: 'a'");
+                    .fails(sql.indexOf("'a'"), "inconvertible value: `a` [CHAR -> DECIMAL(10,2)]");
         });
     }
 
@@ -3382,6 +3382,121 @@ public class SampleByFillTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFillValueConvertsOnEveryShape() throws Exception {
+        // Every SAMPLE BY shape converts a fill constant as INSERT does and rejects it at the literal where INSERT
+        // rejects it: 1.5 truncates to INT 1, '12' parses as BYTE 12, 2.5 narrows to FLOAT and a TIMESTAMP fills a
+        // DATE in milliseconds.
+        // {head of the statement up to the fill values, tail after them, expected rows}
+        final String values = "1.5, '12', 2.5, '2024-01-05T00:00:00.000000Z'::TIMESTAMP";
+        final String select = "SELECT ts, first(i) i, first(b) b, first(f) f, first(dt) dt";
+        final String keyedSelect = "SELECT ts, k, first(i) i, first(b) b, first(f) f, first(dt) dt";
+        final String rows = """
+                ts\ti\tb\tf\tdt
+                2024-01-01T00:00:00.000000Z\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                2024-01-01T01:00:00.000000Z\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                2024-01-01T02:00:00.000000Z\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                """;
+        final String keyedRows = """
+                ts\tk\ti\tb\tf\tdt
+                2024-01-01T00:00:00.000000Z\ta\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                2024-01-01T01:00:00.000000Z\ta\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                2024-01-01T02:00:00.000000Z\ta\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                """;
+        final String[][] shapes = {
+                {select + " FROM t_fv_shape SAMPLE BY 1h FILL(", ")", rows},
+                {keyedSelect + " FROM t_fv_shape SAMPLE BY 1h FILL(", ")", keyedRows},
+                {select + " FROM t_fv_shape SAMPLE BY (0+1)h FILL(", ")", rows},
+                {select + " FROM (SELECT * FROM t_fv_shape WHERE i > 0) SAMPLE BY 1h FILL(", ")", rows},
+                {select + " FROM t_fv_shape SAMPLE BY 1h FILL(", ") ALIGN TO FIRST OBSERVATION", rows},
+                {keyedSelect + " FROM t_fv_shape SAMPLE BY 1h FILL(", ") ALIGN TO FIRST OBSERVATION", keyedRows},
+                {
+                        select + " FROM t_fv_shape SAMPLE BY 1h FILL(",
+                        ") ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '00:30'",
+                        """
+                        ts\ti\tb\tf\tdt
+                        2023-12-31T23:30:00.000000Z\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                        2024-01-01T00:30:00.000000Z\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                        2024-01-01T01:30:00.000000Z\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                        """
+                },
+                {
+                        select + " FROM t_fv_shape SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T04:00:00.000000Z' FILL(",
+                        ")",
+                        """
+                        ts\ti\tb\tf\tdt
+                        2024-01-01T00:00:00.000000Z\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                        2024-01-01T01:00:00.000000Z\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                        2024-01-01T02:00:00.000000Z\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                        2024-01-01T03:00:00.000000Z\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                        """
+                },
+                {
+                        "SELECT ts, avg(f) a, first(i) i, first(b) b, first(f) f, first(dt) dt FROM t_fv_shape SAMPLE BY 1h FILL(LINEAR, ",
+                        ")",
+                        """
+                        ts\ta\ti\tb\tf\tdt
+                        2024-01-01T00:00:00.000000Z\t7.0\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                        2024-01-01T01:00:00.000000Z\t8.0\t1\t12\t2.5\t2024-01-05T00:00:00.000Z
+                        2024-01-01T02:00:00.000000Z\t9.0\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                        """
+                }
+        };
+        // {fill values, offending literal, message}
+        final String[][] failures = {
+                {"'abc', '12', 2.5, 1", "'abc'", "inconvertible value: `abc` [STRING -> INT]"},
+                {"1.5, '300', 2.5, 1", "'300'", "inconvertible value: `300` [STRING -> BYTE]"},
+                {"1.5, 300, 2.5, 1", "300", "inconvertible value: 300 [INT -> BYTE]"},
+                {"1.5, '12', 1e300, 1", "1e300", "inconvertible value: 1.0E300 [DOUBLE -> FLOAT]"},
+                {"1.5, '12', 1e-50, 1", "1e-50", "inconvertible value: 1.0E-50 [DOUBLE -> FLOAT]"},
+                {"1.5, '12', 2.5, 'abc'", "'abc'", "inconvertible value: `abc` [STRING -> DATE]"},
+                {"1.5, '12', 2.5, 3.5", "3.5", "fill value of type DOUBLE cannot fill column of type DATE"},
+                {"1.5, $1, 2.5, 1", "$1", "fill value must be a constant expression"}
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_fv_shape (ts TIMESTAMP, k SYMBOL, i INT, b BYTE, f FLOAT, dt DATE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_fv_shape VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 7, 7, 7.0, '2024-01-01T00:00:00.000Z'),
+                    ('2024-01-01T02:00:00.000000Z', 'a', 9, 9, 9.0, '2024-01-03T00:00:00.000Z')
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "12");
+            for (String[] shape : shapes) {
+                assertQuery(shape[0] + values + shape[1])
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(shape[2]);
+                for (String[] failure : failures) {
+                    final String sql = shape[0] + failure[0] + shape[1];
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fails(sql.indexOf(failure[1], shape[0].length()), failure[2]);
+                }
+            }
+            // PREV and NULL next to converted constants, on the GROUP BY path and the SAMPLE BY cursor
+            final String mixedRows = """
+                    ts\ti\tb\tf\tdt
+                    2024-01-01T00:00:00.000000Z\t7\t7\t7.0\t2024-01-01T00:00:00.000Z
+                    2024-01-01T01:00:00.000000Z\t7\t12\tnull\t2024-01-05T00:00:00.000Z
+                    2024-01-01T02:00:00.000000Z\t9\t9\t9.0\t2024-01-03T00:00:00.000Z
+                    """;
+            final String mixedFill = " FILL(PREV, '12', NULL, '2024-01-05T00:00:00.000000Z'::TIMESTAMP)";
+            assertQuery(select + " FROM t_fv_shape SAMPLE BY 1h" + mixedFill)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(mixedRows);
+            assertQuery(select + " FROM t_fv_shape SAMPLE BY (0+1)h" + mixedFill)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(mixedRows);
+        });
+    }
+
+    @Test
     public void testFillValueDoubleFillsFloatAggregate() throws Exception {
         // DOUBLE -> FLOAT has no cast factory; the fill folds the literal with INSERT's range check.
         assertQuery("SELECT ts, max(f) m FROM t_fv_d2f SAMPLE BY 1h FILL(1.5)")
@@ -3425,33 +3540,59 @@ public class SampleByFillTest extends AbstractCairoTest {
     public void testFillValueInvalidFailsAtCompileTimeOnBothShapes() throws Exception {
         assertMemoryLeak(() -> {
             createFillValueTable();
-            final String[] aggregates = {"sum(i)", "min(i)", "sum(l)", "avg(d)", "max(f)", "first(ip)", "first(dt)", "first(ch)", "first(dec)", "first(u)"};
-            final String[] fills = {"'abc'", "'2024-01-01'"};
-            for (String aggregate : aggregates) {
-                for (String fill : fills) {
-                    assertFillCompileErrorOnAllShapes("SELECT ts, " + aggregate + " FROM t_fv SAMPLE BY 1h FILL(" + fill + ")", fill);
-                }
+            // A text fill converts as INSERT converts it into a column of the aggregate's type and fails with INSERT's
+            // message: sum(i) and sum(l) are LONG, min(i) is INT.
+            // {aggregate, fill, message}
+            final String[][] failures = {
+                    {"sum(i)", "'abc'", "inconvertible value: `abc` [STRING -> LONG]"},
+                    {"min(i)", "'abc'", "inconvertible value: `abc` [STRING -> INT]"},
+                    {"sum(l)", "'abc'", "inconvertible value: `abc` [STRING -> LONG]"},
+                    {"avg(d)", "'abc'", "inconvertible value: `abc` [STRING -> DOUBLE]"},
+                    {"max(f)", "'abc'", "inconvertible value: `abc` [STRING -> FLOAT]"},
+                    {"first(ip)", "'abc'", "invalid IPv4 format: abc"},
+                    {"first(dt)", "'abc'", "inconvertible value: `abc` [STRING -> DATE]"},
+                    {"first(ch)", "'abc'", "inconvertible value: `abc` [STRING -> CHAR]"},
+                    {"first(dec)", "'abc'", "inconvertible value: `abc` [STRING -> DECIMAL(10,2)]"},
+                    {"first(u)", "'abc'", "inconvertible value: `abc` [STRING -> UUID]"},
+                    {"sum(i)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> LONG]"},
+                    {"min(i)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> INT]"},
+                    {"sum(l)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> LONG]"},
+                    {"avg(d)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> DOUBLE]"},
+                    {"max(f)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> FLOAT]"},
+                    {"first(ip)", "'2024-01-01'", "invalid IPv4 format: 2024-01-01"},
+                    {"first(ch)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> CHAR]"},
+                    {"first(dec)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> DECIMAL(10,2)]"},
+                    {"first(u)", "'2024-01-01'", "inconvertible value: `2024-01-01` [STRING -> UUID]"},
+                    {"sum(i)", "'1.5'", "inconvertible value: `1.5` [STRING -> LONG]"},
+                    {"min(i)", "'1.5'", "inconvertible value: `1.5` [STRING -> INT]"},
+                    {"sum(l)", "'1.5'", "inconvertible value: `1.5` [STRING -> LONG]"},
+                    {"first(ch)", "'1.5'", "inconvertible value: `1.5` [STRING -> CHAR]"},
+                    {"sum(i)", "''", "inconvertible value: `` [STRING -> LONG]"},
+                    {"first(ch)", "1.5", "fill value of type DOUBLE cannot fill column of type CHAR"},
+            };
+            for (String[] failure : failures) {
+                assertFillCompileErrorOnAllShapes("SELECT ts, " + failure[0] + " FROM t_fv SAMPLE BY 1h FILL(" + failure[1] + ")", failure[1], failure[2]);
             }
-            final String[] integerAggregates = {"sum(i)", "min(i)", "sum(l)", "first(ch)"};
-            for (String aggregate : integerAggregates) {
-                assertFillCompileErrorOnAllShapes("SELECT ts, " + aggregate + " FROM t_fv SAMPLE BY 1h FILL('1.5')", "'1.5'");
-            }
-            for (String aggregate : new String[]{"sum(i)", "min(i)", "sum(l)"}) {
-                assertFillCompileErrorOnAllShapes("SELECT ts, " + aggregate + " FROM t_fv SAMPLE BY 1h FILL(1.5)", "1.5");
-            }
-            assertFillCompileErrorOnAllShapes(
-                    "SELECT ts, first(ch) FROM t_fv SAMPLE BY 1h FILL(1.5)",
-                    "1.5",
-                    "fill value of type DOUBLE cannot fill column of type CHAR"
-            );
-            assertFillCompileErrorOnAllShapes("SELECT ts, sum(i) FROM t_fv SAMPLE BY 1h FILL('')", "''");
-            assertFillCompileErrorOnAllShapes("SELECT ts, sum(i), avg(d) FROM t_fv SAMPLE BY 1h FILL(0, 'abc')", "'abc'");
-            assertFillCompileErrorOnAllShapes("SELECT ts, sum(i), avg(d) FROM t_fv SAMPLE BY 1h FILL(PREV, 'abc')", "'abc'");
-            assertFillCompileErrorOnAllShapes("SELECT ts, sym, sum(i) FROM t_fv SAMPLE BY 1h FILL('abc')", "'abc'");
+            final String abcAsDouble = "inconvertible value: `abc` [STRING -> DOUBLE]";
+            assertFillCompileErrorOnAllShapes("SELECT ts, sum(i), avg(d) FROM t_fv SAMPLE BY 1h FILL(0, 'abc')", "'abc'", abcAsDouble);
+            assertFillCompileErrorOnAllShapes("SELECT ts, sum(i), avg(d) FROM t_fv SAMPLE BY 1h FILL(PREV, 'abc')", "'abc'", abcAsDouble);
+            final String abcAsLong = "inconvertible value: `abc` [STRING -> LONG]";
+            assertFillCompileErrorOnAllShapes("SELECT ts, sym, sum(i) FROM t_fv SAMPLE BY 1h FILL('abc')", "'abc'", abcAsLong);
             assertFillCompileErrorOnAllShapes("SELECT ts, sum(i) FROM t_fv SAMPLE BY 1h FILL(zz)", "zz");
             assertFillCompileErrorOnAllShapes("SELECT ts, sum(i) FROM t_fv SAMPLE BY 1h FILL(sum(i))", "sum");
-            assertFillCompileError("SELECT ts, sum(i) FROM t_fv SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-02' FILL('abc')", "'abc'");
-            assertFillCompileError("SELECT ts, sum(i) FROM t_fv SAMPLE BY (0+1)h FROM '2024-01-01' TO '2024-01-02' FILL('abc')", "'abc'");
+            assertFillCompileError("SELECT ts, sum(i) FROM t_fv SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-02' FILL('abc')", "'abc'", abcAsLong);
+            assertFillCompileError("SELECT ts, sum(i) FROM t_fv SAMPLE BY (0+1)h FROM '2024-01-01' TO '2024-01-02' FILL('abc')", "'abc'", abcAsLong);
+            // FILL(1.5) on an integer aggregate truncates, as INSERT does, and a DATE parses the text INSERT parses
+            final String expected = """
+                    ts\tsum\tmin\tsum1\tfirst
+                    2024-01-01T00:00:00.000000Z\t1\t1\t1\t2024-01-01T00:00:00.000Z
+                    2024-01-01T01:00:00.000000Z\t1\t1\t1\t2024-01-01T00:00:00.000Z
+                    2024-01-01T02:00:00.000000Z\t3\t3\t3\t2024-01-03T00:00:00.000Z
+                    """;
+            final String sql = "SELECT ts, sum(i), min(i), sum(l), first(dt) FROM t_fv SAMPLE BY 1h FILL(1.5, 1.5, 1.5, '2024-01-01')";
+            assertQuery(sql).noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
+            assertQuery(sql.replace("SAMPLE BY 1h", "SAMPLE BY (0+1)h")).noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
+            assertQuery(sql + " ALIGN TO FIRST OBSERVATION").noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
         });
     }
 
@@ -3506,28 +3647,20 @@ public class SampleByFillTest extends AbstractCairoTest {
                 }
             }
             // Deliberate or pre-existing deviations, none of them a run-time failure:
-            // - FillRecord has always read SHORT -> CHAR as a code point; INSERT has no copier.
+            // - INSERT stores a BYTE or a SHORT into CHAR as its code point; FILL reads SHORT -> CHAR
+            //   the same way, but has no BYTE -> CHAR conversion.
             // - FILL rejects IPv4 -> STRING/VARCHAR and SYMBOL -> UUID, which INSERT converts.
             // - A NULL CHAR fills a NULL VARCHAR/SYMBOL; INSERT stores the NUL character.
-            // - Malformed UUID and empty GEOHASH strings go through the implicit cast factory and
-            //   fill NULL; INSERT rejects them.
+            // - Empty GEOHASH strings go through the implicit cast factory and fill NULL; INSERT
+            //   rejects them.
             // - INSERT mis-parses VARCHAR -> LONG256; FILL parses it as INSERT parses STRING.
             TestUtils.assertEquals("""
-                    CHAR <- 65::SHORT: fill=A, insert=assertion
+                    CHAR <- 65::BYTE: fill=error, insert=A
                     STRING <- '1.2.3.4'::IPv4: fill=error, insert=1.2.3.4
                     VARCHAR <- NULL::CHAR: fill=, insert=\\u0000
                     VARCHAR <- '1.2.3.4'::IPv4: fill=error, insert=1.2.3.4
                     SYMBOL <- NULL::CHAR: fill=, insert=\\u0000
-                    UUID <- '300': fill=, insert=error
-                    UUID <- '1.5': fill=, insert=error
-                    UUID <- 'abc': fill=, insert=error
-                    UUID <- '5'::VARCHAR: fill=, insert=error
-                    UUID <- 'abc'::VARCHAR: fill=, insert=error
                     UUID <- 'abc'::SYMBOL: fill=error, insert=
-                    UUID <- '2024-01-05': fill=, insert=error
-                    UUID <- '2024-01-05T00:00:00.000Z': fill=, insert=error
-                    UUID <- '0x01': fill=, insert=error
-                    UUID <- '1.2.3.4': fill=, insert=error
                     LONG256 <- '5'::VARCHAR: fill=0x05, insert=0x00
                     LONG256 <- 'abc'::VARCHAR: fill=0x0abc, insert=0x0c
                     GEOHASH(3b) <- '': fill=, insert=error
@@ -3635,6 +3768,30 @@ public class SampleByFillTest extends AbstractCairoTest {
         assertQuery("SELECT ts, first(a) FROM t_fv_arr SAMPLE BY 1m FILL(0)")
                 .ddl("CREATE TABLE t_fv_arr (a DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY")
                 .fails(52, "support for VALUE fill is not yet implemented [function=first(a), class=io.questdb.griffin.engine.functions.groupby.FirstArrayGroupByFunction]");
+    }
+
+    @Test
+    public void testFillValueRejectedForArrayFromVarchar() throws Exception {
+        // STRING text converts to an array through an implicit cast function; VARCHAR text has none, so the fill
+        // rejects it at compile time instead of reading the VARCHAR as an array while the cursor emits rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_fv_arr_vc (a DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_fv_arr_vc VALUES (ARRAY[1.0], '2024-01-01T00:00:00.000000Z'), (ARRAY[2.0], '2024-01-01T02:00:00.000000Z')");
+            final String sql = "SELECT ts, array_elem_sum(a) a FROM t_fv_arr_vc SAMPLE BY 1h FILL('{9.0}'::VARCHAR)";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("::"), "fill value of type VARCHAR cannot fill column of type DOUBLE[]");
+            assertQuery("SELECT ts, array_elem_sum(a) a FROM t_fv_arr_vc SAMPLE BY 1h FILL('{9.0}')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ta
+                            2024-01-01T00:00:00.000000Z\t[1.0]
+                            2024-01-01T01:00:00.000000Z\t[9.0]
+                            2024-01-01T02:00:00.000000Z\t[2.0]
+                            """);
+        });
     }
 
     @Test
@@ -3810,8 +3967,10 @@ public class SampleByFillTest extends AbstractCairoTest {
     public void testFillValueUuidStringValidatedOnBothShapes() throws Exception {
         assertMemoryLeak(() -> {
             createFillValueTable();
-            assertFillCompileErrorOnAllShapes("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('not-a-uuid')", "'not-a-uuid'");
-            assertFillCompileErrorOnAllShapes("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('1.1.1.1')", "'1.1.1.1'");
+            assertFillCompileErrorOnAllShapes("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('not-a-uuid')", "'not-a-uuid'",
+                    "inconvertible value: `not-a-uuid` [STRING -> UUID]");
+            assertFillCompileErrorOnAllShapes("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('1.1.1.1')", "'1.1.1.1'",
+                    "inconvertible value: `1.1.1.1` [STRING -> UUID]");
             final String expected = """
                     ts\tfirst
                     2024-01-01T00:00:00.000000Z\t11111111-1111-1111-1111-111111111111
@@ -3821,6 +3980,10 @@ public class SampleByFillTest extends AbstractCairoTest {
             assertQuery("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('22222222-2222-2222-2222-222222222222')")
                     .noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
             assertQuery("SELECT ts, first(u) FROM t_fv SAMPLE BY (0+1)h FILL('22222222-2222-2222-2222-222222222222')")
+                    .noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
+            assertFillCompileErrorOnAllShapes("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('not-a-uuid'::VARCHAR)", "::",
+                    "inconvertible value: `not-a-uuid` [STRING -> UUID]");
+            assertQuery("SELECT ts, first(u) FROM t_fv SAMPLE BY 1h FILL('22222222-2222-2222-2222-222222222222'::VARCHAR)")
                     .noLeakCheck().timestamp("ts").noRandomAccess().returns(expected);
         });
     }

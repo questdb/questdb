@@ -34,13 +34,13 @@ import org.junit.Test;
 public class SampleByBindValidationTest extends AbstractCairoTest {
     private static final String GENERATION_ERROR_SUBQUERY = "(SELECT a.x FROM (SELECT * FROM t ORDER BY ts DESC) a ASOF JOIN t p)";
     private static final String[][] CASES = {
-            {"SELECT ts, sum(x) s FROM t SAMPLE BY 1h FILL('abc')", "'abc'", "invalid fill value: 'abc'"},
+            {"SELECT ts, sum(x) s FROM t SAMPLE BY 1h FILL('abc')", "'abc'", "inconvertible value: `abc` [STRING -> DOUBLE]"},
             {"SELECT ts, first(ts) f FROM t SAMPLE BY 1h FILL(42)", "42",
                     "Invalid fill value: '42'. Timestamp fill value must be in quotes. Example: '2019-01-01T00:00:00.000Z'"},
             {"SELECT ts, sum(x) s FROM t SAMPLE BY 1h FILL(true)", "true", "fill value of type BOOLEAN cannot fill column of type DOUBLE"},
             {"SELECT ts, sum(x) s FROM t SAMPLE BY 1h FILL(rnd_double())", "rnd_double", "fill value must be a constant expression"},
             {"SELECT ts, first(b) f FROM t SAMPLE BY 1h FILL(NULL)", "NULL", "fill value of type NULL cannot fill column of type BOOLEAN"},
-            {"SELECT ts, first(u) f FROM t SAMPLE BY 1h FILL('nope')", "'nope'", "invalid fill value: 'nope'"},
+            {"SELECT ts, first(u) f FROM t SAMPLE BY 1h FILL('nope')", "'nope'", "inconvertible value: `nope` [STRING -> UUID]"},
             {"SELECT ts, sum(x) a, max(x) b FROM t SAMPLE BY 1h FILL(PREV(b), PREV(a))", "PREV(b)",
                     "FILL(PREV) chains are not supported: source column is itself a cross-column PREV"},
             {"SELECT ts, sum(x) a, max(x) b FROM t SAMPLE BY 1h FILL(PREV(b), 0)", "PREV(b)",
@@ -49,7 +49,7 @@ public class SampleByBindValidationTest extends AbstractCairoTest {
                     "FILL(PREV(k)) is not supported on SYMBOL columns; use bare FILL(PREV) instead"},
             {"SELECT ts, sum(x) a, count() b FROM t SAMPLE BY 1h FILL(PREV(b), PREV)", "b),",
                     "FILL(PREV(b)): source type LONG cannot fill target column of type DOUBLE"},
-            {"SELECT ts, sum(x) a, max(x) b FROM t SAMPLE BY 1h FILL(LINEAR, 'abc')", "'abc'", "invalid fill value: 'abc'"},
+            {"SELECT ts, sum(x) a, max(x) b FROM t SAMPLE BY 1h FILL(LINEAR, 'abc')", "'abc'", "inconvertible value: `abc` [STRING -> DOUBLE]"},
             {"SELECT ts, sum(x) a, first(b) f FROM t SAMPLE BY 1h FILL(LINEAR, NULL)", "NULL",
                     "fill value of type NULL cannot fill column of type BOOLEAN"},
             {"SELECT ts, sum(x) a, max(x) b, min(x) c FROM t SAMPLE BY 1h FILL(LINEAR, NONE)", "NONE",

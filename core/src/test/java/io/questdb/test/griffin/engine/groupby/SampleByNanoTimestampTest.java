@@ -15774,19 +15774,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000000Z\t30\t300
                             """
             );
-            // The lowest INT and LONG literals are the NULL sentinels of their types, so they fill NULL.
-            assertSampleByCursorFrom(
+            // A minus sign over a numeric literal binds as INSERT binds it: -2_147_483_648 is the LONG the minus sign
+            // over 2_147_483_648 gives, which fills an INT aggregate with NULL, the INT sentinel, and a LONG aggregate
+            // with the value. A fraction truncates on an integer aggregate.
+            assertSampleByFillNegative(
+                    "SELECT ts, first(i) i, first(l) l, first(i) ti",
+                    " SAMPLE BY 1h FILL(-2_147_483_648, -2_147_483_648, -1.5)",
                     """
-                            SELECT ts, first(i) i, first(l) l FROM (SELECT * FROM t WHERE i > 0)
-                            SAMPLE BY 1h FILL(-2_147_483_648, -9_223_372_036_854_775_808)
-                            """,
-                    "fill: value\n",
-                    """
-                            ts\ti\tl
-                            2024-01-01T00:00:00.000000000Z\t10\t100
-                            2024-01-01T01:00:00.000000000Z\tnull\tnull
-                            2024-01-01T02:00:00.000000000Z\tnull\tnull
-                            2024-01-01T03:00:00.000000000Z\t30\t300
+                            ts\ti\tl\tti
+                            2024-01-01T00:00:00.000000000Z\t10\t100\t10
+                            2024-01-01T01:00:00.000000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T02:00:00.000000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T03:00:00.000000000Z\t30\t300\t30
                             """
             );
         });
@@ -15794,20 +15793,25 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillValueNegativeInvalid() throws Exception {
-        // A minus sign over a numeric literal reads as one signed literal, so a value that the column type cannot
-        // hold, such as a fraction or a value outside the int range for an INT column, fails at the minus sign and
-        // names the signed value. A minus sign over anything else binds as an expression.
+        // A minus sign over a numeric literal binds as INSERT binds it, so a value that the column type cannot hold,
+        // such as a value outside the int range for an INT column, fails at the minus sign with INSERT's message, and
+        // a literal no number type holds fails as it does in SELECT. A minus sign over anything else binds as an
+        // expression.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP_NS, i INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertQuery("SELECT ts, sum(i) s FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-abc)")
                     .noLeakCheck()
                     .fails(74, "Invalid column: abc");
-            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1.5)")
+            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1e300)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -1.5");
+                    .fails(75, "inconvertible value: -1.0E300 [DOUBLE -> INT]");
             assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-2_147_483_649)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -2_147_483_649");
+                    .fails(75, "inconvertible value: -2147483649 [LONG -> INT]");
+            final String lowestLong = "SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-9_223_372_036_854_775_808)";
+            assertQuery(lowestLong)
+                    .noLeakCheck()
+                    .fails(lowestLong.indexOf("9_223"), "invalid constant: 9_223_372_036_854_775_808");
             assertQuery("SELECT ts, first(ts) fts FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-'2019-01-01')")
                     .noLeakCheck()
                     .failsWith("inconvertible value: `2019-01-01` [STRING -> DOUBLE]");
