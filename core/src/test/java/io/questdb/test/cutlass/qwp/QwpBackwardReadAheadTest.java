@@ -42,6 +42,7 @@ import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.std.Files;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -2042,6 +2043,238 @@ public class QwpBackwardReadAheadTest {
     }
 
     @Test
+    public void testWideFrameAdviceKeepsPerColumnRequestSize() throws Exception {
+        // Wide tables (> MAX_WINDOW_BYTES / MADV_WILLNEED_REQUEST_SIZE = 128 published ranges)
+        // scale the Linux MADV_WILLNEED byte cap with the range count so each column keeps a
+        // full 128 KiB request instead of splitting 16 MiB into tiny IOs. The synchronous touch
+        // path (!isWillNeedSupported) stays at MAX_WINDOW_BYTES so pauses between circuit-breaker
+        // checks stay bounded, and column tops do not inflate the range count.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 100_000;
+            final int[] longCols = new int[1_001];
+            longCols[0] = ColumnType.TIMESTAMP;
+            Arrays.fill(longCols, 1, longCols.length, ColumnType.LONG);
+
+            // Linux MADV_WILLNEED: 1,001 columns -> 16,384-row windows (128 KiB per column),
+            // 7 windows (6 full + 1 tail of 1,696 rows) instead of 48 windows of 16.7 KB.
+            final AddressedFrame frame = fixedAddressedFrame(longCols, rows);
+            final RecordingFacade linuxFf = new RecordingFacade(true);
+            final LongList linuxWindows = walkFixedWindows(frame, longCols, linuxFf);
+            Assert.assertEquals(7, linuxWindows.size());
+            for (int w = 0; w < 6; w++) {
+                Assert.assertEquals(QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, linuxWindows.getQuick(w));
+            }
+            Assert.assertEquals(rows - 6 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, linuxWindows.getQuick(6));
+            Assert.assertEquals(7 * longCols.length, linuxFf.requestCount());
+            Assert.assertEquals(rows * 8L * longCols.length, linuxFf.requestedBytes());
+            linuxFf.assertWithinExtents("wide linux", frame);
+            assertFixedFrameTiled(frame, linuxFf);
+
+            // Non-Linux touch path: stays at MAX_WINDOW_BYTES (2,095 rows/window, 48 windows).
+            final RecordingFacade touchFf = new RecordingFacade(false);
+            final LongList touchWindows = walkFixedWindows(frame, longCols, touchFf);
+            final long expectedTouchCap = QwpBackwardReadAhead.MAX_WINDOW_BYTES / (8L * longCols.length);
+            Assert.assertEquals(48, touchWindows.size());
+            for (int w = 0; w < 47; w++) {
+                Assert.assertEquals(expectedTouchCap, touchWindows.getQuick(w));
+            }
+            Assert.assertEquals(rows - 47 * expectedTouchCap, touchWindows.getQuick(47));
+            assertFixedFrameTiled(frame, touchFf);
+
+            // Continuous across the 128 -> 129 range threshold: both use 16,384-row windows.
+            for (int cols : new int[]{128, 129}) {
+                final int[] types = new int[cols];
+                Arrays.fill(types, ColumnType.LONG);
+                final AddressedFrame boundaryFrame = fixedAddressedFrame(types, rows);
+                final RecordingFacade ff = new RecordingFacade(true);
+                final LongList windows = walkFixedWindows(boundaryFrame, types, ff);
+                Assert.assertEquals("cols=" + cols, 7, windows.size());
+                Assert.assertEquals("cols=" + cols, QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, windows.getQuick(0));
+                Assert.assertEquals("cols=" + cols, QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, windows.getQuick(1));
+                assertFixedFrameTiled(boundaryFrame, ff);
+            }
+
+            // Column tops (address == 0) publish no ranges and must not trigger wide-window scaling.
+            final int[] sparseTypes = new int[240];
+            Arrays.fill(sparseTypes, ColumnType.LONG);
+            final AddressedFrame sparseFrame = new AddressedFrame(sparseTypes.length, 200_000);
+            for (int ci = 0; ci < 40; ci++) {
+                sparseFrame.set(ci, (ci + 1L) << 30, 8L * 200_000, 0, 0);
+            }
+            final RecordingFacade sparseFf = new RecordingFacade(true);
+            final LongList sparseWindows = walkFixedWindows(sparseFrame, sparseTypes, sparseFf);
+            final long narrowCap = QwpBackwardReadAhead.MAX_WINDOW_BYTES / (40L * 8);
+            // 16,384 -> 32,768 -> 52,428 -> 52,428 -> 45,992 (same as 40 published columns)
+            Assert.assertEquals(narrowCap, sparseWindows.getQuick(2));
+            for (int ci = 0; ci < 40; ci++) {
+                sparseFf.assertTiles("col " + ci, sparseFrame.getPageAddress(ci), sparseFrame.getPageAddress(ci) + sparseFrame.getPageSize(ci));
+            }
+        });
+    }
+
+    @Test
+    public void testWideFrameCapBoundsExtremeColumnCount() throws Exception {
+        // MAX_WIDE_WINDOW_BYTES bounds in-flight read-ahead on extreme column counts while
+        // keeping up to ~4,095 8-byte columns at full 128 KiB requests.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 100_000;
+            // 4,001 LONGs: 16,384 rows = 500.1 MiB <= MAX_WIDE_WINDOW_BYTES (512 MiB)
+            final int[] fourK = new int[4_001];
+            Arrays.fill(fourK, ColumnType.LONG);
+            final AddressedFrame fourKFrame = fixedAddressedFrame(fourK, rows);
+            final RecordingFacade fourKFf = new RecordingFacade(true);
+            final LongList fourKWindows = walkFixedWindows(fourKFrame, fourK, fourKFf);
+            Assert.assertEquals(7, fourKWindows.size());
+            Assert.assertEquals(QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, fourKWindows.getQuick(0));
+            Assert.assertEquals(QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, fourKWindows.getQuick(1));
+            Assert.assertEquals(rows * 8L * fourK.length, fourKFf.requestedBytes());
+
+            // 8,001 LONGs: capped at MAX_WIDE_WINDOW_BYTES -> snaps to 8,192 rows (64 KiB/col)
+            final int[] eightK = new int[8_001];
+            Arrays.fill(eightK, ColumnType.LONG);
+            final AddressedFrame eightKFrame = fixedAddressedFrame(eightK, rows);
+            final RecordingFacade eightKFf = new RecordingFacade(true);
+            final LongList eightKWindows = walkFixedWindows(eightKFrame, eightK, eightKFf);
+            Assert.assertEquals(13, eightKWindows.size());
+            for (int w = 0; w < 12; w++) {
+                Assert.assertEquals(8_192, eightKWindows.getQuick(w));
+                Assert.assertTrue(eightKWindows.getQuick(w) * 8L * eightK.length <= QwpBackwardReadAhead.MAX_WIDE_WINDOW_BYTES);
+            }
+            Assert.assertEquals(rows - 12 * 8_192L, eightKWindows.getQuick(12));
+            Assert.assertEquals(rows * 8L * eightK.length, eightKFf.requestedBytes());
+        });
+    }
+
+    @Test
+    public void testWideFrameMixedFixedWidthsStayPowerOfTwo() throws Exception {
+        // Mixed fixed-width wide tables snap to a power-of-two row count so power-of-two column
+        // widths hit exact multiples of Files.MADV_WILLNEED_REQUEST_SIZE (128 KiB) with no runt
+        // splits, and a single wide column does not shrink the window for all other columns.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 100_000;
+
+            // 100 INT (4 B) + 900 LONG (8 B): first window 16,384, next windows double to 32,768
+            // (256 KiB per LONG, 128 KiB per INT) instead of 17,246 (128 KiB + 6.7 KiB runt split).
+            final int[] mixed = new int[1_000];
+            Arrays.fill(mixed, 0, 100, ColumnType.INT);
+            Arrays.fill(mixed, 100, 1_000, ColumnType.LONG);
+            final AddressedFrame mixedFrame = fixedAddressedFrame(mixed, rows);
+            final RecordingFacade mixedFf = new RecordingFacade(true);
+            final LongList mixedWindows = walkFixedWindows(mixedFrame, mixed, mixedFf);
+            Assert.assertEquals(4, mixedWindows.size());
+            Assert.assertEquals(16_384, mixedWindows.getQuick(0));
+            Assert.assertEquals(32_768, mixedWindows.getQuick(1));
+            Assert.assertEquals(32_768, mixedWindows.getQuick(2));
+            Assert.assertEquals(rows - 16_384 - 2 * 32_768, mixedWindows.getQuick(3));
+            Assert.assertEquals(0, (mixedWindows.getQuick(1) * 8L) % Files.MADV_WILLNEED_REQUEST_SIZE);
+            Assert.assertEquals(0, (mixedWindows.getQuick(1) * 4L) % Files.MADV_WILLNEED_REQUEST_SIZE);
+            assertFixedFrameTiled(mixedFrame, mixedFf);
+
+            // A single wider column (UUID 16 B or LONG256 32 B) next to 1,000 LONGs must keep
+            // 16,384-row windows (128 KiB per LONG) rather than shrinking to 8,192 or 4,096.
+            for (int wideType : new int[]{ColumnType.UUID, ColumnType.LONG256}) {
+                final int[] oneWide = new int[1_001];
+                oneWide[0] = wideType;
+                Arrays.fill(oneWide, 1, oneWide.length, ColumnType.LONG);
+                final AddressedFrame oneWideFrame = fixedAddressedFrame(oneWide, rows);
+                final RecordingFacade ff = new RecordingFacade(true);
+                final LongList windows = walkFixedWindows(oneWideFrame, oneWide, ff);
+                Assert.assertEquals("type=" + ColumnType.nameOf(wideType), 7, windows.size());
+                Assert.assertEquals(16_384, windows.getQuick(0));
+                Assert.assertEquals(16_384, windows.getQuick(1));
+                assertFixedFrameTiled(oneWideFrame, ff);
+            }
+        });
+    }
+
+    @Test
+    public void testWideFrameVarSizeUsesWideCapAndFitsLongValues() throws Exception {
+        // Wide tables with var-size columns count both aux and data ranges (70 LONG + 40 VARCHAR
+        // = 150 ranges > 128 -> 37.5 MiB cap on Linux), keep 16,384-row windows over short values,
+        // and still binary-search down to fitWindow() over medium or burst long values.
+        TestUtils.assertMemoryLeak(() -> {
+            final int rows = 40_000;
+            final int[] types = new int[110];
+            Arrays.fill(types, 0, 70, ColumnType.LONG);
+            Arrays.fill(types, 70, 110, ColumnType.VARCHAR);
+            final long expectedWideCap = 150L * 2L * Files.MADV_WILLNEED_REQUEST_SIZE;
+
+            // Short values (20 B): 16,384 rows take ~32 MiB <= 37.5 MiB, so windows stay 16,384.
+            try (SyntheticFrame frame = new SyntheticFrame(types, rows)) {
+                for (int ci = 70; ci < 110; ci++) {
+                    frame.values(ci, 0, r -> 20);
+                }
+                final RecordingFacade ff = new RecordingFacade(true);
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                readAhead.ofFrame(frame, rows);
+                final long longs = frame.getPageAddress(0);
+                long advisedLo = rows;
+                final LongList windows = new LongList();
+                for (long emitted = 0; emitted < rows; emitted += SLICE_ROWS) {
+                    final long hi = rows - emitted;
+                    final long lo = Math.max(0, hi - SLICE_ROWS);
+                    advise(readAhead, ff, lo);
+                    final long windowLo = (ff.lowestWithin(longs, longs + 8L * rows) - longs) / 8;
+                    if (windowLo < advisedLo) {
+                        windows.add(advisedLo - windowLo);
+                        advisedLo = windowLo;
+                    }
+                    frame.assertCovered("short wide var-size", ff, lo, hi);
+                }
+                Assert.assertEquals(3, windows.size());
+                Assert.assertEquals(16_384, windows.getQuick(0));
+                Assert.assertEquals(16_384, windows.getQuick(1));
+                Assert.assertEquals(rows - 2 * 16_384, windows.getQuick(2));
+                frame.assertTiled("short wide var-size", ff);
+                ff.assertWithinExtents("short wide var-size", frame);
+            }
+
+            // Medium values (600 B -> ~25.2 KB/row) with a 40 KB burst: fitWindow trims windows to
+            // stay within the wide cap (or one slice over the burst), tiling every byte once.
+            try (SyntheticFrame frame = new SyntheticFrame(types, rows)) {
+                for (int ci = 70; ci < 110; ci++) {
+                    frame.values(ci, 0, r -> r >= 15_000 && r < 17_000 ? 40_000 : 600);
+                }
+                final RecordingFacade ff = new RecordingFacade(true);
+                final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+                readAhead.of(frame.metadata());
+                readAhead.ofFrame(frame, rows);
+                final long longs = frame.getPageAddress(0);
+                long advisedLo = rows;
+                int fitWindows = 0;
+                int oneSliceOverCap = 0;
+                for (long emitted = 0; emitted < rows; emitted += SLICE_ROWS) {
+                    final long hi = rows - emitted;
+                    final long lo = Math.max(0, hi - SLICE_ROWS);
+                    advise(readAhead, ff, lo);
+                    final long windowLo = (ff.lowestWithin(longs, longs + 8L * rows) - longs) / 8;
+                    if (windowLo < advisedLo) {
+                        final long windowRows = advisedLo - windowLo;
+                        final long windowBytes = frame.bytesOfRows(windowLo, advisedLo);
+                        final boolean isOneSlice = windowRows <= Math.max(SLICE_ROWS, advisedLo - lo);
+                        Assert.assertTrue(
+                                "window [" + windowLo + ", " + advisedLo + ") takes " + windowBytes + " > " + expectedWideCap,
+                                windowBytes <= expectedWideCap || isOneSlice
+                        );
+                        if (windowBytes > expectedWideCap) {
+                            oneSliceOverCap++;
+                        } else if (windowRows < QwpBackwardReadAhead.INITIAL_WINDOW_ROWS && windowLo > 0) {
+                            fitWindows++;
+                        }
+                        advisedLo = windowLo;
+                    }
+                    frame.assertCovered("long wide var-size", ff, lo, hi);
+                }
+                Assert.assertTrue("expected fitWindow to shrink medium windows", fitWindows > 0);
+                Assert.assertTrue("expected burst to hit one-slice cap", oneSliceOverCap > 0);
+                frame.assertTiled("long wide var-size", ff);
+                ff.assertWithinExtents("long wide var-size", frame);
+            }
+        });
+    }
+
+    @Test
     public void testWideFramesInMemoryNeedNoChecksOnceTrusted() throws Exception {
         // Partitions of a few thousand rows of a wide table, here a LONG and 30 INTs over 9,000
         // rows, a 72,000-byte LONG range: the stream checks each such frame in one window, a check
@@ -2377,6 +2610,16 @@ public class QwpBackwardReadAheadTest {
         }
     }
 
+    private static void assertFixedFrameTiled(AddressedFrame frame, RecordingFacade ff) {
+        for (int ci = 0; ci < frame.getColumnCount(); ci++) {
+            final long addr = frame.getPageAddress(ci);
+            final long size = frame.getPageSize(ci);
+            if (addr != 0 && size > 0) {
+                ff.assertTiles("column " + ci, addr, addr + size);
+            }
+        }
+    }
+
     // Walks the frame down as the egress appends it, in batches of batchRows rows and slices of
     // at most SLICE_ROWS, over data out of memory, and returns the rows of each window, top window
     // first. Before each slice, every byte of its rows has been asked for, or read; each window
@@ -2550,6 +2793,17 @@ public class QwpBackwardReadAheadTest {
         }
         Assert.assertTrue(runtime.awaitClosed(deadline));
         runtime.closeAfterDrained();
+    }
+
+    // Builds an AddressedFrame of fixed-size columns with disjoint synthetic page-aligned
+    // addresses (1 GiB stride), allocating no native memory.
+    private static AddressedFrame fixedAddressedFrame(int[] types, long rows) {
+        final AddressedFrame frame = new AddressedFrame(types.length, rows);
+        for (int ci = 0; ci < types.length; ci++) {
+            final long size = (long) ColumnType.sizeOf(types[ci]) * rows;
+            frame.set(ci, (ci + 1L) << 30, size, 0, 0);
+        }
+        return frame;
     }
 
     // The fewest bytes the calling thread allocates in a round of frames of the stream, after
@@ -2749,6 +3003,31 @@ public class QwpBackwardReadAheadTest {
     // the stream's first frame, which it asks for whole without checking whether it is in memory
     private static void walkFirstFrame(QwpBackwardReadAhead readAhead, TestFrame frame) {
         Assert.assertEquals(frame.frameBytes(), walk(readAhead, frame));
+    }
+
+    // Walks a fixed-size AddressedFrame down in slices as the egress does, and returns the row
+    // count of each window observed on column 0, top window first.
+    private static LongList walkFixedWindows(AddressedFrame frame, int[] types, RecordingFacade ff) {
+        final long rows = frame.getPartitionHi();
+        final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+        readAhead.of(metadata(types));
+        readAhead.ofFrame(frame, rows);
+        final long col0 = frame.getPageAddress(0);
+        final int col0Size = ColumnType.sizeOf(types[0]);
+        final LongList windows = new LongList();
+        long advisedLo = rows;
+        for (long emitted = 0; emitted < rows; emitted += SLICE_ROWS) {
+            final long lo = Math.max(0, rows - emitted - SLICE_ROWS);
+            advise(readAhead, ff, lo);
+            final long windowLo = (ff.lowestWithin(col0, col0 + (long) col0Size * rows) - col0) / col0Size;
+            if (windowLo < advisedLo) {
+                windows.add(advisedLo - windowLo);
+                advisedLo = windowLo;
+            }
+            Assert.assertTrue("lo=" + lo + " advisedLo=" + advisedLo, advisedLo <= lo);
+        }
+        Assert.assertEquals(0, advisedLo);
+        return windows;
     }
 
     // Parks the stream on the calling thread, resumes it on another, walks the frame there, and

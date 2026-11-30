@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -48,9 +49,13 @@ import org.jetbrains.annotations.TestOnly;
  * {@link #INITIAL_WINDOW_ROWS} rows of the frame, the rows of its first batch. When the
  * stream moves into the last window it advised, or past the middle of the first one, it
  * advises the next window, twice as large, up to {@link #MAX_WINDOW_BYTES} over all its
- * columns, long values included: when the rows of a window take more, the window starts
- * higher, at the row a binary search over the aux entries of its var-size columns finds,
- * though it always holds the slice and at least one slice of rows. Every byte of every row
+ * columns, long values included, or up to {@link #MAX_WIDE_WINDOW_BYTES} over frames with
+ * more than {@code MAX_WINDOW_BYTES / MADV_WILLNEED_REQUEST_SIZE} published ranges so each
+ * range keeps a {@code MADV_WILLNEED} request of at least
+ * {@link Files#MADV_WILLNEED_REQUEST_SIZE} on IOPS-limited storage: when the rows of a
+ * window take more, the window starts higher, at the row a binary search over the aux entries
+ * of its var-size columns finds, though it always holds the slice and at least one slice of
+ * rows. Every byte of every row
  * is advised once, the work between two batches stays within one window of requests, and a
  * stream that its client abandons has asked for at most two windows it did not use.
  * <p>
@@ -105,6 +110,10 @@ public class QwpBackwardReadAhead implements Mutable {
     // each window itself: four batches (512 KiB of an 8-byte column), keeping pauses between
     // batches and circuit-breaker checks bounded over narrow rows on slow storage.
     public static final long MAX_TOUCH_WINDOW_ROWS = 65_536;
+    // Largest advice window over wide frames (> 128 published ranges) where the OS reads
+    // advised pages asynchronously: keeps up to ~4,095 8-byte columns at full 128 KiB
+    // MADV_WILLNEED requests while bounding in-flight read-ahead on extreme schemas.
+    public static final long MAX_WIDE_WINDOW_BYTES = 512L * 1024 * 1024;
     public static final long MAX_WINDOW_BYTES = 16L * 1024 * 1024;
     // A frame is small, and goes in one window, when no range it publishes, of values, aux
     // entries or data, holds more than this many bytes. A window the stream trusts takes at
@@ -125,6 +134,11 @@ public class QwpBackwardReadAhead implements Mutable {
     private static final int MAX_TRUST_STREAK = 1 << 20;
     // The egress appends a frame in slices of at most this many rows; a window holds at least one.
     private static final long MIN_WINDOW_ROWS = 1_024;
+    // Per-range byte budget before snapping wide Linux windows down to a power-of-two row count:
+    // Long.highestOneBit(x) lies in (x/2, x], so using 2 * MADV_WILLNEED_REQUEST_SIZE keeps the
+    // average range in [128 KiB, 256 KiB) while keeping every power-of-two fixed-size column an
+    // exact multiple of MADV_WILLNEED_REQUEST_SIZE without runt tail splits.
+    private static final long WIDE_RANGE_BUDGET_BYTES = 2L * Files.MADV_WILLNEED_REQUEST_SIZE;
     private final IntList columnTypes = new IntList();
     private final FilesFacade ff;
     // indexes of the var-size columns among the projected ones
@@ -138,6 +152,8 @@ public class QwpBackwardReadAhead implements Mutable {
     // windows with missing pages in a row, which sets how many windows go out unchecked
     private int coldRun;
     private PageFrame frame;
+    // published value, aux and data ranges in the current frame, set by fixedRowBytes()
+    private int frameRangeCount;
     private long frameRows;
     // where the frame's top row goes out in the stream: the rows of the frames before it
     private long frameStreamLo;
@@ -145,11 +161,15 @@ public class QwpBackwardReadAhead implements Mutable {
     private boolean hasMissingPages;
     private boolean isSmallFrame;
     private boolean isTrusted;
+    // true on Linux when the frame publishes more ranges than MAX_WINDOW_BYTES / 128 KiB
+    private boolean isWideWindow;
     private boolean isWillNeedSupported;
     // bytes a row of the frame takes in the columns whose size the type tells, see fixedRowBytes()
     private long fixedRowBytes;
     // advise the next window once the stream appends a row below this one
     private long marker;
+    // byte cap for windows of the current frame: MAX_WINDOW_BYTES, or wider on Linux wide frames
+    private long maxWindowBytes;
     private long maxWindowRows;
     // rows of the frames the stream has navigated to
     private long streamRows;
@@ -303,7 +323,11 @@ public class QwpBackwardReadAhead implements Mutable {
         auxAdvisedLo = frameRows;
         marker = frameRows;
         fixedRowBytes = rowBytes;
-        maxWindowRows = windowCap(MAX_WINDOW_BYTES / rowBytes);
+        isWideWindow = isWillNeedSupported && frameRangeCount * Files.MADV_WILLNEED_REQUEST_SIZE > MAX_WINDOW_BYTES;
+        maxWindowBytes = isWideWindow
+                ? Math.min(MAX_WIDE_WINDOW_BYTES, frameRangeCount * WIDE_RANGE_BUDGET_BYTES)
+                : MAX_WINDOW_BYTES;
+        maxWindowRows = maxWindowRowsFor(1, rowBytes);
         windowRows = Math.min(INITIAL_WINDOW_ROWS, maxWindowRows);
         isSmallFrame = isWillNeedSupported && isSmall(frame);
         if (isSmallFrame) {
@@ -406,7 +430,7 @@ public class QwpBackwardReadAhead implements Mutable {
 
     // Advises a window of the frame that ends at row rowHi, every byte of every column, and sets
     // windowLo to where it starts: at rowLo, or at the lowest row up to maxWindowLo from which
-    // the rows fit MAX_WINDOW_BYTES, or at maxWindowLo when none does. Returns the bytes advised.
+    // the rows fit maxWindowBytes, or at maxWindowLo when none does. Returns the bytes advised.
     // When it checks, it skips the ranges that are in memory, and tells whether any was not.
     private long adviseRows(long rowLo, long rowHi, long maxWindowLo, boolean isChecking) {
         hasMissingPages = false;
@@ -456,7 +480,7 @@ public class QwpBackwardReadAhead implements Mutable {
         }
         // size the next windows by what these rows take, long values included
         if (extent > 0) {
-            maxWindowRows = windowCap(MAX_WINDOW_BYTES * (rowHi - windowLo) / extent);
+            maxWindowRows = maxWindowRowsFor(rowHi - windowLo, extent);
         }
         return advised;
     }
@@ -499,10 +523,13 @@ public class QwpBackwardReadAhead implements Mutable {
 
     private void clearFrame() {
         frame = null;
+        frameRangeCount = 0;
         frameRows = 0;
         advisedLo = 0;
         auxAdvisedLo = 0;
         isSmallFrame = false;
+        isWideWindow = false;
+        maxWindowBytes = 0;
     }
 
     private void clearStream() {
@@ -539,10 +566,10 @@ public class QwpBackwardReadAhead implements Mutable {
     }
 
     // The lowest row r in [rowLo, maxWindowLo] from which the frame's rows [r, rowHi) take at most
-    // MAX_WINDOW_BYTES, or maxWindowLo when none does. The bytes fall as r rises, so a binary
+    // maxWindowBytes, or maxWindowLo when none does. The bytes fall as r rises, so a binary
     // search finds r; the aux entries it reads have been advised.
     private long fitWindow(long rowLo, long rowHi, long maxWindowLo) {
-        if (windowBytes(rowLo, rowHi) <= MAX_WINDOW_BYTES) {
+        if (windowBytes(rowLo, rowHi) <= maxWindowBytes) {
             return rowLo;
         }
         // the rows from lo up take more than the cap; those from hi up fit, unless hi is maxWindowLo
@@ -550,7 +577,7 @@ public class QwpBackwardReadAhead implements Mutable {
         long hi = maxWindowLo;
         while (hi - lo > 1) {
             final long mid = (lo + hi) >>> 1;
-            if (windowBytes(mid, rowHi) <= MAX_WINDOW_BYTES) {
+            if (windowBytes(mid, rowHi) <= maxWindowBytes) {
                 hi = mid;
             } else {
                 lo = mid;
@@ -561,10 +588,11 @@ public class QwpBackwardReadAhead implements Mutable {
 
     // Bytes a row takes in the columns whose size the type tells: fixed-size values and aux
     // entries; zero when the frame stores no column. Sets trustedWindowRows from the most bytes
-    // a row takes in one of them.
+    // a row takes in one of them, and frameRangeCount to the number of published ranges.
     private long fixedRowBytes(PageFrame frame) {
         long bytes = 0;
         long widestBytes = 1;
+        int ranges = 0;
         for (int ci = 0, n = columnTypes.size(); ci < n; ci++) {
             final int columnType = columnTypes.getQuick(ci);
             if (ColumnType.isVarSize(columnType)) {
@@ -573,13 +601,21 @@ public class QwpBackwardReadAhead implements Mutable {
                     final long entryBytes = driver.getAuxVectorOffset(1) - driver.getAuxVectorOffset(0);
                     bytes += entryBytes;
                     widestBytes = Math.max(widestBytes, entryBytes);
+                    ranges++;
+                    if (frame.getPageAddress(ci) != 0 && frame.getPageSize(ci) > 0) {
+                        ranges++;
+                    }
                 }
             } else if (frame.getPageAddress(ci) != 0 && frame.getPageSize(ci) > 0) {
                 final long valueBytes = Math.max(0, ColumnType.sizeOf(columnType));
-                bytes += valueBytes;
-                widestBytes = Math.max(widestBytes, valueBytes);
+                if (valueBytes > 0) {
+                    bytes += valueBytes;
+                    widestBytes = Math.max(widestBytes, valueBytes);
+                    ranges++;
+                }
             }
         }
+        frameRangeCount = ranges;
         trustedWindowRows = SMALL_FRAME_RANGE_BYTES / widestBytes;
         return bytes;
     }
@@ -599,6 +635,18 @@ public class QwpBackwardReadAhead implements Mutable {
             }
         }
         return true;
+    }
+
+    // Most rows a window holds for the observed byte density (bytes / rows). Over wide Linux
+    // frames, snaps down to a power of two inside [MADV_WILLNEED_REQUEST_SIZE,
+    // 2 * MADV_WILLNEED_REQUEST_SIZE) per range so power-of-two fixed-size columns stay exact
+    // multiples of 128 KiB without runt tail splits.
+    private long maxWindowRowsFor(long rows, long bytes) {
+        final long cap = isWideWindow ? maxWindowBytes - 1 : maxWindowBytes;
+        final long scaledRows = rows <= Long.MAX_VALUE / cap
+                ? cap * rows / bytes
+                : (long) ((double) cap * rows / bytes);
+        return windowCap(isWideWindow ? Long.highestOneBit(scaledRows) : scaledRows);
     }
 
     // Reads the frame's rows [rowLo, rowHi) forward, a byte of each page of their values, aux
