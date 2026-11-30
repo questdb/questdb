@@ -62,7 +62,6 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
  * the base, the frame sequence and its atom, the cursors and the LIMIT function.
  */
 public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFilterAtom> extends AbstractRecordCursorFactory {
-    private final SCSequence collectSubSeq = new SCSequence();
     private final int maxNegativeLimit;
     private final String planType;
     private final int scanOrder;
@@ -181,7 +180,7 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         resolveLimit(executionContext);
         if (limitRowCount < 0) {
-            cursor.of(execute(executionContext, collectSubSeq, limitOrder), Long.MAX_VALUE);
+            cursor.of(execute(executionContext, null, limitOrder), Long.MAX_VALUE);
             if (lastRowsCursor == null) {
                 lastRowsCursor = new LimitRecordCursorFactory.LimitRecordCursor(limitBounds, null);
             }
@@ -197,10 +196,10 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
             if (negativeLimitRows == null) {
                 negativeLimitRows = new DirectLongList(maxNegativeLimit, MemoryTag.NATIVE_OFFLOAD);
             }
-            negativeLimitCursor.of(execute(executionContext, collectSubSeq, limitOrder), limitRowCount, negativeLimitRows);
+            negativeLimitCursor.of(execute(executionContext, null, limitOrder), limitRowCount, negativeLimitRows);
             return negativeLimitCursor;
         }
-        cursor.of(execute(executionContext, collectSubSeq, limitOrder), limitRowCount);
+        cursor.of(execute(executionContext, null, limitOrder), limitRowCount);
         return cursor;
     }
 

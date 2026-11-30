@@ -54,7 +54,9 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastIntToDateFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLongToDateFunctionFactory;
@@ -2206,10 +2208,21 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 throw th;
             }
         }
-        final Function cast = resolver.resolveCastOrOverload(name, position, args, positions, literal, literalPosition, sqlExecutionContext);
+        final FunctionExpression symbolText = symbolText(args);
+        final Function symbol = symbolText != null ? textSymbol(symbolText, args.getQuick(0)) : null;
+        final Function cast = resolver.resolveCastOrOverload(name, position, args, positions, literal, literalPosition,
+                symbol, symbol != null && isSymbolTableStatic(symbolText.argumentAt(0), symbol), sqlExecutionContext);
         if (cast != null) {
             assert args != null : "a CAST resolves with its arguments";
             return cast == args.getQuick(0) ? returnCastArgument(cast, args, position) : captureConstant(cast, position, null);
+        }
+        if (resolver.isSymbolTextDropped()) {
+            // The call reads the SYMBOL in place of its text. The function of a text the binder built wraps the
+            // SYMBOL's and holds nothing else; a text it left unconstructed leaves the SYMBOL to be built with the call.
+            arguments.setQuick(0, symbolText.argumentAt(0));
+            if (!unconstructedIndex.excludes(symbolText)) {
+                addUnconstructed(symbolText.argumentAt(0));
+            }
         }
         final FunctionFactoryDescriptor selected = resolver.getSelectedOverload();
         final FunctionFactoryDescriptor overload = isPolicyBinding ? selected.getPolicyVariant() : selected;
@@ -2384,6 +2397,46 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     ctx.planNodes.types.next().of(function.getType(), position);
             default -> throw new IllegalStateException("unexpected CAST target type");
         };
+    }
+
+    /**
+     * The first argument of the call when it is the text of a SYMBOL, see {@link FunctionFactory#isSymbolText()}, which
+     * the resolver may bind the call over in its place, see {@link FunctionResolver#resolveCastOrOverload}; null for any
+     * other first argument.
+     */
+    private @Nullable FunctionExpression symbolText(@Nullable ObjList<Function> args) {
+        return args != null && arguments.getQuick(0) instanceof FunctionExpression text && text.getOverload().getFactory().isSymbolText()
+                ? text : null;
+    }
+
+    /**
+     * The function that stands for the SYMBOL the text is of in the overload selection, see
+     * {@link FunctionResolver#resolveCastOrOverload}: the SYMBOL's own function, which the built function of the text
+     * wraps, or a function of the SYMBOL's type where the binder left the text unconstructed; null where a fold made
+     * the function of the text another function.
+     */
+    private @Nullable Function textSymbol(FunctionExpression text, Function function) {
+        final BoundExpression symbol = text.argumentAt(0);
+        if (!unconstructedIndex.excludes(text)) {
+            //noinspection resource
+            return ctx.planNodes.staticTypes.next().of(symbol.getDataType(), (symbol.getFunctionFlags() & BoundExpression.NO_PARALLELISM) == 0);
+        }
+        return function instanceof UnaryFunction unary && unary.getArg() instanceof SymbolFunction symbolFunction ? symbolFunction : null;
+    }
+
+    /**
+     * Whether the SYMBOL {@code symbol} binds to reads a static symbol table, as its built function reports, or, for a
+     * column, as the input records; false for any other SYMBOL the binder left unconstructed.
+     */
+    private boolean isSymbolTableStatic(BoundExpression symbol, Function function) {
+        if (function instanceof SymbolFunction symbolFunction) {
+            return symbolFunction.isSymbolTableStatic();
+        }
+        if (symbol instanceof ColumnExpression column) {
+            final OutputSchema input = ctx.scope().expressionInput;
+            return input.isSymbolTableStatic(input.getColumnIndexById(column.getColumnId()));
+        }
+        return false;
     }
 
     private void typeQuotedCharAsText(ObjList<Function> args, int index) {

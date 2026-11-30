@@ -40,7 +40,6 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.CharSequenceHashSet;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -58,6 +57,24 @@ public class InSymbolFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "in(Kv)";
+    }
+
+    /**
+     * The function matches an integer value by its decimal text, which a STRING IN list rejects, so only a list without
+     * one reads the SYMBOL as its text.
+     */
+    @Override
+    public SymbolRead getSymbolRead(ObjList<Function> args) {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            switch (ColumnType.tagOf(args.getQuick(i).getType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
+                    return SymbolRead.NONE;
+                }
+                default -> {
+                }
+            }
+        }
+        return SymbolRead.KEY_OR_TEXT;
     }
 
     @Override
@@ -185,8 +202,8 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         private final CharSequenceHashSet deferredSet;
         private final IntList deferredValuePositions;
         private final ObjList<Function> deferredValues;
-        private final IntHashSet intSet = new IntHashSet();
         private final TestFunc intTest = this::testAsInt;
+        private final StaticSymbolKeys keys = new StaticSymbolKeys();
         private final CharSequenceHashSet set;
         private final StringSink sink = new StringSink();
         private final TestFunc strTest = this::testAsString;
@@ -244,15 +261,11 @@ public class InSymbolFunctionFactory implements FunctionFactory {
             }
 
             final StaticSymbolTable symbolTable = arg.getStaticSymbolTable();
+            final boolean isResolved = keys.of(symbolTable, set);
             if (symbolTable != null) {
-                intSet.clear();
-                for (int i = 0, n = set.size(); i < n; i++) {
-                    intSet.add(symbolTable.keyOf(set.get(i)));
-                }
-                if (deferredValues != null) {
+                if (isResolved && deferredValues != null) {
                     for (int i = 0, n = deferredValues.size(); i < n; i++) {
-                        final Function func = deferredValues.getQuick(i);
-                        intSet.add(symbolTable.keyOf(valueText(func, sink)));
+                        keys.add(symbolTable.keyOf(valueText(deferredValues.getQuick(i), sink)));
                     }
                 }
                 testFunc = intTest;
@@ -300,6 +313,9 @@ public class InSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public void offerStateTo(Function that) {
+            if (testFunc == intTest && that instanceof Func thatFunc) {
+                keys.offerTo(thatFunc.keys);
+            }
             UnaryFunction.super.offerStateTo(that);
             // deferred values sit outside the argument tree the default walks
             if (deferredValues != null && that instanceof Func other
@@ -326,7 +342,7 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         private boolean testAsInt(Record rec) {
-            return intSet.contains(arg.getInt(rec));
+            return keys.contains(arg.getInt(rec));
         }
 
         private boolean testAsString(Record rec) {
