@@ -101,6 +101,11 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "regexp_replace(ØSS)";
     }

@@ -49,6 +49,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "simulate_crash(a)";
     }
