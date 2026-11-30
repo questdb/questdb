@@ -163,17 +163,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isConstant() {
-            return false;
-        }
-
-        @Override
         public boolean isThreadSafe() {
-            return false;
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
             return false;
         }
 

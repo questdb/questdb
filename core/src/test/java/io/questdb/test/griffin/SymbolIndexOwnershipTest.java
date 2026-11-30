@@ -194,6 +194,11 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
         descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ARGUMENTS;
+            }
+
+            @Override
             public String getSignature() {
                 return "lp_index_filter(I)";
             }

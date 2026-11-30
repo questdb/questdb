@@ -169,6 +169,11 @@ public class MemoizationTest extends AbstractCairoTest {
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.ROW;
+                }
+
+                @Override
                 public String getSignature() {
                     return "lp_memo_requested()";
                 }

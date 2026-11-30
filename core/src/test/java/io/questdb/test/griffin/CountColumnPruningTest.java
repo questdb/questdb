@@ -667,6 +667,11 @@ public class CountColumnPruningTest extends AbstractCairoTest {
 
     private static class CountedFunctionFactory implements FunctionFactory {
         @Override
+        public Constness getConstness() {
+            return Constness.ARGUMENTS;
+        }
+
+        @Override
         public String getSignature() {
             return "counted(L)";
         }
@@ -708,6 +713,11 @@ public class CountColumnPruningTest extends AbstractCairoTest {
     }
 
     private static class FailsFunctionFactory implements FunctionFactory {
+        @Override
+        public Constness getConstness() {
+            return Constness.ARGUMENTS;
+        }
+
         @Override
         public String getSignature() {
             return "fails(L)";

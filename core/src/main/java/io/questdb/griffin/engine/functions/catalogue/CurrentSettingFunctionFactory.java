@@ -40,6 +40,11 @@ public class CurrentSettingFunctionFactory implements FunctionFactory {
     public static final String SERVER_VERSION_NUM = "server_version_num";
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
     }

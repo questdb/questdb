@@ -72,6 +72,7 @@ import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -80,10 +81,10 @@ import org.junit.Test;
 public class FunctionBinderCallTest extends AbstractCairoTest {
     private static final int CONSTNESS = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
     private static final int[][] NO_VARIADIC = {{}};
-    // text that the parameters of the registered functions read: a word, a zone, a date, a number, JSON and its path,
+    // text that the parameters of the registered functions read: a number, a word, a zone, a date, JSON and its path,
     // a table, a format, a unit, an offset, an IPv4 address and subnet, a UUID, an array, a part of a date, a class
     private static final String[] SAMPLE_TEXTS = {
-            "a", "UTC", "2024-01-01", "1", "{\"a\":1}", ".a", "tab", "yyyy-MM-dd", "d", "00:00", "1.2.3.4", "1.2.3.0/24",
+            "1", "a", "UTC", "2024-01-01", "{\"a\":1}", ".a", "tab", "yyyy-MM-dd", "d", "00:00", "1.2.3.4", "1.2.3.0/24",
             "11111111-1111-1111-1111-111111111111", "{1}", "year", "pg_class"
     };
     // {signature, why no sample constants build it}
@@ -93,11 +94,11 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             {"import_files()", "the test configuration sets no copy root"},
             {"glob(s)", "the test configuration sets no copy root"}
     };
-    // the variadic tails tried, as column types, the ARRAY one a DOUBLE array
+    // the variadic tails tried, as column types, the ARRAY one a DOUBLE array, an empty tail last
     private static final int[][] VARIADIC_SAMPLES = {
-            {}, {ColumnType.STRING}, {ColumnType.INT}, {ColumnType.DOUBLE}, {ColumnType.ARRAY}, {ColumnType.GEOHASH},
+            {ColumnType.STRING}, {ColumnType.INT}, {ColumnType.DOUBLE}, {ColumnType.ARRAY}, {ColumnType.GEOHASH},
             {ColumnType.STRING, ColumnType.STRING}, {ColumnType.INT, ColumnType.INT}, {ColumnType.STRING, ColumnType.DOUBLE},
-            {ColumnType.DOUBLE, ColumnType.DOUBLE, ColumnType.DOUBLE}, {ColumnType.STRING, ColumnType.STRING, ColumnType.STRING}
+            {ColumnType.DOUBLE, ColumnType.DOUBLE, ColumnType.DOUBLE}, {ColumnType.STRING, ColumnType.STRING, ColumnType.STRING}, {}
     };
 
     @Test
@@ -186,8 +187,8 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
     @Test
     public void testConstnessDeclarationsFollowArguments() throws Exception {
         // a call constant over constants and runtime constant over runtime constants, unless its factory declares it
-        // runtime constant or of the row; plan paranoia rejects a function less constant than its factory declares
-        // where the bound call holds the declaration
+        // constant, runtime constant or of the row; plan paranoia rejects a function more or less constant than its
+        // factory declares
         assertMemoryLeak(() -> {
             final int c = BoundExpression.CONSTANT;
             final int r = BoundExpression.RUNTIME_CONSTANT;
@@ -198,13 +199,14 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             Assert.assertEquals(r, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(false, true));
             Assert.assertEquals(0, FunctionFactory.Constness.RUNTIME_CONSTANT.flagsOf(false, false));
             Assert.assertEquals(0, FunctionFactory.Constness.ROW.flagsOf(true, true));
+            Assert.assertEquals(c, FunctionFactory.Constness.CONSTANT.flagsOf(false, false));
             final String[][] declarations = {
                     {"+", "ARGUMENTS"}, {"now", "RUNTIME_CONSTANT"}, {"today", "RUNTIME_CONSTANT"}, {"tomorrow", "RUNTIME_CONSTANT"},
-                    {"yesterday", "RUNTIME_CONSTANT"}, {"interval", "RUNTIME_CONSTANT"}, {"systimestamp", "ROW"}, {"sysdate", "ROW"},
+                    {"yesterday", "RUNTIME_CONSTANT"}, {"interval", "ARGUMENTS"}, {"systimestamp", "ROW"}, {"sysdate", "ROW"},
                     {"timestamp_sequence", "ROW"}, {"test_fault", "ROW"}, {"cancel_query", "ROW"}, {"alloc", "ROW"}, {"timestamp_shuffle", "ROW"},
                     {"wait_wal_table", "RUNTIME_CONSTANT"}, {"json_extract", "RUNTIME_CONSTANT"},
                     {"test_close_counter", "RUNTIME_CONSTANT"}, {"test_rt_const_ts_counter", "RUNTIME_CONSTANT"},
-                    {"alloc_ts", "RUNTIME_CONSTANT"}
+                    {"alloc_ts", "RUNTIME_CONSTANT"}, {"typeOf", "CONSTANT"}, {"version", "CONSTANT"}, {"current_setting", "CONSTANT"}
             };
             for (String[] declaration : declarations) {
                 final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList(declaration[0]);
@@ -229,6 +231,11 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             final OutputSchema input = new OutputSchema().add(21, "i", ColumnType.INT, true);
             final FunctionFactoryDescriptor overclaiming = new FunctionFactoryDescriptor(new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.ARGUMENTS;
+                }
+
+                @Override
                 public String getSignature() {
                     return "overclaiming(I)";
                 }
@@ -244,6 +251,24 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                     };
                 }
             });
+            // a factory of the row that folds its call to a constant claims less than it builds
+            final FunctionFactoryDescriptor underclaiming = new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.ROW;
+                }
+
+                @Override
+                public String getSignature() {
+                    return "underclaiming(I)";
+                }
+
+                @Override
+                public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration,
+                                            SqlExecutionContext sqlExecutionContext) {
+                    return IntConstant.newInstance(1);
+                }
+            });
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
                 final ObjList<BoundExpression> arguments = new ObjList<>();
                 arguments.add(ConstantExpression.FACTORY.newInstance().ofInt(1, 0));
@@ -256,18 +281,30 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 } catch (IllegalStateException e) {
                     TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function: overclaiming(I)");
                 }
+                final FunctionExpression folded = new FunctionExpression().of(underclaiming, arguments, positions, ColumnType.INT,
+                        BoundExpression.CONSTANT, 0);
+                try {
+                    binder.instantiate(folded, input, sqlExecutionContext).close();
+                    Assert.fail();
+                } catch (IllegalStateException e) {
+                    TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function: underclaiming(I)");
+                }
             }
         });
     }
 
     @Test
     public void testEveryFactoryBuildsItsDeclaredConstness() throws Exception {
-        // Every scalar function a factory builds is at least as constant as its declaration says of its arguments,
-        // see FunctionFactory#getConstness: plan paranoia checks it on every call, and a rewrite derives the flags of a
+        // Every scalar function a factory builds is exactly as constant as its declaration says of its arguments, see
+        // FunctionFactory#getConstness: plan paranoia checks it on every call, and a rewrite derives the flags of a
         // call from it. The test builds every scalar overload the engine registers, the test factories included, over
-        // constants of its parameter types, trying sample values until one builds, and checks the function built.
-        // It leaves out what the declaration does not cover: aggregates and window functions, which read rows, a
-        // cursor parameter or result, and the overloads UNBUILDABLE lists. Dev mode builds the functions the test
+        // constants of its parameter types, trying sample values until one builds, and checks the function built; then
+        // over bind variables, runtime constants, wherever the bind variable service holds the parameter's type, and
+        // checks the function of every overload that builds so. It leaves out what the declaration does not cover:
+        // aggregates and window functions, which read rows, a cursor parameter or result, and the overloads UNBUILDABLE
+        // lists. The samples try values that decide nothing alone first: a value of a constant parameter that folds a
+        // call whatever its other arguments, as text no INT spells folds the = of an INT with it, or an empty IN list,
+        // folds it where it binds, before any rewrite reads a declaration. Dev mode builds the functions the test
         // factories build only there.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
@@ -277,7 +314,9 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             final StringSink failures = new StringSink();
             final StringSink failure = new StringSink();
             final ObjList<Function> args = new ObjList<>();
+            final boolean[] argumentConstness = new boolean[2];
             int checked = 0;
+            int checkedRuntime = 0;
             for (int i = 0, n = names.size(); i < n; i++) {
                 final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
                 for (int k = 0, m = overloads.size(); k < m; k++) {
@@ -287,36 +326,48 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                     if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || hasCursorParameter(overload)) {
                         continue;
                     }
-                    final Function function = buildOverConstants(overload, args, failure);
-                    try {
-                        if (function == null) {
-                            if (!isUnbuildable(signature)) {
-                                failures.put(signature).put(": no sample constants build it, the last failing with ").put(failure).put('\n');
+                    for (boolean isRuntime : new boolean[]{false, true}) {
+                        final Function function = buildOverSamples(overload, isRuntime, args, argumentConstness, failure);
+                        try {
+                            if (function == null) {
+                                if (!isRuntime && !isUnbuildable(signature)) {
+                                    failures.put(signature).put(": no sample constants build it, the last failing with ").put(failure).put('\n');
+                                }
+                                break;
                             }
-                            continue;
+                            if (!isRuntime && isUnbuildable(signature)) {
+                                failures.put(signature).put(": builds, so UNBUILDABLE should not list it\n");
+                            }
+                            if (ColumnType.isCursor(function.getType())) {
+                                break;
+                            }
+                            if (isRuntime) {
+                                if (argumentConstness[0]) {
+                                    // no parameter takes a bind variable
+                                    break;
+                                }
+                                checkedRuntime++;
+                            } else {
+                                checked++;
+                            }
+                            final int declared = factory.getConstness().flagsOf(argumentConstness[0], argumentConstness[1]);
+                            final int built = constnessOf(function);
+                            if (built != declared) {
+                                failures.put(signature).put(isRuntime ? " over runtime constants" : " over constants").put(": declares ")
+                                        .put(factory.getConstness().name()).put(", builds ").put(constnessName(built)).put('\n');
+                            }
+                        } finally {
+                            Misc.free(function);
+                            Misc.freeObjList(args);
+                            args.clear();
                         }
-                        if (isUnbuildable(signature)) {
-                            failures.put(signature).put(": builds, so UNBUILDABLE should not list it\n");
-                        }
-                        if (ColumnType.isCursor(function.getType())) {
-                            continue;
-                        }
-                        checked++;
-                        final int declared = factory.getConstness().flagsOf(true, true);
-                        final int flags = BoundExpression.functionFlags(function);
-                        if (declared != 0 && (flags & BoundExpression.CONSTANT) == 0 && (flags & declared) == 0) {
-                            failures.put(signature).put(": declares ").put(factory.getConstness().name()).put(", builds ")
-                                    .put((flags & BoundExpression.RUNTIME_CONSTANT) != 0 ? "a runtime constant" : "neither").put('\n');
-                        }
-                    } finally {
-                        Misc.free(function);
-                        Misc.freeObjList(args);
-                        args.clear();
                     }
                 }
             }
+            bindVariableService.clear();
             TestUtils.assertEquals("", failures);
             Assert.assertTrue(checked > 800);
+            Assert.assertTrue(checkedRuntime > 500);
         });
     }
 
@@ -665,13 +716,22 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
     }
 
     /**
-     * Builds the overload over constants of its parameter types, or returns null when no sample builds it, putting the
-     * error of the last sample in {@code failure}. Numbers grow with the position of the parameter, so a range reads low
+     * Builds the overload over constants of its parameter types, or, when {@code isRuntime}, over bind variables for
+     * every parameter that takes one that is not constant and whose type the bind variable service holds, and
+     * constants elsewhere, or returns null when no sample builds
+     * it, putting the error of the last sample in {@code failure} and whether every argument is constant, and every one
+     * constant or runtime constant, in {@code argumentConstness}. Numbers grow with the position of the parameter, so a range reads low
      * to high, and then fall with it, over arrays of one dimension and then two, and intervals of timestamps and then
      * raw ones; text parameters take every combination of SAMPLE_TEXTS up to the third, and a variadic tail every
      * pattern of VARIADIC_SAMPLES. The caller frees the arguments the last sample left in {@code args}.
      */
-    private static Function buildOverConstants(FunctionFactoryDescriptor overload, ObjList<Function> args, StringSink failure) {
+    private static Function buildOverSamples(
+            FunctionFactoryDescriptor overload,
+            boolean isRuntime,
+            ObjList<Function> args,
+            boolean[] argumentConstness,
+            StringSink failure
+    ) throws SqlException {
         final int count = overload.getSigArgCount();
         final boolean hasVariadic = hasVariadic(overload);
         // a variadic tail takes the text of the last combination digit
@@ -684,15 +744,16 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
         final int digits = Math.min(textCount, 3);
         final int combinations = pow(SAMPLE_TEXTS.length, digits);
         final IntList positions = new IntList();
-        for (int sample = 0; sample < 8; sample++) {
-            final boolean isDescending = (sample & 1) != 0;
-            final int arrayDimensions = 1 + (sample >> 1 & 1);
-            final int intervalType = (sample & 4) == 0 ? ColumnType.INTERVAL_TIMESTAMP_MICRO : ColumnType.INTERVAL_RAW;
-            for (int combination = 0; combination < combinations; combination++) {
-                for (int[] variadic : hasVariadic ? VARIADIC_SAMPLES : NO_VARIADIC) {
+        for (int[] variadic : hasVariadic ? VARIADIC_SAMPLES : NO_VARIADIC) {
+            for (int sample = 0; sample < 8; sample++) {
+                final boolean isDescending = (sample & 1) != 0;
+                final int arrayDimensions = 1 + (sample >> 1 & 1);
+                final int intervalType = (sample & 4) == 0 ? ColumnType.INTERVAL_TIMESTAMP_MICRO : ColumnType.INTERVAL_RAW;
+                for (int combination = 0; combination < combinations; combination++) {
                     Misc.freeObjList(args);
                     args.clear();
                     positions.clear();
+                    bindVariableService.clear();
                     int textIndex = 0;
                     for (int a = 0; a < count; a++) {
                         final int typeWithFlags = overload.getArgTypeWithFlags(a);
@@ -700,7 +761,8 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                         if (tag == ColumnType.VAR_ARG) {
                             final int text = combination / pow(SAMPLE_TEXTS.length, digits - 1) % SAMPLE_TEXTS.length;
                             for (int v = 0; v < variadic.length; v++) {
-                                args.add(sampleConstant((short) variadic[v], variadic[v] == ColumnType.ARRAY, a + v, text, arrayDimensions, intervalType));
+                                args.add(sampleArgument((short) variadic[v], variadic[v] == ColumnType.ARRAY, a + v, text, arrayDimensions,
+                                        intervalType, isRuntime && !FunctionFactoryDescriptor.isConstant(typeWithFlags), args.size()));
                                 positions.add(0);
                             }
                             continue;
@@ -710,9 +772,15 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                             text = textIndex < digits ? combination / pow(SAMPLE_TEXTS.length, textIndex) % SAMPLE_TEXTS.length : 0;
                             textIndex++;
                         }
-                        args.add(sampleConstant(tag, FunctionFactoryDescriptor.isArray(typeWithFlags), isDescending ? count - a : a, text,
-                                arrayDimensions, intervalType));
+                        args.add(sampleArgument(tag, FunctionFactoryDescriptor.isArray(typeWithFlags), isDescending ? count - a : a, text,
+                                arrayDimensions, intervalType, isRuntime && !FunctionFactoryDescriptor.isConstant(typeWithFlags), args.size()));
                         positions.add(0);
+                    }
+                    argumentConstness[0] = true;
+                    argumentConstness[1] = true;
+                    for (int a = 0, n = args.size(); a < n; a++) {
+                        argumentConstness[0] &= args.getQuick(a).isConstant();
+                        argumentConstness[1] &= args.getQuick(a).isConstant() || args.getQuick(a).isRuntimeConstant();
                     }
                     try {
                         return overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
@@ -724,6 +792,20 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             }
         }
         return null;
+    }
+
+    private static String constnessName(int constness) {
+        return switch (constness) {
+            case BoundExpression.CONSTANT -> "a constant";
+            case BoundExpression.RUNTIME_CONSTANT -> "a runtime constant";
+            default -> "neither";
+        };
+    }
+
+    // the constness a function reports, a constant that also reports itself runtime constant being a constant
+    private static int constnessOf(Function function) {
+        final int flags = BoundExpression.functionFlags(function);
+        return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 
     private static boolean hasCursorParameter(FunctionFactoryDescriptor overload) {
@@ -751,6 +833,46 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             result *= base;
         }
         return result;
+    }
+
+    // a bind variable of the type at the index, when isRuntime and the bind variable service holds the type, holding
+    // the value sampleConstant() gives, otherwise that constant
+    private static Function sampleArgument(
+            short tag,
+            boolean isArray,
+            int position,
+            int text,
+            int arrayDimensions,
+            int intervalType,
+            boolean isRuntime,
+            int index
+    ) throws SqlException {
+        if (isRuntime && !isArray) {
+            final String value = SAMPLE_TEXTS[text];
+            final int number = position + 1;
+            switch (tag) {
+                case ColumnType.BOOLEAN -> bindVariableService.setBoolean(index, true);
+                case ColumnType.BYTE -> bindVariableService.setByte(index, (byte) number);
+                case ColumnType.SHORT -> bindVariableService.setShort(index, (short) number);
+                case ColumnType.CHAR -> bindVariableService.setChar(index, value.charAt(0));
+                case ColumnType.INT -> bindVariableService.setInt(index, number);
+                case ColumnType.LONG -> bindVariableService.setLong(index, number);
+                case ColumnType.FLOAT -> bindVariableService.setFloat(index, number);
+                case ColumnType.DOUBLE -> bindVariableService.setDouble(index, number);
+                case ColumnType.STRING -> bindVariableService.setStr(index, value);
+                case ColumnType.VARCHAR -> bindVariableService.setVarchar(index, new Utf8String(value));
+                case ColumnType.TIMESTAMP -> bindVariableService.setTimestamp(index, number * 1_000_000L);
+                case ColumnType.DATE -> bindVariableService.setDate(index, number * 1_000L);
+                case ColumnType.UUID -> bindVariableService.setUuid(index, number, 2);
+                case ColumnType.IPv4 -> bindVariableService.setIPv4(index, number);
+                case ColumnType.LONG256 -> bindVariableService.setLong256(index, number, 2, 3, 4);
+                default -> {
+                    return sampleConstant(tag, false, position, text, arrayDimensions, intervalType);
+                }
+            }
+            return bindVariableService.getFunction(index);
+        }
+        return sampleConstant(tag, isArray, position, text, arrayDimensions, intervalType);
     }
 
     // a constant of the type, the number growing with the position of its parameter, and text the text sample

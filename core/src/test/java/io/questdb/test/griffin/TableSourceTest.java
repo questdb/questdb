@@ -251,6 +251,11 @@ public class TableSourceTest extends AbstractCairoTest {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
         descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return function.isConstant() ? Constness.CONSTANT : function.isRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return name + "()";
             }

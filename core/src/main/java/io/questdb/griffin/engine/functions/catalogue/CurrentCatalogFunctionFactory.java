@@ -34,6 +34,11 @@ import io.questdb.std.ObjList;
 
 public class CurrentCatalogFunctionFactory implements FunctionFactory {
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
     }

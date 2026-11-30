@@ -656,6 +656,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public Constness getConstness() {
+                        return Constness.CONSTANT;
+                    }
+
+                    @Override
                     public String getSignature() {
                         return name + "()";
                     }
@@ -967,6 +972,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
             factories.add(new ConcatFunctionFactory());
             factories.add(new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
                 public String getSignature() {
                     return "counted_len()";
                 }
@@ -1210,6 +1220,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
             factories.add(new OrFunctionFactory());
             factories.add(new LtLongFunctionFactory());
             factories.add(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
                 @Override
                 public String getSignature() {
                     return "fold_false(L)";
@@ -2201,6 +2216,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 @Override
                 public int getExecutionRequirements() {
                     return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+                }
+
+                @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
                 }
 
                 @Override

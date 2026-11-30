@@ -204,6 +204,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testAmbiguousFunctionInvocation() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "+(DD)"; // double,double
             }
@@ -225,6 +230,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
         });
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
             @Override
             public String getSignature() {
                 return "+(FF)"; // float,float
@@ -857,6 +867,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         final AtomicInteger constructionCount = new AtomicInteger();
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "tracked_arg()";
             }
@@ -886,6 +901,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
             }
 
             @Override
@@ -949,6 +969,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
             }
 
             @Override
@@ -1309,6 +1334,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         functions.add(new OrFunctionFactory());
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "counted()";
             }
@@ -1329,6 +1359,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
         });
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
             @Override
             public String getSignature() {
                 return "nested()";
@@ -1530,6 +1565,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1547,6 +1587,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantBoolean() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1581,6 +1626,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantByte() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1613,6 +1663,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantDate() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1647,6 +1702,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantDouble() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1679,6 +1739,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantFloat() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1713,6 +1778,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantInt() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1745,6 +1815,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantLong() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1779,6 +1854,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantNull() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1812,6 +1892,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantNullSymbol() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1829,6 +1914,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantShort() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1862,6 +1952,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantStr() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1898,6 +1993,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantSymbol() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1915,6 +2015,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantTimestamp() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -2145,6 +2250,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
 
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "ent_secure()";
             }
@@ -2226,6 +2336,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             final AtomicInteger closeCount = new AtomicInteger();
             final AtomicInteger constructionCount = new AtomicInteger();
             functions.add(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.ROW;
+                }
+
                 @Override
                 public String getSignature() {
                     return "tracked_arg()";
@@ -2757,6 +2872,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         functions.clear();
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "decoded_text()";
             }
@@ -2877,6 +2997,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         final AtomicInteger closeCount = new AtomicInteger();
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "bad_arg()";
             }
@@ -2915,6 +3040,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             @Override
             public int getExecutionRequirements() {
                 return executionRequirements;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
             }
 
             @Override
@@ -3074,6 +3204,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     private FunctionFactory dummyGeoHashFunctionFactory(final int type, long hash) {
         return new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "geohash_func()";
             }
@@ -3087,6 +3222,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
     private void testConstantPassThru(Function constant) throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";

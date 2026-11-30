@@ -40,6 +40,11 @@ public class BuildFunctionFactory implements FunctionFactory {
     private final AtomicReference<StrConstant> functionRef = new AtomicReference<>();
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
     }

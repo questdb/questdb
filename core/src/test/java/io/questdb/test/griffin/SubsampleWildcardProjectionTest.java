@@ -827,6 +827,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             final String name = "subsample_counted_target";
             registerFactory(name, new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
                 public String getSignature() {
                     return name + "()";
                 }

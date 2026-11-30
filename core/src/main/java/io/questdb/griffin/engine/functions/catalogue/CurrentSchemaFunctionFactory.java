@@ -35,6 +35,11 @@ import io.questdb.std.ObjList;
 public class CurrentSchemaFunctionFactory implements FunctionFactory {
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
     }

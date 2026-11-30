@@ -37,6 +37,11 @@ public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
     private final Function REG_PROC_CONST = new IntConstant(289208840);
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.INT;
     }
