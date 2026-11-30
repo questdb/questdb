@@ -27,7 +27,9 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -52,6 +54,7 @@ import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.std.Chars;
+import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -4233,7 +4236,7 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, $1) s IN ('a', 'b'))")
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("keyFunctions: [case([d=0.5,0.5,d=$0::double,$0::double,d])]")
+                    .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,$0::double])]")
                     .returns("""
                             0.5_a\t0.5_b\t$1_a\t$1_b
                             1\t8\t18\t4
@@ -4241,7 +4244,7 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, 1.5) s IN ('a', 'b'))")
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("keyFunctions: [case([0.5,1.5,d,d])]")
+                    .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,1.5])]")
                     .returns("""
                             0.5_a\t0.5_b\t1.5_a\t1.5_b
                             1\t8\t18\t4
@@ -4267,6 +4270,65 @@ public class PivotTest extends AbstractSqlParserTest {
                     }
                 }
             }
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyRejectsRuntimeConstantInValuesTooCloseToTellApart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (d DOUBLE, r FLOAT, v LONG)");
+            execute("""
+                    INSERT INTO f VALUES (1.5, 1.5, 1), (1.50000000005, 1.5, 100), (2.5, 2.5, 10_000), (NULL, NULL, 1_000_000),
+                        (0.0, 0.0, 10), (1e-10, 1e-10, 1_000), (1.9e-10, 1.9e-10, 100_000)
+                    """);
+            final String apart = null;
+            for (String key : new String[]{"d", "r"}) {
+                final String pivot = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN ($1 AS x, $2 AS y))";
+                final String reference = "SELECT sum(CASE WHEN " + key + " = $1 THEN v END) x, sum(CASE WHEN " + key + " = $2 THEN v END) y FROM f";
+                final int position = pivot.indexOf("$2");
+                // a DOUBLE equals both 1.5 and 1.5000000001, no FLOAT does
+                final String nearOneAndHalf = key.equals("d") ? "PIVOT IN values 1.5 and 1.5000000001 are too close to tell apart" : apart;
+                try (RecordCursorFactory factory = select(pivot)) {
+                    assertPivotSnap(factory, reference, 1.5, 2.5, apart, position);
+                    assertPivotSnap(factory, reference, 0.0, 1.9e-10, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart", position);
+                    assertPivotSnap(factory, reference, 1.5, 1.5, apart, position);
+                    assertPivotSnap(factory, reference, 1.5, 1.5000000001, nearOneAndHalf, position);
+                    assertPivotSnap(factory, reference, Double.NaN, 1.5, apart, position);
+                    assertPivotSnap(factory, reference, 1.9e-10, 0.0, "PIVOT IN values 1.9E-10 and 0.0 are too close to tell apart", position);
+                    assertPivotSnap(factory, reference, 2.5, 1.5, apart, position);
+                }
+                final String mixed = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN (0.0 AS x, $2 AS y))";
+                final String mixedReference = "SELECT sum(CASE WHEN " + key + " = 0.0 AND true THEN v END) x, sum(CASE WHEN " + key + " = $2 THEN v END) y FROM f";
+                try (RecordCursorFactory factory = select(mixed)) {
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 1.5, apart, mixed.indexOf("$2"));
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 1.9e-10, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart", mixed.indexOf("$2"));
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 0.0, apart, mixed.indexOf("$2"));
+                }
+                final String constants = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN (0.0 AS x, 1.9e-10 AS y))";
+                assertQuery(constants).fails(constants.indexOf("1.9e-10"), "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
+            }
+        });
+    }
+
+    @Test
+    public void testPivotSnapCall() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (d DOUBLE, r FLOAT, v LONG)");
+            execute("INSERT INTO f VALUES (1.5, 1.5, 1), (1.50000000005, 1.50000000005, 2), (NULL, NULL, 3), (2.5, 2.5, 4)");
+            assertQuery("SELECT __pivot_snap(d, 1.5, NULL::double, 1.5000000000) d, __pivot_snap(r, 2.5::float) r FROM f")
+                    .expectSize()
+                    .returns("""
+                            d\tr
+                            1.5\t1.5
+                            1.5\t1.5
+                            null\tnull
+                            2.5\t2.5
+                            """);
+            assertQuery("SELECT __pivot_snap(d) FROM f").fails(7, "__pivot_snap expects a key and IN values");
+            assertQuery("SELECT __pivot_snap(v, 1.5) FROM f").fails(20, "FLOAT or DOUBLE key expected");
+            assertQuery("SELECT __pivot_snap(d, 1) FROM f").fails(23, "FLOAT or DOUBLE IN value expected");
+            assertQuery("SELECT __pivot_snap(d, d) FROM f").fails(23, "constant expected");
+            assertQuery("SELECT __pivot_snap(d, 0.0, 1.9e-10) FROM f").fails(28, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
         });
     }
 
@@ -4396,10 +4458,14 @@ public class PivotTest extends AbstractSqlParserTest {
                 assertQuery("SELECT g, count() c FROM tt WHERE " + key + " = $1 GROUP BY g")
                         .expectSize()
                         .returns(one);
+                // an IN value reads as = reads it, which reports interval text as such for a TIMESTAMP
+                final String intervalError = key.equals("dt") ? "Invalid date [str=2024-01-01;1d]" : "not a timestamp, use IN keyword with intervals";
+                final String equality = "SELECT * FROM tt WHERE " + key + " = '2024-01-01;1d'";
+                assertQuery(equality).fails(equality.indexOf('\''), intervalError);
                 final String query = "SELECT * FROM tt PIVOT (sum(x) FOR " + key + " IN ('2024-01-01;1d'))";
-                assertQuery(query).fails(query.indexOf('\''), "Invalid date [str=2024-01-01;1d]");
+                assertQuery(query).fails(query.indexOf('\''), intervalError);
                 final String count = "SELECT * FROM tt PIVOT (count() FOR " + key + " IN ('2024-01', '2024-01-01;1d'))";
-                assertQuery(count).fails(count.lastIndexOf("'2024"), "Invalid date [str=2024-01-01;1d]");
+                assertQuery(count).fails(count.lastIndexOf("'2024"), intervalError);
             }
             assertQuery("SELECT * FROM tt PIVOT (count() FOR ts IN (SELECT '2024-01' FROM long_sequence(1)))")
                     .noRandomAccess()
@@ -4422,6 +4488,52 @@ public class PivotTest extends AbstractSqlParserTest {
                             a\tb
                             0\t1
                             """);
+        });
+    }
+
+    @Test
+    public void testPivotInTextValuesOfTemporalKeyReadAsEqualsReadsThem() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE n (dt DATE, ts TIMESTAMP, ns TIMESTAMP_NS, x LONG)");
+            execute("""
+                    INSERT INTO n VALUES ('2024-01-01', '2024-01-01', '2024-01-01', 1), (NULL, NULL, NULL, 2), (NULL, NULL, NULL, 4),
+                        ('2024-01-01T00:00:00.001', '2024-01-01T00:00:00.000001', '2024-01-01T00:00:00.000000001', 8)
+                    """);
+            final String[] texts = {
+                    "not a time", "2024-01-01;1d", "2024-01", "2024-01-01", "2024-01-01T00:00:00.001", "2024-01-01T00:00:00.0001",
+                    "2024-01-01T00:00:00.000001", "2024-01-01T00:00:00.0000001", "2024-01-01T00:00:00.000000001", "", null
+            };
+            for (String key : new String[]{"dt", "ts", "ns"}) {
+                for (String text : texts) {
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, text);
+                    final String cells = "sum(CASE WHEN " + key + " = $1 THEN x END) a, sum(CASE WHEN " + key + " = '2024-01-01T00:00:00' THEN x END) b";
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN ($1 AS a, '2024-01-01T00:00:00' AS b))", "SELECT " + cells + " FROM n");
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN ($1 AS a, '2024-01-01T00:00:00' AS b) GROUP BY x) ORDER BY x",
+                            "SELECT x, " + cells + " FROM n WHERE " + key + " = $1 OR " + key + " = '2024-01-01T00:00:00' GROUP BY x ORDER BY x");
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN ($1 AS a))", "SELECT sum(CASE WHEN " + key + " = $1 THEN x END) a FROM n");
+                    if (text == null) {
+                        continue;
+                    }
+                    // the parser turns CASE WHEN key = constant into a switch, which reports errors of its own
+                    final String literal = "'" + text + "'";
+                    final String literalCell = "sum(CASE WHEN " + key + " = " + literal + " AND true THEN x END) a";
+                    final String literalCells = literalCell + ", sum(CASE WHEN " + key + " = '2024-01-01T00:00:00' AND true THEN x END) b";
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN (" + literal + " AS a, '2024-01-01T00:00:00' AS b))", "SELECT " + literalCells + " FROM n");
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN (" + literal + " AS a, '2024-01-01T00:00:00' AS b) GROUP BY x) ORDER BY x",
+                            "SELECT x, " + literalCells + " FROM n WHERE " + key + " = " + literal + " OR " + key + " = '2024-01-01T00:00:00' GROUP BY x ORDER BY x");
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + key + " IN (" + literal + " AS a) GROUP BY x) ORDER BY x",
+                            "SELECT x, " + literalCell + " FROM n WHERE " + key + " = " + literal + " GROUP BY x ORDER BY x");
+                    // = folds over a constant key, which then is the value the text spells
+                    final String constantKey = "'2024-01-01'::TIMESTAMP";
+                    assertSameOutcome("n PIVOT (sum(x) FOR " + constantKey + " IN (" + literal + " AS a, '2024-01-01T00:00:00' AS b))",
+                            "SELECT sum(CASE WHEN " + constantKey + " = " + literal + " AND true THEN x END) a, "
+                                    + "sum(CASE WHEN " + constantKey + " = '2024-01-01T00:00:00' AND true THEN x END) b FROM n");
+                    // a value an IN sub-query returns fails at the sub-query
+                    final String subquery = "n PIVOT (sum(x) FOR " + key + " IN (SELECT " + literal + " FROM long_sequence(1)))";
+                    Assert.assertEquals(subquery, outcome("SELECT " + literalCell + " FROM n").replace("error at " + literal, "error at SELECT"), outcome(subquery));
+                }
+            }
         });
     }
 
@@ -5011,6 +5123,13 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("CREATE TABLE us (s SYMBOL, sym SYMBOL)");
             assertExceptionNoLeakCheck("SELECT * FROM t JOIN us ON t.s = us.s WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW PIVOT (sum(px) FOR sym IN ('a', 'b'))",
                     137, "Ambiguous column [name=sym]");
+            // a joined master binds before the slaves, as master binds it and as the WINDOW JOIN alone binds it, unless
+            // the FOR filter must reject a slave read before the LATEST ON of the joined master
+            final String inputs = "(SELECT nope1, s, ts FROM t) t JOIN u ON t.s = u.s WINDOW JOIN (SELECT nope2, sym, px, ts FROM q) q ON (t.s = q.sym) "
+                    + "RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW";
+            assertExceptionNoLeakCheck("SELECT t.s, sum(q.px) FROM " + inputs, 35, "Invalid column: nope1");
+            assertExceptionNoLeakCheck("SELECT * FROM " + inputs + " PIVOT (sum(px) FOR s IN ('a', 'b'))", 22, "Invalid column: nope1");
+            assertExceptionNoLeakCheck("SELECT * FROM " + inputs + " LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR s IN ('a', 'b'))", 85, "Invalid column: nope2");
         });
     }
 
@@ -7699,6 +7818,34 @@ public class PivotTest extends AbstractSqlParserTest {
         assertSqlCursors(reference, pivot);
     }
 
+    /**
+     * Runs {@code factory} over the IN values {@code x} and {@code y}, bound to $1 and $2: it fails with {@code error}
+     * at {@code position} when one is given, and otherwise returns what {@code reference} returns.
+     */
+    private static void assertPivotSnap(RecordCursorFactory factory, String reference, double x, double y, @Nullable String error, int position)
+            throws SqlException {
+        bindVariableService.setDouble(0, x);
+        bindVariableService.setDouble(1, y);
+        if (error == null) {
+            final StringSink expected = new StringSink();
+            printSql(reference, expected);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+            }
+            return;
+        }
+        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("expected: " + error);
+        } catch (SqlException e) {
+            Assert.assertEquals(position, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), error);
+        }
+    }
+
+    private static void assertSameOutcome(String pivot, String reference) throws SqlException {
+        Assert.assertEquals(pivot, outcome(reference), outcome(pivot));
+    }
+
     private static String inListPivot(String key, int valueCount, boolean isFloating) {
         final StringBuilder sql = new StringBuilder("SELECT * FROM t PIVOT (sum(v) FOR ").append(key).append(" IN (");
         for (int i = 0; i < valueCount; i++) {
@@ -7708,6 +7855,29 @@ public class PivotTest extends AbstractSqlParserTest {
             sql.append(i).append(isFloating ? ".5" : "").append(" AS c").append(i);
         }
         return sql.append("))").toString();
+    }
+
+    /**
+     * The rows the query returns, without its header, or its error and the token the error points at.
+     */
+    private static String outcome(String sql) throws SqlException {
+        final StringSink rows = new StringSink();
+        try {
+            printSql(sql, rows);
+            return rows.toString().substring(rows.toString().indexOf('\n') + 1);
+        } catch (SqlException | ImplicitCastException | CairoException e) {
+            final FlyweightMessageContainer error = (FlyweightMessageContainer) e;
+            final int position = error.getPosition();
+            int end = position + 1;
+            if (sql.charAt(position) == '\'') {
+                end = sql.indexOf('\'', end) + 1;
+            } else {
+                while (end < sql.length() && " ,)".indexOf(sql.charAt(end)) < 0) {
+                    end++;
+                }
+            }
+            return "error at " + sql.substring(position, end) + ": " + error.getFlyweightMessage();
+        }
     }
 
     private static int preparedFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {

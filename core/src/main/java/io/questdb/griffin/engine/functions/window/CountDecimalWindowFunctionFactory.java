@@ -57,6 +57,11 @@ public class CountDecimalWindowFunctionFactory extends AbstractWindowFunctionFac
     }
 
     @Override
+    public boolean isNonNullRowCount() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

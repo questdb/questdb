@@ -45,7 +45,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
-import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -53,21 +52,15 @@ import io.questdb.std.ObjList;
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.TemporalJoinBinder.designateTimestampOffset;
 
-final class OrderBinder implements Mutable {
+final class OrderBinder {
     final ObjList<ExpressionNode> selectExpressions;
     private final BindContext ctx;
-    private final ExpressionNode normalizedCount = ExpressionNode.FACTORY.newInstance();
     private final SampleByBinder sampleByBinder;
 
     OrderBinder(BindContext ctx, SampleByBinder sampleByBinder, CompilerTemporaries temporaries) {
         this.ctx = ctx;
         this.sampleByBinder = sampleByBinder;
         this.selectExpressions = temporaries.nodes;
-    }
-
-    @Override
-    public void clear() {
-        normalizedCount.clear();
     }
 
     private static boolean isRepeatedColumn(ProjectPlan project, int columnId) {
@@ -325,8 +318,7 @@ final class OrderBinder implements Mutable {
     boolean isRowCountOrder(QueryColumn column, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            ctx.classifyRowCount(order, executionContext);
-            if (order.type != ExpressionNode.CONSTANT && !ctx.isRowCount(order)
+            if (order.type != ExpressionNode.CONSTANT && !ctx.isRowCount(order, executionContext)
                     && (order.type != ExpressionNode.LITERAL || FunctionBinder.qualifierEnd(order, null) >= 0
                     || !isNameSpelling(column.getName(), order.token))) {
                 return false;
@@ -450,7 +442,7 @@ final class OrderBinder implements Mutable {
     LogicalPlan bindRowCount(QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext) throws SqlException {
         final QueryColumn column = model.getColumns().getQuick(0);
         final ExpressionNode expression = column.getAst();
-        final FunctionExpression count = ctx.functionBinder.bindAggregate(rowCountCall(expression), input.getOutput(), sourceAlias(source), executionContext);
+        final FunctionExpression count = ctx.functionBinder.bindAggregate(ctx.rowCountCall(expression, executionContext), input.getOutput(), sourceAlias(source), executionContext);
         final AggregatePlan aggregate = ctx.aggregate(input, expression.position);
         aggregate.getAggregates().add(count);
         // The output keeps the SELECT name an enclosing query reads; the count factory names its column count under
@@ -462,7 +454,7 @@ final class OrderBinder implements Mutable {
             final SortPlan sort = ctx.planNodes.sorts.next().of(aggregate, source.getOrderByPosition());
             for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
                 final ExpressionNode order = source.getOrderBy().getQuick(i);
-                if (orderProjectionIndex(order, aggregate.getOutput(), 1) < 0 && !ctx.isRowCount(order)) {
+                if (orderProjectionIndex(order, aggregate.getOutput(), 1) < 0 && !ctx.isRowCount(order, executionContext)) {
                     throw new IllegalStateException("unresolved row count order");
                 }
                 if (i == 0) {
@@ -680,16 +672,6 @@ final class OrderBinder implements Mutable {
     ) {
         final int index = selected == null ? -1 : selectedOrderIndex(order, selected, input, source, aggregate);
         return index >= 0 ? index : earlierOrderIndex(order, orders, i);
-    }
-
-    /**
-     * The call without arguments in place of a call of one argument that counts every row, which counts the same rows,
-     * see {@link BindContext#isConstantRowCount}; any other expression as it is. The parser's expression stays
-     * unchanged.
-     */
-    ExpressionNode rowCountCall(ExpressionNode expression) {
-        return ctx.isConstantRowCount(expression)
-                ? normalizedCount.of(ExpressionNode.FUNCTION, expression.token, expression.precedence, expression.position) : expression;
     }
 
     /**

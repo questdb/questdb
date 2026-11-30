@@ -359,11 +359,11 @@ final class DecorrelationContext implements Mutable {
     BoundExpression caseWhen(BoundExpression condition, BoundExpression then, BoundExpression otherwise, OutputSchema input, int position)
             throws SqlException {
         final ObjList<BoundExpression> arguments = context.getCallArguments();
-        arguments.clear();
+        final int base = arguments.size();
         arguments.add(condition);
         arguments.add(then);
         arguments.add(otherwise);
-        return context.bindCall("case", position, input);
+        return context.bindCall("case", position, base, input);
     }
 
     void collectColumnIds(BoundExpression expression, IntList sink) {

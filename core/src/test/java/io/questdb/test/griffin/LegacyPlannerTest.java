@@ -456,6 +456,15 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             \t10.0
                             \t20.0
                             """);
+            // so does an IN list with such a key, the scan of its values, which frees no frame when it fails
+            assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
+                    "SELECT sym, val FROM tc WHERE ts >= owned_long(0)::TIMESTAMP AND sym IN (null, 'A')",
+                    "CoveringIndex backup: true", """
+                            sym\tval
+                            \t10.0
+                            \t20.0
+                            A\t30.0
+                            """);
             assertConstructorFailureClosesOnce(config, faultEngine, context, fixture,
                     "SELECT * FROM ti WHERE ts >= owned_long(0)::TIMESTAMP",
                     "Interval forward scan on: ti", """
@@ -464,7 +473,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             2024-01-02T00:00:00.000000Z\tb\t2
                             2024-01-03T00:00:00.000000Z\ta\t3
                             """);
-            // the key column orders the index scan of one partition
+            // the key column orders the index scan of one partition, which owns no function this fault could leak
             try (SqlCompiler compiler = faultEngine.getSqlCompiler()) {
                 final String sql = "SELECT * FROM ti WHERE ts IN '2024-01-03' AND s = 'a' ORDER BY s";
                 TestUtils.assertContains(printSql(compiler, context, "EXPLAIN " + sql), "DeferredSingleSymbolFilterPageFrame");
@@ -534,6 +543,25 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                 spec.scanDirection = RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
                 fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
                 assertLegacyRows(sql, "ts\tk\tid\n");
+            }
+        });
+    }
+
+    @Test
+    public void testConstructorFailureClosesNestedLoopLeftAndRightJoinSidesOnce() throws Exception {
+        // the NULL record of the outer side reads its metadata before the join takes its sides and filter over
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(LegacyPlannerImpl.getFunctionFactoryCache(engine));
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                fixture.table("id", ColumnType.LONG);
+                fixture.table("v", ColumnType.LONG);
+                for (String join : new String[]{"LEFT", "RIGHT"}) {
+                    final String sql = "SELECT a.id, b.v FROM owned_table(0) a " + join + " JOIN owned_table(1) b ON a.id < b.v";
+                    TestUtils.assertContains(printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql), "Nested Loop " + (join.equals("LEFT") ? "Left" : "Right") + " Join");
+                    fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
+                    assertLegacyRows(sql, "id\tv\n");
+                }
             }
         });
     }
@@ -792,7 +820,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     public void testSampleByFillSortsMatchTheNewPlanner() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // a GROUP BY that does not stream delivers its buckets out of order, so the fill sorts them
+            // a GROUP BY that does not stream delivers its buckets out of order, so the fill sorts them; this checks the
+            // rows of each strategy, not its hand-over of the GROUP BY on failure, a second close of which is idempotent
             sqlExecutionContext.setStreamGroupByEnabled(false);
             final String sql = "SELECT ts, s, sum(d) FROM t SAMPLE BY 1h FILL(NULL) ORDER BY ts, s";
             final String[][] strategies = {
@@ -932,7 +961,15 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         // method of the same name.
         final Path root = mainSources();
         final Path legacy = root.resolve("legacy");
-        final Pattern legacyOnly = Pattern.compile("(?:\\.|::)\\s*(isLegacyStableWithinExecution|supportsNegativeLimitPageFrame)\\b");
+        // a qualified call or method reference, or an unqualified call, which no boolean return type declares
+        final String names = "isLegacyStableWithinExecution|supportsNegativeLimitPageFrame";
+        final Pattern legacyOnly = Pattern.compile("(?:\\.|::)\\s*(" + names + ")\\b|(?<![\\w$.:])(?<!\\bboolean\\s{1,40})(" + names + ")\\s*\\(");
+        for (String call : new String[]{"f.isLegacyStableWithinExecution()", "F::supportsNegativeLimitPageFrame", "return isLegacyStableWithinExecution();",
+                "x && supportsNegativeLimitPageFrame ()"}) {
+            Assert.assertTrue(call, legacyOnly.matcher(call).find());
+        }
+        Assert.assertFalse(legacyOnly.matcher("public boolean isLegacyStableWithinExecution() {").find());
+        Assert.assertFalse(legacyOnly.matcher("default boolean\n    supportsNegativeLimitPageFrame() {").find());
         final StringSink violations = new StringSink();
         int delegations = 0;
         try (Stream<Path> files = Files.walk(root)) {
@@ -941,11 +978,12 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                 final Matcher call = legacyOnly.matcher(source);
                 while (call.find()) {
                     final String method = enclosingMethod(source, call.start());
-                    if (call.group(1).equals(method)) {
+                    final String called = call.group(1) != null ? call.group(1) : call.group(2);
+                    if (called.equals(method)) {
                         delegations++;
                     } else {
                         violations.put(root.relativize(file).toString().replace(File.separatorChar, '/'))
-                                .put(" calls ").put(call.group(1)).put(" in ").put(method).put('\n');
+                                .put(" calls ").put(called).put(" in ").put(method).put('\n');
                     }
                 }
             }
@@ -1165,6 +1203,38 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             ts\tv
                             2024-01-02T03:20:00.000000Z\t16
                             """);
+            // a table function read as a value is stable within an execution only when its factory is, as a sub-query is
+            assertQuery("SELECT ts, sum(v) FROM si WHERE v > generate_series(1, 1) SAMPLE BY 1h")
+                    .assertsPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: v [thread-safe] > cursor\s
+                                    generate_series start: 1 end: 1 step: 1L
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: si
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM si WHERE v > long_sequence(1) SAMPLE BY 1h")
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('1h',ts)]
+                              values: [sum(v)]
+                              filter: v [thread-safe] > cursor\s
+                                long_sequence count: 1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: si
+                            """);
+            // an unstable bound declines pruning only once both ends of a BETWEEN resolve, so a NULL end still empties it
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) BETWEEN (SELECT rnd_timestamp('2024-01-01'::TIMESTAMP, '2024-01-02'::TIMESTAMP, 0)) AND NULL::TIMESTAMP")
+                    .assertsPlan("Empty table\n");
+            assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) BETWEEN NULL::TIMESTAMP AND (SELECT rnd_timestamp('2024-01-01'::TIMESTAMP, '2024-01-02'::TIMESTAMP, 0))")
+                    .assertsPlan("Empty table\n");
             // a sub-query that returns no timestamp bounds nothing
             assertQuery("SELECT * FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(ts)::STRING FROM su)")
                     .withPlanContaining("Frame forward scan on: si")

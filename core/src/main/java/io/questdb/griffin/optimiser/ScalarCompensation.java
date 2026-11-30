@@ -441,7 +441,7 @@ final class ScalarCompensation implements Mutable {
         final int index = markedScalars.indexOf(project);
         assert index > -1 : "the scalar projection carries no row marker";
         return ctx.caseWhen(planNodes.columns.next().of(scalarMarkerIds.getQuick(index), ColumnType.BOOLEAN, position), value,
-                planNodes.constants.next().ofBoolean(true, position), input, position);
+                context.bindEmptyGroupValue(EmptyGroupValue.TRUE, value.getDataType(), position, input), input, position);
     }
 
     /**
@@ -460,10 +460,11 @@ final class ScalarCompensation implements Mutable {
 
     private BoundExpression limitBound(BoundReading reading, BoundExpression limit, long nullLimit, OutputSchema input) throws SqlException {
         final int position = limit.getPosition();
-        context.getCallArguments().clear();
-        context.getCallArguments().add(limit);
-        context.getCallArguments().add(planNodes.constants.next().ofLong(nullLimit, position));
-        return context.bindCall(reading.function, position, input);
+        final ObjList<BoundExpression> arguments = context.getCallArguments();
+        final int base = arguments.size();
+        arguments.add(limit);
+        arguments.add(planNodes.constants.next().ofLong(nullLimit, position));
+        return context.bindCall(reading.function, position, base, input);
     }
 
     private BoundExpression limitComparison(CharSequence operator, BoundReading reading, BoundExpression limit, long nullLimit, BoundExpression rank,

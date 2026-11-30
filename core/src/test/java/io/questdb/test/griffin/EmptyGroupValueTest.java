@@ -55,6 +55,7 @@ import org.junit.Test;
 import java.util.HashMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /**
  * Checks what group by factories declare an aggregate reports over a group of no rows, see
@@ -156,10 +157,10 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
 
     @Test
     public void testEveryGroupByOverloadOfANameDeclaresWhetherItCountsNonNullRows() {
-        Assert.assertEquals(
-                "{count=true}",
-                declared(engine.getFunctionFactoryCache(), FunctionFactory::isNonNullRowCount, false).toString()
-        );
+        final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+        Assert.assertEquals("{count=true}", declared(cache, FunctionFactory::isNonNullRowCount, false, FunctionFactory::isGroupBy, FunctionFactory::isWindow).toString());
+        // the binder classifies a window count by the window overload it binds to
+        Assert.assertEquals("{count=true}", declared(cache, FunctionFactory::isNonNullRowCount, false, FunctionFactory::isWindow, FunctionFactory::isGroupBy).toString());
     }
 
     @Test
@@ -237,7 +238,11 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
                     // the aggregate rejects these arguments
                     continue;
                 }
-                final String mergeName = merge.getMergeFunctionName();
+                final String mergeName = switch (merge) {
+                    case MIN -> "min";
+                    case MAX -> "max";
+                    default -> "sum";
+                };
                 switch (merge) {
                     case SUM, MIN, MAX -> assertSameRows(compiler, context, call,
                             "SELECT " + castTo(mergeName + "(v)", type) + " v FROM (" + parts + ')', aggregate);
@@ -336,21 +341,28 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
 
     // 2_700 rows in two partitions of many page frames, a seventh of their nullable values NULL, with a part p of
     // 900 consecutive rows; every key of the decimal columns occurs as often, so their average is exact.
+
+    /**
+     * Creates czw_traits of 2_700 rows over three parts, by p, whose nullable columns hold NULL in every seventh row and
+     * in the first and the last row of each part, so that a first or last row tells first() from first_not_null(). The
+     * rnd_* columns read a seeded, printed random.
+     */
     private static void createTraitRows(SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        context.setRandom(TestUtils.generateRandom(LOG));
         execute(compiler, "CREATE TABLE czw_traits (" + GroupByCallSweep.PRICES_COLUMNS + ", p INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
         execute(compiler, """
                 INSERT INTO czw_traits SELECT
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE 'k' || (x % 5) END, x % 2 = 0, (x % 100)::BYTE, (x % 1000)::SHORT, rnd_char(),
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::INT END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE x * 3 END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::FLOAT END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::DOUBLE END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000 + (x % 100) * 86_400_000)::DATE END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000 + x * 1_000_000)::TIMESTAMP END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_704_067_200_000_000_000 + x * 1_000)::TIMESTAMP_NS END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE 's' || (x % 100) END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE ('v' || (x % 100))::VARCHAR END,
-                    CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 1000)::LONG256 END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE 'k' || (x % 5) END, x % 2 = 0, (x % 100)::BYTE, (x % 1000)::SHORT, rnd_char(),
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::INT END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE x * 3 END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::FLOAT END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::DOUBLE END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000 + (x % 100) * 86_400_000)::DATE END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000_000 + x * 1_000_000)::TIMESTAMP END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (1_704_067_200_000_000_000 + x * 1_000)::TIMESTAMP_NS END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE 's' || (x % 100) END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE ('v' || (x % 100))::VARCHAR END,
+                    CASE WHEN x % 7 = 0 OR x % 900 IN (0, 1) THEN NULL ELSE (x % 1000)::LONG256 END,
                     rnd_uuid4(), rnd_ipv4(), rnd_geohash(5), rnd_geohash(10), rnd_geohash(20), rnd_geohash(40), rnd_bin(4, 4, 0),
                     ARRAY[x::DOUBLE, 2.0],
                     (x % 9)::DECIMAL(2,1), (x % 9)::DECIMAL(4,1), (x % 9)::DECIMAL(9,2), (x % 9)::DECIMAL(18,2),
@@ -365,6 +377,21 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
      * of the name declares the same one and that no other factory declares any value but {@code none}.
      */
     private static <T> TreeMap<String, T> declared(FunctionFactoryCache cache, java.util.function.Function<FunctionFactory, T> property, T none) {
+        return declared(cache, property, none, FunctionFactory::isGroupBy, factory -> false);
+    }
+
+    /**
+     * Reads the property each name of the factories of {@code family} declares, other than {@code none}, checking that
+     * every overload of the name in the family declares the same one and that no factory but those of the family and
+     * of {@code checkedElsewhere} declares any value but {@code none}.
+     */
+    private static <T> TreeMap<String, T> declared(
+            FunctionFactoryCache cache,
+            java.util.function.Function<FunctionFactory, T> property,
+            T none,
+            Predicate<FunctionFactory> family,
+            Predicate<FunctionFactory> checkedElsewhere
+    ) {
         final TreeMap<String, T> declared = new TreeMap<>();
         final TreeMap<String, T> groupBy = new TreeMap<>();
         cache.getFactories().forEach((name, descriptors) -> {
@@ -372,8 +399,10 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
                 final FunctionFactoryDescriptor descriptor = descriptors.getQuick(i);
                 final FunctionFactory factory = descriptor.getFactory();
                 final T value = property.apply(factory);
-                if (!factory.isGroupBy()) {
-                    Assert.assertEquals(factory.getSignature(), none, value);
+                if (!family.test(factory)) {
+                    if (!checkedElsewhere.test(factory)) {
+                        Assert.assertEquals(factory.getSignature(), none, value);
+                    }
                     continue;
                 }
                 final T previous = groupBy.put(descriptor.getName(), value);

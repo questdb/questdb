@@ -664,12 +664,29 @@ final class AggregateBinder implements Mutable {
         if (!ctx.isAggregate(expression)) {
             return false;
         }
-        ctx.classifyRowCount(expression, executionContext);
         // Without deduplication, an aggregate that also occurs inside an expression still shares its slot.
-        if (findAggregate(expression) < 0 || !isDeduplicationAllowed && !isNested && !hasNestedAggregate(expression)) {
+        if (findAggregate(expression, ctx.isRowCount(expression, executionContext)) < 0 || !isDeduplicationAllowed && !isNested && !hasNestedAggregate(expression)) {
             ctx.scope().addAggregateNode(expression);
         }
         return true;
+    }
+
+    /**
+     * The index of the aggregate of the block that is {@code expression} or computes the same value, given whether
+     * {@code expression} counts every row of its group.
+     */
+    private int findAggregate(ExpressionNode expression, boolean isRowCount) {
+        final BindScope scope = ctx.scope();
+        final int index = scope.findAggregateNode(expression);
+        if (index >= 0 || !isRowCount) {
+            return index;
+        }
+        for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
+            if (ctx.isCollectedRowCount(scope.aggregateNodes.getQuick(i))) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1810,10 +1827,10 @@ final class AggregateBinder implements Mutable {
             final ExpressionNode expression = scope.aggregateNodes.getQuick(i);
             final BoundExpression bound;
             if (isCountDistinctRewritten) {
-                ctx.functionBinder.getCallArguments().clear();
-                bound = ctx.functionBinder.bindCall("count", expression.position, aggregateScope, executionContext);
+                bound = ctx.functionBinder.bindCall("count", expression.position, ctx.functionBinder.getCallArguments().size(), aggregateScope,
+                        executionContext);
             } else {
-                final ExpressionNode call = orderBinder.rowCountCall(expression);
+                final ExpressionNode call = ctx.rowCountCall(expression, executionContext);
                 bound = isGroupingCall(call)
                         ? bindGroupingCall(call, model, source, aggregate, aggregateScope, executionContext)
                         : ctx.functionBinder.bindGroupByExpression(call, aggregateScope, sourceAlias(source), executionContext);
@@ -2025,21 +2042,12 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * The index of the aggregate of the block that is {@code expression} or computes the same value: the same node, an
-     * equal expression tree, or another row count, see {@link BindContext#isRowCount}; -1 when there is none.
+     * The index of the aggregate of the block that is {@code expression}, an aggregate the block collected, or computes
+     * the same value: the same node, an equal expression tree, or another row count, see
+     * {@link BindContext#isCollectedRowCount}; -1 when there is none.
      */
     int findAggregate(ExpressionNode expression) {
-        final BindScope scope = ctx.scope();
-        final int index = scope.findAggregateNode(expression);
-        if (index >= 0 || !ctx.isRowCount(expression)) {
-            return index;
-        }
-        for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
-            if (ctx.isRowCount(scope.aggregateNodes.getQuick(i))) {
-                return i;
-            }
-        }
-        return -1;
+        return findAggregate(expression, ctx.isCollectedRowCount(expression));
     }
 
     int findGroupingExpression(ExpressionNode expression, QueryModel source, GroupingPlan aggregate) throws SqlException {

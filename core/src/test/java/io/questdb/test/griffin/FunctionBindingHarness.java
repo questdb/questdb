@@ -232,9 +232,12 @@ public final class FunctionBindingHarness implements Closeable {
         return binder.bindCall(name, position, args, input, executionContext);
     }
 
-    public BoundExpression bindCall(CharSequence name, int position, ObjList<? extends BoundExpression> args, int lo, int hi, OutputSchema input,
-                                    SqlExecutionContext executionContext) throws SqlException {
-        return binder.bindCall(name, position, args, lo, hi, input, executionContext);
+    public BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
+        return binder.bindCall(name, position, base, input, executionContext);
+    }
+
+    public ObjList<BoundExpression> getCallArguments() {
+        return binder.getCallArguments();
     }
 
     public BoundExpression bindEmptyGroupValue(FunctionFactory.EmptyGroupValue value, int type, OutputSchema input, SqlExecutionContext executionContext)

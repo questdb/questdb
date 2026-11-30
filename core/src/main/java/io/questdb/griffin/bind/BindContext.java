@@ -26,9 +26,11 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
@@ -51,6 +53,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -105,7 +108,7 @@ final class BindContext implements Mutable {
     final ObjectPool<WindowExpression> windowSyntax;
     // whether each call of rowCountCalls counts every row, see classifyRowCount()
     private final BoolList rowCountAnswers = new BoolList();
-    // the calls of one argument classifyRowCount() classified in this compile
+    // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
     private final BindScopeStack scopes;
     /**
@@ -315,6 +318,24 @@ final class BindContext implements Mutable {
         return scope;
     }
 
+    /**
+     * Whether a count reads the constant it receives as NULL: the constant's NULL or, for a CHAR, which has no NULL of
+     * its own, char 0, which the text a text parameter reads a CHAR as does not hold. A count read as not counting
+     * every row still counts its rows itself, so the answer only ever errs toward counting them.
+     */
+    private static boolean isCountedAsNull(ConstantExpression argument) {
+        return argument.isNull() || ColumnType.tagOf(argument.getDataType()) == ColumnType.CHAR && argument.getLongValue() == 0;
+    }
+
+    /**
+     * Whether {@code count}, a call of one argument, counts the rows in which its argument is not NULL, see
+     * {@link FunctionFactory#isNonNullRowCount()}, and receives a constant other than NULL, see {@link #isCountedAsNull}.
+     */
+    private static boolean isNonNullCount(FunctionExpression count) {
+        return count.getOverload().getFactory().isNonNullRowCount() && count.argumentAt(0) instanceof ConstantExpression argument
+                && !isCountedAsNull(argument);
+    }
+
     void addProjection(ProjectPlan project, BoundExpression expression, OutputSchema nestedSchema, CharSequence requestedName, boolean isVisible) {
         project.getExpressions().add(expression);
         if (expression instanceof ColumnExpression column) {
@@ -381,29 +402,6 @@ final class BindContext implements Mutable {
     /**
      * The conjunction of the predicates, either of which may be absent, at the position of the right one.
      */
-    /**
-     * Classifies {@code call}, in a window or not, for {@link #isConstantRowCount} and {@link #isRowCount}: a call of
-     * one argument counts every row of its group, as the call without arguments does, when the overloads of its name
-     * count the rows in which no argument is NULL, see {@link FunctionFactoryDescriptor#isRowCount()}, and its argument
-     * binds to a constant other than NULL. The argument binds over no columns, as a constant reads none, and the binding
-     * is dropped again; an argument that reads a column, a bind variable, a sub-query, an aggregate or a window is no
-     * constant. Each call binds its argument once in a compile.
-     */
-    void classifyRowCount(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
-        if (call == null || call.type != ExpressionNode.FUNCTION || call.paramCount != 1 || rowCountIndex(call) > -1) {
-            return;
-        }
-        boolean isRowCount = false;
-        if (isRowCountName(call.token) && isInputFree(call.rhs)) {
-            final int mark = preparedFunctions.mark();
-            isRowCount = functionBinder.bind(call.rhs, emptySchema, null, executionContext) instanceof ConstantExpression constant
-                    && !constant.isNull();
-            preparedFunctions.closeSince(mark, null);
-        }
-        rowCountCalls.add(call);
-        rowCountAnswers.add(isRowCount);
-    }
-
     ExpressionNode combinePredicates(ExpressionNode left, ExpressionNode right) {
         if (left == null) {
             return right;
@@ -529,12 +527,24 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Whether {@code call}, in a window or not, is a call of one argument that counts every row of its group, as
-     * {@link #classifyRowCount} found.
+     * Whether {@code expression}, an aggregate outside a window that the block collected, counts every row of its
+     * group, see {@link #isRowCount}: the block classifies each aggregate it collects.
      */
-    boolean isConstantRowCount(ExpressionNode call) {
-        final int index = rowCountIndex(call);
+    boolean isCollectedRowCount(ExpressionNode expression) {
+        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null || expression.paramCount > 1) {
+            return false;
+        }
+        final int index = rowCountIndex(expression);
+        assert index > -1 : "a collected aggregate is classified as it is collected";
         return index > -1 && rowCountAnswers.get(index);
+    }
+
+    /**
+     * Whether {@code call}, in a window or not, is a call of one argument that counts every row of its group or
+     * window, as the call without arguments does, see {@link #classifyRowCount}.
+     */
+    boolean isConstantRowCount(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
+        return call.paramCount == 1 && classifyRowCount(call, executionContext);
     }
 
     boolean isCursorCall(ExpressionNode node) {
@@ -542,15 +552,10 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Whether {@code expression}, outside a window, counts every row of its group: a call without arguments that counts
-     * the rows, see {@link FunctionFactoryDescriptor#isRowCount()}, or a call of one argument that does as
-     * {@link #classifyRowCount} found.
+     * Whether {@code expression}, outside a window, counts every row of its group, see {@link #classifyRowCount}.
      */
-    boolean isRowCount(ExpressionNode expression) {
-        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null) {
-            return false;
-        }
-        return expression.paramCount == 0 ? isRowCountName(expression.token) : isConstantRowCount(expression);
+    boolean isRowCount(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
+        return expression.windowExpression == null && classifyRowCount(expression, executionContext);
     }
 
     /**
@@ -647,6 +652,18 @@ final class BindContext implements Mutable {
         // In particular, never enlarge a DISTINCT or set-operation tuple.
     }
 
+    /**
+     * The call without arguments in place of {@code expression}, an aggregate of one argument that counts every row,
+     * which counts the same rows, see {@link #isConstantRowCount}; any other expression as it is. The parser's
+     * expression stays unchanged.
+     */
+    ExpressionNode rowCountCall(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
+        if (expression.windowExpression != null || !isConstantRowCount(expression, executionContext)) {
+            return expression;
+        }
+        return bindingExpressions.next().of(ExpressionNode.FUNCTION, expression.token, expression.precedence, expression.position);
+    }
+
     BindScope scope() {
         return scopes.current();
     }
@@ -695,6 +712,75 @@ final class BindContext implements Mutable {
     }
 
     /**
+     * Binds {@code call}, a window call over no columns, in the window of every row, which no partition, order or
+     * frame narrows: its overload, as the resolver selects it, is the same in any window.
+     */
+    private FunctionExpression bindOverAllRows(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
+        assert executionContext.getWindowContext().isEmpty() : "a window call classifies outside the binding of a window";
+        executionContext.configureWindowContext(null, null, null, false, RecordCursorFactory.SCAN_DIRECTION_OTHER, -1,
+                WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 0, 0, Long.MAX_VALUE, (char) 0, 0, 0,
+                WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.UNDEFINED, false, 0);
+        try {
+            return functionBinder.bindWindow(call, emptySchema, null, executionContext);
+        } finally {
+            executionContext.clearWindowContext();
+        }
+    }
+
+    /**
+     * Classifies {@code call}, in a window or not, once in a compile: it counts every row of its group or window when
+     * the overload that the call binds to counts the rows in which no argument is NULL, see
+     * {@link FunctionFactory#isNonNullRowCount()}, and either takes no argument, see
+     * {@link FunctionFactoryDescriptor#isRowCount()}, or receives a constant other than NULL, as the overload reads it
+     * after any implicit conversion. A call that reads a column, a bind variable, a sub-query, an aggregate or a window
+     * receives no constant. BOOLEAN, which no such overload takes, has no NULL, so a BOOLEAN constant counts every row
+     * as a literal TRUE or FALSE always has. The call binds over no columns, and the binding is dropped again.
+     */
+    private boolean classifyRowCount(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
+        if (call == null || call.type != ExpressionNode.FUNCTION || call.paramCount > 1) {
+            return false;
+        }
+        final int index = rowCountIndex(call);
+        if (index > -1) {
+            return rowCountAnswers.get(index);
+        }
+        boolean isRowCount = false;
+        if (hasNonNullRowCountOverload(call.token) && isInputFree(call.rhs)) {
+            final int mark = preparedFunctions.mark();
+            try {
+                final BoundExpression argument = call.paramCount == 0 ? null : functionBinder.bind(call.rhs, emptySchema, null, executionContext);
+                if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
+                    isRowCount = argument instanceof ConstantExpression;
+                } else {
+                    final FunctionExpression count = call.windowExpression == null
+                            ? functionBinder.bindAggregate(call, emptySchema, null, executionContext)
+                            : bindOverAllRows(call, executionContext);
+                    isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count);
+                }
+            } finally {
+                preparedFunctions.closeSince(mark, null);
+            }
+        }
+        rowCountCalls.add(call);
+        rowCountAnswers.add(isRowCount);
+        return isRowCount;
+    }
+
+    /**
+     * Whether an overload of {@code name} counts the rows in which no argument is NULL, see
+     * {@link FunctionFactory#isNonNullRowCount()}; only a call of such a name can count every row.
+     */
+    private boolean hasNonNullRowCountOverload(CharSequence name) {
+        final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList(name);
+        for (int i = 0, n = overloads == null ? 0 : overloads.size(); i < n; i++) {
+            if (overloads.getQuick(i).getFactory().isNonNullRowCount()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether {@code expression} binds over no columns: it reads no column, bind variable or sub-query, and computes
      * no aggregate or window, none of which binds to a constant.
      */
@@ -714,24 +800,11 @@ final class BindContext implements Mutable {
         return true;
     }
 
-    /**
-     * Whether the overloads of {@code name} count the rows of a group in which no argument is NULL: its overload without
-     * arguments counts every row, see {@link FunctionFactoryDescriptor#isRowCount()}.
-     */
-    private boolean isRowCountName(CharSequence name) {
-        final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList(name);
-        for (int i = 0, n = overloads == null ? 0 : overloads.size(); i < n; i++) {
-            if (overloads.getQuick(i).isRowCount()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private int rowCountIndex(ExpressionNode call) {
         for (int i = 0, n = rowCountCalls.size(); i < n; i++) {
             final ExpressionNode classified = rowCountCalls.getQuick(i);
-            if (classified == call || ExpressionNode.compareNodesExact(classified, call)) {
+            if (classified == call || (classified.windowExpression == null) == (call.windowExpression == null)
+                    && ExpressionNode.compareNodesExact(classified, call)) {
                 return i;
             }
         }

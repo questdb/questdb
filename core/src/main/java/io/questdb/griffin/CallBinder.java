@@ -50,9 +50,11 @@ public interface CallBinder {
     ) throws SqlException;
 
     /**
-     * Binds the call over {@link #getCallArguments()}, which it then empties.
+     * Binds the call over the arguments {@link #getCallArguments()} stacks from {@code base} on, which it then pops. A
+     * caller pushes the arguments of its call above the size it read as {@code base}, so a call that binds while the
+     * arguments of another stack, as an argument of it does, stacks its own above them.
      */
-    BoundExpression bindCall(CharSequence name, int position, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
+    BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 
     /**
      * Binds the call over the two arguments.
@@ -84,7 +86,8 @@ public interface CallBinder {
     ConstantExpression constant(Function function, int position);
 
     /**
-     * The arguments the next {@link #bindCall(CharSequence, int, OutputSchema, SqlExecutionContext)} binds.
+     * The stack of the arguments of the calls being bound, see
+     * {@link #bindCall(CharSequence, int, int, OutputSchema, SqlExecutionContext)}.
      */
     ObjList<BoundExpression> getCallArguments();
 }

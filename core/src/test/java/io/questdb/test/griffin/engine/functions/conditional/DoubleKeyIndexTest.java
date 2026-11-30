@@ -43,6 +43,8 @@ import java.util.function.IntToDoubleFunction;
 public class DoubleKeyIndexTest {
     private static final Log LOG = LogFactory.getLog(DoubleKeyIndexTest.class);
     private static final double TOL = Numbers.DOUBLE_TOLERANCE;
+    // the values hasCommonKey() scans each way from the middle of two keys, in each of its steps
+    private static final int COMMON_KEY_SCAN = 32;
     // 0, where truncation widens cell 0; 2^19, from which equality is exact; 2^30, from which the
     // index hashes bits; small values a cell or two from 0; and the extremes
     private static final double[] ANCHORS = {
@@ -288,37 +290,34 @@ public class DoubleKeyIndexTest {
         return points;
     }
 
-    // The bound in the direction of the doubles that = finds equal to a non-NULL value, which form a range: a binary
-    // search over the doubles in their order, between the value and one past four tolerances from it.
-    private static double equalBound(double value, boolean isUp) {
-        long equal = orderOf(value);
-        long unequal = orderOf(isUp ? Math.nextUp(value + 4 * TOL) : Math.nextDown(value - 4 * TOL));
-        while (Math.abs(unequal - equal) > 1) {
-            final long middle = equal + (unequal - equal) / 2;
-            if (Numbers.equals(valueOf(middle), value)) {
-                equal = middle;
-            } else {
-                unequal = middle;
-            }
-        }
-        return valueOf(equal);
-    }
-
+    /**
+     * Whether a DOUBLE, or a FLOAT where {@code isFloat} holds, equals both {@code a} and {@code b}, by a scan of the
+     * values around the middle of the two, which is where the values = finds equal to both lie: the ulps of the middle
+     * and the ulps of the larger of the two, in which = rounds its differences, each up to a few dozen either way, and,
+     * for a FLOAT, the floats next to each of those values.
+     */
     private static boolean hasCommonKey(double a, double b, boolean isFloat) {
-        // a value equals each of the two within the tolerance, a few ulps of rounding aside
         if (Numbers.isNull(a) || Numbers.isNull(b) || !(Math.abs(a - b) <= 4 * TOL)) {
             return false;
         }
-        final double lo = Math.max(equalBound(a, false), equalBound(b, false));
-        final double hi = Math.min(equalBound(a, true), equalBound(b, true));
-        if (!isFloat) {
-            return lo <= hi;
+        final double middle = a / 2 + b / 2;
+        final double[] steps = {Math.ulp(middle), Math.ulp(Math.max(Math.abs(a), Math.abs(b)))};
+        for (double step : steps) {
+            for (int k = -COMMON_KEY_SCAN; k <= COMMON_KEY_SCAN; k++) {
+                final double value = middle + k * step;
+                if (isFloat) {
+                    final float nearest = (float) value;
+                    for (float f : new float[]{Math.nextDown(nearest), nearest, Math.nextUp(nearest)}) {
+                        if (Numbers.equals(f, a) && Numbers.equals(f, b)) {
+                            return true;
+                        }
+                    }
+                } else if (Numbers.equals(value, a) && Numbers.equals(value, b)) {
+                    return true;
+                }
+            }
         }
-        float lowest = (float) lo;
-        if (lowest < lo) {
-            lowest = Math.nextUp(lowest);
-        }
-        return lowest <= hi;
+        return false;
     }
 
     // A lookup must compare a value with a few slots however many keys there are. The bounds sit
@@ -365,16 +364,6 @@ public class DoubleKeyIndexTest {
             }
         }
         return -1;
-    }
-
-    // the doubles in ascending order as longs, -0.0 and 0.0 alike
-    private static long orderOf(double value) {
-        final long bits = Double.doubleToRawLongBits(value);
-        return bits < 0 ? Long.MIN_VALUE - bits : bits;
-    }
-
-    private static double valueOf(long order) {
-        return Double.longBitsToDouble(order < 0 ? Long.MIN_VALUE - order : order);
     }
 
     // whole numbers, decimals, values a few tolerances or ulps from an anchor, values just over
