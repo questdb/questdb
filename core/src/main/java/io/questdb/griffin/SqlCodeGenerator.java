@@ -524,6 +524,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
+    // Complexity cutoff for dropping a DIRECT scan-filter copy (see ExpressionNode.SCAN_FILTER_COPY_DIRECT).
+    // Cheap predicates (comparisons, arithmetic, casts, SWAR LIKE, length, static-symbol regex) sit well
+    // below Function.COMPLEXITY_GEO (30); expensive per-row operations (geo_distance, regex, regexp_replace,
+    // md5/sha, json_extract) sit at or above it and stay post-join only.
+    private static final int SCAN_FILTER_COPY_MAX_COMPLEXITY = Function.COMPLEXITY_GEO;
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
     public static boolean ALLOW_FUNCTION_MEMOIZATION = true;
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
@@ -542,6 +547,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer = new CompiledFilterIRSerializer();
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+    // Output AST of the most recent compilePrunedScanFilter() call, read immediately by its caller.
+    private ExpressionNode lastPrunedFilterExpr;
+    private boolean prunedDirectScanFilterCopy;
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
@@ -784,6 +792,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void clear() {
+        lastPrunedFilterExpr = null;
+        prunedDirectScanFilterCopy = false;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
         }
@@ -2216,16 +2226,27 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // True when the WHERE clause is a copy that SqlOptimiser made of a conjunct before a master-nulling join,
-    // see ExpressionNode.isScanFilterCopy, or ANDs one with other conjuncts.
+    // see ExpressionNode.scanFilterCopyKind, or ANDs one with other conjuncts.
     private static boolean hasScanFilterCopy(@Nullable ExpressionNode node) {
         if (node == null) {
             return false;
         }
-        if (node.isScanFilterCopy) {
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
             return true;
         }
         return node.type == OPERATION && isAndKeyword(node.token)
                 && (hasScanFilterCopy(node.lhs) || hasScanFilterCopy(node.rhs));
+    }
+
+    private static boolean hasScanFilterCopyOfKind(@Nullable ExpressionNode node, byte kind) {
+        if (node == null) {
+            return false;
+        }
+        if (node.scanFilterCopyKind == kind) {
+            return true;
+        }
+        return node.type == OPERATION && isAndKeyword(node.token)
+                && (hasScanFilterCopyOfKind(node.lhs, kind) || hasScanFilterCopyOfKind(node.rhs, kind));
     }
 
     // SymbolTranslatingRecord translates each column it reads through the symbol table of one partner column.
@@ -2578,16 +2599,38 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         };
     }
 
-    // Returns the WHERE clause without the conjuncts that ExpressionNode.isScanFilterCopy marks, or null when
-    // it holds no other conjunct. It rewires the AND nodes of the clause, which the caller owns.
+    // Returns the WHERE clause without the conjuncts that ExpressionNode.scanFilterCopyKind marks, or null
+    // when it holds no other conjunct. It rewires the AND nodes of the clause, which the caller owns.
     @Nullable
     private static ExpressionNode removeScanFilterCopies(@Nullable ExpressionNode node) {
-        if (node == null || node.isScanFilterCopy) {
+        if (node == null || node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
             return null;
         }
         if (node.type == OPERATION && isAndKeyword(node.token)) {
             final ExpressionNode lhs = removeScanFilterCopies(node.lhs);
             final ExpressionNode rhs = removeScanFilterCopies(node.rhs);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            node.lhs = lhs;
+            node.rhs = rhs;
+        }
+        return node;
+    }
+
+    // Returns the WHERE clause without conjuncts carrying the given scanFilterCopyKind, or null when
+    // none remain. Rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private static ExpressionNode removeScanFilterCopiesOfKind(@Nullable ExpressionNode node, byte kind) {
+        if (node == null || node.scanFilterCopyKind == kind) {
+            return null;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = removeScanFilterCopiesOfKind(node.lhs, kind);
+            final ExpressionNode rhs = removeScanFilterCopiesOfKind(node.rhs, kind);
             if (lhs == null) {
                 return rhs;
             }
@@ -3614,9 +3657,120 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (intrinsicModel.filter != null) {
-            return compileBooleanFilter(intrinsicModel.filter, readerMeta, executionContext);
+            final Function filter = compilePrunedScanFilter(intrinsicModel.filter, readerMeta, executionContext, false);
+            intrinsicModel.filter = lastPrunedFilterExpr;
+            return filter;
         }
         return null;
+    }
+
+    // Compiles a scan or LATEST ON filter while dropping redundant scan-filter copies that would regress
+    // performance (the post-join filter of the downstream master-nulling join always keeps them):
+    // 1) SCAN_FILTER_COPY_RESCANNED conjuncts are dropped before compiling, because a nested-loop parent
+    //    rewinds the scan once per outer row.
+    // 2) SCAN_FILTER_COPY_DIRECT conjuncts whose compiled Function complexity reaches
+    //    SCAN_FILTER_COPY_MAX_COMPLEXITY (e.g. regex, md5/sha, json_extract, geo_distance) are dropped;
+    //    cheap sibling conjuncts stay and retain JIT compilation.
+    // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
+    // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
+    // case this method returns null).
+    @Nullable
+    private Function compilePrunedScanFilter(
+            @Nullable ExpressionNode filterExpr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean isJoinFilter
+    ) throws SqlException {
+        if (filterExpr == null) {
+            lastPrunedFilterExpr = null;
+            return null;
+        }
+        if (hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED)) {
+            filterExpr = removeScanFilterCopiesOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED);
+            if (filterExpr == null) {
+                lastPrunedFilterExpr = null;
+                return null;
+            }
+        }
+        Function filter = isJoinFilter
+                ? compileJoinFilter(filterExpr, metadata, executionContext)
+                : compileBooleanFilter(filterExpr, metadata, executionContext);
+        if (filter.getComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY
+                && hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_DIRECT)) {
+            if (filterExpr.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT) {
+                Misc.free(filter);
+                lastPrunedFilterExpr = null;
+                return null;
+            }
+            final boolean savedPruned = prunedDirectScanFilterCopy;
+            prunedDirectScanFilterCopy = false;
+            final boolean didPrune;
+            try {
+                filterExpr = pruneExpensiveDirectScanFilterCopies(filterExpr, metadata, executionContext, isJoinFilter);
+                didPrune = prunedDirectScanFilterCopy;
+            } catch (Throwable th) {
+                Misc.free(filter, th);
+                throw th;
+            } finally {
+                prunedDirectScanFilterCopy = savedPruned;
+            }
+            if (didPrune) {
+                Misc.free(filter);
+                if (filterExpr == null) {
+                    lastPrunedFilterExpr = null;
+                    return null;
+                }
+                filter = isJoinFilter
+                        ? compileJoinFilter(filterExpr, metadata, executionContext)
+                        : compileBooleanFilter(filterExpr, metadata, executionContext);
+            }
+        }
+        lastPrunedFilterExpr = filterExpr;
+        return filter;
+    }
+
+    @Nullable
+    private ExpressionNode pruneExpensiveDirectScanFilterCopies(
+            @Nullable ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean isJoinFilter
+    ) throws SqlException {
+        if (node == null) {
+            return null;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = pruneExpensiveDirectScanFilterCopies(node.lhs, metadata, executionContext, isJoinFilter);
+            final ExpressionNode rhs = pruneExpensiveDirectScanFilterCopies(node.rhs, metadata, executionContext, isJoinFilter);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            node.lhs = lhs;
+            node.rhs = rhs;
+            return node;
+        }
+        if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT) {
+            final boolean savedPruned = prunedDirectScanFilterCopy;
+            Function probe = null;
+            boolean isExpensive = false;
+            try {
+                probe = isJoinFilter
+                        ? compileJoinFilter(node, metadata, executionContext)
+                        : compileBooleanFilter(node, metadata, executionContext);
+                isExpensive = probe.getComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY;
+            } finally {
+                Misc.free(probe);
+                prunedDirectScanFilterCopy = savedPruned;
+            }
+            if (isExpensive) {
+                prunedDirectScanFilterCopy = true;
+                return null;
+            }
+        }
+        return node;
     }
 
     /**
@@ -6613,7 +6767,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             int sharedPlaceMark,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final ExpressionNode filterExpr = model.getWhereClause();
+        ExpressionNode filterExpr = model.getWhereClause();
 
         // An and_offset wrapper left in the filter would reach the function compiler, which fails
         // with "unknown function name: and_offset". Rebuild it into its dateadd residual here,
@@ -6634,18 +6788,45 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 filterTimestampIndex < 0 ? null : filterMetadata.getColumnName(filterTimestampIndex)
         );
 
-        // back up in case if the above factory steals the filter
-        model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
-        // back up in case filters need to be compiled again
-        backupWhereClause(filterExpr);
-        model.setWhereClause(null);
+        // For read_parquet() under a RESCANNED join, preserve Parquet row-group pruning before
+        // stripping the per-row RESCANNED filter copies.
+        boolean parquetPushdownApplied = false;
+        if (hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED)
+                && factory.mayHaveParquetPartitions(executionContext)
+                && executionContext.isParquetRowGroupPruningEnabled()) {
+            try {
+                factory.setPushdownFilterCondition(pushdownFilterExtractor.extractAndCompile(
+                        sqlNodeStack, sqlNodeStack2, filterExpr, filterMetadata, functionParser, executionContext));
+                parquetPushdownApplied = true;
+            } catch (Throwable e) {
+                Misc.free(factory);
+                throw e;
+            }
+        }
 
         final RecordMetadata filterCompileMetadata = factory.getMetadata();
         final Function filter;
         try {
-            filter = compileBooleanFilter(filterExpr, filterCompileMetadata, executionContext);
+            filter = compilePrunedScanFilter(filterExpr, filterCompileMetadata, executionContext, false);
+            filterExpr = lastPrunedFilterExpr;
         } catch (Throwable e) {
             Misc.free(factory);
+            throw e;
+        }
+        if (filter == null) {
+            model.setWhereClause(null);
+            return factory;
+        }
+
+        try {
+            // back up in case if the above factory steals the filter
+            model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
+            // back up in case filters need to be compiled again
+            backupWhereClause(filterExpr);
+            model.setWhereClause(null);
+        } catch (Throwable e) {
+            Misc.free(filter, e);
+            Misc.free(factory, e);
             throw e;
         }
 
@@ -6710,7 +6891,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             // This path applies only to the read_parquet() table function.
             // For native tables, generateTableQuery0() handles pushdown separately.
-            if (factory.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
+            if (!parquetPushdownApplied && factory.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
                 factory.setPushdownFilterCondition(pushdownFilterExtractor.extractAndCompile(
                         sqlNodeStack, sqlNodeStack2, filterExpr, factory.getMetadata(), functionParser, executionContext));
             }
@@ -9724,13 +9905,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (filterExpr != null) {
                     final RecordMetadata postJoinFilterMetadata = master.getMetadata();
                     // Compile the post-join filter ONCE, then branch on its runtime-constant-ness.
+                    // A LATEST ON table's scan-filter copy lands here carrying a non-zero scanFilterCopyKind
+                    // (real post-join filters carry SCAN_FILTER_COPY_NONE), so prune expensive/rescanned copies.
                     // From here on `filter` must be freed on every path that does not hand it to a
                     // retained factory. The enclosing join-loop catch frees `joinFilter`/`master`,
                     // not this filter, so a throw from any pre-adoption step below (argument
                     // evaluation or a factory constructor) would otherwise leak it. Adoption is the
                     // terminal statement of each branch, so on success the catch is never reached
                     // and cannot double-free an already-owned filter.
-                    final Function filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
+                    final Function filter;
+                    if (hasScanFilterCopy(filterExpr)) {
+                        filter = compilePrunedScanFilter(filterExpr, postJoinFilterMetadata, executionContext, true);
+                        filterExpr = lastPrunedFilterExpr;
+                        if (filter == null) {
+                            continue;
+                        }
+                    } else {
+                        filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
+                    }
                     // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
                     // filter models) and can throw a node-pool OOM before the constructor adopts the
                     // filter and per-worker filters. Keep the list catch-visible until construction
@@ -17115,8 +17307,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             if (residualRoot != null) {
-                residualExpression = deepClone(expressionNodePool, residualRoot);
-                residualFilter = compileBooleanFilter(residualRoot, queryMeta, executionContext);
+                residualFilter = compilePrunedScanFilter(residualRoot, queryMeta, executionContext, false);
+                residualRoot = lastPrunedFilterExpr;
+                if (residualRoot != null) {
+                    residualExpression = deepClone(expressionNodePool, residualRoot);
+                }
+            }
+            ExpressionNode effectiveFilterExpr = conjuncts.getQuick(patternIdx);
+            if (residualRoot != null) {
+                final OperatorExpression andOp = OperatorExpression.chooseRegistry(
+                        configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
+                final ExpressionNode combined = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
+                combined.paramCount = 2;
+                combined.lhs = effectiveFilterExpr;
+                combined.rhs = residualRoot;
+                effectiveFilterExpr = combined;
             }
 
             // The adaptive owner is the sole owner of dfcFactory. Its delegates receive close-no-op
@@ -17213,7 +17418,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isSelfFiltering = false;
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isThreadSafe()) {
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
-                collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
+                collectColumnIndexes(sqlNodeStack, queryMeta, effectiveFilterExpr, filterUsedColumnIndexes);
                 // Until this constructor returns, patternFilter and the unwrapped scanDelegate are both
                 // still held by this method's catch, so a throw strands neither and double-frees neither.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(
@@ -17225,7 +17430,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         filterUsedColumnIndexes,
                         reduceTaskFactory,
                         null,
-                        deepClone(expressionNodePool, intrinsicModel.filter),
+                        deepClone(expressionNodePool, effectiveFilterExpr),
                         null,
                         0,
                         executionContext.getSharedQueryWorkerCount(),
@@ -17263,7 +17468,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return wrapAdaptiveSymbolPatternWithFilter(
                     adaptiveFactory,
                     preparedFilter,
-                    intrinsicModel.filter,
+                    effectiveFilterExpr,
                     queryMeta,
                     model,
                     executionContext
@@ -17735,7 +17940,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before
-    // the build's compile consumed it, without its scan filter copies, see ExpressionNode.isScanFilterCopy,
+    // the build's compile consumed it, without its scan filter copies, see ExpressionNode.scanFilterCopyKind,
     // and the backup it took. Returns false, and changes no model, when no such WHERE clause holds a copy.
     private boolean restoreHashJoinBuildWithoutScanFilterCopies(
             IQueryModel buildModel,

@@ -73,6 +73,11 @@ public class MD5BinFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_HASH, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public Utf8Sequence getVarcharA(final Record rec) {
             final BinarySequence sequence = getArg().getBin(rec);
             if (sequence == null) {

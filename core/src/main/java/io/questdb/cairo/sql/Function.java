@@ -50,6 +50,7 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     int COMPLEXITY_CAST = 3;
     int COMPLEXITY_COLUMN = 1;
     int COMPLEXITY_GEO = 30;
+    int COMPLEXITY_HASH = 50;
     int COMPLEXITY_JSON = 80;
     int COMPLEXITY_MAX = 10_000;
     int COMPLEXITY_NONE = 0;

@@ -81,25 +81,31 @@ public class ExpressionNodeTest {
 
     @Test
     public void testClearResetsScanFilterCopy() {
-        // SqlCodeGenerator drops the conjuncts that carry the mark from a fused build's scan. ExpressionNode
-        // instances are pooled, so a mark surviving clear() would let a later conjunct that the user wrote
-        // be dropped when it lands on a recycled node.
+        // SqlCodeGenerator drops the conjuncts that carry a non-zero scanFilterCopyKind from a scan.
+        // ExpressionNode instances are pooled, so a kind surviving clear() would let a later conjunct
+        // that the user wrote be dropped when it lands on a recycled node.
         final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
         final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
-        Assert.assertFalse(node.isScanFilterCopy);
+        Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
 
-        node.isScanFilterCopy = true;
-        node.clear();
-        Assert.assertFalse(node.isScanFilterCopy);
+        for (byte kind : new byte[]{
+                ExpressionNode.SCAN_FILTER_COPY_RESCANNED,
+                ExpressionNode.SCAN_FILTER_COPY_DIRECT,
+                ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED
+        }) {
+            node.scanFilterCopyKind = kind;
+            node.clear();
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
 
-        node.isScanFilterCopy = true;
-        node.of(ExpressionNode.OPERATION, "=", 0, 0);
-        Assert.assertFalse(node.isScanFilterCopy);
+            node.scanFilterCopyKind = kind;
+            node.of(ExpressionNode.OPERATION, "=", 0, 0);
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
 
-        node.isScanFilterCopy = true;
-        pool.clear();
-        Assert.assertSame(node, pool.next());
-        Assert.assertFalse(node.isScanFilterCopy);
+            node.scanFilterCopyKind = kind;
+            pool.clear();
+            Assert.assertSame(node, pool.next());
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, node.scanFilterCopyKind);
+        }
     }
 
     @Test
@@ -166,29 +172,35 @@ public class ExpressionNodeTest {
     @Test
     public void testDeepCloneAndCopyFromCarryScanFilterCopy() {
         // SqlCodeGenerator snapshots a fused build's WHERE clause with deepClone() and finds the copies in
-        // the snapshot, so the clone carries the mark, as copyFrom() does; the conjunct's children carry
-        // none of their own.
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
-        final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
-        node.lhs = pool.next().of(ExpressionNode.LITERAL, "sym", 0, 0);
-        node.rhs = pool.next().of(ExpressionNode.CONSTANT, "'a'", 0, 0);
-        node.paramCount = 2;
-        node.isScanFilterCopy = true;
+        // the snapshot, so the clone carries scanFilterCopyKind, as copyFrom() does; the conjunct's
+        // children carry none of their own.
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 16);
+        for (byte kind : new byte[]{
+                ExpressionNode.SCAN_FILTER_COPY_RESCANNED,
+                ExpressionNode.SCAN_FILTER_COPY_DIRECT,
+                ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED
+        }) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
+            node.lhs = pool.next().of(ExpressionNode.LITERAL, "sym", 0, 0);
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "'a'", 0, 0);
+            node.paramCount = 2;
+            node.scanFilterCopyKind = kind;
 
-        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
-        Assert.assertNotSame(node, clone);
-        Assert.assertTrue(clone.isScanFilterCopy);
-        Assert.assertFalse(clone.lhs.isScanFilterCopy);
-        Assert.assertFalse(clone.rhs.isScanFilterCopy);
+            final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+            Assert.assertNotSame(node, clone);
+            Assert.assertEquals(kind, clone.scanFilterCopyKind);
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, clone.lhs.scanFilterCopyKind);
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, clone.rhs.scanFilterCopyKind);
 
-        final ExpressionNode copy = pool.next().copyFrom(node);
-        Assert.assertTrue(copy.isScanFilterCopy);
+            final ExpressionNode copy = pool.next().copyFrom(node);
+            Assert.assertEquals(kind, copy.scanFilterCopyKind);
 
-        node.isScanFilterCopy = false;
-        Assert.assertTrue(clone.isScanFilterCopy);
-        copy.copyFrom(node);
-        Assert.assertFalse(copy.isScanFilterCopy);
-        Assert.assertFalse(ExpressionNode.deepClone(pool, node).isScanFilterCopy);
+            node.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_NONE;
+            Assert.assertEquals(kind, clone.scanFilterCopyKind);
+            copy.copyFrom(node);
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, copy.scanFilterCopyKind);
+            Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_NONE, ExpressionNode.deepClone(pool, node).scanFilterCopyKind);
+        }
     }
 
     @Test

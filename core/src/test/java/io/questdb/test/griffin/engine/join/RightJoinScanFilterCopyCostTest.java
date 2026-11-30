@@ -1,0 +1,674 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
+import org.junit.Test;
+
+/**
+ * Verifies cost- and topology-aware pruning of scan-filter copies before RIGHT and FULL joins:
+ * <ul>
+ *   <li>DIRECT scans (plain equi RIGHT/FULL, outer loop of NestedLoopFullJoin, keyed INNER prefix):
+ *       drop expensive per-row copies (regex, md5/sha, regexp_replace, glob, regex-fallback LIKE,
+ *       json_extract, geo_distance), keep cheap siblings (and recover JIT on them), and keep access
+ *       paths (interval scans, indexed symbol scans, symbol pattern indexes, Parquet pruning).</li>
+ *   <li>RESCANNED inputs (master ahead of NestedLoopRightJoin / JOIN_CROSS_RIGHT, or slave of
+ *       JOIN_CROSS before a nulling join): drop all residual per-row copies while still keeping
+ *       interval/index/Parquet access paths.</li>
+ *   <li>AMPLIFIED inputs (master ahead of CROSS / non-equi INNER / non-equi LEFT / UNNEST / LATERAL
+ *       before a nulling join): keep scan-filter copies so O(|other|) row amplification is avoided.</li>
+ * </ul>
+ */
+public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
+
+    @Test
+    public void testCrossJoinSlaveRescannedVsMasterAmplified() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            // t0 is AMPLIFIED before CROSS JOIN t1 RIGHT JOIN b: keep expensive regex/md5 on t0 scan
+            assertPlanAndMatchesReference(
+                    "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE a.s ~ '^alpha'",
+                    "Cross Join",
+                    true,
+                    "s ~ ^alpha"
+            );
+            assertPlanAndMatchesReference(
+                    "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE md5(a.s) IS NOT NULL",
+                    "Cross Join",
+                    true,
+                    "md5(s) is not null"
+            );
+
+            // t1 is the slave of CROSS JOIN before RIGHT JOIN b (DIRECT): drop expensive md5 on t1,
+            // while keeping cheap t1.k > 0 so CROSS JOIN does not multiply t0 by rejected t1 rows.
+            final String crossSlaveMd5 = "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE md5(t1.s) IS NOT NULL";
+            assertMatchesReference(crossSlaveMd5);
+            final String crossSlaveMd5Below = planFrom(crossSlaveMd5, "Cross Join");
+            Assert.assertFalse(crossSlaveMd5Below, crossSlaveMd5Below.contains("md5("));
+
+            final String crossSlaveId = "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE t1.k > 0";
+            assertMatchesReference(crossSlaveId);
+            final String crossSlaveIdBelow = planFrom(crossSlaveId, "Cross Join");
+            Assert.assertTrue(crossSlaveIdBelow, crossSlaveIdBelow.contains("filter: 0<k"));
+
+            // Interval scan on RESCANNED t1 is still preserved while residual md5 is dropped
+            final String crossSlaveIntervalAndMd5 = "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k"
+                    + " WHERE t1.ts IN '2024-01-05' AND md5(t1.s) IS NOT NULL";
+            assertMatchesReference(crossSlaveIntervalAndMd5);
+            final String crossSlaveIntervalBelow = planFrom(crossSlaveIntervalAndMd5, "Cross Join");
+            Assert.assertTrue(crossSlaveIntervalBelow, crossSlaveIntervalBelow.contains("Interval forward scan on: t1"));
+            Assert.assertFalse(crossSlaveIntervalBelow, crossSlaveIntervalBelow.contains("md5("));
+
+            // Non-equi INNER JOIN before RIGHT JOIN homogenizes to JOIN_CROSS: a is AMPLIFIED -> keeps regex
+            assertPlanAndMatchesReference(
+                    "SELECT a.id, t1.k, b.k FROM a JOIN t1 ON t1.k > a.id RIGHT JOIN b ON b.k = t1.k WHERE a.s ~ '^alpha'",
+                    "Cross Join",
+                    true,
+                    "s ~ ^alpha"
+            );
+
+            // Keyed INNER JOIN before RIGHT JOIN: a is DIRECT -> drops md5, keeps cheap sibling
+            final String keyedPrefix = "SELECT a.id, t1.k, b.k FROM a JOIN t1 ON t1.k = a.id RIGHT JOIN b ON b.k = a.id"
+                    + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(keyedPrefix);
+            final String keyedPrefixBelow = planFrom(keyedPrefix, "Hash Right Outer Join Light");
+            Assert.assertFalse(keyedPrefixBelow, keyedPrefixBelow.contains("md5("));
+            Assert.assertTrue(keyedPrefixBelow, keyedPrefixBelow.contains("filter: 0<id"));
+        });
+    }
+
+    @Test
+    public void testEquiRightJoinDropsExpensivePredicatesAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            final String[] queries = {
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.str) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.bin) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha1(a.s) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha1(a.str) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha1(a.bin) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha256(a.s) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha256(a.str) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE sha256(a.bin) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s ~ '[a-z]+[0-9]+'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str ~ '[a-z]+[0-9]+'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.s, '[0-9]+', 'X') != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE regexp_replace(a.str, '[0-9]+', 'X') != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s LIKE '%a%1%'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s ILIKE '%A%1%'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str LIKE '%a%1%'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE glob(a.str, '*a*1*')",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE json_extract(a.j, '$.k') = 'v1'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE geo_distance_meters(a.lat, a.lon, 0.0, 0.0) < 500000",
+            };
+
+            for (String sql : queries) {
+                assertMatchesReference(sql);
+                final String below = planFrom(sql, "Hash Right Outer Join Light");
+                Assert.assertFalse("Expected no scan filter below RIGHT JOIN for: " + sql + '\n' + below,
+                        below.contains("Filter"));
+            }
+
+            // Bind-variable LIKE compiles to BindLikeStrFunction (regex-backed): dropped when paired with a.id > 0
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "%a%1%");
+            final String bindLikeSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.s LIKE $1";
+            assertMatchesReference(bindLikeSql);
+            final String bindLikeBelow = planFrom(bindLikeSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(bindLikeBelow, bindLikeBelow.contains("filter: 0<id"));
+            Assert.assertFalse(bindLikeBelow, bindLikeBelow.contains("$1"));
+        });
+    }
+
+    @Test
+    public void testEquiRightJoinKeepsCheapPredicatesAndManyCheapConjuncts() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Cheap scalar, VARCHAR equality, SWAR LIKE, length(), and non-indexed static SYMBOL regex stay on scan
+            final String[][] cheapCases = {
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0", "filter: 0<id"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s = 'alpha1'", "filter: s='alpha1'"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s LIKE '%alpha%'", "filter: s like %alpha%"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE length(a.s) > 3", "filter: 3<length(s)"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.sym ~ '^s1'", "filter: sym ~ ^s1"},
+            };
+            for (String[] c : cheapCases) {
+                assertMatchesReference(c[0]);
+                final String below = planFrom(c[0], "Hash Right Outer Join Light");
+                Assert.assertTrue(c[0] + '\n' + below, below.contains(c[1]));
+            }
+
+            // 35 cheap AND conjuncts: combined complexity >= 30, but each conjunct < 30, so NONE are dropped
+            final StringBuilder manyCheap = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0");
+            for (int i = 1; i <= 35; i++) {
+                manyCheap.append(" AND a.c != ").append(-i);
+            }
+            final String manyCheapSql = manyCheap.toString();
+            assertMatchesReference(manyCheapSql);
+            final String manyBelow = planFrom(manyCheapSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(manyBelow, manyBelow.contains("Async JIT Filter") || manyBelow.contains("Filter"));
+            Assert.assertTrue(manyBelow, manyBelow.contains("c!=-35"));
+        });
+    }
+
+    @Test
+    public void testEquiRightJoinKeepsCheapSiblingAndRecoversJit() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            final String[] queries = {
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL AND a.id > 0",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.s ~ '[a-z]+[0-9]+'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.s !~ '^zzz$'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.str !~ '^zzz$'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND regexp_replace(a.s, '[0-9]+', 'X') != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND sha256(a.s) IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND json_extract(a.j, '$.k') = 'v1'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND (md5(a.s) IS NOT NULL OR a.c = 1)",
+            };
+
+            for (String sql : queries) {
+                assertMatchesReference(sql);
+                final String below = planFrom(sql, "Hash Right Outer Join Light");
+                Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
+                        below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
+                Assert.assertFalse("Expected expensive conjunct dropped from scan for: " + sql + '\n' + below,
+                        below.contains("md5(") || below.contains("sha256(") || below.contains("regexp_replace")
+                                || below.contains(" ~ ") || below.contains("!~") || below.contains("json_extract"));
+            }
+        });
+    }
+
+    @Test
+    public void testEquiRightJoinPreservesAccessPathsWithExpensiveSibling() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Timestamp interval scan + md5 -> interval scan kept, md5 dropped from scan
+            final String intervalAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(intervalAndMd5);
+            final String intervalBelow = planFrom(intervalAndMd5, "Hash Right Outer Join Light");
+            Assert.assertTrue(intervalBelow, intervalBelow.contains("Interval forward scan on: a"));
+            Assert.assertFalse(intervalBelow, intervalBelow.contains("md5("));
+
+            // Indexed SYMBOL equality + md5 -> index scan kept, md5 dropped from residual filter
+            final String idxEqAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym = 's1' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(idxEqAndMd5);
+            final String idxEqBelow = planFrom(idxEqAndMd5, "Hash Right Outer Join Light");
+            Assert.assertTrue(idxEqBelow, idxEqBelow.contains("Index forward scan on: idx_sym")
+                    || idxEqBelow.contains("Covering Index"));
+            Assert.assertFalse(idxEqBelow, idxEqBelow.contains("md5("));
+
+            // Indexed static SYMBOL pattern scan + md5 -> pattern index kept, md5 dropped from residual
+            final String idxPatAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ '^s1' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(idxPatAndMd5);
+            final String idxPatBelow = planFrom(idxPatAndMd5, "Hash Right Outer Join Light");
+            Assert.assertTrue(idxPatBelow, idxPatBelow.contains("idx_sym ~ ^s1"));
+            Assert.assertFalse(idxPatBelow, idxPatBelow.contains("md5("));
+        });
+    }
+
+    @Test
+    public void testExecutionModesJitOffParallelOffErrorsAndReentrancy() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    for (boolean isParallel : new boolean[]{false, true}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        sqlExecutionContext.setParallelFilterEnabled(isParallel);
+
+                        // DIRECT expensive predicate dropped in ALL (jit, parallel) modes
+                        final String directMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL";
+                        assertMatchesReference(directMd5);
+                        final String directMd5Below = planFrom(directMd5, "Hash Right Outer Join Light");
+                        Assert.assertFalse("jit=" + jitMode + ", parallel=" + isParallel + '\n' + directMd5Below,
+                                directMd5Below.contains("Filter"));
+
+                        // DIRECT cheap + expensive -> cheap kept, expensive dropped in ALL modes
+                        final String directMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+                        assertMatchesReference(directMixed);
+                        final String directMixedBelow = planFrom(directMixed, "Hash Right Outer Join Light");
+                        Assert.assertTrue(directMixedBelow, directMixedBelow.contains("filter: 0<id"));
+                        Assert.assertFalse(directMixedBelow, directMixedBelow.contains("md5("));
+
+                        // RESCANNED dropped in ALL modes
+                        final String nonEquiMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+                        assertMatchesReference(nonEquiMd5);
+                        final String nonEquiBelow = planFrom(nonEquiMd5, "Nested Loop Right Join");
+                        Assert.assertFalse(nonEquiBelow, nonEquiBelow.contains("Filter"));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+                sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
+            }
+
+            // Invalid regex errors still surface cleanly at the pattern position for both DIRECT and RESCANNED
+            final String badDirect = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.s ~ '['";
+            assertException(badDirect, badDirect.indexOf("'['") + 1, "Unclosed character class");
+
+            final String badRescanned = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.id > 0 AND a.s ~ '['";
+            assertException(badRescanned, badRescanned.indexOf("'['") + 1, "Unclosed character class");
+
+            // Re-entrancy: a scalar subquery with its own RIGHT JOIN + md5 inside an outer RIGHT JOIN WHERE
+            final String reentrant = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > (SELECT min(x.id) - 1 FROM a x RIGHT JOIN b y ON x.id = y.k WHERE md5(x.s) IS NOT NULL)"
+                    + " AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(reentrant);
+            final String reentrantPlan = explainPlan(reentrant);
+            // Neither the outer RIGHT JOIN scan nor the inner RIGHT JOIN scan should run md5 on PageFrame
+            final int firstOuterJoin = reentrantPlan.indexOf("Hash Right Outer Join Light");
+            Assert.assertTrue(reentrantPlan, firstOuterJoin > 0);
+            // Count occurrences of md5( in the entire plan: should appear ONLY in the two post-join filters (2 times)
+            Assert.assertEquals(reentrantPlan, 2, countOccurrences(reentrantPlan, "md5("));
+        });
+    }
+
+    @Test
+    public void testFullJoinEquiAndNonEquiDropsExpensivePredicates() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Equi FULL JOIN: drops md5 from scan (eliminates double evaluation), keeps cheap sibling
+            final String equiFull = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(equiFull);
+            final String equiFullBelow = planFrom(equiFull, "Hash Full Outer Join Light");
+            Assert.assertTrue(equiFullBelow, equiFullBelow.contains("Async JIT Filter") && equiFullBelow.contains("filter: 0<id"));
+            Assert.assertFalse(equiFullBelow, equiFullBelow.contains("md5("));
+
+            // Non-equi FULL JOIN: master is outer loop (DIRECT, scanned once), so keeps cheap sibling and drops md5
+            final String nonEquiFullMixed = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(nonEquiFullMixed);
+            final String nonEquiFullMixedBelow = planFrom(nonEquiFullMixed, "Nested Loop Full Join");
+            Assert.assertTrue(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("filter: 0<id"));
+            Assert.assertFalse(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("md5("));
+
+            // Non-equi FULL JOIN with md5 alone -> no scan filter under Nested Loop Full Join
+            final String nonEquiFullMd5 = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE md5(a.s) IS NOT NULL";
+            assertMatchesReference(nonEquiFullMd5);
+            final String nonEquiFullMd5Below = planFrom(nonEquiFullMd5, "Nested Loop Full Join");
+            Assert.assertFalse(nonEquiFullMd5Below, nonEquiFullMd5Below.contains("Filter"));
+        });
+    }
+
+    @Test
+    public void testFunctionComplexityOverrides() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            // Expensive functions >= COMPLEXITY_GEO (30)
+            Assert.assertTrue(exprComplexity("md5(s) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("md5(str) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("md5(bin) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("sha1(s) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("sha1(bin) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("sha256(s) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("sha256(bin) IS NOT NULL") >= Function.COMPLEXITY_HASH);
+            Assert.assertTrue(exprComplexity("s ~ '[a-z]+'") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("s !~ '[a-z]+'") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("str !~ '[a-z]+'") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("regexp_replace(s, 'a', 'b') != ''") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("s LIKE '%a%b%'") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("glob(str, '*a*')") >= Function.COMPLEXITY_REGEX);
+            Assert.assertTrue(exprComplexity("json_extract(j, '$.k') = 'v1'") >= Function.COMPLEXITY_JSON);
+            Assert.assertTrue(exprComplexity("geo_distance_meters(lat, lon, 0.0, 0.0) < 100") >= Function.COMPLEXITY_GEO);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "%a%");
+            Assert.assertTrue(exprComplexity("s LIKE $1") >= Function.COMPLEXITY_REGEX);
+
+            // Cheap functions < COMPLEXITY_GEO (30)
+            Assert.assertTrue(exprComplexity("id > 0") < Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("s = 'alpha1'") < Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("s LIKE '%alpha%'") < Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("length(s) > 3") < Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("sym ~ '^s1'") < Function.COMPLEXITY_GEO);
+        });
+    }
+
+    @Test
+    public void testHashJoinGroupByFusedWithExpensiveDirectFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            final String sql = "SELECT b.k, count(*) FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL GROUP BY b.k ORDER BY b.k";
+            assertMatchesReference(sql);
+            final String plan = explainPlan(sql);
+            // md5 must appear only in the post-join filter, never on the scan of a
+            Assert.assertEquals(plan, 1, countOccurrences(plan, "md5("));
+        });
+    }
+
+    @Test
+    public void testMultiRightJoinNullExtensionPrefersCheapNullRejector() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO d VALUES (1), (2), (NULL), (NULL)");
+
+            // md5 is written FIRST, before cheap a.c > 0; addNullExtensionFilters on the intermediate
+            // RIGHT JOIN must pick 0<a.c rather than md5(a.s) is not null, and a's scan must keep 0<c only.
+            final String sql = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
+                    + " WHERE md5(a.s) IS NOT NULL AND a.c > 0";
+            assertMatchesReference(sql);
+            final String plan = explainPlan(sql);
+            // md5 must appear ONLY ONCE (on the outermost post-join filter), NOT on intermediate RIGHT JOIN or scan of a
+            Assert.assertEquals(plan, 1, countOccurrences(plan, "md5("));
+            final String belowOuter = planFrom(sql, "Hash Right Outer Join Light");
+            Assert.assertTrue(belowOuter, belowOuter.contains("Filter filter: 0<a.c"));
+            Assert.assertTrue(belowOuter, belowOuter.contains("filter: 0<c"));
+
+            // Also verify equality (resolved via isFalseOnNullRow, not hasNullRejectingOperand) beats earlier md5
+            final String sqlEq = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
+                    + " WHERE md5(a.s) IS NOT NULL AND a.c = 1";
+            assertMatchesReference(sqlEq);
+            final String planEq = explainPlan(sqlEq);
+            Assert.assertEquals(planEq, 1, countOccurrences(planEq, "md5("));
+            final String belowOuterEq = planFrom(sqlEq, "Hash Right Outer Join Light");
+            Assert.assertTrue(belowOuterEq, belowOuterEq.contains("Filter filter: a.c=1"));
+            Assert.assertTrue(belowOuterEq, belowOuterEq.contains("filter: c=1"));
+        });
+    }
+
+    @Test
+    public void testNonEquiRightJoinRescannedDropsPerRowFiltersKeepsIntrinsics() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Non-equi RIGHT JOIN: both expensive (md5) and cheap (a.id > 0) per-row scan copies are dropped
+            for (String where : new String[]{
+                    "md5(a.s) IS NOT NULL",
+                    "a.id > 0",
+                    "a.id > 0 AND md5(a.s) IS NOT NULL",
+                    "a.s ~ '^alpha'",
+            }) {
+                final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE " + where;
+                assertMatchesReference(sql);
+                final String below = planFrom(sql, "Nested Loop Right Join");
+                Assert.assertFalse("Expected no per-row scan filter under Nested Loop Right Join for: " + sql + '\n' + below,
+                        below.contains("Filter"));
+            }
+
+            // Timestamp interval scan under Nested Loop Right Join IS preserved while residual md5 is dropped
+            final String intervalAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v"
+                    + " WHERE a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(intervalAndMd5);
+            final String intervalBelow = planFrom(intervalAndMd5, "Nested Loop Right Join");
+            Assert.assertTrue(intervalBelow, intervalBelow.contains("Interval forward scan on: a"));
+            Assert.assertFalse(intervalBelow, intervalBelow.contains("md5("));
+
+            // Indexed SYMBOL scan under Nested Loop Right Join IS preserved while residual md5 is dropped
+            final String idxAndMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v"
+                    + " WHERE a.idx_sym = 's1' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(idxAndMd5);
+            final String idxBelow = planFrom(idxAndMd5, "Nested Loop Right Join");
+            Assert.assertTrue(idxBelow, idxBelow.contains("Index forward scan on: idx_sym")
+                    || idxBelow.contains("Covering Index"));
+            Assert.assertFalse(idxBelow, idxBelow.contains("md5("));
+
+            // Subquery on left of non-equi RIGHT JOIN inherits RESCANNED through moveWhereInsideSubQueries
+            final String subqNonEqui = "SELECT s.id, b.k FROM (SELECT id, v, s FROM a) s RIGHT JOIN b ON s.v > b.v"
+                    + " WHERE s.id > 0 AND md5(s.s) IS NOT NULL";
+            assertMatchesReference(subqNonEqui);
+            final String subqNonEquiBelow = planFrom(subqNonEqui, "Nested Loop Right Join");
+            Assert.assertFalse(subqNonEquiBelow, subqNonEquiBelow.contains("Filter"));
+
+            // Nested AMPLIFIED inner RIGHT JOIN inside a subquery under an outer RESCANNED non-equi RIGHT JOIN:
+            // RESCANNED must stay stricter than AMPLIFIED so a's scan does not run md5 per outer row.
+            final String nestedMonotonic = "SELECT sub.id, b2.k FROM ("
+                    + "SELECT a.id, a.v, a.s FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k"
+                    + ") sub RIGHT JOIN b b2 ON sub.v > b2.v WHERE md5(sub.s) IS NOT NULL";
+            assertMatchesReference(nestedMonotonic);
+            final String nestedMonotonicBelow = planFrom(nestedMonotonic, "Nested Loop Right Join");
+            Assert.assertFalse(nestedMonotonicBelow, nestedMonotonicBelow.contains("md5("));
+        });
+    }
+
+    @Test
+    public void testSubqueryCteViewUnionLatestOnAndUserOwnWhere() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Outer WHERE over subquery (moveWhereInsideSubQueries path)
+            final String outerWhereSubq = "SELECT * FROM (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)"
+                    + " WHERE id > 0 AND md5(s) IS NOT NULL";
+            assertMatchesReference(outerWhereSubq);
+            final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Right Outer Join Light");
+            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains("Async JIT Filter") && outerWhereBelow.contains("filter: 0<id"));
+            Assert.assertFalse(outerWhereBelow, outerWhereBelow.contains("md5("));
+
+            // CTE wrapping RIGHT JOIN
+            final String cteSql = "WITH j AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)"
+                    + " SELECT id, k FROM j WHERE md5(s) IS NOT NULL";
+            assertMatchesReference(cteSql);
+            final String cteBelow = planFrom(cteSql, "Hash Right Outer Join Light");
+            Assert.assertFalse(cteBelow, cteBelow.contains("md5("));
+
+            // View wrapping RIGHT JOIN
+            execute("CREATE VIEW v_rj AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)");
+            final String viewSql = "SELECT id, k FROM v_rj WHERE md5(s) IS NOT NULL";
+            assertMatchesReference(viewSql);
+            final String viewBelow = planFrom(viewSql, "Hash Right Outer Join Light");
+            Assert.assertFalse(viewBelow, viewBelow.contains("md5("));
+
+            // UNION ALL on left of RIGHT JOIN: md5 dropped from both branches
+            final String unionSql = "SELECT u.id, b.k FROM (SELECT id, s FROM a UNION ALL SELECT id, s FROM a) u"
+                    + " RIGHT JOIN b ON u.id = b.k WHERE u.id > 0 AND md5(u.s) IS NOT NULL";
+            assertMatchesReference(unionSql);
+            final String unionBelow = planFrom(unionSql, "Hash Right Outer Join Light");
+            Assert.assertFalse(unionBelow, unionBelow.contains("md5("));
+            Assert.assertTrue(unionBelow, unionBelow.contains("filter: 0<id"));
+
+            // User's OWN WHERE md5(s) IS NOT NULL inside a subquery MUST be preserved (SCAN_FILTER_COPY_NONE)
+            final String userOwnWhere = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE md5(s) IS NOT NULL) sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE sub.id > 0";
+            assertMatchesReference(userOwnWhere);
+            final String userOwnBelow = planFrom(userOwnWhere, "Hash Right Outer Join Light");
+            Assert.assertTrue(userOwnBelow, userOwnBelow.contains("md5(s) is not null"));
+
+            // Timestamp offset (and_offset) pushdown through subquery + md5 sibling
+            final String offsetSql = "SELECT sub.id, b.k FROM (SELECT id, s, dateadd('h', 1, ts) ts2 FROM a) sub"
+                    + " RIGHT JOIN b ON sub.id = b.k WHERE sub.ts2 IN '2024-01-05' AND md5(sub.s) IS NOT NULL";
+            assertMatchesReference(offsetSql);
+            final String offsetBelow = planFrom(offsetSql, "Hash Right Outer Join Light");
+            Assert.assertTrue(offsetBelow, offsetBelow.contains("Interval forward scan on: a"));
+            Assert.assertFalse(offsetBelow, offsetBelow.contains("md5("));
+
+            // LATEST BY (puts LATEST ON directly on tableModel -> postJoinWhereClause copy) before equi & non-equi RIGHT JOIN
+            final String latestByEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
+                    + " RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) IS NOT NULL";
+            assertMatchesReference(latestByEqui);
+            final String latestByEquiBelow = planFrom(latestByEqui, "Hash Right Outer Join Light");
+            Assert.assertFalse(latestByEquiBelow, latestByEquiBelow.contains("md5("));
+
+            final String latestByNonEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
+                    + " RIGHT JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(latestByNonEqui);
+            final String latestByNonEquiBelow = planFrom(latestByNonEqui, "Nested Loop Right Join");
+            Assert.assertFalse(latestByNonEquiBelow, latestByNonEquiBelow.contains("Filter filter:") || latestByNonEquiBelow.contains("md5(") || latestByNonEquiBelow.contains("0<id"));
+
+            // LATEST ON subquery before equi & non-equi RIGHT JOIN
+            final String latestOnEqui = "SELECT s.id, b.k FROM (SELECT * FROM a LATEST ON ts PARTITION BY sym) s"
+                    + " RIGHT JOIN b ON s.id = b.k WHERE md5(s.s) IS NOT NULL";
+            assertMatchesReference(latestOnEqui);
+            final String latestOnEquiBelow = planFrom(latestOnEqui, "Hash Right Outer Join Light");
+            Assert.assertFalse(latestOnEquiBelow, latestOnEquiBelow.contains("md5("));
+
+            final String latestOnNonEqui = "SELECT s.id, b.k FROM (SELECT * FROM a LATEST ON ts PARTITION BY sym) s"
+                    + " RIGHT JOIN b ON s.v > b.v WHERE s.id > 0 AND md5(s.s) IS NOT NULL";
+            assertMatchesReference(latestOnNonEqui);
+            final String latestOnNonEquiBelow = planFrom(latestOnNonEqui, "Nested Loop Right Join");
+            Assert.assertFalse(latestOnNonEquiBelow, latestOnNonEquiBelow.contains("Filter filter:") || latestOnNonEquiBelow.contains("md5(") || latestOnNonEquiBelow.contains("0<id"));
+        });
+    }
+
+    @Test
+    public void testParquetPartitionsWithDirectAndRescannedCopies() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("ALTER TABLE a CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+            // Native Parquet partition: DIRECT drops md5 and keeps cheap JIT filter
+            final String equiMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(equiMixed);
+            final String equiMixedBelow = planFrom(equiMixed, "Hash Right Outer Join Light");
+            Assert.assertTrue(equiMixedBelow, equiMixedBelow.contains("filter: 0<id"));
+            Assert.assertFalse(equiMixedBelow, equiMixedBelow.contains("md5("));
+
+            // Native Parquet partition: RESCANNED drops per-row filter but keeps interval scan
+            final String nonEquiIntervalMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v"
+                    + " WHERE a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
+            assertMatchesReference(nonEquiIntervalMd5);
+            final String nonEquiBelow = planFrom(nonEquiIntervalMd5, "Nested Loop Right Join");
+            Assert.assertTrue(nonEquiBelow, nonEquiBelow.contains("Interval forward scan on: a"));
+            Assert.assertFalse(nonEquiBelow, nonEquiBelow.contains("md5("));
+        });
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int from = 0;
+        while ((from = haystack.indexOf(needle, from)) >= 0) {
+            count++;
+            from += needle.length();
+        }
+        return count;
+    }
+
+    private static void createRichTables() throws SqlException {
+        execute("""
+                CREATE TABLE a (
+                    id INT,
+                    c INT,
+                    v INT,
+                    s VARCHAR,
+                    str STRING,
+                    bin BINARY,
+                    j VARCHAR,
+                    lat DOUBLE,
+                    lon DOUBLE,
+                    sym SYMBOL,
+                    idx_sym SYMBOL INDEX,
+                    ts TIMESTAMP
+                ) TIMESTAMP(ts) PARTITION BY DAY
+                """);
+        execute("""
+                INSERT INTO a VALUES
+                (1, 1, 100, 'alpha1', 'alpha1', rnd_bin(4, 4, 0), '{"k":"v1"}', 0.1, 0.1, 's1', 's1', '2024-01-05T01:00:00.000000Z'),
+                (2, 2, 200, 'beta2',  'beta2',  rnd_bin(4, 4, 0), '{"k":"v2"}', 10.0, 10.0, 's2', 's2', '2024-01-05T02:00:00.000000Z'),
+                (3, NULL, 300, NULL,  NULL,     NULL,             NULL,         NULL, NULL, NULL, NULL, '2024-01-05T03:00:00.000000Z'),
+                (4, 1, 400, 'alpha4', 'alpha4', rnd_bin(4, 4, 0), '{"k":"v1"}', 0.2, 0.2, 's1', 's1', '2024-01-06T01:00:00.000000Z'),
+                (0, 0, 50,  'zero0',  'zero0',  rnd_bin(4, 4, 0), '{"k":"v0"}', 0.0, 0.0, 's0', 's0', '2024-01-06T02:00:00.000000Z')
+                """);
+        execute("CREATE TABLE t1 (k INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t1 VALUES
+                (1, 't1_a', '2024-01-05T01:00:00.000000Z'),
+                (2, 't1_b', '2024-01-05T02:00:00.000000Z'),
+                (5, 't1_c', '2024-01-06T01:00:00.000000Z')
+                """);
+        execute("CREATE TABLE b (k INT, v INT)");
+        execute("INSERT INTO b VALUES (1, 50), (2, 150), (9, 250)");
+    }
+
+    private static String explainPlan(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        return sink.toString();
+    }
+
+    private static String planFrom(String sql, String marker) throws SqlException {
+        final String plan = explainPlan(sql);
+        final int idx = plan.indexOf(marker);
+        Assert.assertTrue("Marker '" + marker + "' not found in plan for: " + sql + '\n' + plan, idx >= 0);
+        return plan.substring(idx);
+    }
+
+    private void assertMatchesReference(String sql) throws Exception {
+        sink.clear();
+        printSql(sql);
+        final String actual = sink.toString();
+
+        // Compare against a LIMIT-fenced reference query where scan-filter copies cannot push into the
+        // table scans (LIMIT prevents filter pushdown into a subquery), proving row-for-row equivalence.
+        if ((sql.contains(" FROM a RIGHT ") || sql.contains(" FROM a FULL ") || sql.contains(" FROM a CROSS ") || sql.contains(" FROM a JOIN "))
+                && !sql.contains("LATEST")) {
+            final String fencedSql = sql.replaceFirst(" FROM a ", " FROM (SELECT * FROM a LIMIT 1000000) a ");
+            sink.clear();
+            printSql(fencedSql);
+            final String expected = sink.toString();
+            Assert.assertEquals("Row mismatch vs LIMIT-fenced reference for: " + sql, expected, actual);
+        }
+
+        // Also run through a cached-plan second open to ensure cursor reuse produces identical rows.
+        try (RecordCursorFactory factory = select(sql)) {
+            sink.clear();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                println(factory, cursor);
+            }
+            final String firstOpen = sink.toString();
+            sink.clear();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                println(factory, cursor);
+            }
+            final String secondOpen = sink.toString();
+            Assert.assertEquals(sql, actual, firstOpen);
+            Assert.assertEquals(sql, actual, secondOpen);
+        }
+    }
+
+    private void assertPlanAndMatchesReference(String sql, String marker, boolean expectPresent, String expectedSubstring) throws Exception {
+        assertMatchesReference(sql);
+        final String below = planFrom(sql, marker);
+        Assert.assertEquals(sql + '\n' + below, expectPresent, below.contains(expectedSubstring));
+    }
+
+    private int exprComplexity(String expr) throws SqlException {
+        try (RecordCursorFactory factory = select("SELECT " + expr + " FROM a")) {
+            RecordCursorFactory current = factory;
+            while (current != null && !(current instanceof VirtualRecordCursorFactory)) {
+                current = current.getBaseFactory();
+            }
+            Assert.assertNotNull("Expected VirtualRecordCursorFactory for: " + expr + " got " + factory.getClass().getSimpleName(), current);
+            return ((VirtualRecordCursorFactory) current).getColumnComplexity(0);
+        }
+    }
+}

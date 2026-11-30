@@ -203,6 +203,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_REGEX, BinaryFunction.super.getComplexity());
+        }
+
+        @Override
         public Function getLeft() {
             return value;
         }
@@ -416,6 +421,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         @Override
         public Function getArg() {
             return value;
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
         }
 
         @Override

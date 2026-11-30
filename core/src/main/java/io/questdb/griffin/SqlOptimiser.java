@@ -408,11 +408,15 @@ public class SqlOptimiser implements Mutable {
     private final IntList savedJoinTypes = new IntList();
     // The WHERE conjuncts of a level, by index, that read one table, filter after a master-nulling join
     // that NULL-extends the table and are stable within an execution; for each table of scanFilteredTables,
-    // the first of those conjuncts that drops the NULL row of the table; and the tables of the level that
-    // one of those conjuncts drops the NULL row of. See addScanFilterCopyCandidate.
+    // the chosen null-rejecting conjunct index (preferring cheap bare-column <, >, BETWEEN over general
+    // expressions); and the tables of the level that one of those conjuncts drops the NULL row of.
+    // See addScanFilterCopyCandidate.
+    private final IntHashSet scanFilterCheapNullRejectors = new IntHashSet();
     private final IntHashSet scanFilterCopyCandidates = new IntHashSet();
-    private final IntHashSet scanFilterNullRejectors = new IntHashSet();
+    private final IntIntHashMap scanFilterNullRejectorByTable = new IntIntHashMap(8, 0.5, -1);
     private final IntHashSet scanFilteredTables = new IntHashSet();
+    // Complexity of the most recent Function parsed by isFalseOnNullRecord() (0 when no function was parsed).
+    private int lastNullProbeComplexity;
     private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     // Second stack, separate from sqlNodeStack because some operations
     // call methods that clear and reuse sqlNodeStack.
@@ -2792,8 +2796,10 @@ public class SqlOptimiser implements Mutable {
     // after the master-nulling join that NULL-extends the table, may also filter the table before that
     // join: it records the conjunct in scanFilterCopyCandidates when it is stable within an execution,
     // and the table in scanFilteredTables when the conjunct is also false on the NULL row of the table.
-    // The first such conjunct of the table also goes to scanFilterNullRejectors, see addNullExtensionFilters.
-    // A SPLICE join on the level allows no copy, see hasSpliceJoin.
+    // One null-rejecting conjunct per table goes to scanFilterNullRejectorByTable, preferring a cheap
+    // conjunct (complexity < Function.COMPLEXITY_GEO) over an earlier expensive one such as
+    // md5(s) IS NOT NULL, see addNullExtensionFilters. A SPLICE join on the level allows no copy, see
+    // hasSpliceJoin.
     private void addScanFilterCopyCandidate(
             IQueryModel parent,
             int index,
@@ -2805,10 +2811,18 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         scanFilterCopyCandidates.add(index);
-        if (scanFilteredTables.excludes(tableIndex)
-                && isNullRejectingColumnPredicate(parent.getJoinModels().getQuick(tableIndex), node, sqlExecutionContext)) {
-            scanFilteredTables.add(tableIndex);
-            scanFilterNullRejectors.add(index);
+        if (scanFilterCheapNullRejectors.excludes(tableIndex)) {
+            final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
+            lastNullProbeComplexity = 0;
+            if (isNullRejectingColumnPredicate(tableModel, node, sqlExecutionContext)) {
+                final boolean isCheap = lastNullProbeComplexity < Function.COMPLEXITY_GEO;
+                if (isCheap) {
+                    scanFilterCheapNullRejectors.add(tableIndex);
+                }
+                if (scanFilteredTables.add(tableIndex) || isCheap) {
+                    scanFilterNullRejectorByTable.put(tableIndex, index);
+                }
+            }
         }
     }
 
@@ -3436,8 +3450,9 @@ public class SqlOptimiser implements Mutable {
         tablesSoFar.clear();
         postFilterRemoved.clear();
         postFilterTableRefs.clear();
+        scanFilterCheapNullRejectors.clear();
         scanFilterCopyCandidates.clear();
-        scanFilterNullRejectors.clear();
+        scanFilterNullRejectorByTable.clear();
         scanFilteredTables.clear();
         nullExtensionCheckedJoins.clear();
         final IntList modelOnJoinIndexes = tempCrossIndexes;
@@ -3516,14 +3531,15 @@ public class SqlOptimiser implements Mutable {
                         final int tableIndex = refs.get(0);
                         if (scanFilterCopyCandidates.contains(k) && scanFilteredTables.contains(tableIndex)) {
                             final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
-                            final ExpressionNode copy = copyConjunctBeforeNullingJoin(node);
+                            final byte copyKind = scanFilterCopyKind(parent, tableIndex, nullingJoinIndex);
+                            final ExpressionNode copy = copyConjunctBeforeNullingJoin(node, copyKind);
                             if (tableModel.getLatestBy().size() > 0) {
                                 // the post-join filter of the table filters the rows that LATEST ON picked
                                 addPostJoinWhereClause(tableModel, copy);
                             } else {
                                 addWhereNode(tableModel, copy);
                             }
-                            if (scanFilterNullRejectors.contains(k)) {
+                            if (scanFilterNullRejectorByTable.get(tableIndex) == k) {
                                 addNullExtensionFilters(parent, tableIndex, nullingJoinIndex, node);
                             }
                         }
@@ -4694,8 +4710,9 @@ public class SqlOptimiser implements Mutable {
             ObjList<ExpressionNode> nodes,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        scanFilterCheapNullRejectors.clear();
         scanFilterCopyCandidates.clear();
-        scanFilterNullRejectors.clear();
+        scanFilterNullRejectorByTable.clear();
         scanFilteredTables.clear();
         nullExtensionCheckedJoins.clear();
         for (int i = 0, n = nodes.size(); i < n; i++) {
@@ -5279,11 +5296,48 @@ public class SqlOptimiser implements Mutable {
     // anyway or turns into a NULL-extended row, which the other conjunct drops. When the table carries
     // LATEST ON itself, the copy has to filter the rows that LATEST ON picked: on the scan below LATEST ON,
     // it would let LATEST ON pick an older row that passes the conjunct.
-    private ExpressionNode copyConjunctBeforeNullingJoin(ExpressionNode node) {
+    // When the conjunct is already a scan-filter copy from an enclosing level, keep the stricter kind.
+    private ExpressionNode copyConjunctBeforeNullingJoin(ExpressionNode node, byte copyKind) {
         final ExpressionNode copy = ExpressionNode.deepClone(expressionNodePool, node);
         copy.innerPredicate = true;
-        copy.isScanFilterCopy = true;
+        copy.scanFilterCopyKind = node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
+                ? copyKind
+                : (byte) Math.min(node.scanFilterCopyKind, copyKind);
         return copy;
+    }
+
+    // Classifies how the table at tableIndex is consumed ahead of its outermost master-nulling join at
+    // anchorIndex, so SqlCodeGenerator can drop redundant per-row scan-filter copies that would regress
+    // performance while preserving access paths (intervals, indexes) and copies that save O(|other|) work:
+    // - RESCANNED: a JOIN_CROSS_RIGHT (NestedLoopRightJoin) follows tableIndex, rewinding the entire
+    //   master per right row, so any per-row scan filter would run once per right row.
+    // - AMPLIFIED: scanned once, then fed into an unkeyed multiplying join (CROSS, non-equi LEFT,
+    //   UNNEST or LATERAL) before anchorIndex, so even an expensive scan filter avoids O(|other|) work.
+    // - DIRECT: scanned once (or a JOIN_CROSS slave before a hash RIGHT/FULL join) with no downstream
+    //   amplification, so cheap scan filters stay while expensive ones (regex, md5/sha, json, geo) stay
+    //   post-join only.
+    private byte scanFilterCopyKind(IQueryModel parent, int tableIndex, int anchorIndex) {
+        assert isNullingExecOrderValid;
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        final int tablePos = nullingExecPosByModel.getQuick(tableIndex);
+        final int anchorPos = nullingExecPosByModel.getQuick(anchorIndex);
+        boolean isAmplified = false;
+        for (int p = tablePos + 1; p <= anchorPos; p++) {
+            final int joinType = joinModels.getQuick(ordered.getQuick(p)).getJoinType();
+            if (joinType == IQueryModel.JOIN_CROSS_RIGHT) {
+                return ExpressionNode.SCAN_FILTER_COPY_RESCANNED;
+            }
+            if (p < anchorPos && (joinType == IQueryModel.JOIN_CROSS
+                    || joinType == IQueryModel.JOIN_CROSS_LEFT
+                    || joinType == JOIN_UNNEST
+                    || joinType == IQueryModel.JOIN_LATERAL_INNER
+                    || joinType == IQueryModel.JOIN_LATERAL_LEFT
+                    || joinType == IQueryModel.JOIN_LATERAL_CROSS)) {
+                isAmplified = true;
+            }
+        }
+        return isAmplified ? ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED : ExpressionNode.SCAN_FILTER_COPY_DIRECT;
     }
 
     private void copyTableScan(IQueryModel from, IQueryModel to) {
@@ -10262,7 +10316,7 @@ public class SqlOptimiser implements Mutable {
                         if (!scanFilterCopyCandidates.contains(i) || !scanFilteredTables.contains(tableIndex)) {
                             continue;
                         }
-                        if (scanFilterNullRejectors.contains(i)) {
+                        if (scanFilterNullRejectorByTable.get(tableIndex) == i) {
                             addNullExtensionFilters(model, tableIndex, nullingJoinIndex, node);
                         }
                         // A copy filters the table before the join, and moves into its sub-query as any
@@ -10272,7 +10326,7 @@ public class SqlOptimiser implements Mutable {
                         // conjunct into a level that carries LATEST ON only when the level joins no table,
                         // see getLatestKeySelector().
                         assert parent.getLatestBy().size() == 0;
-                        node = copyConjunctBeforeNullingJoin(node);
+                        node = copyConjunctBeforeNullingJoin(node, scanFilterCopyKind(model, tableIndex, nullingJoinIndex));
                     }
 
                     final IQueryModel nested = parent.getNestedModel();
@@ -19739,6 +19793,7 @@ public class SqlOptimiser implements Mutable {
         );
         wrapper.paramCount = 3;
         wrapper.isOptimiserAndOffset = true;
+        wrapper.scanFilterCopyKind = predicate.scanFilterCopyKind;
         hasOptimiserAndOffsets = true;
 
         // Unit as constant char (quoted to match dateadd format)
@@ -19961,7 +20016,7 @@ public class SqlOptimiser implements Mutable {
     // predicate keeps the NULL semantics of each type: a BOOLEAN, BYTE or SHORT column holds false or 0, and
     // a constant such as 'NaN' or NULL::int may read as NULL. Any failure to parse or evaluate the predicate
     // returns false.
-    private static boolean isFalseOnNullRecord(
+    private boolean isFalseOnNullRecord(
             FunctionParser functionParser,
             ExpressionNode predicate,
             GenericRecordMetadata metadata,
@@ -19977,7 +20032,11 @@ public class SqlOptimiser implements Mutable {
             }
             // some functions, such as IN on a SYMBOL column, read their state from init()
             function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
-            return !function.getBool(nullRecord);
+            final boolean isFalse = !function.getBool(nullRecord);
+            if (isFalse) {
+                lastNullProbeComplexity = function.getComplexity();
+            }
+            return isFalse;
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
             return false;
         } finally {

@@ -73,6 +73,12 @@ public class ExpressionNode implements Mutable, Sinkable {
      * has to treat it as a special case - see {@link #deepHashCode} and {@code compareArgsExact}.
      */
     public static final int VALUE_LIST = SET_OPERATION + 1;
+    // Scan-filter-copy kinds set by SqlOptimiser.copyConjunctBeforeNullingJoin(). Ordered from
+    // strictest (1) to most permissive (3) so nested pushdown keeps the stricter kind via Math.min().
+    public static final byte SCAN_FILTER_COPY_NONE = 0;
+    public static final byte SCAN_FILTER_COPY_RESCANNED = 1;
+    public static final byte SCAN_FILTER_COPY_DIRECT = 2;
+    public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
     public final ObjList<ExpressionNode> args = new ObjList<>(4);
@@ -83,10 +89,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
     // pushdown, which tells them from a hand-written and_offset call.
     public boolean isOptimiserAndOffset;
-    // SqlOptimiser.copyConjunctBeforeNullingJoin sets it on the copy of a WHERE conjunct that filters a
-    // table before the master-nulling join that NULL-extends it. The post-join filter of that join keeps
-    // the conjunct itself, so a plan may compile the table's scan without the copy.
-    public boolean isScanFilterCopy;
+    // SqlOptimiser.copyConjunctBeforeNullingJoin sets a non-zero kind on the copy of a WHERE conjunct
+    // that filters a table before the master-nulling join that NULL-extends it. The post-join filter
+    // of that join keeps the conjunct itself, so a plan may compile the table's scan without the copy.
+    public byte scanFilterCopyKind;
     // A synthetic timestamp reference keeps the column live without declaring output order.
     // Code generation inherits the input factory's designation, including no designation.
     public boolean isTimestampOrderInherited;
@@ -343,7 +349,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
         isOptimiserAndOffset = false;
-        isScanFilterCopy = false;
+        scanFilterCopyKind = SCAN_FILTER_COPY_NONE;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
@@ -377,7 +383,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
-        this.isScanFilterCopy = other.isScanFilterCopy;
+        this.scanFilterCopyKind = other.scanFilterCopyKind;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
@@ -885,7 +891,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.tableFunctionView = node.tableFunctionView;
         copy.isConstantExpression = node.isConstantExpression;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
-        copy.isScanFilterCopy = node.isScanFilterCopy;
+        copy.scanFilterCopyKind = node.scanFilterCopyKind;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;
