@@ -707,31 +707,9 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * A released client with a per-query timeout sends the reserved
-     * {@code QUERY_FLAG_TIMEOUT} bit and {@code timeout_ms} only to a server
-     * that advertises {@code CAP_QUERY_TIMEOUT}, which this one does not. Should
-     * one arrive anyway, the decoder ignores the bit like any flag it does not
-     * know: the {@code timeout_ms} bytes are left unread, not taken for a row
-     * window.
-     */
-    @Test
-    public void testDecodeQueryFlagsReservedTimeoutBitIgnored() throws Exception {
-        runWithBuf(64, (buf, bindVars, decoder) -> {
-            int len = writeBindScaffold(buf, 0);
-            long p = buf + len;
-            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
-            p = QwpVarint.encode(p, 5_000L); // timeout_ms
-            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x03L, decoder.queryFlags);
-            Assert.assertEquals(0L, decoder.skipRows);
-            Assert.assertEquals(Long.MAX_VALUE, decoder.maxRows);
-        });
-    }
-
-    /**
-     * A trailer that sets only other (reserved) bits must leave the RESET_DICT
-     * bit clear -- the server tests that exact bit, so an adjacent bit must not
-     * accidentally trigger a reset.
+     * A trailer that sets only other bits must leave the RESET_DICT bit clear --
+     * the server tests that exact bit, so an adjacent bit must not accidentally
+     * trigger a reset.
      */
     @Test
     public void testDecodeQueryFlagsResetDictBitClearWhenOtherBitsSet() throws Exception {
@@ -1387,11 +1365,6 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * Allocates a native buffer, pre-writes a QUERY_REQUEST scaffold for N binds with
-     * a fixed 8-byte SQL and bind_count = N, runs the callback, and frees the buffer.
-     * All wrapped in assertMemoryLeak.
-     */
-    /**
      * Decodes a request whose query_flags carry {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}
      * followed by whatever {@code timeoutField} writes, and asserts the decoder
      * rejects it -- with {@code expectedMessage} in the error when not null --
@@ -1415,6 +1388,11 @@ public class QwpEgressRequestDecoderTest {
         });
     }
 
+    /**
+     * Allocates a native buffer of {@code bufSize} bytes, runs the callback with it, a
+     * fresh bind-variable service and decoder, and frees the buffer. All wrapped in
+     * assertMemoryLeak.
+     */
     private static void runWithBuf(int bufSize, DecoderBody body) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             BindVariableServiceImpl bindVars = newBindVars();
