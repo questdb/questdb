@@ -58,6 +58,11 @@ final class QueryVariablesParameter implements Mutable {
         isErrorInVariables = false;
     }
 
+    // whether the client sent variables and the position lies in them, see locateError()
+    private boolean isInVariables(int position) {
+        return text.length() > 0 && SqlParser.isInQueryVariables(position);
+    }
+
     /**
      * Returns the decoded parameter, empty without it.
      */
@@ -126,10 +131,5 @@ final class QueryVariablesParameter implements Mutable {
      */
     void putLogPosition(LogRecord log, String key, int position) {
         QueryProgress.putErrorPosition(log, key, position, text.length() > 0);
-    }
-
-    // whether the client sent variables and the position lies in them, see locateError()
-    private boolean isInVariables(int position) {
-        return text.length() > 0 && SqlParser.isInQueryVariables(position);
     }
 }

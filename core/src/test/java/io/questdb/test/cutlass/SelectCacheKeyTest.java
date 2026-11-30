@@ -129,6 +129,12 @@ public class SelectCacheKeyTest {
                 SelectCacheKey.of("ab", "c", "@a := 1", sink).toString(),
                 SelectCacheKey.of("a", "bc", "@a := 1", sink).toString()
         );
+        // A SQL text that starts with what a scope writes to another key: only the '-' that
+        // marks the shared scope tells these apart, "-" + "1:sc" against "1:s" + "c".
+        Assert.assertNotEquals(
+                SelectCacheKey.of(null, "1:sc", "@a := 1", sink).toString(),
+                SelectCacheKey.of("s", "c", "@a := 1", sink).toString()
+        );
         // a key with variables starts with a NUL and a 'V'; a scoped key without them starts with
         // a NUL and the scope's length, even when the scope starts with a 'V'
         Assert.assertEquals('\u0000', keyA.charAt(0));

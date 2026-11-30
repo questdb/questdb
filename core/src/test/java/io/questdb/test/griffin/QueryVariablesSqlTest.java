@@ -85,7 +85,11 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
                 assertSamePrint(explain, explain, "a := 1");
                 // the query of an INSERT reads them, as a query does
                 executeWithVariables("@a := 7", with + "(SELECT @a y) INSERT INTO x SELECT y FROM c");
-                assertQuery("SELECT * FROM x").noLeakCheck().expectSize().returns("a\n11\n7\n");
+                assertQuery("SELECT * FROM x").noLeakCheck().expectSize().returns("""
+                        a
+                        11
+                        7
+                        """);
                 final String select = with + "(SELECT @a y) SELECT y FROM c";
                 withVariables("@a := 7", select, () -> assertQuery(select).noLeakCheck().expectSize().returns("y\n7\n"));
                 // The WAL applies an UPDATE by parsing its text again, without the variables. An
@@ -95,7 +99,11 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             }
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("w")));
-            assertQuery("SELECT k, v FROM w").noLeakCheck().expectSize().returns("k\tv\na\t1\nb\t2\n");
+            assertQuery("SELECT k, v FROM w").noLeakCheck().expectSize().returns("""
+                    k\tv
+                    a\t1
+                    b\t2
+                    """);
         });
     }
 
@@ -485,9 +493,17 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             final String subQuery = "SELECT * FROM (SELECT v FROM t WHERE v < @a)";
             withVariables(variables, subQuery, () -> assertQuery(subQuery).noLeakCheck().returns("v\n1\n"));
             final String union = "SELECT @a x UNION ALL SELECT @a + 1";
-            withVariables(variables, union, () -> assertQuery(union).noLeakCheck().expectSize().noRandomAccess().returns("x\n2\n3\n"));
+            withVariables(variables, union, () -> assertQuery(union).noLeakCheck().expectSize().noRandomAccess().returns("""
+                    x
+                    2
+                    3
+                    """));
             final String in = "t WHERE v IN (@a, 3)";
-            withVariables(variables, in, () -> assertQuery(in).noLeakCheck().returns("v\n2\n3\n"));
+            withVariables(variables, in, () -> assertQuery(in).noLeakCheck().returns("""
+                    v
+                    2
+                    3
+                    """));
         });
     }
 
@@ -637,11 +653,35 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             // returns with the assignments as a DECLARE block that opens it.
             // statement, result, whether its cursor supports random access
             final Object[][] cases = {
-                    {"SELECT sym, v FROM s WHERE sym IN @q", "sym\tv\nb\t2\nc\t3\n", true},
+                    {
+                            "SELECT sym, v FROM s WHERE sym IN @q",
+                            """
+                            sym\tv
+                            b\t2
+                            c\t3
+                            """,
+                            true
+                    },
                     {"SELECT v FROM s WHERE v = @m", "v\n3\n", true},
-                    {"SELECT v FROM s WHERE v = @m UNION ALL SELECT v FROM s WHERE v = @m", "v\n3\n3\n", false},
+                    {
+                            "SELECT v FROM s WHERE v = @m UNION ALL SELECT v FROM s WHERE v = @m",
+                            """
+                            v
+                            3
+                            3
+                            """,
+                            false
+                    },
                     {"SELECT * FROM (SELECT v FROM s WHERE v = @m)", "v\n3\n", true},
-                    {"WITH c AS (SELECT sym FROM s WHERE sym IN @q) SELECT * FROM c", "sym\nb\nc\n", true},
+                    {
+                            "WITH c AS (SELECT sym FROM s WHERE sym IN @q) SELECT * FROM c",
+                            """
+                            sym
+                            b
+                            c
+                            """,
+                            true
+                    },
                     {"SELECT sym FROM s WHERE sym IN @q AND v < @m", "sym\nb\n", true},
                     // the caller's value for the view's OVERRIDABLE variable
                     {"SELECT * FROM vw", "v\n3\n", true},
@@ -664,7 +704,11 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             executeWithVariables(variables, "WITH c AS (SELECT sym FROM s WHERE sym IN @q) INSERT INTO r2 SELECT sym FROM c");
             drainWalQueue();
             assertQuery("SELECT * FROM r").noLeakCheck().expectSize().returns("v\n3\n");
-            assertQuery("SELECT * FROM r2").noLeakCheck().expectSize().returns("sym\nb\nc\n");
+            assertQuery("SELECT * FROM r2").noLeakCheck().expectSize().returns("""
+                    sym
+                    b
+                    c
+                    """);
         });
     }
 
@@ -791,8 +835,22 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             // without the parameter. The table is not WAL, so the compiled UPDATE runs as is.
             final String variables = "@x := (SELECT max(a) FROM vw)";
             final String[][] cases = {
-                    {"UPDATE t SET v = 5", "a\tv\n1\t5\n2\t5\n"},
-                    {"WITH c AS (SELECT 7 x) UPDATE t SET v = c.x FROM c", "a\tv\n1\t7\n2\t7\n"},
+                    {
+                            "UPDATE t SET v = 5",
+                            """
+                            a\tv
+                            1\t5
+                            2\t5
+                            """
+                    },
+                    {
+                            "WITH c AS (SELECT 7 x) UPDATE t SET v = c.x FROM c",
+                            """
+                            a\tv
+                            1\t7
+                            2\t7
+                            """
+                    },
             };
             for (String[] c : cases) {
                 final String sql = c[0];

@@ -99,6 +99,16 @@ public class HttpQueryVariablesTest extends AbstractTest {
     }
 
     @Test
+    public void testCacheKeyCopiedOncePerLookup() throws Exception {
+        assertCacheKeyCopies(true);
+    }
+
+    @Test
+    public void testCacheKeyNotCopiedWhenCacheDisabled() throws Exception {
+        assertCacheKeyCopies(false);
+    }
+
+    @Test
     public void testCachedQueryWithOtherValues() throws Exception {
         // The select cache keeps a compiled query by its text. The compiled query holds the
         // values of the variables, so the same text with other values must not reuse it.
@@ -179,16 +189,6 @@ public class HttpQueryVariablesTest extends AbstractTest {
             capture.stop();
             LogFactory.disableGuaranteedLogging(QueryProgress.class);
         }
-    }
-
-    @Test
-    public void testCacheKeyCopiedOncePerLookup() throws Exception {
-        assertCacheKeyCopies(true);
-    }
-
-    @Test
-    public void testCacheKeyNotCopiedWhenCacheDisabled() throws Exception {
-        assertCacheKeyCopies(false);
     }
 
     @Test
@@ -538,11 +538,11 @@ public class HttpQueryVariablesTest extends AbstractTest {
             final Utf8StringSink sql = new Utf8StringSink();
             sql.put("SELECT%201");
             for (String url : new String[]{"/query", "/exp", "/api/v1/sql/validate"}) {
-                testHttpClient.assertGet(
-                        url,
+                final Utf8StringSink sink = new Utf8StringSink();
+                Assert.assertEquals(url, "400", testHttpClient.getUnencoded(url, sql, params, sink));
+                TestUtils.assertEquals(
                         "{\"query\":\"SELECT 1\",\"error\":\"variables are not valid UTF-8\",\"position\":0,\"errorSource\":\"variables\"}",
-                        sql,
-                        params
+                        sink.toString()
                 );
             }
         }));
@@ -977,6 +977,19 @@ public class HttpQueryVariablesTest extends AbstractTest {
                     req.query("variables", variables);
                 }
                 final String status = reqToSink(req, sink, null, null, null, params);
+                Assert.assertTrue(sink.size() > 0);
+                return status;
+            } finally {
+                disconnect();
+            }
+        }
+
+        // sends the query and the parameters as they are, unencoded; returns the status code
+        String getUnencoded(CharSequence url, Utf8Sequence sql, CharSequenceObjHashMap<Utf8Sequence> params, Utf8StringSink sink) {
+            try {
+                final HttpClient.Request req = getHttpClient().newRequest("localhost", port);
+                req.GET().url(url).query("query", sql);
+                final String status = reqToSinkUtf8Params(req, sink, null, null, null, params);
                 Assert.assertTrue(sink.size() > 0);
                 return status;
             } finally {
