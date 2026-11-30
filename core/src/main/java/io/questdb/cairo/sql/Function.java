@@ -344,12 +344,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
 
     /**
      * The first value of the function's TIMESTAMP type that is not before the instant the function spells, given
-     * {@code timestamp}, the value {@link #getTimestamp} read. Every function spells a value of its type, which this
-     * returns, but the conversion of runtime-constant text that a comparison reads
-     * {@link io.questdb.griffin.TemporalReading#EXACT exactly} or as a
-     * {@link io.questdb.griffin.TemporalReading#SYMMETRIC symmetric} bound: its text may spell an instant between two
-     * values of the type, which {@link #getTimestamp} reads as the last value not after it, and this as the first value
-     * not before it. Such a comparison reads both, and a function evaluates its value once.
+     * {@code timestamp}, the value {@link #getTimestamp} read. A function spells a value of its type, which this
+     * returns, unless it converts text a comparison reads, see
+     * {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}: the text may spell an instant between two
+     * values of the type, of which {@link #getTimestamp} reads the one the comparison declares, see
+     * {@link io.questdb.griffin.TemporalReading}, the first value not before the instant for a
+     * {@link io.questdb.griffin.TemporalReading#CEIL CEIL} reading and the last one not after it otherwise, and this
+     * reads the first value not before it, whatever the reading. A comparison that reads both reads this through
+     * {@link io.questdb.cairo.TimestampDriver#ceilOf} after one call of {@link #getTimestamp}, whose instant this
+     * reads.
      */
     default long getTimestampCeil(long timestamp) {
         return timestamp;

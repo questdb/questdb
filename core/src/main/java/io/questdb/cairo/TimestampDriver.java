@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -170,6 +171,16 @@ public interface TimestampDriver {
      * that is not before it; exact when the source is not finer. NULL stays NULL.
      */
     long ceilFrom(long timestamp, int timestampType);
+
+    /**
+     * The first value at the driver's precision not before the instant a TIMESTAMP or DATE function spells, given
+     * {@code value}, which its {@link Function#getTimestamp} read at {@code valueType}, the timestamp type of the
+     * function's type: the ceiling the function reads, see {@link Function#getTimestampCeil}, at the driver's precision.
+     * The last value not before the instant is {@link #floorFrom} the value. NULL stays NULL.
+     */
+    default long ceilOf(Function function, long value, int valueType) {
+        return ceilFrom(function.getTimestampCeil(value), valueType);
+    }
 
     long ceilYYYY(long timestamp);
 
