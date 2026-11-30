@@ -4236,7 +4236,7 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, $1) s IN ('a', 'b'))")
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("keyFunctions: [case([d=0.5,0.5,d=$0::double,$0::double,d])]")
+                    .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,$0::double])]")
                     .returns("""
                             0.5_a\t0.5_b\t$1_a\t$1_b
                             1\t8\t18\t4
@@ -4244,7 +4244,7 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (sum(v) FOR d IN (0.5, 1.5) s IN ('a', 'b'))")
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("keyFunctions: [case([0.5,1.5,d,d])]")
+                    .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,1.5])]")
                     .returns("""
                             0.5_a\t0.5_b\t1.5_a\t1.5_b
                             1\t8\t18\t4
@@ -4270,6 +4270,65 @@ public class PivotTest extends AbstractSqlParserTest {
                     }
                 }
             }
+        });
+    }
+
+    @Test
+    public void testPivotFloatingKeyRejectsRuntimeConstantInValuesTooCloseToTellApart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (d DOUBLE, r FLOAT, v LONG)");
+            execute("""
+                    INSERT INTO f VALUES (1.5, 1.5, 1), (1.50000000005, 1.5, 100), (2.5, 2.5, 10_000), (NULL, NULL, 1_000_000),
+                        (0.0, 0.0, 10), (1e-10, 1e-10, 1_000), (1.9e-10, 1.9e-10, 100_000)
+                    """);
+            final String apart = null;
+            for (String key : new String[]{"d", "r"}) {
+                final String pivot = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN ($1 AS x, $2 AS y))";
+                final String reference = "SELECT sum(CASE WHEN " + key + " = $1 THEN v END) x, sum(CASE WHEN " + key + " = $2 THEN v END) y FROM f";
+                final int position = pivot.indexOf("$2");
+                // a DOUBLE equals both 1.5 and 1.5000000001, no FLOAT does
+                final String nearOneAndHalf = key.equals("d") ? "PIVOT IN values 1.5 and 1.5000000001 are too close to tell apart" : apart;
+                try (RecordCursorFactory factory = select(pivot)) {
+                    assertPivotSnap(factory, reference, 1.5, 2.5, apart, position);
+                    assertPivotSnap(factory, reference, 0.0, 1.9e-10, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart", position);
+                    assertPivotSnap(factory, reference, 1.5, 1.5, apart, position);
+                    assertPivotSnap(factory, reference, 1.5, 1.5000000001, nearOneAndHalf, position);
+                    assertPivotSnap(factory, reference, Double.NaN, 1.5, apart, position);
+                    assertPivotSnap(factory, reference, 1.9e-10, 0.0, "PIVOT IN values 1.9E-10 and 0.0 are too close to tell apart", position);
+                    assertPivotSnap(factory, reference, 2.5, 1.5, apart, position);
+                }
+                final String mixed = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN (0.0 AS x, $2 AS y))";
+                final String mixedReference = "SELECT sum(CASE WHEN " + key + " = 0.0 AND true THEN v END) x, sum(CASE WHEN " + key + " = $2 THEN v END) y FROM f";
+                try (RecordCursorFactory factory = select(mixed)) {
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 1.5, apart, mixed.indexOf("$2"));
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 1.9e-10, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart", mixed.indexOf("$2"));
+                    assertPivotSnap(factory, mixedReference, Double.NaN, 0.0, apart, mixed.indexOf("$2"));
+                }
+                final String constants = "SELECT * FROM f PIVOT (sum(v) FOR " + key + " IN (0.0 AS x, 1.9e-10 AS y))";
+                assertQuery(constants).fails(constants.indexOf("1.9e-10"), "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
+            }
+        });
+    }
+
+    @Test
+    public void testPivotSnapCall() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (d DOUBLE, r FLOAT, v LONG)");
+            execute("INSERT INTO f VALUES (1.5, 1.5, 1), (1.50000000005, 1.50000000005, 2), (NULL, NULL, 3), (2.5, 2.5, 4)");
+            assertQuery("SELECT __pivot_snap(d, 1.5, NULL::double, 1.5000000000) d, __pivot_snap(r, 2.5::float) r FROM f")
+                    .expectSize()
+                    .returns("""
+                            d\tr
+                            1.5\t1.5
+                            1.5\t1.5
+                            null\tnull
+                            2.5\t2.5
+                            """);
+            assertQuery("SELECT __pivot_snap(d) FROM f").fails(7, "__pivot_snap expects a key and IN values");
+            assertQuery("SELECT __pivot_snap(v, 1.5) FROM f").fails(20, "FLOAT or DOUBLE key expected");
+            assertQuery("SELECT __pivot_snap(d, 1) FROM f").fails(23, "FLOAT or DOUBLE IN value expected");
+            assertQuery("SELECT __pivot_snap(d, d) FROM f").fails(23, "constant expected");
+            assertQuery("SELECT __pivot_snap(d, 0.0, 1.9e-10) FROM f").fails(28, "PIVOT IN values 0.0 and 1.9E-10 are too close to tell apart");
         });
     }
 
@@ -7745,6 +7804,30 @@ public class PivotTest extends AbstractSqlParserTest {
         }
         Assert.assertEquals(pivot, expected.toString(), actual.toString());
         assertSqlCursors(reference, pivot);
+    }
+
+    /**
+     * Runs {@code factory} over the IN values {@code x} and {@code y}, bound to $1 and $2: it fails with {@code error}
+     * at {@code position} when one is given, and otherwise returns what {@code reference} returns.
+     */
+    private static void assertPivotSnap(RecordCursorFactory factory, String reference, double x, double y, @Nullable String error, int position)
+            throws SqlException {
+        bindVariableService.setDouble(0, x);
+        bindVariableService.setDouble(1, y);
+        if (error == null) {
+            final StringSink expected = new StringSink();
+            printSql(reference, expected);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+            }
+            return;
+        }
+        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("expected: " + error);
+        } catch (SqlException e) {
+            Assert.assertEquals(position, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), error);
+        }
     }
 
     private static void assertSameOutcome(String pivot, String reference) throws SqlException {

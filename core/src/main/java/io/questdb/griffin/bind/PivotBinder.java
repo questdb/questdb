@@ -85,7 +85,7 @@ final class PivotBinder implements Mutable {
     private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4);
     // the arguments of the calls the PIVOT builds over bound expressions, stacked, see bindStackedCall()
     private final ObjList<BoundExpression> callArguments = new ObjList<>();
-    // the IN values of a floating-point key or IN sub-query that = tells apart, see snapToInValue()
+    // the floating-point values of an IN sub-query that = tells apart, see addPivotSubqueryValues()
     private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
     private final JoinBinder joinBinder;
     // per measure of each PIVOT being bound, the filler its cells copy when it reads no FOR key, see bindPivotFiller()
@@ -845,54 +845,21 @@ final class PivotBinder implements Mutable {
      * Binds {@code key}, the DOUBLE or FLOAT key of FOR column {@code column} of {@code columns}, as the first IN value
      * it equals, of the key's type, or as itself where it equals none: = compares such keys within a tolerance, so
      * distinct keys can equal one IN value, and the cell of the value reads the rows of all of them as one group. Each
-     * IN value compares with the key as a DOUBLE, as = compares them. Over constant IN values a switch picks the value,
-     * see {@link DoubleKeyIndex}, and otherwise the searched form of CASE, which takes the first branch that holds as
-     * the switch does. A constant IN value equal to an earlier one never matches a key first, so it stays out, and the
-     * switch never finds two of its WHEN values equal. = is not transitive, so a key can equal two IN values that =
-     * tells apart, and the snap would leave the rows of the key out of the cell of the second: such constant IN values
-     * are rejected. A value that is only constant within an execution escapes that check.
+     * IN value compares with the key as a DOUBLE, as = compares them, and the snap rejects IN values that a key can
+     * equal both of, constant ones as it builds and ones constant within an execution as it initialises, see
+     * {@link io.questdb.griffin.engine.functions.conditional.PivotSnapFunctionFactory}.
      */
     private BoundExpression snapToInValue(BoundExpression key, ForColumns columns, int column, OutputSchema scope, SqlExecutionContext executionContext)
             throws SqlException {
-        final int position = key.getPosition();
-        final int keyType = key.getDataType();
-        final int valueCount = columns.getValueCount(column);
-        boolean isSwitch = true;
-        for (int k = 0; k < valueCount; k++) {
-            isSwitch &= columns.getValue(column, k) instanceof ConstantExpression;
-        }
         final int base = callArguments.size();
-        if (isSwitch) {
-            callArguments.add(key);
-        }
-        inKeys.clear();
-        for (int k = 0; k < valueCount; k++) {
+        callArguments.add(key);
+        for (int k = 0, n = columns.getValueCount(column); k < n; k++) {
             final BoundExpression value = columns.copyValue(column, k);
             final int valueTag = ColumnType.tagOf(value.getDataType());
-            final BoundExpression when = valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
-                    ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext);
-            assert !isSwitch || when instanceof ConstantExpression : "a cast of a constant folds to a constant";
-            if (when instanceof ConstantExpression constant) {
-                if (constant.isNull()) {
-                    continue;
-                }
-                final double inKey = valueTag == ColumnType.FLOAT ? constant.getFloatValue() : constant.getDoubleValue();
-                if (inKeys.indexOf(inKey) > -1) {
-                    continue;
-                }
-                final int indistinct = inKeys.indexOfIndistinct(inKey, ColumnType.tagOf(keyType) == ColumnType.FLOAT);
-                if (indistinct > -1) {
-                    throw SqlException.$(value.getPosition(), "PIVOT IN values ").put(inKeys.getKey(indistinct)).put(" and ").put(inKey)
-                            .put(" are too close to tell apart");
-                }
-                inKeys.add(inKey);
-            }
-            final BoundExpression copy = ctx.expressionRewriter.copy(when);
-            callArguments.add(isSwitch ? when : ctx.functionBinder.bindCall("=", position, ctx.expressionRewriter.copy(key), when, scope, executionContext));
-            callArguments.add(copy.getDataType() == keyType ? copy : castTo(copy, keyType, position, scope, executionContext));
+            callArguments.add(valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
+                    ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext));
         }
-        callArguments.add(isSwitch ? ctx.expressionRewriter.copy(key) : key);
-        return bindStackedCall(isSwitch ? "switch" : "case", position, base, scope, executionContext);
+        return bindStackedCall("__pivot_snap", key.getPosition(), base, scope, executionContext);
     }
 
     private void validatePivotColumnNames(QueryModel pivot) throws SqlException {

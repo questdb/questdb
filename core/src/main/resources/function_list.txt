@@ -763,6 +763,8 @@ io.questdb.griffin.engine.functions.math.FloorFloatFunctionFactory
 # case conditional statement
 io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory
 io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory
+# '__pivot_snap', the FOR key of a PIVOT over a floating-point key
+io.questdb.griffin.engine.functions.conditional.PivotSnapFunctionFactory
 io.questdb.griffin.engine.functions.conditional.CoalesceFunctionFactory
 
 # replace()
