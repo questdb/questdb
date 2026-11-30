@@ -37,9 +37,8 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TemporalReading;
-import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -58,10 +57,12 @@ import java.util.Locale;
  * VARCHAR, and whether it converts to DATE or to a TIMESTAMP.
  * <p>
  * Text that a comparison compares with a TIMESTAMP or DATE operand converts at the operand's type and reads as the
- * comparison declares, see {@link TemporalReading}: it parses at the precision it spells, which may be finer than the
- * operand's, and a {@link TemporalReading#CEIL} conversion reads the first operand value not before it, any other the
- * last one not after it, and an {@link TemporalReading#EXACT} or {@link TemporalReading#SYMMETRIC} conversion reads the
- * first one as its ceiling, see {@link Function#getTimestampCeil}. A value of the operand's type therefore never fails
+ * comparison declares, see {@link TemporalReading}: it parses by the rule a text literal in the comparison parses by, at
+ * the precision it spells, which may be finer than the operand's, see {@link ComparedInstant#ofText}, so a bare number
+ * reads as a year, as the literal does, never as an epoch number. A {@link TemporalReading#CEIL} conversion reads the
+ * first operand value not before it, any other the last one not after it, and an {@link TemporalReading#EXACT} or
+ * {@link TemporalReading#SYMMETRIC} conversion reads the first one as its ceiling, see
+ * {@link Function#getTimestampCeil}. A value of the operand's type therefore never fails
  * for lying outside another precision's range. Any other text converts to the type its parameter says. The function of
  * a conversion is neither the text itself nor keeps its order, so its call declares no order facts.
  * <p>
@@ -169,23 +170,15 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Text a comparison reads as a DATE. It parses as a DATE parameter reads text, as an epoch number of milliseconds,
-     * timestamp text or a PostgreSQL date, but at the precision timestamp text spells rather than truncated to the
-     * millisecond.
+     * Text a comparison reads as a DATE, see {@link TextInstant}.
      */
     private static final class DateTextFunction extends DateFunction implements RuntimeConstFunction {
         private final Function arg;
-        private final boolean isCeil;
-        private final boolean isLenient;
-        private final int position;
-        private long ceil;
-        private long floor;
+        private final TextInstant instant;
 
         private DateTextFunction(Function arg, int position, TemporalReading reading, boolean isLenient) {
             this.arg = arg;
-            this.position = position;
-            this.isCeil = reading == TemporalReading.CEIL;
-            this.isLenient = isLenient;
+            this.instant = new TextInstant(MillisTimestampDriver.INSTANCE, ColumnType.DATE, position, reading, isLenient);
         }
 
         @Override
@@ -195,47 +188,67 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
 
         @Override
         public long getDate(Record rec) {
-            return isCeil ? ceil : floor;
+            return instant.getValue();
         }
 
         @Override
         public long getDateCeil(long date) {
-            return ceil;
+            return instant.ceil;
         }
 
         @Override
         public long getTimestampCeil(long timestamp) {
-            return MicrosTimestampDriver.INSTANCE.fromDate(ceil);
+            return MicrosTimestampDriver.INSTANCE.fromDate(instant.ceil);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
-            final CharSequence text = arg.getStrA(null);
-            if (text == null) {
-                ceil = floor = Numbers.LONG_NULL;
-                return;
-            }
-            final TimestampDriver driver = MillisTimestampDriver.INSTANCE;
+            instant.read(arg);
+        }
+    }
+
+    /**
+     * The instant runtime-constant text a comparison compares with a TIMESTAMP or DATE operand spells, at the
+     * operand's precision, read once per cursor by the rule a text literal in the comparison reads by, see
+     * {@link ComparedInstant}. Text that spells no instant the operand can hold fails with {@code inconvertible value} at
+     * the text's position, naming the operand's type, or, as a policy variant reads it, reads as NULL text.
+     */
+    private static final class TextInstant {
+        private final ComparedInstant instant = new ComparedInstant();
+        private final boolean isCeil;
+        private final boolean isLenient;
+        private final TimestampDriver operandDriver;
+        private final int operandType;
+        private final int position;
+        private long ceil;
+        private long floor;
+
+        private TextInstant(TimestampDriver operandDriver, int operandType, int position, TemporalReading reading, boolean isLenient) {
+            this.operandDriver = operandDriver;
+            this.operandType = operandType;
+            this.position = position;
+            this.isCeil = reading == TemporalReading.CEIL;
+            this.isLenient = isLenient;
+        }
+
+        /**
+         * The value the comparison reads: the first operand value not before the instant for a CEIL reading, otherwise
+         * the last one not after it.
+         */
+        private long getValue() {
+            return isCeil ? ceil : floor;
+        }
+
+        private void read(Function text) {
+            final CharSequence value = text.getStrA(null);
             try {
-                final long millis = Numbers.parseLong(text);
-                ceil = floor = millis;
-                return;
-            } catch (NumericException ignore) {
-            }
-            final int valueType = IntervalUtils.timestampTextType(driver, text);
-            try {
-                final long value = IntervalUtils.parseTimestampText(valueType, text);
-                ceil = driver.ceilFrom(value, valueType);
-                floor = driver.floorFrom(value, valueType);
-                return;
-            } catch (NumericException ignore) {
-            }
-            try {
-                ceil = floor = SqlUtil.parsePGDate(text, driver);
-            } catch (NumericException e) {
+                instant.ofText(operandDriver, value);
+                ceil = instant.getCeil(operandDriver);
+                floor = instant.getFloor(operandDriver);
+            } catch (NumericException | ImplicitCastException e) {
                 if (!isLenient) {
-                    throw ImplicitCastException.inconvertibleValue(text, arg.getType(), ColumnType.DATE).position(position);
+                    throw ImplicitCastException.inconvertibleValue(value, text.getType(), operandType).position(position);
                 }
                 ceil = floor = Numbers.LONG_NULL;
             }
@@ -243,26 +256,16 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Text a comparison reads as a TIMESTAMP of its operand's type, as the binder reads the same text written as a
-     * literal in that comparison: at the precision the text spells
-     * ({@link IntervalUtils#parseTimestampText(TimestampDriver, int, CharSequence, int, int)}), then at the operand's.
-     * Text that spells no timestamp fails with {@code inconvertible value} at the text's position, naming the operand's
-     * type.
+     * Text a comparison reads as a TIMESTAMP of its operand's type, see {@link TextInstant}.
      */
     private static final class TimestampTextFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
-        private final boolean isCeil;
-        private final boolean isLenient;
-        private final int position;
-        private long ceil;
-        private long floor;
+        private final TextInstant instant;
 
         private TimestampTextFunction(Function arg, int type, int position, TemporalReading reading, boolean isLenient) {
             super(type);
             this.arg = arg;
-            this.position = position;
-            this.isCeil = reading == TemporalReading.CEIL;
-            this.isLenient = isLenient;
+            this.instant = new TextInstant(timestampDriver, type, position, reading, isLenient);
         }
 
         @Override
@@ -272,31 +275,18 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
 
         @Override
         public long getTimestamp(Record rec) {
-            return isCeil ? ceil : floor;
+            return instant.getValue();
         }
 
         @Override
         public long getTimestampCeil(long timestamp) {
-            return ceil;
+            return instant.ceil;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             arg.init(symbolTableSource, executionContext);
-            final CharSequence text = arg.getStrA(null);
-            final int valueType = IntervalUtils.timestampTextType(timestampDriver, text);
-            final long value = isLenient ? parseLenient(text, valueType)
-                    : IntervalUtils.parseTimestampText(timestampDriver, valueType, text, arg.getType(), position);
-            ceil = timestampDriver.ceilFrom(value, valueType);
-            floor = timestampDriver.floorFrom(value, valueType);
-        }
-
-        private static long parseLenient(CharSequence text, int valueType) {
-            try {
-                return IntervalUtils.parseTimestampText(valueType, text);
-            } catch (NumericException e) {
-                return Numbers.LONG_NULL;
-            }
+            instant.read(arg);
         }
     }
 

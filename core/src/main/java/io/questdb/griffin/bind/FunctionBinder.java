@@ -69,6 +69,7 @@ import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalSearch;
@@ -122,6 +123,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * comparison, so each canonicalization reuses all of them.
      */
     private final ObjList<CanonicalTimestampConstant> canonicalTimestamps = new ObjList<>();
+    // the comparison constant a canonicalization reads, see readTemporalConstant()
+    private final ComparedInstant comparedInstant = new ComparedInstant();
     private final SqlCompilerImpl compiler;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final BindContext ctx;
@@ -695,6 +698,15 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 && (ColumnType.tagOf(function.getType()) == ColumnType.TIMESTAMP || function.getType() == ColumnType.DATE);
     }
 
+    /**
+     * A TIMESTAMP or DATE constant: a comparison constant the binder brings to the precision of the operand it is
+     * compared with.
+     */
+    private static boolean isTemporalConstant(Function function) {
+        return function.isConstant()
+                && (ColumnType.tagOf(function.getType()) == ColumnType.TIMESTAMP || function.getType() == ColumnType.DATE);
+    }
+
     private static boolean isTimestampConvertible(OutputSchema output, int timestampType) {
         if (output.getColumnCount() != 1) {
             return false;
@@ -1066,35 +1078,37 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private Function canonicalizeTemporalBounds(ObjList<Function> args, int operandIndex, int loIndex, int hiIndex) throws SqlException {
         final int operandType = args.getQuick(operandIndex).getType();
         final TimestampDriver driver = temporalDriver(operandType);
-        final int loType = temporalConstantType(args, loIndex, driver);
-        final int hiType = temporalConstantType(args, hiIndex, driver);
-        if (loType != ColumnType.UNDEFINED) {
+        final boolean isLoConstant = isTemporalConstant(args.getQuick(loIndex));
+        final boolean isHiConstant = isTemporalConstant(args.getQuick(hiIndex));
+        if (isLoConstant) {
             validateTemporalConstant(args, loIndex, driver);
         }
-        if (hiType != ColumnType.UNDEFINED) {
+        if (isHiConstant) {
             validateTemporalConstant(args, hiIndex, driver);
         }
         try {
-            if (loType != ColumnType.UNDEFINED && hiType != ColumnType.UNDEFINED) {
+            if (isLoConstant && isHiConstant) {
                 if (isOperandTyped(args, loIndex, operandType) && isOperandTyped(args, hiIndex, operandType)) {
                     return null;
                 }
-                final long lo = temporalConstantValue(args, loIndex, loType);
-                final long hi = temporalConstantValue(args, hiIndex, hiType);
-                if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
+                final ComparedInstant lo = readTemporalConstant(args, loIndex, driver);
+                final long loValue = lo.getValue();
+                final int loType = lo.getType();
+                final ComparedInstant hi = readTemporalConstant(args, hiIndex, driver);
+                if (loValue == Numbers.LONG_NULL || hi.getValue() == Numbers.LONG_NULL) {
                     return null;
                 }
-                final long low = driver.betweenLo(lo, loType, hi, hiType);
-                final long high = driver.betweenHi(lo, loType, hi, hiType);
+                final long low = driver.betweenLo(loValue, loType, hi.getValue(), hi.getType());
+                final long high = driver.betweenHi(loValue, loType, hi.getValue(), hi.getType());
                 if (low > high) {
                     return BooleanConstant.FALSE;
                 }
                 replaceTemporalConstant(args, loIndex, low, operandType, false);
                 replaceTemporalConstant(args, hiIndex, high, operandType, false);
-            } else if (loType != ColumnType.UNDEFINED && !isOperandTyped(args, loIndex, operandType)) {
-                replaceExactTemporalConstant(args, loIndex, loType, operandType, driver);
-            } else if (hiType != ColumnType.UNDEFINED && !isOperandTyped(args, hiIndex, operandType)) {
-                replaceExactTemporalConstant(args, hiIndex, hiType, operandType, driver);
+            } else if (isLoConstant && !isOperandTyped(args, loIndex, operandType)) {
+                replaceExactTemporalConstant(args, loIndex, operandType, driver);
+            } else if (isHiConstant && !isOperandTyped(args, hiIndex, operandType)) {
+                replaceExactTemporalConstant(args, hiIndex, operandType, driver);
             }
         } catch (NumericException | ImplicitCastException e) {
             return null;
@@ -1152,18 +1166,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                                                   TemporalReading reading, int position) throws SqlException {
         final int operandType = args.getQuick(operandIndex).getType();
         final TimestampDriver driver = temporalDriver(operandType);
-        final int type = temporalConstantType(args, index, driver);
-        if (type == ColumnType.UNDEFINED || isOperandTyped(args, index, operandType)) {
+        if (!isTemporalConstant(args.getQuick(index)) || isOperandTyped(args, index, operandType)) {
             return null;
         }
         validateTemporalConstant(args, index, driver);
         try {
-            final long value = temporalConstantValue(args, index, type);
-            if (value == Numbers.LONG_NULL) {
+            final ComparedInstant constant = readTemporalConstant(args, index, driver);
+            if (constant.getValue() == Numbers.LONG_NULL) {
                 return null;
             }
-            final long ceil = driver.ceilFrom(value, type);
-            final long floor = driver.floorFrom(value, type);
+            final long ceil = constant.getCeil(driver);
+            final long floor = constant.getFloor(driver);
             final boolean isExact = ceil == floor;
             switch (reading) {
                 case CEIL -> replaceTemporalConstant(args, index, ceil, operandType, isExact);
@@ -1191,21 +1204,21 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final TimestampDriver driver = temporalDriver(operandType);
         boolean isMatchable = false;
         for (int i = args.size() - 1; i > 0; i--) {
-            final int type = isCaseText(args.getQuick(i).getType())
-                    ? textConstantType(args, i, driver) : temporalConstantType(args, i, driver);
-            if (type == ColumnType.UNDEFINED || isOperandTyped(args, i, operandType)) {
+            if (!isInConstant(args, i) || isOperandTyped(args, i, operandType)) {
                 isMatchable = true;
                 continue;
             }
             validateTemporalConstant(args, i, driver);
             try {
-                final long value = temporalConstantValue(args, i, type);
+                final ComparedInstant element = readTemporalConstant(args, i, driver);
+                final long value = element.getValue();
+                final int type = element.getType();
                 if (value == Numbers.LONG_NULL || driver.isExactFrom(value, type)) {
                     replaceTemporalConstant(args, i, driver.ceilFrom(value, type), operandType, true);
                     isMatchable = true;
                 } else if (args.size() == 3
                         && ColumnType.isVarcharOrString(args.getQuick(3 - i).getType())
-                        && textConstantType(args, 3 - i, driver) == ColumnType.UNDEFINED) {
+                        && !isInConstant(args, 3 - i)) {
                     replaceTemporalConstant(args, i, value, type, true);
                 } else {
                     Misc.free(args.getQuick(i));
@@ -1689,6 +1702,19 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
+     * Whether the IN list element at {@code index} is a constant the binder brings to the key's precision: a TIMESTAMP
+     * or DATE constant, constant text, or NULL text.
+     */
+    private boolean isInConstant(ObjList<Function> args, int index) {
+        final Function element = args.getQuick(index);
+        if (!isCaseText(element.getType())) {
+            return isTemporalConstant(element);
+        }
+        return element.isConstant() && (ColumnType.isVarcharOrString(element.getType()) && element.isNullConstant()
+                || literalText(arguments.getQuick(index)) != null);
+    }
+
+    /**
      * Whether a comparison constant already holds a value at the operand's precision: its type is the
      * operand's, and for a DATE operand it was not typed from text, which DATE typing truncates.
      */
@@ -1917,10 +1943,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return false;
     }
 
-    private void replaceExactTemporalConstant(ObjList<Function> args, int index, int type, int operandType, TimestampDriver driver) throws NumericException {
-        final long value = temporalConstantValue(args, index, type);
-        if (value != Numbers.LONG_NULL && driver.isExactFrom(value, type)) {
-            replaceTemporalConstant(args, index, driver.ceilFrom(value, type), operandType, true);
+    private void replaceExactTemporalConstant(ObjList<Function> args, int index, int operandType, TimestampDriver driver) throws NumericException {
+        final ComparedInstant constant = readTemporalConstant(args, index, driver);
+        if (constant.getValue() != Numbers.LONG_NULL && driver.isExactFrom(constant.getValue(), constant.getType())) {
+            replaceTemporalConstant(args, index, constant.getCeil(driver), operandType, true);
         }
     }
 
@@ -2103,46 +2129,22 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * The precision at which a TIMESTAMP or DATE comparison constant is exact: the precision of the literal
-     * it was typed from, or its own type; UNDEFINED for anything else.
+     * Reads the comparison constant at {@code index}, a TIMESTAMP or DATE constant or a text IN element, see
+     * {@link #isInConstant}, as the instant it spells for a comparison with values of the driver's type: text, the text
+     * a TIMESTAMP or DATE constant was typed from included, by the rule a comparison reads text by, see
+     * {@link ComparedInstant#ofText}, NULL text as NULL, and any other constant as its value at its own type.
+     *
+     * @throws NumericException when the text spells no instant
      */
-    private int temporalConstantType(ObjList<Function> args, int index, TimestampDriver driver) {
+    private ComparedInstant readTemporalConstant(ObjList<Function> args, int index, TimestampDriver driver) throws NumericException {
         final Function constant = args.getQuick(index);
         final int type = constant.getType();
-        if (!constant.isConstant() || ColumnType.tagOf(type) != ColumnType.TIMESTAMP && type != ColumnType.DATE) {
-            return ColumnType.UNDEFINED;
-        }
-        final CharSequence text = literalText(arguments.getQuick(index));
-        return text != null ? IntervalUtils.timestampTextType(driver, text) : type;
-    }
-
-    /**
-     * The value of a comparison constant at {@code type}, its {@link #temporalConstantType} or
-     * {@link #textConstantType}.
-     */
-    private long temporalConstantValue(ObjList<Function> args, int index, int type) throws NumericException {
-        final Function constant = args.getQuick(index);
         final CharSequence text = literalText(arguments.getQuick(index));
         if (text != null) {
-            final long value = IntervalUtils.parseTimestampText(type, text);
-            if (ColumnType.isTimestampNano(type) && ColumnType.isTimestampMicro(constant.getType())
-                    && Math.floorDiv(value, 1_000) != constant.getTimestamp(null)) {
-                return ColumnType.getTimestampDriver(type).from(constant.getTimestamp(null), constant.getType());
-            }
-            return value;
+            return comparedInstant.ofText(driver, text);
         }
-        return type == ColumnType.DATE ? constant.getDate(null) : constant.getTimestamp(null);
-    }
-
-    /**
-     * The precision of a text IN element that spells a timestamp; UNDEFINED for anything else.
-     */
-    private int textConstantType(ObjList<Function> args, int index, TimestampDriver driver) {
-        if (ColumnType.isVarcharOrString(args.getQuick(index).getType()) && args.getQuick(index).isNullConstant()) {
-            return driver.getTimestampType();
-        }
-        final CharSequence text = args.getQuick(index).isConstant() ? literalText(arguments.getQuick(index)) : null;
-        return text != null ? IntervalUtils.timestampTextType(driver, text) : ColumnType.UNDEFINED;
+        return isCaseText(type) ? comparedInstant.ofNull(driver)
+                : comparedInstant.of(type == ColumnType.DATE ? constant.getDate(null) : constant.getTimestamp(null), type);
     }
 
     private TypeExpression type(Function function, int position) {
