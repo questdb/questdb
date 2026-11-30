@@ -9645,8 +9645,8 @@ public class SqlOptimiser implements Mutable {
                 final int state = !isRejecting
                         ? NULL_REJECTION_NOT_REJECTING
                         : (lastNullProbeComplexity < Function.COMPLEXITY_GEO
-                        ? NULL_REJECTION_REJECTING_CHEAP
-                        : NULL_REJECTION_REJECTING_EXPENSIVE);
+                           ? NULL_REJECTION_REJECTING_CHEAP
+                           : NULL_REJECTION_REJECTING_EXPENSIVE);
                 nullRejectionConjunctStates.setQuick(i, state);
                 if (nullRejectionConjunctPositions.getQuick(i) == Integer.MAX_VALUE) {
                     nullRejectionStateByNode.put(conjunctNode, state);

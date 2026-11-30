@@ -423,37 +423,37 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                         .returns(
                                 sql.contains("WHERE")
                                         ? """
-                                                QUERY PLAN
-                                                Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                                                  tail-window: true
-                                                    SelectedRecord
-                                                        Hash Join Light
-                                                          condition: w.k=t.k
-                                                            Async JIT Filter workers: 1
-                                                              filter: 1<x
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: t
-                                                            Hash
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: w
-                                                """
+                                        QUERY PLAN
+                                        Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                          tail-window: true
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: w.k=t.k
+                                                    Async JIT Filter workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: w
+                                        """
                                         : """
-                                                QUERY PLAN
-                                                Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                                                  tail-window: true
-                                                    SelectedRecord
-                                                        Hash Join Light
-                                                          condition: w.k=t.k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t
-                                                            Hash
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: w
-                                                """
+                                        QUERY PLAN
+                                        Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                          tail-window: true
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: w.k=t.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: w
+                                        """
                         );
 
                 try (RecordCursorFactory factory = select(sql);
@@ -804,8 +804,10 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     final StringBuilder sql = new StringBuilder("SELECT f").append(t0).append(".id, f").append(t1).append(".v FROM f").append(t0);
                     final int joinKind = rnd.nextInt(5);
                     switch (joinKind) {
-                        case 0 -> sql.append(" JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
-                        case 1 -> sql.append(" LEFT JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 0 ->
+                                sql.append(" JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 1 ->
+                                sql.append(" LEFT JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
                         case 2 -> sql.append(" ASOF JOIN f").append(t1);
                         case 3 -> sql.append(" LT JOIN f").append(t1);
                         default -> sql.append(" CROSS JOIN f").append(t1);

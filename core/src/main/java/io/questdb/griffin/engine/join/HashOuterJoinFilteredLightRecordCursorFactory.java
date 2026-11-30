@@ -292,7 +292,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 case ColumnType.UUID -> record.getLong128Lo(col) == Numbers.LONG_NULL
                         && record.getLong128Hi(col) == Numbers.LONG_NULL;
                 case ColumnType.IPv4 -> record.getIPv4(col) == Numbers.IPv4_NULL;
-                default -> throw new AssertionError("unexpected implied outer join key type: " + ColumnType.nameOf(colTypes[i]));
+                default ->
+                        throw new AssertionError("unexpected implied outer join key type: " + ColumnType.nameOf(colTypes[i]));
             };
             if (!isNull) {
                 return false;
