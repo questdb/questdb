@@ -35,7 +35,7 @@ use parquet2::thrift_format::{ColumnMetaData, RowGroup};
 use parquet2::write::RowGroupOrigin;
 
 use crate::parquet::error::{parquet_meta_err, ParquetError, ParquetResult};
-use qdb_parquet_meta::convert::{build_row_group_block, BloomFilterSource};
+use qdb_parquet_meta::convert::{build_row_group_block, set_chunk_ascii_flags, BloomFilterSource};
 use qdb_parquet_meta::error::{ParquetMetaErrorKind, ParquetMetaResult};
 use qdb_parquet_meta::types::SeqTxn;
 use qdb_parquet_meta::writer::RowGroupSlot;
@@ -144,7 +144,7 @@ pub fn generate_parquet_metadata(
     squash_tracker: i64,
     seq_txn: SeqTxn,
 ) -> ParquetResult<(Vec<u8>, u64)> {
-    generate_parquet_metadata_with_dedup_sorts(
+    generate_parquet_metadata_with_chunk_ascii(
         columns,
         thrift_row_groups,
         designated_timestamp,
@@ -160,10 +160,47 @@ pub fn generate_parquet_metadata(
     )
 }
 
-/// [`generate_parquet_metadata`] with `dedup_sorts[i]` as the dedup sort claim
-/// of row group `i`: the dedup version whose keys order its rows within each
-/// timestamp, `DEDUP_SORT_VERSION_UNSET` for no claim, and the keys of its first
-/// and last rows. A row group past the end of the slice makes no claim.
+/// [`generate_parquet_metadata`] for a writer that knows which column chunks
+/// hold only ASCII values: `is_chunk_ascii`, by final row group and column. A
+/// chunk it lacks carries no flag, unless `columns` flags its whole column.
+/// No row group claims a dedup sort version.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_parquet_metadata_with_chunk_ascii(
+    columns: &[ParquetMetaColumnInfo<'_>],
+    thrift_row_groups: &[RowGroup],
+    designated_timestamp: i32,
+    sorting_columns: &[u32],
+    parquet_footer_offset: u64,
+    parquet_footer_length: u32,
+    bloom_bitsets: &[Vec<Option<Vec<u8>>>],
+    origins: Option<&[RowGroupOrigin]>,
+    unused_bytes: u64,
+    squash_tracker: i64,
+    seq_txn: SeqTxn,
+    is_chunk_ascii: &[Vec<bool>],
+) -> ParquetResult<(Vec<u8>, u64)> {
+    generate_parquet_metadata_with_dedup_sorts(
+        columns,
+        thrift_row_groups,
+        designated_timestamp,
+        sorting_columns,
+        parquet_footer_offset,
+        parquet_footer_length,
+        bloom_bitsets,
+        origins,
+        unused_bytes,
+        squash_tracker,
+        seq_txn,
+        &[],
+        is_chunk_ascii,
+    )
+}
+
+/// [`generate_parquet_metadata_with_chunk_ascii`] with `dedup_sorts[i]` as the
+/// dedup sort claim of row group `i`: the dedup version whose keys order its
+/// rows within each timestamp, `DEDUP_SORT_VERSION_UNSET` for no claim, and the
+/// keys of its first and last rows. A row group past the end of the slice makes
+/// no claim.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_parquet_metadata_with_dedup_sorts(
     columns: &[ParquetMetaColumnInfo<'_>],
@@ -178,6 +215,7 @@ pub fn generate_parquet_metadata_with_dedup_sorts(
     squash_tracker: i64,
     seq_txn: SeqTxn,
     dedup_sorts: &[RowGroupDedupSort],
+    is_chunk_ascii: &[Vec<bool>],
 ) -> ParquetResult<(Vec<u8>, u64)> {
     let bloom_source = match origins {
         Some(origins) => VecBloomFilterSource::with_origins(bloom_bitsets, origins),
@@ -195,8 +233,20 @@ pub fn generate_parquet_metadata_with_dedup_sorts(
         seq_txn,
         dedup_sorts,
         &bloom_source,
+        is_chunk_ascii,
     )
     .map_err(ParquetError::from)
+}
+
+/// The file offset of the first page of the row group's first column. A row
+/// group keeps it for as long as its bytes stay where they are, so it tells
+/// the row groups of one file apart.
+pub fn row_group_first_page_offset(row_group: &RowGroup) -> Option<u64> {
+    row_group
+        .columns
+        .first()
+        .and_then(|c| c.meta_data.as_ref())
+        .map(|m| m.dictionary_page_offset.unwrap_or(m.data_page_offset) as u64)
 }
 
 /// Updates an existing `_pm` file incrementally (append-only).
@@ -228,6 +278,18 @@ pub fn generate_parquet_metadata_with_dedup_sorts(
 /// first and last rows. A written row group past the end of the slice makes no
 /// claim. A row group the update kept, in place or shifted, keeps its committed
 /// claim whatever the slice holds for it.
+///
+/// The header keeps the column flags it was created with, so the ASCII flags
+/// of the new snapshot go where an append can put them, both slices indexed
+/// by column:
+/// - `is_kept_header_ascii_checked`: the updater checked the values of the
+///   header-flagged columns in the row groups it keeps and found them ASCII. The
+///   new footer says whether the header flags hold: for a kept row group when
+///   the committed snapshot says so or the updater checked it, for a row group the
+///   update writes when its chunk of every flagged column is flagged ASCII.
+/// - `is_chunk_ascii`: by row group of `thrift_row_groups`, then by column,
+///   whether every value of the chunk is ASCII. The blocks the update adds
+///   carry it; a row group or a column it lacks is not ASCII.
 #[allow(clippy::too_many_arguments)]
 pub fn update_parquet_metadata(
     existing_parquet_meta: &[u8],
@@ -242,6 +304,8 @@ pub fn update_parquet_metadata(
     seq_txn: SeqTxn,
     is_index_row_map_dropped: bool,
     dedup_sorts: &[RowGroupDedupSort],
+    is_kept_header_ascii_checked: bool,
+    is_chunk_ascii: &[Vec<bool>],
 ) -> ParquetResult<ParquetMetaUpdateResult> {
     if origins.len() != thrift_row_groups.len() {
         return Err(parquet_meta_err!(
@@ -281,6 +345,15 @@ pub fn update_parquet_metadata(
     )?;
     let existing_rg_count = existing_reader.row_group_count() as usize;
 
+    let mut header_ascii_columns = Vec::new();
+    for i in 0..existing_reader.column_count() as usize {
+        if existing_reader.column_descriptor(i)?.flags().is_ascii() {
+            header_ascii_columns.push(i);
+        }
+    }
+    let mut is_header_ascii_valid =
+        existing_reader.is_header_ascii_valid() || is_kept_header_ascii_checked;
+
     let mut existing_fingerprints: Vec<Option<u64>> = Vec::with_capacity(existing_rg_count);
     for i in 0..existing_rg_count {
         let rg = existing_reader.row_group(i)?;
@@ -311,11 +384,7 @@ pub fn update_parquet_metadata(
             // from the thrift then, and the bloom source yields None for an
             // Existing origin, so the group loses pruning but is never skipped
             // by another group's bloom filter.
-            let new_fp: Option<u64> = thrift_rg
-                .columns
-                .first()
-                .and_then(|c| c.meta_data.as_ref())
-                .map(|m| m.dictionary_page_offset.unwrap_or(m.data_page_offset) as u64);
+            let new_fp = row_group_first_page_offset(thrift_rg);
             if existing_fingerprints.get(orig_idx) == Some(&new_fp) {
                 slots.push(RowGroupSlot::Existing(orig_idx));
                 continue;
@@ -325,6 +394,11 @@ pub fn update_parquet_metadata(
         if let Some(sort) = dedup_sorts.get(i) {
             block.set_dedup_sort(sort);
         }
+        let is_row_group_chunk_ascii = is_chunk_ascii.get(i).map_or(&[][..], Vec::as_slice);
+        set_chunk_ascii_flags(&mut block, is_row_group_chunk_ascii)?;
+        is_header_ascii_valid &= header_ascii_columns
+            .iter()
+            .all(|&col| is_row_group_chunk_ascii.get(col).copied().unwrap_or(false));
         slots.push(RowGroupSlot::New(block));
     }
     updater.set_row_groups(slots)?;
@@ -332,6 +406,7 @@ pub fn update_parquet_metadata(
     updater.parquet_footer(parquet_footer_offset, parquet_footer_length);
     updater.unused_bytes(unused_bytes);
     updater.seq_txn(seq_txn);
+    updater.header_ascii_valid(is_header_ascii_valid);
     if is_index_row_map_dropped {
         updater.drop_index_row_map();
     }
@@ -1262,7 +1337,11 @@ mod tests {
         let desc = reader.column_descriptor(0).unwrap();
         let flags = desc.flags();
         assert!(flags.is_local_key_global());
-        assert!(flags.is_ascii());
+        // the footer's `ascii` describes the whole column and may be stale (9.3.4 and 9.3.5 left
+        // it true over non-ASCII values): it flags neither the column nor its chunks
+        assert!(!flags.is_ascii());
+        let chunk = reader.row_group(0).unwrap().column_chunk(0).unwrap();
+        assert!(!chunk.flags().is_ascii());
     }
 
     #[test]
@@ -1791,6 +1870,8 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &[],
+            false,
+            &[],
         )
         .unwrap();
 
@@ -1915,6 +1996,7 @@ mod tests {
             -1,
             SeqTxn::UNSET,
             &sorts(&[7, -1]),
+            &[],
         )
         .unwrap();
         let created_size = created_pm.len() as u64;
@@ -1956,6 +2038,8 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &sorts(&[9, 3, 3, 8]),
+            false,
+            &[],
         )
         .unwrap();
         let updated_pm = apply_update(&created_pm, &result);
@@ -2003,12 +2087,178 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &[],
+            false,
+            &[],
         )
         .unwrap();
         let replaced_pm = apply_update(&created_pm, &result);
         assert_eq!(
             dedup_sort_versions_of(&replaced_pm, result.new_file_size),
             vec![-1, -1, -1]
+        );
+    }
+
+    /// A `_pm` over the multi-column file with the header flag of column 1 set, as QuestDB 10.2.0
+    /// and older wrote it, and the thrift row groups of an update that appends one more row group
+    /// to it.
+    fn pm_with_ascii_flagged_column() -> (Vec<u8>, Vec<RowGroup>) {
+        let parquet_data = write_multi_column_parquet(80);
+        let mut cursor = Cursor::new(&parquet_data);
+        let metadata = read_metadata_with_size(&mut cursor, parquet_data.len() as u64).unwrap();
+        let qdb_meta = extract_qdb_meta_from(&metadata);
+        let schema_columns = metadata.schema_descr.columns().to_vec();
+        let thrift_meta = metadata.into_thrift();
+        let mut col_infos = col_infos_from_schema(&schema_columns, qdb_meta.as_ref());
+        col_infos[1].flags = col_infos[1].flags.with_ascii();
+        let (pm, _) = generate_parquet_metadata(
+            &col_infos,
+            &thrift_meta.row_groups,
+            0,
+            &[0],
+            100,
+            50,
+            &[],
+            None,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )
+        .unwrap();
+
+        let mut row_groups = thrift_meta.row_groups;
+        let mut new_rg = row_groups[0].clone();
+        for col in &mut new_rg.columns {
+            if let Some(ref mut meta) = col.meta_data {
+                meta.data_page_offset += 10_000;
+            }
+        }
+        row_groups.push(new_rg);
+        (pm, row_groups)
+    }
+
+    fn append_row_group(
+        pm: &[u8],
+        row_groups: &[RowGroup],
+        is_kept_header_ascii_checked: bool,
+        is_chunk_ascii: &[Vec<bool>],
+    ) -> ParquetResult<Vec<u8>> {
+        let size = pm.len() as u64;
+        // the update keeps the row groups of the snapshot and writes the ones past them
+        let kept = ParquetMetaReader::from_file_size(pm, size)?.row_group_count() as usize;
+        let origins: Vec<RowGroupOrigin> = (0..row_groups.len())
+            .map(|i| match i.checked_sub(kept) {
+                Some(written) => RowGroupOrigin::Written(written),
+                None => RowGroupOrigin::Existing { orig_idx: i },
+            })
+            .collect();
+        let result = update_parquet_metadata(
+            pm,
+            size,
+            size,
+            row_groups,
+            &origins,
+            200,
+            60,
+            &[],
+            0,
+            SeqTxn::UNSET,
+            false,
+            &[],
+            is_kept_header_ascii_checked,
+            is_chunk_ascii,
+        )?;
+        let mut full_file = pm.to_vec();
+        full_file.extend_from_slice(&result.bytes);
+        Ok(full_file)
+    }
+
+    #[test]
+    fn update_parquet_metadata_vouches_for_header_ascii_flags_that_hold() {
+        let (pm, row_groups) = pm_with_ascii_flagged_column();
+        // the header holds for the committed snapshot, the first one, and the new row group flags
+        // its chunk of column 1, the flagged one; columns the header does not flag do not count.
+        // The flags of row group 0 are ignored: the update keeps its block
+        let is_chunk_ascii = [vec![true, false], vec![false, true]];
+        let updated = append_row_group(&pm, &row_groups, false, &is_chunk_ascii).unwrap();
+        let reader = ParquetMetaReader::from_file_size(&updated, updated.len() as u64).unwrap();
+        assert!(reader.footer_feature_flags().has_header_ascii_valid());
+        assert!(reader.is_header_ascii_valid());
+        let chunk_flags = |rg: usize, col: usize| {
+            let chunk = reader.row_group(rg).unwrap().column_chunk(col).unwrap();
+            chunk.flags().is_ascii()
+        };
+        // the committed block keeps the flags it was created with, none: the header flag of
+        // column 1 flags no chunk. The new block takes the update's.
+        assert!(!chunk_flags(0, 0));
+        assert!(!chunk_flags(0, 1));
+        assert!(!chunk_flags(1, 0));
+        assert!(chunk_flags(1, 1));
+    }
+
+    #[test]
+    fn update_parquet_metadata_does_not_vouch_for_header_ascii_flag_that_broke() {
+        let (pm, row_groups) = pm_with_ascii_flagged_column();
+        // the new row group does not flag its chunk of column 1, whatever the kept ones hold
+        let not_flagged = [Vec::new(), vec![true, false, true]];
+        for is_kept_header_ascii_checked in [false, true] {
+            for is_chunk_ascii in [&[][..], &not_flagged[..]] {
+                let updated = append_row_group(
+                    &pm,
+                    &row_groups,
+                    is_kept_header_ascii_checked,
+                    is_chunk_ascii,
+                )
+                .unwrap();
+                let reader =
+                    ParquetMetaReader::from_file_size(&updated, updated.len() as u64).unwrap();
+                assert!(!reader.footer_feature_flags().has_header_ascii_valid());
+                assert!(!reader.is_header_ascii_valid());
+                let new_chunk = reader.row_group(1).unwrap().column_chunk(1).unwrap();
+                assert!(!new_chunk.flags().is_ascii());
+            }
+        }
+    }
+
+    #[test]
+    fn update_parquet_metadata_vouches_for_unproven_header_only_after_the_check() {
+        let (pm, mut row_groups) = pm_with_ascii_flagged_column();
+        // a snapshot that does not vouch for the header, as QuestDB 10.2.0 appended them
+        let unproven = append_row_group(&pm, &row_groups, false, &[]).unwrap();
+        let reader = ParquetMetaReader::from_file_size(&unproven, unproven.len() as u64).unwrap();
+        assert!(!reader.is_header_ascii_valid());
+
+        let mut new_rg = row_groups[1].clone();
+        for col in &mut new_rg.columns {
+            if let Some(ref mut meta) = col.meta_data {
+                meta.data_page_offset += 10_000;
+            }
+        }
+        row_groups.push(new_rg);
+        let is_chunk_ascii = [Vec::new(), Vec::new(), vec![false, true]];
+        for is_kept_header_ascii_checked in [false, true] {
+            let updated = append_row_group(
+                &unproven,
+                &row_groups,
+                is_kept_header_ascii_checked,
+                &is_chunk_ascii,
+            )
+            .unwrap();
+            let reader = ParquetMetaReader::from_file_size(&updated, updated.len() as u64).unwrap();
+            assert_eq!(reader.is_header_ascii_valid(), is_kept_header_ascii_checked);
+        }
+    }
+
+    #[test]
+    fn update_parquet_metadata_rejects_ascii_flag_for_column_the_file_lacks() {
+        let (pm, row_groups) = pm_with_ascii_flagged_column();
+        let column_count = row_groups[0].columns.len();
+        let mut is_new_chunk_ascii = vec![false; column_count + 1];
+        is_new_chunk_ascii[column_count] = true;
+        let is_chunk_ascii = [Vec::new(), is_new_chunk_ascii];
+        let err = append_row_group(&pm, &row_groups, false, &is_chunk_ascii).unwrap_err();
+        assert!(
+            err.to_string().contains("column chunk index"),
+            "unexpected error: {err}"
         );
     }
 
@@ -2071,6 +2321,8 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &[],
+            false,
+            &[],
         )
         .unwrap();
         let mut full_file = initial_pm.clone();
@@ -2105,6 +2357,8 @@ mod tests {
             0,
             SeqTxn::UNSET,
             true,
+            &[],
+            false,
             &[],
         )
         .unwrap();
@@ -2190,6 +2444,8 @@ mod tests {
             &[],
             0,
             SeqTxn::UNSET,
+            false,
+            &[],
             false,
             &[],
         )
@@ -2307,6 +2563,8 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &[],
+            false,
+            &[],
         );
         let err = match result {
             Ok(_) => panic!("origin count mismatch must be rejected"),
@@ -2341,6 +2599,8 @@ mod tests {
             SeqTxn::UNSET,
             false,
             &[],
+            false,
+            &[],
         );
         let err = match result {
             Ok(_) => panic!("a written group without column metadata must be rejected"),
@@ -2367,6 +2627,8 @@ mod tests {
             &[],
             0,
             SeqTxn::UNSET,
+            false,
+            &[],
             false,
             &[],
         )
@@ -2451,6 +2713,8 @@ mod tests {
                 &[],
                 0,
                 SeqTxn::UNSET,
+                false,
+                &[],
                 false,
                 &[],
             );

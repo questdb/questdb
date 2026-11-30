@@ -125,7 +125,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     // Optional footer flag, section [u32 keyEnd; 2 * rowGroupCount][u8 keys][i64 dedupSortVersion; rowGroupCount]:
     // the first and last dedup key of each row group, then the dedup version whose keys sort each row group within
     // equal designated timestamps, DEDUP_SORT_VERSION_UNSET for no claim. The versions end the section.
-    private static final long DEDUP_SORT_VERSION_FOOTER_FLAG = 1L << 2;
+    private static final long DEDUP_SORT_VERSION_FOOTER_FLAG = 1L << 3;
     // Column descriptor layout (32B each, starting at header offset 24)
     private static final int COL_DESC_COL_TYPE_OFF = 12;
     private static final int COL_DESC_ID_OFF = 8;
@@ -1152,7 +1152,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
                     .put(']');
         }
         // Footer-flag sections sit in ascending bit order and end at the CRC, which sits at the end of the
-        // footer length: the index row map (bit 32) is last, the dedup sort versions (bit 2) precede it.
+        // footer length: the index row map (bit 32) is last, the dedup sort versions (bit 3) precede it.
         final long entriesEndOffset = currentOffset + FOOTER_FIXED_SIZE + rowGroupCountLong * ROW_GROUP_ENTRY_SIZE;
         long indexRowMapAddr = 0;
         if (hasIndexRowMap) {

@@ -75,7 +75,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
     private static final int GEOMETRY_GENERATION_COUNT = 16;
     private static final String NON_WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day bypass wal";
     // The _pm footer flags of the dedup sort section and of the index row map section.
-    private static final long PM_DEDUP_SORT_BIT = 1L << 2;
+    private static final long PM_DEDUP_SORT_BIT = 1L << 3;
     private static final long PM_INDEX_ROW_MAP_BIT = 1L << 32;
     private static final String WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day wal";
 
