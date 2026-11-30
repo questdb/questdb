@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
@@ -37,6 +38,73 @@ import org.junit.Ignore;
 import org.junit.Test;
 
 public class LateralJoinTest extends AbstractCairoTest {
+
+    @Test
+    public void testConstantTextComparesAsLiteralWrittenInPlace() throws Exception {
+        // A constant text column of a LEFT LATERAL subquery that decorrelation substitutes into the ON condition reads,
+        // compared with a DATE, TIMESTAMP or TIMESTAMP_NS, as the same text written there as a literal, text finer than
+        // the column included: the comparison rounds it as it reads it rather than truncating it to the column's
+        // precision.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.001Z', '2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000000001Z', 2),
+                        (NULL, NULL, NULL, 3)
+                    """);
+            // text between the first two rows of each column, text at the second row, and coarser text
+            final String[][] texts = {
+                    {"d", "2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00.0015Z"},
+                    {"d", "2024-01-02T00:00:00.000500001Z", "2024-01-02T00:00:00.001Z"},
+                    {"t2", "2024-01-02T00:00:00.0000005Z", "2024-01-02T00:00:00.0000015Z"},
+                    {"tn", "2024-01-02T00:00:00.000000001Z", "2024-01-02T00:00:00.000000002Z"},
+                    {"d", "2024-01", "2024-02"},
+                    {"tn", "2024-01-02T00:00:00.000001Z", "2024-01-03"}
+            };
+            final String[] predicates = {
+                    "t.# < y.s", "t.# <= y.s", "t.# > y.s", "t.# >= y.s", "t.# != y.s", "y.s < t.#", "y.s >= t.#",
+                    "t.# BETWEEN y.s AND y.e", "t.# BETWEEN y.e AND y.s", "t.# NOT BETWEEN y.s AND y.e", "t.# IN (y.s, y.e)"
+            };
+            final String[] queries = {
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v",
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, max(t2.v) c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v",
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, count() c FROM t t2 WHERE t2.v = t.v) y ON # WHERE y.c IS NOT NULL ORDER BY t.v"
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] text : texts) {
+                        final String start = "'" + text[1] + "'";
+                        final String end = "'" + text[2] + "'";
+                        for (String predicate : predicates) {
+                            final String condition = predicate.replace("#", text[0]);
+                            for (String query : queries) {
+                                final String lateral = query.replace("#", condition).replace(":s", start).replace(":e", end);
+                                final String literal = query.replace("#", condition.replace("y.s", start).replace("y.e", end))
+                                        .replace(":s s, :e e, ", "");
+                                printSql(literal);
+                                assertQuery(lateral).noLeakCheck().sizeMayVary().returns(sink.toString());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+            // the row half a millisecond before the text, which a truncated reading of the text misses
+            assertQuery("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT '2024-01-02T00:00:00.0005Z' s, count() c FROM t t2 WHERE t2.v = t.v) y "
+                    + "ON t.d < y.s ORDER BY t.v")
+                    .noLeakCheck()
+                    .returns("""
+                            v\tc
+                            1\t1
+                            2\tnull
+                            3\tnull
+                            """);
+        });
+    }
 
     @Test
     public void testCrossJoinLateralBooleanPredicateErrors() throws Exception {

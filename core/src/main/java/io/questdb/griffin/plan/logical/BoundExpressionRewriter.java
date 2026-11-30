@@ -46,7 +46,8 @@ import io.questdb.std.ObjectPool;
  * constants a call it describes reads to record its order facts, see
  * {@link MonotonicTimestampFunctionFactory#recordOrderFacts}. A call over runtime-constant text that a rewrite places
  * in a TIMESTAMP or DATE parameter records the conversion of the text, as the binder records it for text it binds, see
- * {@link FunctionResolver#convertTemporalText}.
+ * {@link FunctionResolver#convertTemporalText}, and so does a comparison over constant text a rewrite substitutes, so
+ * the comparison reads the text as the literal it stands for, rather than as its getter reads it.
  */
 public final class BoundExpressionRewriter implements Mutable {
     private static final int PROPAGATED_FLAGS = BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
@@ -546,9 +547,10 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Records on the call the conversion of each runtime-constant text argument its overload's TIMESTAMP or DATE
-     * parameter receives, see {@link FunctionResolver#conversionOf}: the call of the conversion over the text, see
-     * {@link FunctionExpression#ofConversion}.
+     * Records on the call the conversion of each text argument its overload's TIMESTAMP or DATE parameter receives, see
+     * {@link FunctionResolver#conversionOf}: the call of the conversion over the text, see
+     * {@link FunctionExpression#ofConversion}. Runtime-constant text converts, and so does constant text a substitution
+     * places in a comparison with a TIMESTAMP or DATE operand, which reads as the same text written there as a literal.
      */
     private FunctionExpression convertTemporalText(FunctionExpression call) {
         final FunctionFactoryDescriptor overload = call.getOverload();
@@ -559,8 +561,9 @@ public final class BoundExpressionRewriter implements Mutable {
             final int compared = factory.getComparedTimestampIndex(i);
             assert compared < n : "comparison declares an operand it does not have";
             final int comparedType = compared >= 0 ? arguments.getQuick(compared).getDataType() : ColumnType.UNDEFINED;
+            final int flags = argument.getFunctionFlags();
             final FunctionFactoryDescriptor conversion = FunctionResolver.conversionOf(overload, i, argument.getDataType(),
-                    (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
+                    (flags & BoundExpression.CONSTANT) != 0, (flags & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
             if (conversion != null) {
                 final int position = call.getArgumentPosition(i);
                 final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);

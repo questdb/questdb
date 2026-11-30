@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.functions.bool;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -195,6 +196,40 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
                             2
                             3
                             """);
+        });
+    }
+
+    @Test
+    public void testMixedTextBindAndCursorBounds() throws Exception {
+        // a call over a cursor receives its text bound as it is, which keeps the rows the constant bound keeps
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            for (int i = 0; i < 2; i++) {
+                bindVariableService.clear();
+                if (i == 0) {
+                    bindVariableService.setStr("hi", "2020-01-01T03:00:00.000000Z");
+                    bindVariableService.setStr("lo", "2020-01-01T01:00:00.000000Z");
+                } else {
+                    bindVariableService.setVarchar("hi", new Utf8String("2020-01-01T03:00:00.000000Z"));
+                    bindVariableService.setVarchar("lo", new Utf8String("2020-01-01T01:00:00.000000Z"));
+                }
+                assertQuery("SELECT x FROM t WHERE ts2 BETWEEN (SELECT lo FROM b) AND :hi")
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                1
+                                2
+                                3
+                                """);
+                assertQuery("SELECT x FROM t WHERE ts2 BETWEEN :lo AND (SELECT hi FROM b)")
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                1
+                                2
+                                3
+                                """);
+            }
         });
     }
 
