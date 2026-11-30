@@ -142,6 +142,7 @@ class LateralJoinRewriter implements Mutable {
     private final IntList liftCarrierPositions = new IntList();
     private final ObjList<IQueryModel> liftCarrierScopes = new ObjList<>();
     private final ObjList<CharSequence> liftCarrierSources = new ObjList<>();
+    private final LowerCaseCharSequenceHashSet liftedOuterRefAliases = new LowerCaseCharSequenceHashSet();
     private final ObjList<ExpressionNode> nonCorrelatedPreds = new ObjList<>();
     // the conjuncts of the filter that hasNullRejectingConjunct() reads
     private final ObjList<ExpressionNode> nullRejectionConjuncts = new ObjList<>();
@@ -172,6 +173,7 @@ class LateralJoinRewriter implements Mutable {
     private final ObjHashSet<QueryModel> rehomedSubqueries = new ObjHashSet<>();
     private final ObjList<ExpressionNode> residualConjuncts = new ObjList<>();
     private final ObjHashSet<QueryModel> sharedModels = new ObjHashSet<>();
+    private final LowerCaseCharSequenceIntHashMap siblingAliasIndexes = new LowerCaseCharSequenceIntHashMap();
     private final ArrayDeque<ExpressionNode> sqlNodeStack;
     private final ArrayDeque<ExpressionNode> sqlNodeStack2;
     // outer column -> the tag column that an ON clause reads it from, see terminateWithTaggedPrefix()
@@ -278,6 +280,7 @@ class LateralJoinRewriter implements Mutable {
         liftCarrierPositions.clear();
         liftCarrierScopes.clear();
         liftCarrierSources.clear();
+        liftedOuterRefAliases.clear();
         mainOuterRefJoins.clear();
         outerRefCopyWrappers.clear();
         outerRefRenamingLayers.clear();
@@ -294,6 +297,7 @@ class LateralJoinRewriter implements Mutable {
         scalarCountGuardBlocker = null;
         scalarCountGuardDisarmed = false;
         sharedModels.clear();
+        siblingAliasIndexes.clear();
         tagAliasMap.clear();
         tagSourceOuterRefJoins.clear();
         tagStackDepth = 0;
@@ -3322,6 +3326,69 @@ class LateralJoinRewriter implements Mutable {
         return false;
     }
 
+    // True when lifting outer-ref columns out of branchTop would cross a sibling SELECT alias:
+    // either a later column reads the bare alias of an earlier lifted outer-ref column that
+    // liftOuterRefExpressions() removes, or a lifted outer-ref column reads a bare computed or
+    // renamed SELECT alias of branchTop. Keeping the outer-ref join lets rewriteSelectClause()
+    // resolve sibling projection references with QuestDB's standard precedence and memoization.
+    private boolean hasSiblingSelectAliasConflict(IQueryModel branchTop, CharSequence outerRefAlias) {
+        final ObjList<QueryColumn> cols = branchTop.getBottomUpColumns();
+        final int n = cols.size();
+        boolean hasLifted = false;
+        liftedOuterRefAliases.clear();
+        for (int j = 0; j < n; j++) {
+            final QueryColumn col = cols.getQuick(j);
+            final ExpressionNode ast = col.getAst();
+            if (ast == null) {
+                continue;
+            }
+            if (liftedOuterRefAliases.size() > 0 && readsBareLiteralInSet(ast, liftedOuterRefAliases)) {
+                return true;
+            }
+            if (!(ast.type == ExpressionNode.LITERAL && col.isGenerated())
+                    && hasOuterRefLiteral(ast, outerRefAlias)) {
+                hasLifted = true;
+                if (col.getAlias() != null) {
+                    liftedOuterRefAliases.add(col.getAlias());
+                }
+            }
+        }
+        if (!hasLifted) {
+            return false;
+        }
+        siblingAliasIndexes.clear();
+        for (int i = 0; i < n; i++) {
+            final QueryColumn col = cols.getQuick(i);
+            final ExpressionNode ast = col.getAst();
+            if (ast == null || ast.isWildcard()) {
+                continue;
+            }
+            final CharSequence alias = col.getAlias();
+            if (alias != null
+                    && (ast.type != ExpressionNode.LITERAL
+                    || !Chars.equalsIgnoreCase(unqualify(ast.token), alias))) {
+                final int keyIndex = siblingAliasIndexes.keyIndex(alias);
+                siblingAliasIndexes.putAt(keyIndex, alias, keyIndex < 0 ? -2 : i);
+            }
+        }
+        if (siblingAliasIndexes.size() == 0) {
+            return false;
+        }
+        for (int j = 0; j < n; j++) {
+            final QueryColumn col = cols.getQuick(j);
+            final ExpressionNode ast = col.getAst();
+            if (ast == null
+                    || (ast.type == ExpressionNode.LITERAL && col.isGenerated())
+                    || !hasOuterRefLiteral(ast, outerRefAlias)) {
+                continue;
+            }
+            if (readsSiblingSelectAlias(ast, j, outerRefAlias)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // True when a model of the LATERAL body reads the designated timestamp of the rows of a join or their
     // order: SAMPLE BY, LATEST ON, a window function, a time-series join, and twap() and sparkline(), which
     // GroupByUtils rejects without ascending designated timestamp order. A RIGHT or FULL join gives its rows
@@ -3349,6 +3416,22 @@ class LateralJoinRewriter implements Mutable {
                 if (joinsRequiringTimestamp[joinModel.getJoinType()] || hasTimestampDependentModel(joinModel.getNestedModel())) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasUnliftableUpperWhere(
+            IQueryModel branchTop,
+            IQueryModel dataSourceLayer,
+            CharSequence outerRefAlias
+    ) {
+        for (IQueryModel current = branchTop; current != null && current != dataSourceLayer; current = current.getNestedModel()) {
+            final ExpressionNode where = current.getWhereClause();
+            if (where != null
+                    && hasOuterRefLiteral(where, outerRefAlias)
+                    && (current.getBottomUpColumns().size() > 0 || projectionLayer(branchTop, current) == current)) {
+                return true;
             }
         }
         return false;
@@ -4902,8 +4985,11 @@ class LateralJoinRewriter implements Mutable {
             }
             if (m.getBottomUpColumns().size() > 0) {
                 final QueryColumn column = m.getAliasToColumnMap().get(unqualify(token));
-                // rewriteSelectClause() leaves each name of a projection to a column of the layer below
-                assert column != null;
+                if (column == null) {
+                    // A sibling projection reference stays as a LITERAL on innerVirtualModel while
+                    // translatingModel omits the computed sibling alias.
+                    return false;
+                }
                 final ExpressionNode ast = column.getAst();
                 if (ast.type != ExpressionNode.LITERAL) {
                     // a computed column
@@ -4913,6 +4999,51 @@ class LateralJoinRewriter implements Mutable {
             }
         }
         return isSameScopeColumn(token, source, scope);
+    }
+
+    private boolean readsBareLiteralInSet(ExpressionNode node, LowerCaseCharSequenceHashSet aliases) {
+        sqlNodeStack.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.LITERAL) {
+                if (Chars.indexOfLastUnquoted(node.token, '.') < 0 && aliases.contains(node.token)) {
+                    return true;
+                }
+            } else {
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
+                }
+                for (int i = 0, m = node.args.size(); i < m; i++) {
+                    sqlNodeStack.push(node.args.getQuick(i));
+                }
+            }
+            node = node.lhs != null ? node.lhs : sqlNodeStack.poll();
+        }
+        return false;
+    }
+
+    private boolean readsSiblingSelectAlias(ExpressionNode node, int skipIndex, CharSequence outerRefAlias) {
+        sqlNodeStack.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.LITERAL) {
+                final CharSequence token = node.token;
+                if (Chars.indexOfLastUnquoted(token, '.') < 0
+                        && !matchesOuterRefAlias(token, outerRefAlias)) {
+                    final int idx = siblingAliasIndexes.get(token);
+                    if (idx != -1 && (idx == -2 || idx != skipIndex)) {
+                        return true;
+                    }
+                }
+            } else {
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
+                }
+                for (int i = 0, m = node.args.size(); i < m; i++) {
+                    sqlNodeStack.push(node.args.getQuick(i));
+                }
+            }
+            node = node.lhs != null ? node.lhs : sqlNodeStack.poll();
+        }
+        return false;
     }
 
     private void rebuildGroupingCols() {
@@ -6642,24 +6773,31 @@ class LateralJoinRewriter implements Mutable {
         ExpressionNode simpleChainCriteria = null;
         ExpressionNode liftedJoinCriteria = null;
         if (!isAllEqualities) {
+            if (hasSiblingSelectAliasConflict(branchTop, outerRefAlias)) {
+                return;
+            }
             if (joinModel != null) {
                 // The criteria of joinModel keep their conjuncts, see liftJoinCriteria(), which keeps a
                 // bare name that another relation has as well, so the outer-ref join stays for criteria
                 // that read a lifted column of the branch under such a name.
-                if (hasAmbiguousLiftedColumnRef(joinModel.getJoinCriteria(), branchTop, joinLayer, joinModel, outerRefAlias)) {
+                if (hasAmbiguousLiftedColumnRef(joinModel.getJoinCriteria(), branchTop, joinLayer, joinModel, outerRefAlias)
+                        || hasUnliftableUpperWhere(branchTop, dataSourceLayer, outerRefAlias)) {
                     return;
                 }
                 // lifted while the columns of the branch still read the outer-ref join
                 liftedJoinCriteria = liftJoinCriteria(joinLayer, joinModel, branchTop, outerRefAlias, outerRefCols, lateralAlias);
-                correlatedPreds.clear();
                 if (joinCrit != null) {
                     splitAndPredicates(joinCrit, correlatedPreds);
+                    simpleChainCriteria = rebuildOnFromOuterRefCriteria(
+                            correlatedPreds, outerRefAlias, outerRefCols, branchTop, dataSourceLayer, lateralAlias
+                    );
                 }
                 current = branchTop;
                 while (current != null && current != dataSourceLayer) {
                     ExpressionNode where = current.getWhereClause();
                     if (where != null) {
                         splitAndPredicates(where, innerJoinNonCorrelated);
+                        correlatedPreds.clear();
                         ExpressionNode remaining = null;
                         for (int j = 0, sz = innerJoinNonCorrelated.size(); j < sz; j++) {
                             ExpressionNode pred = innerJoinNonCorrelated.getQuick(j);
@@ -6669,13 +6807,18 @@ class LateralJoinRewriter implements Mutable {
                                 remaining = remaining == null ? pred : createBinaryOp("and", remaining, pred);
                             }
                         }
-                        current.setWhereClause(remaining);
+                        if (correlatedPreds.size() > 0) {
+                            current.setWhereClause(remaining);
+                            ExpressionNode liftedWhere = rebuildOnFromOuterRefCriteria(
+                                    correlatedPreds, outerRefAlias, outerRefCols, branchTop, current, lateralAlias
+                            );
+                            simpleChainCriteria = simpleChainCriteria == null
+                                    ? liftedWhere
+                                    : createBinaryOp("and", simpleChainCriteria, liftedWhere);
+                        }
                     }
                     current = current.getNestedModel();
                 }
-                simpleChainCriteria = rebuildOnFromOuterRefCriteria(
-                        correlatedPreds, outerRefAlias, outerRefCols, branchTop, dataSourceLayer, lateralAlias
-                );
             }
             if (selectModel != null) {
                 liftOuterRefExpressions(branchTop, selectModel, joinLayer, outerRefAlias, outerRefCols, lateralAlias);

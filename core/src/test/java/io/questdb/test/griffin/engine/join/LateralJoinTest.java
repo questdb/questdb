@@ -4906,6 +4906,517 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLateralSiblingSelectAliasComputedAndRenamed() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("INSERT INTO b VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE o_empty (id INT, k INT)");
+            execute("CREATE TABLE a_empty (k INT, x INT)");
+            execute("CREATE TABLE o_null (id INT, k INT)");
+            execute("INSERT INTO o_null VALUES (NULL, 1), (1, 1), (NULL, 3)");
+            execute("CREATE TABLE o_types (k INT, s VARCHAR, d DOUBLE)");
+            execute("INSERT INTO o_types VALUES (1, NULL, NULL), (1, 'hi', 2.5), (2, 'ok', NULL)");
+            execute("CREATE TABLE o_dup (id INT, k INT)");
+            execute("INSERT INTO o_dup VALUES (1, 1), (1, 1), (2, 2)");
+
+            for (int mode = 0; mode < 2; mode++) {
+                if (mode == 1) {
+                    allowFunctionMemoization();
+                }
+
+                // Computed sibling alias referenced alongside an outer column (CROSS / JOIN / LEFT / empty)
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                3\tnull
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o_empty.id, l.z
+                        FROM o_empty CROSS JOIN LATERAL (
+                            SELECT a_empty.x + 1 AS y, y + o_empty.id AS z FROM a_empty WHERE a_empty.k = o_empty.k
+                        ) l
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\tz\n");
+
+                // Renamed sibling alias referenced alongside an outer column (CROSS / JOIN / LEFT / empty)
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                3\tnull
+                                4\t104
+                                """);
+
+                assertQuery("""
+                        SELECT o_empty.id, l.z
+                        FROM o_empty CROSS JOIN LATERAL (
+                            SELECT a_empty.x AS y, y + o_empty.id AS z FROM a_empty WHERE a_empty.k = o_empty.k
+                        ) l
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\tz\n");
+
+                // Chained sibling aliases
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y * 2 AS w, w + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t203
+                                2\t404
+                                4\t206
+                                """);
+
+                // Later sibling referencing an earlier outer-ref column (with and without outer ref)
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + o.id AS z, z + 1 AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + o.id AS z, z + o.id AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t102
+                                2\t204
+                                4\t108
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT o.id AS z, z + 1 AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t2
+                                2\t3
+                                4\t5
+                                """);
+
+                // Base column takes precedence over a same-named computed sibling alias
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS x, x + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                // Invalid forward sibling reference fails with Invalid column
+                String forwardRefSql = "SELECT o.id, l.z FROM o CROSS JOIN LATERAL "
+                        + "(SELECT y + o.id AS z, a.x + 1 AS y FROM a WHERE a.k = o.k) l";
+                assertException(forwardRefSql, forwardRefSql.indexOf("y +"), "Invalid column: y");
+
+                // Outer SELECT *, ORDER BY, ON clause, and LEFT JOIN coalesce NULL preservation
+                assertQuery("""
+                        SELECT *
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\ty\tz
+                                1\t1\t101\t102
+                                2\t2\t201\t203
+                                4\t1\t101\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.y
+                        FROM o JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON l.z > 102
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ty
+                                2\t201
+                                4\t101
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.y
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON l.z > 102
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\ty
+                                1\tnull
+                                2\t201
+                                3\tnull
+                                4\t101
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, coalesce(y, 0) + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                3\tnull
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY l.z DESC
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                2\t203
+                                4\t105
+                                1\t102
+                                """);
+
+                // Multi-table join + wildcard inside the lateral body
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT *, a.x + b.x AS y, y + o.id AS z FROM a JOIN b ON a.k = b.k WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t111
+                                2\t222
+                                4\t114
+                                """);
+
+                // NULL / NaN outer keys and duplicate outer rows
+                assertQuery("""
+                        SELECT o_null.id, o_null.k, l.z
+                        FROM o_null LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_null.id AS z FROM a WHERE a.k = o_null.k
+                        ) l ON true
+                        ORDER BY o_null.k, o_null.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk\tz
+                                null\t1\tnull
+                                1\t1\t102
+                                null\t3\tnull
+                                """);
+
+                assertQuery("""
+                        SELECT o_types.k, o_types.s, o_types.d, l.z, l.ds
+                        FROM o_types CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_types.d AS z, concat(y, o_types.s) AS ds FROM a WHERE a.k = o_types.k
+                        ) l
+                        ORDER BY o_types.k, o_types.d
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\ts\td\tz\tds
+                                1\thi\t2.5\t103.5\t101hi
+                                1\t\tnull\tnull\t101
+                                2\tok\tnull\tnull\t201ok
+                                """);
+
+                assertQuery("""
+                        SELECT o_dup.id, l.z
+                        FROM o_dup CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_dup.id AS z FROM a WHERE a.k = o_dup.k
+                        ) l
+                        ORDER BY o_dup.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                1\t102
+                                2\t203
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralSiblingSelectAliasUnrelatedAndPass3Preserved() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+
+            allowFunctionMemoization();
+
+            // Unrelated computed sibling alias with !isAllEqualities keeps Pass 3 single-join plan
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            3\tnull
+                            4\t101
+                            """);
+
+            // Unrelated computed sibling alias with isAllEqualities + residual predicate keeps Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Unrelated renamed sibling alias keeps Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            // Plain non-renamed column and self-named outer-ref column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT x, x + o.id AS z FROM a WHERE a.k = o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            1\t101
+                            2\t202
+                            4\t104
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.x
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT x + o.id AS x FROM a WHERE a.k = o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tx
+                            1\t101
+                            2\t202
+                            4\t104
+                            """);
+
+            // isAllEqualities with sibling alias + outer ref keeps Pass 3
+            execute("INSERT INTO o VALUES (100, 1)");
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k AND a.x = o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            100\t201
+                            """);
+
+            // Invalid WHERE referencing a sibling SELECT alias fails with SqlException, not AssertionError/NPE
+            String invalidWhereSql = "SELECT o.id, l.y FROM o CROSS JOIN LATERAL "
+                    + "(SELECT a.x + 1 AS y FROM a WHERE a.k = o.k AND y > o.id) l";
+            assertException(invalidWhereSql, invalidWhereSql.indexOf("y >"), "LATERAL sub-query cannot pass a column on to its join");
+        });
+    }
+
     // Test LATERAL keyword as standalone (LATERAL (subquery) alias — no JOIN keyword)
     @Test
     public void testLateralStandalone() throws Exception {
@@ -4931,6 +5442,169 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t10.0
                             2\t20.0
                             """);
+        });
+    }
+
+    @Test
+    public void testLateralTwoLayerOuterWhereComputedAndRenamed() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+
+            allowFunctionMemoization();
+
+            // Qualified and unqualified outer WHERE on computed inner column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Qualified and unqualified outer WHERE on renamed inner column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT a.x AS y FROM a WHERE a.k = o.k) sub WHERE y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            // LEFT JOIN, SELECT *, equality, unselected filter column, and 3-layer outer WHERE
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            3\tnull
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT * FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y = o.id + 100
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.z FROM (SELECT a.x + 1 AS y, a.x + 2 AS z FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            1\t102
+                            2\t202
+                            4\t102
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) s1 WHERE y > o.id) s2
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Invalid two-layer outer WHERE fails with Invalid column
+            String missingColSql = "SELECT o.id, l.y FROM o CROSS JOIN LATERAL "
+                    + "(SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.missing > o.id) l";
+            assertException(missingColSql, missingColSql.indexOf("sub.missing"), "Invalid column: sub.missing");
         });
     }
 
