@@ -210,8 +210,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().getLogSqlQueryProgressExe());
 
         // The shipped default, which the whole product reads through CommitMode.DEFAULT. The test suite
-        // runs adaptive regardless, so this assertion is about what a user gets, not what the tests
-        // exercise.
+        // picks its own mode (adaptive unless a run names another), so this assertion is about what a
+        // user gets, not what the tests exercise.
         Assert.assertEquals(CommitMode.NOSYNC, configuration.getCairoConfiguration().getCommitMode());
         Assert.assertEquals(CommitMode.DEFAULT, configuration.getCairoConfiguration().getCommitMode());
         // Out of the box every table is locked against older releases; the way down is opt-in.
@@ -2460,6 +2460,20 @@ public class PropServerConfigurationTest {
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "15 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "5minute");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_5, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+
+        // an unsupported size falls back to DAY
+        properties.setProperty("line.default.partition.by", "7 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.DAY, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
     }
 
     @Test
