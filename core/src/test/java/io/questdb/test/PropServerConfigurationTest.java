@@ -210,8 +210,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().getLogSqlQueryProgressExe());
 
         // The shipped default, which the whole product reads through CommitMode.DEFAULT. The test suite
-        // runs adaptive regardless, so this assertion is about what a user gets, not what the tests
-        // exercise.
+        // picks its own mode (adaptive unless a run names another), so this assertion is about what a
+        // user gets, not what the tests exercise.
         Assert.assertEquals(CommitMode.NOSYNC, configuration.getCairoConfiguration().getCommitMode());
         Assert.assertEquals(CommitMode.DEFAULT, configuration.getCairoConfiguration().getCommitMode());
         // Out of the box every table is locked against older releases; the way down is opt-in.
@@ -242,6 +242,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(300000, configuration.getCairoConfiguration().getIdleCheckInterval());
         Assert.assertEquals(10000, configuration.getCairoConfiguration().getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(120_000, configuration.getCairoConfiguration().getInactiveReaderTTL());
+        Assert.assertEquals(268_435_456, configuration.getCairoConfiguration().getSymbolCacheMaxSize());
         Assert.assertEquals(600_000, configuration.getCairoConfiguration().getInactiveWriterTTL());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getIndexValueBlockSize());
         Assert.assertEquals(30, configuration.getCairoConfiguration().getMaxSwapFileCount());
@@ -3978,6 +3979,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(20_000, configuration.getIdleCheckInterval());
         Assert.assertEquals(42, configuration.getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(600_000, configuration.getInactiveReaderTTL());
+        Assert.assertEquals(67_108_864, configuration.getSymbolCacheMaxSize());
         Assert.assertEquals(400_000, configuration.getInactiveWriterTTL());
         Assert.assertEquals(1024, configuration.getIndexValueBlockSize());
         Assert.assertEquals(23, configuration.getMaxSwapFileCount());
