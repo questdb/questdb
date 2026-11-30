@@ -1606,20 +1606,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return switch (ColumnType.tagOf(toType)) {
             case ColumnType.BYTE -> ByteConstant.newInstance(isText ? fn.getByte(null)
                     : isFloat ? SqlUtil.implicitCastFloatAsByte(fn.getFloat(null))
-                    : isDouble ? SqlUtil.implicitCastDoubleAsByte(fn.getDouble(null))
-                    : SqlUtil.implicitCastAsByte(nullAsZero(fn.getLong(null)), fromType));
+                      : isDouble ? SqlUtil.implicitCastDoubleAsByte(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsByte(nullAsZero(fn.getLong(null)), fromType));
             case ColumnType.SHORT -> ShortConstant.newInstance(isText ? fn.getShort(null)
                     : isFloat ? SqlUtil.implicitCastFloatAsShort(fn.getFloat(null))
-                    : isDouble ? SqlUtil.implicitCastDoubleAsShort(fn.getDouble(null))
-                    : SqlUtil.implicitCastAsShort(nullAsZero(fn.getLong(null)), fromType));
+                      : isDouble ? SqlUtil.implicitCastDoubleAsShort(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsShort(nullAsZero(fn.getLong(null)), fromType));
             case ColumnType.INT -> IntConstant.newInstance(isText ? fn.getInt(null)
                     : isFloat ? SqlUtil.implicitCastFloatAsInt(fn.getFloat(null))
-                    : isDouble ? SqlUtil.implicitCastDoubleAsInt(fn.getDouble(null))
-                    : longAsInt(fn.getLong(null), fromType));
+                      : isDouble ? SqlUtil.implicitCastDoubleAsInt(fn.getDouble(null))
+                        : longAsInt(fn.getLong(null), fromType));
             // Integer sources widen to LONG and FLOAT without a fold.
             case ColumnType.LONG -> LongConstant.newInstance(isText ? fn.getLong(null)
                     : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
-                    : SqlUtil.implicitCastDoubleAsLong(fn.getDouble(null)));
+                      : SqlUtil.implicitCastDoubleAsLong(fn.getDouble(null)));
             case ColumnType.FLOAT -> FloatConstant.newInstance(isText ? fn.getFloat(null)
                     : SqlUtil.implicitCastDoubleAsFloat(fn.getDouble(null)));
             case ColumnType.DOUBLE -> DoubleConstant.newInstance(fn.getDouble(null));
@@ -1630,8 +1630,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case ColumnType.DATE -> DateConstant.newInstance(
                     isString || ColumnType.isTimestamp(fromType) ? fn.getDate(null)
                             : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
-                            : fromTag == ColumnType.CHAR ? SqlUtil.implicitCastCharAsType(fn.getChar(null), toType)
-                            : fn.getLong(null));
+                              : fromTag == ColumnType.CHAR ? SqlUtil.implicitCastCharAsType(fn.getChar(null), toType)
+                                : fn.getLong(null));
             // Only text converts to IPv4 and LONG256. Only CHAR reaches GEOBYTE: createImplicitCast
             // takes STRING and VARCHAR.
             case ColumnType.IPv4 -> IPv4Constant.newInstance(fn.getIPv4(null));
