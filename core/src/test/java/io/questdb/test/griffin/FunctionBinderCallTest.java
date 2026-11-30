@@ -36,6 +36,28 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.constants.ArrayConstant;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.ByteConstant;
+import io.questdb.griffin.engine.functions.constants.CharConstant;
+import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.constants.DateConstant;
+import io.questdb.griffin.engine.functions.constants.Decimal64Constant;
+import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.constants.FloatConstant;
+import io.questdb.griffin.engine.functions.constants.IPv4Constant;
+import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.IntervalConstant;
+import io.questdb.griffin.engine.functions.constants.Long128Constant;
+import io.questdb.griffin.engine.functions.constants.Long256Constant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.ShortConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.engine.functions.constants.UuidConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -47,7 +69,9 @@ import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -55,6 +79,26 @@ import org.junit.Test;
 
 public class FunctionBinderCallTest extends AbstractCairoTest {
     private static final int CONSTNESS = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
+    private static final int[][] NO_VARIADIC = {{}};
+    // text that the parameters of the registered functions read: a word, a zone, a date, a number, JSON and its path,
+    // a table, a format, a unit, an offset, an IPv4 address and subnet, a UUID, an array, a part of a date, a class
+    private static final String[] SAMPLE_TEXTS = {
+            "a", "UTC", "2024-01-01", "1", "{\"a\":1}", ".a", "tab", "yyyy-MM-dd", "d", "00:00", "1.2.3.4", "1.2.3.0/24",
+            "11111111-1111-1111-1111-111111111111", "{1}", "year", "pg_class"
+    };
+    // {signature, why no sample constants build it}
+    private static final String[][] UNBUILDABLE = {
+            {"cast(Su)", "no text casts to BINARY: the overload exists to report that"},
+            {"test_worker_clone(TD)", "a test arms it on its own thread before it compiles"},
+            {"import_files()", "the test configuration sets no copy root"},
+            {"glob(s)", "the test configuration sets no copy root"}
+    };
+    // the variadic tails tried, as column types, the ARRAY one a DOUBLE array
+    private static final int[][] VARIADIC_SAMPLES = {
+            {}, {ColumnType.STRING}, {ColumnType.INT}, {ColumnType.DOUBLE}, {ColumnType.ARRAY}, {ColumnType.GEOHASH},
+            {ColumnType.STRING, ColumnType.STRING}, {ColumnType.INT, ColumnType.INT}, {ColumnType.STRING, ColumnType.DOUBLE},
+            {ColumnType.DOUBLE, ColumnType.DOUBLE, ColumnType.DOUBLE}, {ColumnType.STRING, ColumnType.STRING, ColumnType.STRING}
+    };
 
     @Test
     public void testAggregateCallsMatchSqlText() throws Exception {
@@ -213,6 +257,66 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getMessage(), "declared constness differs from the built function: overclaiming(I)");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testEveryFactoryBuildsItsDeclaredConstness() throws Exception {
+        // Every scalar function a factory builds is at least as constant as its declaration says of its arguments,
+        // see FunctionFactory#getConstness: plan paranoia checks it on every call, and a rewrite derives the flags of a
+        // call from it. The test builds every scalar overload the engine registers, the test factories included, over
+        // constants of its parameter types, trying sample values until one builds, and checks the function built.
+        // It leaves out what the declaration does not cover: aggregates and window functions, which read rows, a
+        // cursor parameter or result, and the overloads UNBUILDABLE lists. Dev mode builds the functions the test
+        // factories build only there.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<CharSequence> names = factories.keys();
+            final StringSink failures = new StringSink();
+            final StringSink failure = new StringSink();
+            final ObjList<Function> args = new ObjList<>();
+            int checked = 0;
+            for (int i = 0, n = names.size(); i < n; i++) {
+                final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
+                for (int k = 0, m = overloads.size(); k < m; k++) {
+                    final FunctionFactoryDescriptor overload = overloads.getQuick(k);
+                    final FunctionFactory factory = overload.getFactory();
+                    final String signature = factory.getSignature();
+                    if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || hasCursorParameter(overload)) {
+                        continue;
+                    }
+                    final Function function = buildOverConstants(overload, args, failure);
+                    try {
+                        if (function == null) {
+                            if (!isUnbuildable(signature)) {
+                                failures.put(signature).put(": no sample constants build it, the last failing with ").put(failure).put('\n');
+                            }
+                            continue;
+                        }
+                        if (isUnbuildable(signature)) {
+                            failures.put(signature).put(": builds, so UNBUILDABLE should not list it\n");
+                        }
+                        if (ColumnType.isCursor(function.getType())) {
+                            continue;
+                        }
+                        checked++;
+                        final int declared = factory.getConstness().flagsOf(true, true);
+                        final int flags = BoundExpression.functionFlags(function);
+                        if (declared != 0 && (flags & BoundExpression.CONSTANT) == 0 && (flags & declared) == 0) {
+                            failures.put(signature).put(": declares ").put(factory.getConstness().name()).put(", builds ")
+                                    .put((flags & BoundExpression.RUNTIME_CONSTANT) != 0 ? "a runtime constant" : "neither").put('\n');
+                        }
+                    } finally {
+                        Misc.free(function);
+                        Misc.freeObjList(args);
+                        args.clear();
+                    }
+                }
+            }
+            TestUtils.assertEquals("", failures);
+            Assert.assertTrue(checked > 800);
         });
     }
 
@@ -558,5 +662,135 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 .add(14, "str", ColumnType.STRING, true)
                 .add(15, "bo", ColumnType.BOOLEAN, true)
                 .add(16, "sym", ColumnType.SYMBOL, true);
+    }
+
+    /**
+     * Builds the overload over constants of its parameter types, or returns null when no sample builds it, putting the
+     * error of the last sample in {@code failure}. Numbers grow with the position of the parameter, so a range reads low
+     * to high, and then fall with it, over arrays of one dimension and then two, and intervals of timestamps and then
+     * raw ones; text parameters take every combination of SAMPLE_TEXTS up to the third, and a variadic tail every
+     * pattern of VARIADIC_SAMPLES. The caller frees the arguments the last sample left in {@code args}.
+     */
+    private static Function buildOverConstants(FunctionFactoryDescriptor overload, ObjList<Function> args, StringSink failure) {
+        final int count = overload.getSigArgCount();
+        final boolean hasVariadic = hasVariadic(overload);
+        // a variadic tail takes the text of the last combination digit
+        int textCount = hasVariadic ? 1 : 0;
+        for (int a = 0; a < count; a++) {
+            if (isText(FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(a)))) {
+                textCount++;
+            }
+        }
+        final int digits = Math.min(textCount, 3);
+        final int combinations = pow(SAMPLE_TEXTS.length, digits);
+        final IntList positions = new IntList();
+        for (int sample = 0; sample < 8; sample++) {
+            final boolean isDescending = (sample & 1) != 0;
+            final int arrayDimensions = 1 + (sample >> 1 & 1);
+            final int intervalType = (sample & 4) == 0 ? ColumnType.INTERVAL_TIMESTAMP_MICRO : ColumnType.INTERVAL_RAW;
+            for (int combination = 0; combination < combinations; combination++) {
+                for (int[] variadic : hasVariadic ? VARIADIC_SAMPLES : NO_VARIADIC) {
+                    Misc.freeObjList(args);
+                    args.clear();
+                    positions.clear();
+                    int textIndex = 0;
+                    for (int a = 0; a < count; a++) {
+                        final int typeWithFlags = overload.getArgTypeWithFlags(a);
+                        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+                        if (tag == ColumnType.VAR_ARG) {
+                            final int text = combination / pow(SAMPLE_TEXTS.length, digits - 1) % SAMPLE_TEXTS.length;
+                            for (int v = 0; v < variadic.length; v++) {
+                                args.add(sampleConstant((short) variadic[v], variadic[v] == ColumnType.ARRAY, a + v, text, arrayDimensions, intervalType));
+                                positions.add(0);
+                            }
+                            continue;
+                        }
+                        int text = 0;
+                        if (isText(tag)) {
+                            text = textIndex < digits ? combination / pow(SAMPLE_TEXTS.length, textIndex) % SAMPLE_TEXTS.length : 0;
+                            textIndex++;
+                        }
+                        args.add(sampleConstant(tag, FunctionFactoryDescriptor.isArray(typeWithFlags), isDescending ? count - a : a, text,
+                                arrayDimensions, intervalType));
+                        positions.add(0);
+                    }
+                    try {
+                        return overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+                    } catch (Throwable th) {
+                        failure.clear();
+                        failure.put(th.getMessage());
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasCursorParameter(FunctionFactoryDescriptor overload) {
+        for (int a = 0, c = overload.getSigArgCount(); a < c; a++) {
+            final short tag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(a));
+            if (tag == ColumnType.CURSOR || tag == ColumnType.RECORD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasVariadic(FunctionFactoryDescriptor overload) {
+        final int count = overload.getSigArgCount();
+        return count > 0 && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(count - 1)) == ColumnType.VAR_ARG;
+    }
+
+    private static boolean isText(short tag) {
+        return tag == ColumnType.STRING || tag == ColumnType.VARCHAR || tag == ColumnType.SYMBOL || tag == ColumnType.CHAR;
+    }
+
+    private static int pow(int base, int exponent) {
+        int result = 1;
+        for (int i = 0; i < exponent; i++) {
+            result *= base;
+        }
+        return result;
+    }
+
+    // a constant of the type, the number growing with the position of its parameter, and text the text sample
+    private static Function sampleConstant(short tag, boolean isArray, int position, int text, int arrayDimensions, int intervalType) {
+        if (isArray) {
+            return arrayDimensions == 1 ? new ArrayConstant(new double[]{1, 2}) : new ArrayConstant(new double[][]{{1, 2}, {3, 4}});
+        }
+        final String value = SAMPLE_TEXTS[text];
+        final int number = position + 1;
+        return switch (tag) {
+            case ColumnType.BOOLEAN -> BooleanConstant.TRUE;
+            case ColumnType.BYTE -> ByteConstant.newInstance((byte) number);
+            case ColumnType.SHORT -> ShortConstant.newInstance((short) number);
+            case ColumnType.CHAR -> CharConstant.newInstance(value.charAt(0));
+            case ColumnType.INT -> IntConstant.newInstance(number);
+            case ColumnType.LONG -> LongConstant.newInstance(number);
+            case ColumnType.FLOAT -> FloatConstant.newInstance(number);
+            case ColumnType.DOUBLE -> DoubleConstant.newInstance(number);
+            case ColumnType.STRING -> StrConstant.newInstance(value);
+            case ColumnType.VARCHAR -> new VarcharConstant(value);
+            case ColumnType.SYMBOL -> new SymbolConstant(value, 0);
+            case ColumnType.TIMESTAMP -> TimestampConstant.newInstance(number * 1_000_000L, ColumnType.TIMESTAMP_MICRO);
+            case ColumnType.DATE -> DateConstant.newInstance(number * 1_000L);
+            case ColumnType.UUID -> new UuidConstant(number, 2);
+            case ColumnType.IPv4 -> IPv4Constant.newInstance(number);
+            case ColumnType.LONG256 -> new Long256Constant(number, 2, 3, 4);
+            case ColumnType.LONG128 -> new Long128Constant(number, 2);
+            case ColumnType.GEOHASH -> Constants.getGeoHashConstant(number, 5);
+            case ColumnType.INTERVAL -> new IntervalConstant(number, number + 1, intervalType);
+            case ColumnType.DECIMAL -> new Decimal64Constant(number, ColumnType.getDecimalType(10, 2));
+            default -> Constants.getNullConstant(tag);
+        };
+    }
+
+    private static boolean isUnbuildable(String signature) {
+        for (String[] unbuildable : UNBUILDABLE) {
+            if (unbuildable[0].equals(signature)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

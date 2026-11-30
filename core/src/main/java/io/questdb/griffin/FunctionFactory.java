@@ -457,8 +457,9 @@ public interface FunctionFactory {
          */
         RUNTIME_CONSTANT,
         /**
-         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are, and as a function that
-         * acts on every row it reads, such as {@code cancel_query()}, is.
+         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are, as a function that acts
+         * on every row it reads, such as {@code cancel_query()}, is, and as one that reads its arguments again on every
+         * row, such as {@code regexp_replace()}, is.
          */
         ROW;
 
