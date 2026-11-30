@@ -467,7 +467,7 @@ public final class BoundExpressionRewriter implements Mutable {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 args.add(substituteProjection(call.argumentAt(i), projection));
             }
-            return rewrite(call, args, substitutedFlags(call, args));
+            return substituted(call, args);
         }
         return expression;
     }
@@ -497,13 +497,33 @@ public final class BoundExpressionRewriter implements Mutable {
      * flags the substitution added to an argument, and stays stable only while every argument is. A flag an argument
      * already had adds nothing, since the function has reported it or holds the argument outside its argument tree, as
      * a SYMBOL IN holds its bind variables.
+     * <p>
+     * A scalar call that reads only constants is constant, and one that reads only constants and runtime constants,
+     * one at least, is runtime constant, as the function of a call over its arguments reports, see
+     * {@link io.questdb.griffin.engine.functions.BinaryFunction#isConstant}: a substitution of a constant for the last
+     * column the call reads makes it so. A call random or non-deterministic in itself, which no argument made so, stays
+     * what it was, as does an aggregate, which keeps its state over the rows of its group. No substitution rewrites a
+     * window function, which reads the rows of its window.
      */
     private static int substitutedFlags(FunctionExpression call, ObjList<BoundExpression> arguments) {
         int flags = call.getFunctionFlags();
+        int argumentFlagUnion = 0;
+        boolean isConstant = true;
+        boolean isFixed = true;
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
-            flags |= argumentFlags & ~call.argumentAt(i).getFunctionFlags() & PROPAGATED_FLAGS;
+            final int originalFlags = call.argumentAt(i).getFunctionFlags();
+            flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
             flags &= argumentFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION;
+            argumentFlagUnion |= originalFlags;
+            isConstant &= (argumentFlags & BoundExpression.CONSTANT) != 0;
+            isFixed &= (argumentFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+        }
+        final int ownFlags = call.getFunctionFlags() & ~argumentFlagUnion & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM);
+        if (isFixed && ownFlags == 0 && !call.isAggregate()) {
+            assert !call.isWindow() : "a substitution rewrites a window call";
+            flags &= ~(BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT);
+            flags |= isConstant ? BoundExpression.CONSTANT : BoundExpression.RUNTIME_CONSTANT;
         }
         return flags;
     }
@@ -533,7 +553,8 @@ public final class BoundExpressionRewriter implements Mutable {
      * facts its factory declares for them, see {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
      */
     private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) {
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(convertTemporalText(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position)),
+        convertTemporalText(overload, tmpArguments, tmpPositions);
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position),
                 constantArguments);
     }
 
@@ -543,19 +564,29 @@ public final class BoundExpressionRewriter implements Mutable {
      * the order of its timestamp, or stop reading one.
      */
     private FunctionExpression rewrite(FunctionExpression call, ObjList<BoundExpression> arguments, int flags) {
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(convertTemporalText(functions.next().of(call, arguments, flags)), constantArguments);
+        convertTemporalText(call.getOverload(), arguments, call.getArgumentPositions());
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, flags), constantArguments);
     }
 
     /**
-     * Records on the call the conversion of each text argument its overload's TIMESTAMP or DATE parameter receives, see
-     * {@link FunctionResolver#conversionOf}: the call of the conversion over the text, see
-     * {@link FunctionExpression#ofConversion}. Runtime-constant text converts, and so does constant text a substitution
-     * places in a comparison with a TIMESTAMP or DATE operand, which reads as the same text written there as a literal.
+     * Describes the call over the arguments a substitution rewrote, after the conversion of their text, see
+     * {@link #rewrite}, with the flags those arguments give it, see {@link #substitutedFlags}.
      */
-    private FunctionExpression convertTemporalText(FunctionExpression call) {
-        final FunctionFactoryDescriptor overload = call.getOverload();
+    private FunctionExpression substituted(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        convertTemporalText(call.getOverload(), arguments, call.getArgumentPositions());
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(call, arguments, substitutedFlags(call, arguments)),
+                constantArguments);
+    }
+
+    /**
+     * Replaces each text argument of a call of the overload that its TIMESTAMP or DATE parameter receives by the
+     * conversion of the text, see {@link FunctionResolver#conversionOf}: the call of the conversion over the text at the
+     * argument's position, see {@link FunctionExpression#ofConversion}. Runtime-constant text converts, and so does
+     * constant text a substitution places in a comparison with a TIMESTAMP or DATE operand, which reads as the same text
+     * written there as a literal.
+     */
+    private void convertTemporalText(FunctionFactoryDescriptor overload, ObjList<BoundExpression> arguments, IntList positions) {
         final FunctionFactory factory = overload.getFactory();
-        final ObjList<BoundExpression> arguments = call.getArguments();
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final BoundExpression argument = arguments.getQuick(i);
             final int compared = factory.getComparedTimestampIndex(i);
@@ -565,12 +596,11 @@ public final class BoundExpressionRewriter implements Mutable {
             final FunctionFactoryDescriptor conversion = FunctionResolver.conversionOf(overload, i, argument.getDataType(),
                     (flags & BoundExpression.CONSTANT) != 0, (flags & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
             if (conversion != null) {
-                final int position = call.getArgumentPosition(i);
+                final int position = positions.getQuick(i);
                 final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);
                 arguments.setQuick(i, functions.next().ofConversion(conversion, argument, types.next().of(type, position), position));
             }
         }
-        return call;
     }
 
     private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) throws SqlException {
@@ -745,7 +775,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 args.add(substituted);
             }
         }
-        return args == null ? expression : rewrite(call, args, substitutedFlags(call, args));
+        return args == null ? expression : substituted(call, args);
     }
 
     private BoundExpression substituteColumn0(BoundExpression expression, int columnId, BoundExpression replacement) {

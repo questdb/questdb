@@ -68,6 +68,39 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     private static final String KEYED = "SELECT p.country, count(*) n, count(p.plant_id) matched, sum(r.energy_kwh) energy, sum(p.installed_kwp) capacity";
 
     @Test
+    public void testProjectedConstantInAggregateArgument() throws Exception {
+        // Planning the fusion reads a constant that a projection over the join computes in place of the projected column,
+        // and builds each aggregate over it under plan paranoia: an aggregate keeps its state over the rows of its group,
+        // and a scalar call over the constant is constant, as the functions built from them report.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE p (id INT, w DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO r SELECT (x % 30)::INT, (x % 3)::INT, timestamp_sequence('2020-01-01', 60_000_000L) FROM long_sequence(300)");
+            execute("INSERT INTO p SELECT x::INT, x * 0.5, timestamp_sequence('2020-01-01', 600_000_000L) FROM long_sequence(20)");
+            final String[] values = {
+                    "count(#) n, sum(length(#)) m", "count() n, sum(w + length(#)) m", "count() n, max(length(concat(#, 'y'))) m"
+            };
+            final SqlExecutionContextImpl context = bindingContext();
+            for (String value : values) {
+                for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+                    final String sql = "SELECT g, " + value.replace("#", "s") + " FROM (SELECT r.g, p.w, 'x' s FROM r " + join
+                            + " p ON r.id = p.id) ORDER BY g";
+                    final String inPlace = "SELECT g, " + value.replace("#", "'x'") + " FROM (SELECT r.g, p.w FROM r " + join
+                            + " p ON r.id = p.id) ORDER BY g";
+                    final String expected;
+                    try (RecordCursorFactory factory = engine.select(inPlace, context)) {
+                        expected = result(factory, context);
+                    }
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        Assert.assertEquals(sql, expected, result(factory, context));
+                        Assert.assertEquals(sql, expected, result(factory, context));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testProjectedConstantTextComparesAsLiteral() throws Exception {
         // The fused plan reads a text constant that a projection over the join computes in place of the projected
         // column; compared with a DATE, TIMESTAMP or TIMESTAMP_NS, the text reads as the same text written there as a

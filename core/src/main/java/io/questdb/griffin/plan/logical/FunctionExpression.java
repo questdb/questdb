@@ -96,6 +96,13 @@ public final class FunctionExpression extends BoundExpression {
         return argumentPositions.getQuick(index);
     }
 
+    /**
+     * The positions of the arguments, see {@link #getArgumentPosition}. Callers must not modify the list.
+     */
+    public IntList getArgumentPositions() {
+        return argumentPositions;
+    }
+
     public ObjList<BoundExpression> getArguments() {
         return arguments;
     }
