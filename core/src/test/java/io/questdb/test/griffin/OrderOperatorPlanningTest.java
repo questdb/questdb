@@ -38,7 +38,10 @@ import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
@@ -150,7 +153,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 // lets the smaller input drive it; one whose functions do fixes the master.
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                 assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
-                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
                 assertPlanned(engine, sqlExecutionContext, "SELECT k, first(v) FROM (" + SWAPPABLE_JOIN + ") GROUP BY k", JoinPlan.class,
                         join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
                 // The GROUP BY fused into the join builds its own hash table and computes only aggregates whose result
@@ -160,7 +163,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 assertPlanned(engine, sqlExecutionContext, sql, AggregatePlan.class,
                         aggregate -> Assert.assertEquals(AggregatePlan.Algorithm.HASH_JOIN, aggregate.getAlgorithm()));
                 assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
-                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             } finally {
                 sqlExecutionContext.popTimestampRequiredFlag();
             }
@@ -183,7 +186,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             sqlExecutionContext.pushTimestampRequiredFlag(true);
             try {
                 assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
-                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                        join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             } finally {
                 sqlExecutionContext.popTimestampRequiredFlag();
             }
@@ -465,6 +468,35 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinOfCursorColumnSlaveCopiesStreamMasterInBatches() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = "SELECT a.ts, a.c, s.x, s.r FROM (SELECT ts, count() c FROM t GROUP BY ts) a JOIN (SELECT ts, x, pg_catalog.pg_class() r FROM t) s ON a.ts = s.ts";
+            assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.LIGHT_HASH, step.getAlgorithm());
+                Assert.assertEquals(BuildSide.MASTER, step.getBuildSide());
+                final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
+                Assert.assertTrue(((AggregatePlan) LogicalPlans.skipProjects(master)).getStreamKeyIndex() >= 0);
+                Assert.assertEquals(RowCopy.RANDOM_ACCESS_IN_BATCHES, master.getOutputCopy());
+            });
+            final long classCount = rowCount("SELECT * FROM pg_catalog.pg_class()");
+            final String[] timestamps = {"2024-01-01T00:00:00.000000Z", "2024-01-01T01:00:00.000000Z", "2024-01-01T02:00:00.000000Z", "2024-01-02T00:00:00.000000Z"};
+            final StringBuilder expected = new StringBuilder("ts\tc\tx\tr\n");
+            for (int x = 1; x <= 4; x++) {
+                for (long i = 0; i < classCount; i++) {
+                    expected.append(timestamps[x - 1]).append("\t1\t").append(x).append("\t\n");
+                }
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns(expected.toString());
+        });
+    }
+
+    @Test
     public void testTemporalJoinOfCursorColumnSlaveRejected() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -564,7 +596,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class,
                     latestBy -> Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm()));
             assertPlanned(engine, sqlExecutionContext, latest, JoinPlan.class,
-                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             assertPlanned(engine, sqlExecutionContext, latest + " ORDER BY x", JoinPlan.class,
                     join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
             assertQuery(latest + " ORDER BY x")
@@ -636,7 +668,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             final String unordered = "SELECT a.x, b.y FROM t a JOIN u b ON a.x = b.x";
             final String ordered = unordered + " ORDER BY a.ts";
             assertPlanned(engine, sqlExecutionContext, unordered, JoinPlan.class,
-                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             assertPlanned(engine, sqlExecutionContext, ordered, JoinPlan.class,
                     join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
             // The smaller master drives the hash join from its slave unless a consumer reads the master's order.
@@ -708,7 +740,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             createTables();
             final String empty = "SELECT a.ts, a.x FROM t a JOIN u b ON a.x = b.x AND false";
             assertPlanned(engine, sqlExecutionContext, empty, JoinPlan.class,
-                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             // The constant-false step emits no rows, yet its empty factory designates the timestamp the side keeps.
             assertPlanned(engine, sqlExecutionContext, "SELECT ts, count() FROM (" + empty + ") SAMPLE BY 1d ALIGN TO FIRST OBSERVATION", JoinPlan.class,
                     join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
@@ -753,7 +785,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class,
                     sort -> Assert.assertEquals(SortPlan.Algorithm.MATERIALIZED, sort.getAlgorithm()));
             assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
-                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             assertQuery(sql)
                     .timestamp("ts")
                     .returns("""
@@ -1870,7 +1902,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSwappableJoinTables();
             assertPlanned(engine, sqlExecutionContext, SWAPPABLE_JOIN, JoinPlan.class, join -> {
-                Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven());
+                Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost());
                 Assert.assertNull(PhysicalProperties.orderedInput(join));
                 Assert.assertEquals(PhysicalProperties.ScanDirection.OTHER, PhysicalProperties.orderOf(join, join.getOutput().getColumnIndexById(join.getOrderedInputs().getQuick(0).getInput().getOutput().getColumnId(0))));
             });
@@ -2584,7 +2616,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Frame forward scan on: a
                     """;
             assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
-                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isSmallerDriven()));
+                    join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             assertQuery(sql)
                     .noRandomAccess()
                     .withPlan(swappedPlan)

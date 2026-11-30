@@ -132,13 +132,13 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * The input a light hash join step hashes, which operator planning records: for an INNER step once it settles the
+     * The input a light hash join step hashes, which operator planning records: for an INNER step whose slave nothing
+     * else carries, {@link BuildSide#MASTER} as soon as it plans the step; for any other INNER step once it settles the
      * input that drives it, {@link BuildSide#FIXED_MASTER} when a consumer reads the order of its master, else the input
      * proven never to hold more rows than the other, or the smaller one at execution when the master supports random
      * access, {@link BuildSide#SMALLER}, else the slave; for a FULL step whose master supports random access, the
-     * smaller one at execution, else the slave. Null for a step of another algorithm or kind, and for
-     * an INNER step operator planning has not settled. Read only once operator planning settled it, see
-     * {@link #isAlgorithmDecided}.
+     * smaller one at execution, else the slave. Null for a step of another algorithm or kind, and for an INNER step
+     * operator planning has not settled. Read only once operator planning settled it, see {@link #isAlgorithmDecided}.
      */
     public BuildSide getBuildSide() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.buildSide");
@@ -340,10 +340,12 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * True when the smaller input drives the light INNER hash join step, see {@link #getBuildSide}, so it emits rows in
-     * either input's order and designates no timestamp.
+     * True when the light INNER hash join step may emit its rows in another order than its master's, and so designates
+     * no timestamp: it hashes the input it chose by size or the one execution finds smaller, or its master, against
+     * which it streams a slave nothing else carries, rather than the slave of a master a consumer fixed, see
+     * {@link #getBuildSide}.
      */
-    public boolean isSmallerDriven() {
+    public boolean isMasterOrderLost() {
         return joinType == JoinKind.INNER && buildSide != null && buildSide != BuildSide.FIXED_MASTER;
     }
 

@@ -772,7 +772,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             ) {
                 final JoinInput step = find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getQuick(1);
                 Assert.assertEquals(BuildSide.FIXED_MASTER, step.getBuildSide());
-                Assert.assertFalse(step.isSmallerDriven());
+                Assert.assertFalse(step.isMasterOrderLost());
             }
             // A FULL join hashes the smaller input at execution, as its master supports random access; a master fixed by
             // a consumer is for INNER joins only.
@@ -802,7 +802,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             // Both tables bound their inputs, and the master supports random access, so the plan picks the input to hash.
             assertAlgorithmContradicts("SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k", JoinPlan.class, join -> {
                 final JoinInput step = join.getOrderedInputs().getQuick(1);
-                Assert.assertTrue(step.isSmallerDriven());
+                Assert.assertTrue(step.isMasterOrderLost());
                 Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
                 step.setBuildSide(BuildSide.SMALLER);
             }, PlanVerifier.JOIN_BUILD_SIDE);
@@ -810,7 +810,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertAlgorithmContradicts("SELECT a.x, l.x FROM bs_a a JOIN (SELECT x::INT k, x::INT x FROM long_sequence(3)) l ON a.k = l.k",
                     JoinPlan.class, join -> {
                         final JoinInput step = join.getOrderedInputs().getQuick(1);
-                        Assert.assertTrue(step.isSmallerDriven());
+                        Assert.assertTrue(step.isMasterOrderLost());
                         Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
                         step.setBuildSide(BuildSide.SLAVE);
                     }, PlanVerifier.JOIN_BUILD_SIDE);
@@ -869,7 +869,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             ) {
                 final LogicalPlan plan = compiler.getPlanForTesting();
                 final JoinInput step = find(plan, JoinPlan.class).getOrderedInputs().getQuick(1);
-                Assert.assertTrue(step.isSmallerDriven());
+                Assert.assertTrue(step.isMasterOrderLost());
                 Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }

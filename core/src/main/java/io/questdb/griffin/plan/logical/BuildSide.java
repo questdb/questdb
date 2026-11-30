@@ -34,6 +34,12 @@ public enum BuildSide {
      * master's order, which a consumer of the join reads.
      */
     FIXED_MASTER,
+    /**
+     * The master, which the light INNER hash join reads back by row id while it streams the slave, so it emits rows in
+     * the slave's order: operator planning hashes it when it never holds more rows than the slave, or when the slave
+     * has a column no copy holds and finds no random access, of its own or from a copy, as no other hash join carries
+     * such a slave.
+     */
     MASTER,
     SLAVE,
     /**

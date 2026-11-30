@@ -247,16 +247,17 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether a step of the join under a MASTER_SUFFIX LIMIT may let its smaller input drive it although the master's
-     * parallel filter returns the last rows of the master, whose suffix the LIMIT reads in master order.
+     * Whether a step of the join under a MASTER_SUFFIX LIMIT may emit its rows in another order than its master's, see
+     * {@link JoinInput#isMasterOrderLost}, although the master's parallel filter returns the last rows of the master,
+     * whose suffix the LIMIT reads in master order.
      */
-    private static boolean isMasterSuffixDrivenBySmaller(JoinPlan join) {
+    private static boolean isMasterSuffixOrderLost(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         if (PhysicalProperties.implementsLimit(ordered.getQuick(0).getInput()) == PhysicalProperties.Capability.NO) {
             return false;
         }
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            if (ordered.getQuick(i).isSmallerDriven()) {
+            if (ordered.getQuick(i).isMasterOrderLost()) {
                 return true;
             }
         }
@@ -792,7 +793,7 @@ final class PhysicalChoiceVerifier {
         final boolean isInput = OperatorPlanning.isInputLimit(sort != null ? sort.getChild() : limited);
         if ((application == LimitPlan.Application.INPUT) != isInput || isInput && !isScanLimited(sort != null ? sort.getChild() : limited, limit)
                 || (application == LimitPlan.Application.MASTER_SUFFIX) != (PlanToFactoryRules.masterSuffixScan(limit) != null)
-                || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixDrivenBySmaller(PlanToFactoryRules.masterSuffixJoin(limit))) {
+                || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixOrderLost(PlanToFactoryRules.masterSuffixJoin(limit))) {
             return PlanVerifier.LIMIT_APPLICATION;
         }
         final SortPlan.Algorithm algorithm = sort != null ? sort.getAlgorithm() : null;

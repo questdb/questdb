@@ -586,20 +586,22 @@ final class OperatorPlanning implements Mutable {
      * Has the consumer read a copy of the rows of its input {@code index}, see {@link PlanToFactoryRules#accessedInput},
      * where it reads them otherwise than once, see {@link PlanToFactoryRules#inputAccess}, and the input serves that
      * read only by computing its rows again or not at all. It reads them by row id from a copy with row ids, see
-     * {@link #copyRows}, which a light hash join takes in batches, and a light temporal join copies a slave without
-     * random access within the join budget. It reads them once more from copies that replay them, see
-     * {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless it passes their
-     * row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}. It reads them again for
-     * each row of another input from strict copies, which fail at the memory limit, as the map of a hash GROUP BY would,
-     * instead of computing them again for each row, and a nested loop also caches a slave join it may materialize
-     * within the join budget, see {@link #isSlaveMaterialized}.
+     * {@link #copyRows}, which a light hash join takes in batches, of its master as of its slave, and a light temporal
+     * join copies a slave without random access within the join budget. It reads them once more from copies that
+     * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
+     * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}. It reads
+     * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
+     * GROUP BY would, instead of computing them again for each row, and a nested loop also caches a slave join it may
+     * materialize within the join budget, see {@link #isSlaveMaterialized}.
      */
     private void copyInput(LogicalPlan consumer, int index) {
         final LogicalPlan input = PlanToFactoryRules.accessedInput(consumer, index);
-        final JoinInput step = consumer instanceof JoinPlan join && index > 0 ? join.getOrderedInputs().getQuick(index) : null;
+        final ObjList<JoinInput> ordered = consumer instanceof JoinPlan join ? join.getOrderedInputs() : null;
+        final JoinInput step = ordered != null && index > 0 ? ordered.getQuick(index) : null;
         switch (PlanToFactoryRules.inputAccess(consumer, index)) {
             case BY_ROW_ID -> {
-                final boolean isBatched = step != null && step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH;
+                // the first step reads the master by row id
+                final boolean isBatched = ordered != null && ordered.getQuick(Math.max(index, 1)).getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH;
                 if (!copyRows(input, isBatched ? RowCopy.RANDOM_ACCESS_IN_BATCHES : RowCopy.RANDOM_ACCESS, true)
                         && step != null && step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL && input.getOutputCopy() == null
                         && !isRandomAccess(input)) {
