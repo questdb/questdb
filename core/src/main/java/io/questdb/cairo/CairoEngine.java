@@ -2571,6 +2571,9 @@ public class CairoEngine implements Closeable, WriterSource {
         try {
             return getReader(tableToken);
         } catch (CairoException e) {
+            if (e instanceof EntryLockedException || e.isTableDoesNotExist()) {
+                throw e;
+            }
             // Cannot open reader on existing table is pretty bad.
             // In some messed states, for example after _meta file swap failure Reader cannot be opened
             // but writer can be. Opening writer fixes the table mess.
@@ -2707,10 +2710,10 @@ public class CairoEngine implements Closeable, WriterSource {
             validateDesiredMetadataVersion(tableToken, metadata, desiredVersion);
             return metadata;
         } catch (CairoException e) {
-            // A locked pool reports that another thread, such as a DROP or RENAME inside lockAll(),
-            // holds or takes the table's lock, not damaged files. A repair would take the writer that
-            // the lock holder locks next, and fail its statement.
-            if (tableToken.isWal() || e instanceof EntryLockedException) {
+            // A locked pool or a missing table directory reports a concurrent DROP or RENAME, not
+            // damaged files. A repair would either fail with a spurious critical log or take the
+            // writer that a subsequent DDL or DML locks next.
+            if (tableToken.isWal() || e instanceof EntryLockedException || e.isTableDoesNotExist()) {
                 throw e;
             }
             tryRepairTable(tableToken, e);
@@ -3890,10 +3893,14 @@ public class CairoEngine implements Closeable, WriterSource {
                                 configuration.getFilesFacade(),
                                 toTableToken.getTableName()
                         );
+                        // Drop the old name from the registry right before unlocking the pools so
+                        // no concurrent lookup can pass verifyTableToken() and observe the missing
+                        // directory on an unlocked pool, without holding the name free across disk I/O.
+                        tableNameRegistry.dropTable(fromTableToken);
                     } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        LOG.info().$("unlocked [table=").$(fromTableToken).$(']').$();
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
