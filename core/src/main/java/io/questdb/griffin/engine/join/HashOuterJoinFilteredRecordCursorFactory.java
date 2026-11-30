@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordChain;
 import io.questdb.cairo.RecordIdSink;
@@ -47,11 +48,14 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.JoinContext;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.hasColumnTypeTag;
 import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.isNullKey;
 import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.outerJoinTypeToString;
 
@@ -706,6 +710,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         private final boolean isPreservingSlave;
         private final Record masterNullRecord;
         private final @Nullable Map matchIdsMap;
+        private final @Nullable Decimal128 nullCheckDecimal128;
+        private final @Nullable Decimal256 nullCheckDecimal256;
         private final FullOuterJoinRecord record;
         private boolean hasAnyMasterRow;
         private boolean isCurrentMasterKeyNull;
@@ -725,8 +731,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 RecordChain slaveChain
         ) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            assert masterNullKeyColTypes != null;
             this.masterNullRecord = masterNullRecord;
             this.matchIdsMap = matchIdsMap;
+            this.nullCheckDecimal128 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL128) ? new Decimal128() : null;
+            this.nullCheckDecimal256 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL256) ? new Decimal256() : null;
             this.isPreservingMaster = joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.isPreservingSlave = joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
@@ -792,7 +801,13 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                         }
                     }
 
-                    isCurrentMasterKeyNull = isNullKey(masterRecord, masterNullKeyColIndices, masterNullKeyColTypes);
+                    isCurrentMasterKeyNull = isNullKey(
+                            masterRecord,
+                            masterNullKeyColIndices,
+                            masterNullKeyColTypes,
+                            nullCheckDecimal128,
+                            nullCheckDecimal256
+                    );
                     if (masterOnlyPassed) {
                         MapKey key = joinKeyMap.withKey();
                         key.put(masterRecord, masterSink);

@@ -255,6 +255,13 @@ public class SqlOptimiser implements Mutable {
     // the key would have given. swapJoinOrder0 reverses a pair when it moves the clauses between the two
     // models, as it would have moved the key, and applyModelOnOrderingConstraints applies the pairs.
     private final IntList deferredInnerKeyEdges = new IntList();
+    // Filter nodes that addFilterOrEmitJoin() emitted in place of an INNER-derived join key across a
+    // barrier or master-nulling join when the key pair itself is valid for hash-join execution, see
+    // isDerivedOuterJoinKeyEligible(). attachImpliedOuterJoinKeys() uses this provenance to promote
+    // INNER-derived keys (such as DOUBLE, FLOAT, or mixed SYMBOL/STRING/VARCHAR and
+    // TIMESTAMP/TIMESTAMP_NS pairs) while keeping user-written WHERE equalities gated by
+    // isFilterEqualToKeyMatch().
+    private final ObjList<ExpressionNode> deferredInnerKeyNodes = new ObjList<>();
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
@@ -749,6 +756,8 @@ public class SqlOptimiser implements Mutable {
         tableFactoriesInFlight.clear();
         tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
+        deferredInnerKeyEdges.clear();
+        deferredInnerKeyNodes.clear();
         deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
@@ -2299,7 +2308,7 @@ public class SqlOptimiser implements Mutable {
             // the join context keeps ao and bo as keys, and the filter push-down rewrites
             // its nodes in place, so the filter gets its own copies
             final IQueryModel keyedModel = parent.getJoinModels().getQuick(ai);
-            final ExpressionNode node = isNullRejectedMasterKey && isTimestampPrecisionPair(keyedModel, an, bn)
+            final ExpressionNode node = isTimestampPrecisionPair(keyedModel, an, bn)
                     ? makeTimestampKeyEquality(ao, bo)
                     : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
             if (ai < contextSlaveIndex && isInnerContext) {
@@ -2333,11 +2342,14 @@ public class SqlOptimiser implements Mutable {
             if (isInnerContext && emittedSlaveIndex < contextSlaveIndex
                     && (joinBarriers.contains(emittedSlaveJoinType)
                     || hasMasterNullingJoinBetween(parent, emittedSlaveIndex, contextSlaveIndex))) {
-                if (isFilterEqualToKeyMatch(parent.getJoinModels().getQuick(ai), an, parent.getJoinModels().getQuick(bi), bn)
+                final IQueryModel aModel = parent.getJoinModels().getQuick(ai);
+                final IQueryModel bModel = parent.getJoinModels().getQuick(bi);
+                final boolean isDerivedKeyEligible = isDerivedOuterJoinKeyEligible(aModel, an, bModel, bn);
+                if (isDerivedKeyEligible
                         && isNullExtensionRejected(parent, emittedSlaveIndex, contextSlaveIndex)) {
-                    // Later conjuncts drop every row that the key changes, and the key matches exactly the
-                    // rows that the filter keeps, so the key keeps the result of the INNER join, and the
-                    // earlier join hashes on it.
+                    // Later conjuncts drop every row that the key changes, and both source keys of the
+                    // INNER join already compare by hash-key equality, so the key keeps the result of
+                    // the INNER join, and the earlier join hashes on it.
                     if (joinBarriers.contains(emittedSlaveJoinType)) {
                         nullRejectedKeyedOuterJoins.add(emittedSlaveIndex);
                     }
@@ -2348,8 +2360,15 @@ public class SqlOptimiser implements Mutable {
                 // The implied equality holds for the rows that the INNER join of the context matches. As a
                 // key of the earlier join it would decide the matching of an outer join or run below a
                 // master-nulling join, so it filters like an ON conjunct of the INNER join instead.
-                ExpressionNode node = makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
+                // Mixed TIMESTAMP/TIMESTAMP_NS pairs keep key-equality semantics so out-of-range TIMESTAMPs
+                // do not fail with ImplicitCastException if the predicate stays a filter.
+                final ExpressionNode node = isTimestampPrecisionPair(aModel, an, bModel, bn)
+                        ? makeTimestampKeyEquality(ao, bo)
+                        : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
                 parent.addParsedWhereNode(node, true);
+                if (isDerivedKeyEligible) {
+                    deferredInnerKeyNodes.add(node);
+                }
                 addModelOnPredicateBehindNullingJoin(parent, node, emittedSlaveIndex, contextSlaveIndex);
                 // keep the ordering edge the emitted key would have given
                 deferredInnerKeyEdges.add(Math.min(ai, bi));
@@ -3115,6 +3134,13 @@ public class SqlOptimiser implements Mutable {
                     tmpStringSink.put(sourceIndex).put(':').put(name);
                     final int provenance = constNameToIndex.get(tmpStringSink);
                     if (provenance != CharSequenceIntHashMap.NO_ENTRY_VALUE) {
+                        final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
+                        final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
+                        if (isTimestampPrecisionPair(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
+                            // Pushing a TIMESTAMP constant outside the TIMESTAMP_NS range onto a TIMESTAMP_NS
+                            // column throws ImplicitCastException, while the join key compares exact instants.
+                            continue;
+                        }
                         final ExpressionNode constNode = constNameToNode.get(tmpStringSink);
                         final CharSequence token = constNameToToken.get(tmpStringSink);
                         final boolean isTransitiveFilterSafe;
@@ -3901,10 +3927,17 @@ public class SqlOptimiser implements Mutable {
         int kept = 0;
         for (int w = 0; w < whereCount; w++) {
             final ExpressionNode node = parsedWhere.getQuick(w);
-            if (node.type != OPERATION
-                    || node.paramCount != 2
-                    || node.token == null
-                    || joinOps.get(node.token) != JOIN_OP_EQUAL
+            final boolean isDeferredInnerKey = isDeferredInnerKeyNode(node);
+            final boolean isEqOp = node.type == OPERATION
+                    && node.paramCount == 2
+                    && node.token != null
+                    && joinOps.get(node.token) == JOIN_OP_EQUAL;
+            final boolean isTimestampKeyEq = isDeferredInnerKey
+                    && node.type == FUNCTION
+                    && node.paramCount == 2
+                    && node.token != null
+                    && Chars.equals(node.token, EqTimestampKeyFunctionFactory.NAME);
+            if ((!isEqOp && !isTimestampKeyEq)
                     || node.lhs == null || node.lhs.type != LITERAL
                     || node.rhs == null || node.rhs.type != LITERAL) {
                 parsedWhere.setQuick(kept++, node);
@@ -3948,9 +3981,13 @@ public class SqlOptimiser implements Mutable {
                 slaveNode = node.lhs;
             }
 
+            final IQueryModel masterModel = joinModels.getQuick(masterIdx);
             final IQueryModel slaveModel = joinModels.getQuick(slaveIdx);
+            final boolean isKeyEligible = isDeferredInnerKey
+                    ? isDerivedOuterJoinKeyEligible(masterModel, masterName, slaveModel, slaveName)
+                    : isFilterEqualToKeyMatch(masterModel, masterName, slaveModel, slaveName);
             if (!isKeylessOuterJoinCandidate(slaveModel)
-                    || !isFilterEqualToKeyMatch(joinModels.getQuick(masterIdx), masterName, slaveModel, slaveName)
+                    || !isKeyEligible
                     || !hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIdx)) {
                 parsedWhere.setQuick(kept++, node);
                 continue;
@@ -8954,6 +8991,39 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
+    private boolean isDeferredInnerKeyNode(ExpressionNode node) {
+        for (int i = 0, n = deferredInnerKeyNodes.size(); i < n; i++) {
+            if (deferredInnerKeyNodes.getQuick(i) == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when an equality derived from two hash-join keys of a later INNER join can key an
+    // earlier outer join directly (when NULL-extended rows are rejected) or as an implied key. Unlike
+    // isFilterEqualToKeyMatch(), both source conjuncts already compare by hash-key equality, so
+    // DOUBLE, FLOAT, and mixed SYMBOL/STRING/VARCHAR and TIMESTAMP/TIMESTAMP_NS pairs stay eligible
+    // as long as SqlCodeGenerator.processJoinContext() accepts the pair and
+    // HashOuterJoinFilteredLightRecordCursorFactory.isNullKey() handles the master column's type.
+    private boolean isDerivedOuterJoinKeyEligible(IQueryModel aModel, CharSequence aName, IQueryModel bModel, CharSequence bName) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        final int encoding = getJoinKeyEncoding(aType, bType);
+        if (encoding < 0) {
+            return false;
+        }
+        return switch (ColumnType.tagOf(encoding)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.UUID, ColumnType.IPv4,
+                 ColumnType.LONG128, ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
     // Returns true for a CROSS or LEFT join without join keys, or for the model that the query selects
     // from when it has none, whose every dependency is a later RIGHT or FULL join that counts it as a
     // parent. constrainRightAndFullJoinsAfterPrefix and recordNullingJoinPrefix give it these edges to keep
@@ -9194,7 +9264,10 @@ public class SqlOptimiser implements Mutable {
         return switch (ColumnType.tagOf(aType)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
                  ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.SYMBOL, ColumnType.STRING,
-                 ColumnType.VARCHAR, ColumnType.UUID, ColumnType.IPv4 -> true;
+                 ColumnType.VARCHAR, ColumnType.UUID, ColumnType.IPv4, ColumnType.LONG128, ColumnType.LONG256,
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
             default -> false;
         };
     }
@@ -10141,8 +10214,13 @@ public class SqlOptimiser implements Mutable {
     // The = filter of such columns fails on a TIMESTAMP outside the TIMESTAMP_NS range, which their join
     // keys compare without failing, see makeTimestampKeyEquality().
     private boolean isTimestampPrecisionPair(IQueryModel model, CharSequence aName, CharSequence bName) {
-        final int aType = getQueryColumnType(model, getModelColumn(model, aName));
-        final int bType = getQueryColumnType(model, getModelColumn(model, bName));
+        return isTimestampPrecisionPair(model, aName, model, bName);
+    }
+
+    // The same test for column aName of aModel and column bName of bModel.
+    private boolean isTimestampPrecisionPair(IQueryModel aModel, CharSequence aName, IQueryModel bModel, CharSequence bName) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
         return ColumnType.isTimestamp(aType) && ColumnType.isTimestamp(bType) && aType != bType;
     }
 
@@ -11746,6 +11824,7 @@ public class SqlOptimiser implements Mutable {
             emittedJoinClauses.clear();
             outerJoinExpressionParents.clear();
             deferredInnerKeyEdges.clear();
+            deferredInnerKeyNodes.clear();
             nullingPrefixBoundaries.clear();
             outerJoinOrderingEdges.of(n);
             joinModelPriorities.clear();

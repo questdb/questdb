@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -49,7 +50,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testAllColumnTypesLightAndFullFat() throws Exception {
-        // Exercises all 13 ColumnTypes accepted by SqlOptimiser.isFilterEqualToKeyMatch() and
+        // Exercises every ColumnType accepted by SqlOptimiser.isDerivedOuterJoinKeyEligible() and
         // HashOuterJoinFilteredLightRecordCursorFactory.isNullKey(), across LEFT, RIGHT, and FULL
         // outer joins in both light and full-fat execution modes.
         //
@@ -80,11 +81,25 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 {"DATE", "'2025-01-01T00:00:00.000Z'::DATE", "null"},
                 {"TIMESTAMP", "'2025-01-01T00:00:00.000001Z'::TIMESTAMP", "null"},
                 {"TIMESTAMP_NS", "'2025-01-01T00:00:00.000000001Z'::TIMESTAMP_NS", "null"},
+                {"FLOAT", "1.5f", "null"},
+                {"DOUBLE", "1.5", "null"},
                 {"SYMBOL", "'alpha'", "null"},
                 {"STRING", "'β-🚀'", "null"},
                 {"VARCHAR", "'β-🚀'", "null"},
                 {"UUID", "'123e4567-e89b-12d3-a456-426614174000'::UUID", "null"},
                 {"IPv4", "'10.0.0.1'::IPv4", "null"},
+                {"LONG128", "to_long128(1L, 2L)", "null"},
+                {"LONG256", "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "null"},
+                {"GEOHASH(1c)", "#u", "null"},
+                {"GEOHASH(3c)", "#u33", "null"},
+                {"GEOHASH(4c)", "#u33d", "null"},
+                {"GEOHASH(8c)", "#u33dc1r0", "null"},
+                {"DECIMAL(2, 1)", "1.5m", "null"},
+                {"DECIMAL(4, 2)", "12.34m", "null"},
+                {"DECIMAL(9, 2)", "123456.78m", "null"},
+                {"DECIMAL(18, 2)", "123456789012.34m", "null"},
+                {"DECIMAL(38, 2)", "123456789012345678901234.56m", "null"},
+                {"DECIMAL(50, 2)", "1234567890123456789012345678901234567890.56m", "null"},
         };
 
         final String expectedLeft = """
@@ -280,6 +295,346 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDerivedKeysDoubleFloatDecimalNullRejectedAndImplied() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Null-rejected RIGHT/FULL and non-null-rejected LEFT/RIGHT/FULL joins keyed through
+            //    a later INNER join on DOUBLE, FLOAT, and identical DECIMAL widths (64/128/256):
+            //    all hash-join and preserve exact NULL-extension semantics (no phantom NULL rows).
+            final String[][] typeSpecs = {
+                    {"DOUBLE", "1.5", "2.5"},
+                    {"FLOAT", "1.5f", "2.5f"},
+                    {"DECIMAL(18, 2)", "12.34m", "56.78m"},
+                    {"DECIMAL(38, 2)", "1234567890123456789012.34m", "9876543210987654321098.76m"},
+                    {"DECIMAL(50, 2)", "12345678901234567890123456789012345678.34m", "98765432109876543210987654321098765432.76m"},
+            };
+
+            for (String[] spec : typeSpecs) {
+                final String type = spec[0];
+                final String v1 = spec[1];
+                final String v2 = spec[2];
+                execute("DROP TABLE IF EXISTS a");
+                execute("DROP TABLE IF EXISTS b");
+                execute("DROP TABLE IF EXISTS c");
+                execute("CREATE TABLE a (x INT, w " + type + ")");
+                // a=(5, v1) matches b=(2, v1); a=(1, null) matches b=(2, v2) on b.x > 1 so it must
+                // NOT emit a phantom NULL-extended row even though c has (null).
+                execute("INSERT INTO a VALUES (5, " + v1 + "), (1, null), (-1, " + v2 + ")");
+                execute("CREATE TABLE b (x INT, k " + type + ")");
+                execute("INSERT INTO b VALUES (2, " + v1 + "), (2, " + v2 + "), (0, null)");
+                execute("CREATE TABLE c (k " + type + ")");
+                execute("INSERT INTO c VALUES (" + v1 + "), (" + v2 + "), (null)");
+
+                // Null-rejected RIGHT JOIN trigger: direct key emission + downgrade to INNER hash join.
+                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Join Light")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\n5\t2\n");
+
+                // Null-rejected FULL JOIN: direct key emission + downgrade to LEFT outer hash join.
+                assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 AND b.x > 0 ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Left Outer Join Light")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\n5\t2\n");
+
+                // Non-null-rejected LEFT JOIN: implied-key hash join; a=(1, null) matches b on b.x > 1
+                // so no phantom (1, null) row is emitted.
+                assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\n-1\t2\n5\t2\n");
+
+                // Non-null-rejected RIGHT JOIN: b=(0, null) fails b.x > 1 -> NULL-extended -> matches c=(null).
+                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\nnull\t0\n-1\t2\n5\t2\n");
+
+                // Non-null-rejected FULL JOIN: includes unmatched NULL-key slave row (null, 0).
+                assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("ax\tbx\nnull\t0\n-1\t2\n5\t2\n");
+
+                // Direct user-written WHERE on identical DECIMAL promotes to implied-key hash join
+                // and supports toTop() + repeated execution (verifies cursor-local Decimal128/256 scratch).
+                if (type.startsWith("DECIMAL")) {
+                    final String whereSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.w = b.k ORDER BY 1, 2";
+                    assertQuery(whereSql)
+                            .noLeakCheck()
+                            .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\n-1\t2\n5\t2\n");
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        try (RecordCursorFactory factory = compile(whereSql, isFullFat)) {
+                            TestUtils.assertEquals("ax\tbx\n-1\t2\n5\t2\n", fetchAllWithToTop(factory));
+                            TestUtils.assertEquals("ax\tbx\n-1\t2\n5\t2\n", fetchAll(factory));
+                        }
+                    }
+                }
+            }
+
+            // 2. DOUBLE_TOLERANCE (1e-10) distinction between user-written WHERE and INNER-derived keys:
+            //    user-written WHERE a.w = b.k stays Nested Loop and matches 1.0 vs 1.0 + 5e-11;
+            //    INNER-derived JOIN c ON a.w = c.k AND b.k = c.k hashes by exact bits in both directions.
+            execute("DROP TABLE IF EXISTS a");
+            execute("DROP TABLE IF EXISTS b");
+            execute("DROP TABLE IF EXISTS c");
+            execute("CREATE TABLE a (x INT, w DOUBLE, wf FLOAT)");
+            execute("INSERT INTO a VALUES (5, 1.00000000005, 1e-12f)");
+            execute("CREATE TABLE b (x INT, k DOUBLE, kf FLOAT)");
+            execute("INSERT INTO b VALUES (2, 1.0, 0.0f)");
+            execute("CREATE TABLE c (k DOUBLE, kf FLOAT)");
+            execute("INSERT INTO c VALUES (1.0, 0.0f)");
+
+            assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.w = b.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("ax\tbx\n5\t2\n");
+            assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.wf = b.kf ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Left Join")
+                    .withPlanNotContaining("impliedKey")
+                    .returns("ax\tbx\n5\t2\n");
+
+            assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("ax\tbx\n");
+            assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("ax\tbx\n");
+            assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.wf = c.kf AND b.kf = c.kf ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("ax\tbx\n");
+
+            // 3. Unsupported mixed pairs (INT/LONG, different DECIMAL precision/scale) and non-implied
+            //    types (DOUBLE[]) stay Nested Loop and do not fail with join column type mismatch.
+            final String[][] unsupportedTypes = {
+                    {"INT", "LONG", "LONG", "1", "1L", "1L"},
+                    {"DECIMAL(10, 2)", "DECIMAL(18, 2)", "DECIMAL(18, 2)", "1.50m", "1.50m", "1.50m"},
+                    {"DECIMAL(10, 2)", "DECIMAL(10, 4)", "DECIMAL(10, 4)", "1.50m", "1.5000m", "1.5000m"},
+                    {"DOUBLE[]", "DOUBLE[]", "DOUBLE[]", "ARRAY[1.0, 2.0]", "ARRAY[1.0, 2.0]", "ARRAY[1.0, 2.0]"},
+            };
+            for (String[] cfg : unsupportedTypes) {
+                execute("DROP TABLE IF EXISTS a");
+                execute("DROP TABLE IF EXISTS b");
+                execute("DROP TABLE IF EXISTS c");
+                execute("CREATE TABLE a (x INT, w " + cfg[0] + ")");
+                execute("INSERT INTO a VALUES (5, " + cfg[3] + ")");
+                execute("CREATE TABLE b (x INT, k " + cfg[1] + ")");
+                execute("INSERT INTO b VALUES (2, " + cfg[4] + ")");
+                execute("CREATE TABLE c (k " + cfg[2] + ")");
+                execute("INSERT INTO c VALUES (" + cfg[5] + ")");
+
+                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Nested Loop Right Join")
+                        .withPlanNotContaining("impliedKey")
+                        .returns("ax\tbx\n5\t2\n");
+                assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Nested Loop Left Join")
+                        .withPlanNotContaining("impliedKey")
+                        .returns("ax\tbx\n5\t2\n");
+            }
+        });
+    }
+
+    @Test
+    public void testDerivedKeysMixedStringFamilyLightAndFullFat() throws Exception {
+        final String[][] mixedConfigs = {
+                {"SYMBOL", "STRING", "STRING"},
+                {"SYMBOL", "VARCHAR", "VARCHAR"},
+                {"STRING", "VARCHAR", "VARCHAR"},
+                {"SYMBOL", "STRING", "VARCHAR"},
+                {"VARCHAR", "SYMBOL", "SYMBOL"},
+        };
+
+        assertMemoryLeak(() -> {
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                for (String[] cfg : mixedConfigs) {
+                    execute("DROP TABLE IF EXISTS a");
+                    execute("DROP TABLE IF EXISTS b");
+                    execute("DROP TABLE IF EXISTS c");
+                    execute("CREATE TABLE a (x INT, w " + cfg[0] + ")");
+                    execute("INSERT INTO a VALUES (1, 'β-🚀'), (2, ''), (10, null), (0, null)");
+                    execute("CREATE TABLE b (x INT, k " + cfg[1] + ", u INT)");
+                    execute("INSERT INTO b VALUES (2, 'β-🚀', 0), (3, '', 0), (2, null, 5), (0, null, 20)");
+                    execute("CREATE TABLE c (k " + cfg[2] + ")");
+                    execute("INSERT INTO c VALUES ('β-🚀'), (''), (null)");
+
+                    // Null-rejected RIGHT JOIN -> direct key emission + INNER hash join.
+                    assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Join" + modeSuffix)
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\n1\t2\n2\t3\n10\t2\n");
+
+                    // Non-null-rejected LEFT, RIGHT, FULL -> implied-key hash outer join.
+                    assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\n0\tnull\n1\t2\n2\t3\n10\t2\n");
+
+                    assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\nnull\t0\n1\t2\n2\t3\n10\t2\n");
+
+                    assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Full Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\nnull\t0\n0\tnull\n1\t2\n2\t3\n10\t2\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDerivedKeysMixedTimestampPrecisionAndOutOfRange() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] tsConfigs = {
+                    {"TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMP_NS"},
+                    {"TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP"},
+            };
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                for (String[] cfg : tsConfigs) {
+                    final boolean isAMicro = cfg[0].equals("TIMESTAMP");
+                    final String aVal1 = isAMicro ? "1::TIMESTAMP" : "1_000::TIMESTAMP_NS";
+                    final String aValExtra = isAMicro
+                            ? "'2500-01-01T00:00:00.000000Z'::TIMESTAMP"
+                            : "1_500::TIMESTAMP_NS";
+                    final String bVal1 = isAMicro ? "1_000::TIMESTAMP_NS" : "1::TIMESTAMP";
+                    final String bValExtra = isAMicro
+                            ? "1_500::TIMESTAMP_NS"
+                            : "'9999-12-31T00:00:00.000000Z'::TIMESTAMP";
+                    final String cVal1 = cfg[2].equals("TIMESTAMP") ? "1::TIMESTAMP" : "1_000::TIMESTAMP_NS";
+
+                    execute("DROP TABLE IF EXISTS a");
+                    execute("DROP TABLE IF EXISTS b");
+                    execute("DROP TABLE IF EXISTS c");
+                    execute("DROP TABLE IF EXISTS d");
+                    execute("CREATE TABLE a (x INT, w " + cfg[0] + ", ts TIMESTAMP) TIMESTAMP(ts)");
+                    execute("INSERT INTO a VALUES "
+                            + "(1, " + aVal1 + ", '2025-01-01T00:01:00Z'), "
+                            + "(5, " + aValExtra + ", '2025-01-01T00:02:00Z'), "
+                            + "(10, null, '2025-01-01T00:03:00Z'), "
+                            + "(0, null, '2025-01-01T00:04:00Z')");
+                    execute("CREATE TABLE b (x INT, k " + cfg[1] + ", u INT, ts TIMESTAMP) TIMESTAMP(ts)");
+                    execute("INSERT INTO b VALUES "
+                            + "(2, " + bVal1 + ", 0, '2025-01-01T00:01:00Z'), "
+                            + "(3, " + bValExtra + ", 0, '2025-01-01T00:02:00Z'), "
+                            + "(2, null, 5, '2025-01-01T00:03:00Z'), "
+                            + "(0, null, 20, '2025-01-01T00:04:00Z')");
+                    execute("CREATE TABLE c (k " + cfg[2] + ")");
+                    execute("INSERT INTO c VALUES (" + cVal1 + "), (null)");
+                    execute("CREATE TABLE d (y INT, ts TIMESTAMP) TIMESTAMP(ts)");
+                    execute("INSERT INTO d VALUES (100, '2025-01-01T00:01:00Z'), (200, '2025-01-01T00:03:00Z')");
+
+                    // 1. Null-rejected RIGHT JOIN -> hash join, succeeds on out-of-range TIMESTAMP.
+                    assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Join" + modeSuffix)
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\n1\t2\n10\t2\n");
+
+                    // 2. Non-null-rejected LEFT, RIGHT, FULL -> implied-key hash join, succeeds on out-of-range TIMESTAMP.
+                    assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\n0\tnull\n1\t2\n10\t2\n");
+
+                    assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\nnull\t0\n1\t2\n10\t2\n");
+
+                    assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .expectSize(isFullFat)
+                            .withPlanContaining("Hash Full Outer Join" + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns("ax\tbx\nnull\t0\n0\tnull\n1\t2\n10\t2\n");
+
+                    if (!isFullFat && isAMicro) {
+                        // 3. Downstream ASOF JOIN blocks RIGHT outer key promotion: fallback filter uses
+                        //    __timestamp_key_eq and does not throw ImplicitCastException on 2500-01-01.
+                        assertQuery("SELECT a.x ax, b.x bx, d.y dy FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ASOF JOIN d ORDER BY 1, 2, 3")
+                                .noLeakCheck()
+                                .withPlanContaining("Nested Loop Right Join", "__timestamp_key_eq")
+                                .returns("ax\tbx\tdy\nnull\t0\tnull\n0\t2\t200\n1\t2\t100\n10\t2\t200\n");
+
+                        // 4. Transitive constant filter on out-of-range TIMESTAMP must not be pushed
+                        //    as `=` onto TIMESTAMP_NS slave and crash.
+                        assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 AND a.w = '2500-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY 1, 2")
+                                .noLeakCheck()
+                                .withPlanNotContaining("Nested Loop")
+                                .returns("ax\tbx\n");
+
+                        // 5. Same-table merge onto a null-rejected outer join that already has a key on
+                        //    the other timestamp precision uses __timestamp_key_eq (no crash on 2500-01-01).
+                        execute("DROP TABLE IF EXISTS am");
+                        execute("CREATE TABLE am (x INT, v TIMESTAMP, w TIMESTAMP_NS)");
+                        execute("INSERT INTO am VALUES (5, '2500-01-01T00:00:00.000000Z'::TIMESTAMP, 1_000::TIMESTAMP_NS), (6, 1::TIMESTAMP, 1_000::TIMESTAMP_NS)");
+                        assertQuery("SELECT am.x ax, b.x bx FROM am RIGHT JOIN b ON b.k = am.v JOIN c ON am.w = c.k AND b.k = c.k WHERE am.x > 0 ORDER BY 1, 2")
+                                .noLeakCheck()
+                                .withPlanNotContaining("Nested Loop")
+                                .returns("ax\tbx\n6\t2\n");
+
+                        // 6. User-written WHERE a.w = b.k stays Nested Loop and preserves ImplicitCastException
+                        //    on out-of-range TIMESTAMP.
+                        final String userWhereSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.w = b.k";
+                        final StringSink planSink = new StringSink();
+                        printSql("EXPLAIN " + userWhereSql, planSink);
+                        TestUtils.assertContains(planSink.toString(), "Nested Loop Left Join");
+                        Assert.assertFalse(planSink.toString().contains("impliedKey"));
+                        try {
+                            printSql(userWhereSql, new StringSink());
+                            Assert.fail("expected ImplicitCastException");
+                        } catch (ImplicitCastException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDirectWhereImpliedKeyAndOperandOrder() throws Exception {
         // Tests direct WHERE a.w = b.k and reversed WHERE b.k = a.w without a third table.
         assertMemoryLeak(() -> {
@@ -373,10 +728,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE d (y INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO d VALUES (1, 10, '2025-01-01T00:01:00Z'), (2, 20, '2025-01-01T00:02:00Z')");
 
-            // DOUBLE keys: -0.0 = 0.0 in filter but different bit patterns in hash key.
-            // JOIN c hashes on a.wd = c.kd (1 c row per a row) and filters b.kd = c.kd (true for
-            // -0.0 = 0.0), so all 4 pairs survive; keying LEFT JOIN b on DOUBLE would drop 2 pairs.
-            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wd = c.kd AND b.kd = c.kd ORDER BY 1, 2")
+            // User-written WHERE on DOUBLE keys: -0.0 = 0.0 and 1e-10 tolerance hold in filter but
+            // not in raw-bit hash keys, so user-written WHERE stays a nested loop and returns all 4 pairs.
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u WHERE a.wd = b.kd ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Nested Loop Left Join")
                     .withPlanNotContaining("impliedKey")
@@ -388,8 +742,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             7\t4
                             """);
 
-            // FLOAT keys: same -0.0 vs 0.0 rule
-            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wf = c.kf AND b.kf = c.kf ORDER BY 1, 2")
+            // User-written WHERE on FLOAT keys: same -0.0 vs 0.0 and tolerance rule.
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u WHERE a.wf = b.kf ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Nested Loop Left Join")
                     .withPlanNotContaining("impliedKey")
@@ -399,6 +753,28 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             5\t4
                             7\t3
                             7\t4
+                            """);
+
+            // INNER-derived DOUBLE and FLOAT keys (both source keys on JOIN c already compare raw
+            // IEEE-754 bits): promote to implied-key hash join and match hash-join semantics (-0.0 != 0.0).
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wd = c.kd AND b.kd = c.kd ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbu
+                            5\t4
+                            7\t3
+                            """);
+
+            assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wf = c.kf AND b.kf = c.kf ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            ax\tbu
+                            5\t4
+                            7\t3
                             """);
 
             // Function in WHERE equality (not bare column = column)
@@ -748,10 +1124,10 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("INSERT INTO a VALUES (10, 1, 2, -0.0), (5, 5, 2, 0.0), (0, null, null, 0.0)");
             execute("CREATE TABLE b (x INT, k INT, k2 INT, kd DOUBLE, u INT)");
             execute("INSERT INTO b VALUES (2, 1, 2, 0.0, 1), (0, null, null, -0.0, 20)");
-            execute("CREATE TABLE b2 (x INT, kd DOUBLE, u INT)");
-            execute("INSERT INTO b2 VALUES (2, 0.0, 1)");
-            execute("CREATE TABLE c (k INT, k2 INT, kd DOUBLE)");
-            execute("INSERT INTO c VALUES (1, 2, 0.0), (5, 2, -0.0), (null, null, 0.0)");
+            execute("CREATE TABLE b2 (x INT, kl LONG, u INT)");
+            execute("INSERT INTO b2 VALUES (2, 1L, 1)");
+            execute("CREATE TABLE c (k INT, k2 INT, kl LONG)");
+            execute("INSERT INTO c VALUES (1, 2, 1L), (5, 2, 5L), (null, null, null)");
             execute("CREATE TABLE d (y INT, v INT)");
             execute("INSERT INTO d VALUES (10, 1), (5, 2), (99, 3)");
             execute("CREATE TABLE e (z INT, w INT)");
@@ -875,20 +1251,22 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .returns("ax\tbx\tdy\n");
 
-            // 8. Promoted outer join b alongside un-promoted DOUBLE-keyed outer join b2 in the same level:
-            //    keeps b2 in deferredInnerKeyEdges and loneDeferredEmittedKeySlaves while removing b.
+            // 8. Promoted outer join b alongside un-promoted incompatible-type (INT/LONG) outer join b2
+            //    in the same level: keeps b2 in deferredInnerKeyEdges and loneDeferredEmittedKeySlaves
+            //    while removing b.
             assertQuery("""
                     SELECT a.x ax, b.x bx, b2.x b2x
                     FROM a
                     LEFT JOIN b ON a.x > b.u
                     LEFT JOIN b2 ON a.x > b2.u
-                    JOIN c ON a.w = c.k AND b.k = c.k AND a.wd = c.kd AND b2.kd = c.kd
+                    JOIN c ON a.w = c.k AND b.k = c.k AND a.w = c.kl AND b2.kl = c.kl
                     ORDER BY 1, 2, 3
                     """)
                     .noLeakCheck()
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "Nested Loop Left Join")
                     .returns("""
                             ax\tbx\tb2x
+                            0\tnull\tnull
                             10\t2\t2
                             """);
 

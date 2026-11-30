@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.RecordIdSink;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
@@ -50,6 +51,10 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.JoinContext;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
+import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Transient;
@@ -317,10 +322,27 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         sink.child("Hash", slaveFactory);
     }
 
+    static boolean hasColumnTypeTag(int[] colTypes, int tag) {
+        for (int colType : colTypes) {
+            if (ColumnType.tagOf(colType) == tag) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Returns true when every implied key column of record equals the NULL-extension value of its
-    // type (NULL for nullable types, 0/false for BYTE/SHORT/CHAR/BOOLEAN). Keeps the exact 13 types
-    // accepted by SqlOptimiser.isFilterEqualToKeyMatch().
-    static boolean isNullKey(Record record, int[] colIndices, int[] colTypes) {
+    // type (NULL for nullable types, 0/false for BYTE/SHORT/CHAR/BOOLEAN). Covers every key type
+    // accepted by SqlOptimiser.isFilterEqualToKeyMatch() and isDerivedOuterJoinKeyEligible().
+    // FLOAT and DOUBLE compare raw NaN bits to match DoubleConstant.NULL / FloatConstant.NULL
+    // written into joinKeyMap by OrderedMap.
+    static boolean isNullKey(
+            Record record,
+            int[] colIndices,
+            int[] colTypes,
+            @Nullable Decimal128 decimal128,
+            @Nullable Decimal256 decimal256
+    ) {
         for (int i = 0, n = colIndices.length; i < n; i++) {
             final int col = colIndices[i];
             final boolean isNull = switch (ColumnType.tagOf(colTypes[i])) {
@@ -332,12 +354,33 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 case ColumnType.LONG -> record.getLong(col) == Numbers.LONG_NULL;
                 case ColumnType.DATE -> record.getDate(col) == Numbers.LONG_NULL;
                 case ColumnType.TIMESTAMP -> record.getTimestamp(col) == Numbers.LONG_NULL;
+                case ColumnType.FLOAT -> Float.floatToRawIntBits(record.getFloat(col)) == Float.floatToRawIntBits(Float.NaN);
+                case ColumnType.DOUBLE -> Double.doubleToRawLongBits(record.getDouble(col)) == Double.doubleToRawLongBits(Double.NaN);
                 case ColumnType.SYMBOL -> record.getSymA(col) == null;
                 case ColumnType.STRING -> record.getStrA(col) == null;
                 case ColumnType.VARCHAR -> record.getVarcharA(col) == null;
-                case ColumnType.UUID -> record.getLong128Lo(col) == Numbers.LONG_NULL
+                case ColumnType.UUID, ColumnType.LONG128 -> record.getLong128Lo(col) == Numbers.LONG_NULL
                         && record.getLong128Hi(col) == Numbers.LONG_NULL;
                 case ColumnType.IPv4 -> record.getIPv4(col) == Numbers.IPv4_NULL;
+                case ColumnType.LONG256 -> Long256Impl.isNull(record.getLong256A(col));
+                case ColumnType.GEOBYTE -> record.getGeoByte(col) == GeoHashes.BYTE_NULL;
+                case ColumnType.GEOSHORT -> record.getGeoShort(col) == GeoHashes.SHORT_NULL;
+                case ColumnType.GEOINT -> record.getGeoInt(col) == GeoHashes.INT_NULL;
+                case ColumnType.GEOLONG -> record.getGeoLong(col) == GeoHashes.NULL;
+                case ColumnType.DECIMAL8 -> record.getDecimal8(col) == Decimals.DECIMAL8_NULL;
+                case ColumnType.DECIMAL16 -> record.getDecimal16(col) == Decimals.DECIMAL16_NULL;
+                case ColumnType.DECIMAL32 -> record.getDecimal32(col) == Decimals.DECIMAL32_NULL;
+                case ColumnType.DECIMAL64 -> record.getDecimal64(col) == Decimals.DECIMAL64_NULL;
+                case ColumnType.DECIMAL128 -> {
+                    assert decimal128 != null;
+                    record.getDecimal128(col, decimal128);
+                    yield decimal128.isNull();
+                }
+                case ColumnType.DECIMAL256 -> {
+                    assert decimal256 != null;
+                    record.getDecimal256(col, decimal256);
+                    yield decimal256.isNull();
+                }
                 default ->
                         throw new AssertionError("unexpected implied outer join key type: " + ColumnType.nameOf(colTypes[i]));
             };
@@ -844,6 +887,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private final boolean isPreservingSlave;
         private final Record masterNullRecord;
         private final @Nullable Map matchIdsMap;
+        private final @Nullable Decimal128 nullCheckDecimal128;
+        private final @Nullable Decimal256 nullCheckDecimal256;
         private final FullOuterJoinRecord record;
         private boolean hasAnyMasterRow;
         private boolean isCurrentMasterKeyNull;
@@ -863,8 +908,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 LongChain slaveChain
         ) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            assert masterNullKeyColTypes != null;
             this.masterNullRecord = masterNullRecord;
             this.matchIdsMap = matchIdsMap;
+            this.nullCheckDecimal128 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL128) ? new Decimal128() : null;
+            this.nullCheckDecimal256 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL256) ? new Decimal256() : null;
             this.isPreservingMaster = joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.isPreservingSlave = joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
@@ -933,7 +981,13 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                         }
                     }
 
-                    isCurrentMasterKeyNull = isNullKey(masterRecord, masterNullKeyColIndices, masterNullKeyColTypes);
+                    isCurrentMasterKeyNull = isNullKey(
+                            masterRecord,
+                            masterNullKeyColIndices,
+                            masterNullKeyColTypes,
+                            nullCheckDecimal128,
+                            nullCheckDecimal256
+                    );
                     if (masterOnlyPassed) {
                         MapKey key = joinKeyMap.withKey();
                         key.put(masterRecord, masterKeySink);
