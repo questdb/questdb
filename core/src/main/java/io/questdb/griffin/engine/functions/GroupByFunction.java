@@ -342,19 +342,6 @@ public interface GroupByFunction extends Function, Mutable {
         return false;
     }
 
-    /**
-     * Returns true if several threads can read the result of this function from map records at
-     * the same time. {@link #isThreadSafe()} answers a different question for a GROUP BY function:
-     * whether several threads can aggregate through one instance, which also depends on the
-     * arguments. A function that reads its result straight from the map value never touches its
-     * arguments on a read, so it can report true here whatever its arguments are.
-     *
-     * @return true if concurrent result reads are safe
-     */
-    default boolean isReadThreadSafe() {
-        return isThreadSafe();
-    }
-
     default boolean isScalar() {
         return true;
     }

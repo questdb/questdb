@@ -43,7 +43,6 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -151,7 +150,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         buildMapConditionally();
         final Function recordFunction = recordFunctions.getQuick(columnIndex);
-        if (isReadThreadSafe(recordFunction) && mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
+        if (mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold() && frameSequence.getAtom().supportsParallelLongTopK(recordFunction)) {
             parallelLongTopK(list, recordFunction);
         } else {
             mapCursor.longTopK(list, recordFunction);
@@ -231,14 +230,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         isDataMapBuilt = true;
     }
 
-    // The parallel top-K only reads the function's result from map records. For a GROUP BY function,
-    // isThreadSafe() stands for aggregation safety and follows the arguments, so ask for read safety.
-    private static boolean isReadThreadSafe(Function recordFunction) {
-        return recordFunction instanceof GroupByFunction groupByFunction
-                ? groupByFunction.isReadThreadSafe()
-                : recordFunction.isThreadSafe();
-    }
-
+    // The owner thread reads through longFunc; a worker reads through its own copy when the atom holds one.
     private void parallelLongTopK(DirectLongLongSortedList destList, Function longFunc) {
         postAggregationCircuitBreaker.reset();
         postAggregationStartedCounter.set(0);
@@ -404,15 +396,6 @@ class AsyncGroupByRecordCursor implements RecordCursor {
             return cachedNonSharded;
         } else {
             return ownerMap.newCursor();
-        }
-    }
-
-    void longTopK(DirectLongLongSortedList list, Function recordFunction, MapRecordCursor sharedMapCursor) {
-        final AsyncGroupByAtom atom = frameSequence.getAtom();
-        if (isReadThreadSafe(recordFunction) && atom.isSharded() && sharedMapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
-            parallelLongTopK(list, recordFunction);
-        } else {
-            sharedMapCursor.longTopK(list, recordFunction);
         }
     }
 

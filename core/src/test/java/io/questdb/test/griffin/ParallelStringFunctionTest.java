@@ -25,11 +25,21 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -110,6 +120,35 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStringCaseAggregatesInParallelTopK() throws Exception {
+        // Group k holds x = k + 1_000 * j; the CASE keeps j < k - 990: 9, 8 and 7 rows for the top keys.
+        // The largest kept x of group k is k + 1_000 * (k - 991); ts is x - 1 seconds.
+        final String isKept = "length(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) = 3";
+        final String[][] cases = {
+                {"count(CASE WHEN " + isKept + " THEN 'PNP' END)", "9", "8", "7"},
+                {"count_distinct(CASE WHEN " + isKept + " THEN x END)", "9", "8", "7"},
+                {"approx_count_distinct(CASE WHEN " + isKept + " THEN x END)", "9", "8", "7"},
+                {"sum(length(CASE WHEN " + isKept + " THEN 'PNP' ELSE '' END))", "27", "24", "21"},
+                {"max(CASE WHEN " + isKept + " THEN x END)", "8999", "7998", "6997"},
+                {"mode(CASE WHEN " + isKept + " THEN x % 1_000 - 990 END)", "9", "8", "7"},
+                {"percentile_disc(CASE WHEN " + isKept + " THEN x % 1_000 - 990 END, 0.5)", "9", "8", "7"},
+                {
+                        "max(CASE WHEN " + isKept + " THEN ts END)",
+                        "1970-01-01T02:29:58.000000Z",
+                        "1970-01-01T02:13:17.000000Z",
+                        "1970-01-01T01:56:36.000000Z"
+                },
+        };
+        for (String[] c : cases) {
+            assertParallelTopK(
+                    "SELECT x % 1_000 k, " + c[0] + " c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
+                    "k\tc\n999\t" + c[1] + "\n998\t" + c[2] + "\n997\t" + c[3] + "\n",
+                    c[0].endsWith("ts END)")
+            );
+        }
+    }
+
+    @Test
     public void testStringCaseAsCoalesceVarcharKey() throws Exception {
         assertGroupBy(
                 "SELECT coalesce(CASE WHEN x % 2 = 0 THEN 'W'::VARCHAR END, CASE WHEN x % 3 = 0 THEN 'PNP' ELSE 'QQ' END) k, count() FROM t GROUP BY k ORDER BY k",
@@ -119,6 +158,21 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
                         QQ\t200000
                         W\t300000
                         """
+        );
+    }
+
+    @Test
+    public void testStringCaseCountNextToParallelTopKKey() throws Exception {
+        // the top-K orders by the key, which every worker reads through one shared function
+        assertParallelTopK(
+                "SELECT x % 1_000 k, count(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) c FROM t GROUP BY k ORDER BY k DESC LIMIT 3",
+                """
+                        k\tc
+                        999\t9
+                        998\t8
+                        997\t7
+                        """,
+                false
         );
     }
 
@@ -168,25 +222,6 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testStringCaseCountInParallelTopK() throws Exception {
-        // 1_000 groups in a sharded map, over the top-K threshold, so the top-K runs on the workers.
-        // Group k holds x = k + 1_000 * j; the CASE keeps j < k - 990: 9, 8 and 7 rows for the top keys.
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_TOP_K_THRESHOLD, 10);
-        assertParallel(
-                "SELECT x % 1_000 k, count(CASE WHEN x - x % 1_000 < (x % 1_000 - 990) * 1_000 THEN 'PNP' END) c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
-                ASYNC_GROUP_BY,
-                true,
-                """
-                        k\tc
-                        999\t9
-                        998\t8
-                        997\t7
-                        """
-        );
-    }
-
-    @Test
     public void testStringCaseReadAsVarcharInAggregateArgument() throws Exception {
         // 200_000 x 'PNP' + 400_000 x 'QQQQ'
         assertParallel(
@@ -225,11 +260,45 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
         assertParallel(query, ASYNC_FILTER, false, "count\n" + expectedCount + "\n");
     }
 
+    // 1_000 groups in a sharded map, over the top-K threshold, so the top-K runs one task per shard.
+    private void assertParallelTopK(String query, String expected, boolean expectsDescTimestamp) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_TOP_K_THRESHOLD, 10);
+        assertParallel(query, ASYNC_GROUP_BY, true, expected, true, expectsDescTimestamp);
+    }
+
+    // Only the per-shard top-K takes lists from the atom; the single-threaded top-K fills the caller's list.
+    private static void assertTopKRunsOnShards(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String query) throws SqlException {
+        try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(query, cursor.hasNext());
+            }
+            final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, query);
+            boolean hasList = atom.getOwnerLongTopKList() != null;
+            final ObjList<DirectLongLongSortedList> workerLists = atom.getPerWorkerLongTopKLists();
+            for (int i = 0, n = workerLists.size(); i < n; i++) {
+                hasList |= workerLists.getQuick(i) != null;
+            }
+            Assert.assertTrue("top-K ran on one thread: " + query, hasList);
+        }
+    }
+
     private void assertGroupBy(String query, String expected) throws Exception {
         assertParallel(query, ASYNC_GROUP_BY, true, expected);
     }
 
     private void assertParallel(String query, String planFragment, boolean supportsRandomAccess, String expected) throws Exception {
+        assertParallel(query, planFragment, supportsRandomAccess, expected, false, false);
+    }
+
+    private void assertParallel(
+            String query,
+            String planFragment,
+            boolean supportsRandomAccess,
+            String expected,
+            boolean expectsParallelTopK,
+            boolean expectsDescTimestamp
+    ) throws Exception {
         final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
         TestUtils.execute(
                 pool,
@@ -237,17 +306,24 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
                     // the functions under test are not JIT-compiled; keep the filter in Java
                     sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                     engine.execute(
-                            "CREATE TABLE t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + ROW_COUNT + ")) TIMESTAMP(ts) PARTITION BY DAY",
+                            "CREATE TABLE IF NOT EXISTS t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + ROW_COUNT + ")) TIMESTAMP(ts) PARTITION BY DAY",
                             sqlExecutionContext
                     );
-                    assertQuery(query)
+                    final QueryAssertion assertion = assertQuery(query)
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .supportsRandomAccess(supportsRandomAccess)
                             .expectSize()
-                            .withPlanContaining(planFragment)
-                            .returns(expected);
+                            .withPlanContaining(planFragment);
+                    if (expectsDescTimestamp) {
+                        // the sort on a TIMESTAMP column makes it the designated timestamp of the result
+                        assertion.timestampDesc("c");
+                    }
+                    assertion.returns(expected);
+                    if (expectsParallelTopK) {
+                        assertTopKRunsOnShards(engine, sqlExecutionContext, query);
+                    }
                 },
                 configuration,
                 LOG

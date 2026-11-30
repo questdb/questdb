@@ -99,12 +99,6 @@ public abstract class AbstractCountGroupByFunction extends LongFunction implemen
     }
 
     @Override
-    public boolean isReadThreadSafe() {
-        // getLong() reads the count from the map value and never calls the argument
-        return true;
-    }
-
-    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
