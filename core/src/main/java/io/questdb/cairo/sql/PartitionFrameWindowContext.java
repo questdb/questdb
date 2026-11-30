@@ -200,7 +200,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         private final DirectIntList parquetColumns;
         private final DirectLongList views;
         // The dedup version whose keys order the prepared base rows within each timestamp. A parquet row
-        // group records it in _pm; a native base makes no claim here.
+        // group records it in _pm; the partition frame state claims the order of a native base itself.
         private long dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
         private ParquetPartitionDecoder parquetDecoder;
         private long parquetResource;
