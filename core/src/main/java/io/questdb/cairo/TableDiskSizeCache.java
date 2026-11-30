@@ -99,6 +99,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * and so the cache entry, looking unchanged. File systems that report no modification time for
  * directories leave every partition uncached.
  * <p>
+ * A walk that cannot open a partition directory, for lack of permission or of file descriptors,
+ * measures 0 bytes. The cache does not keep such a size, so the next call walks the partition
+ * again. A walk that fails only below the partition directory, in its {@code _delta} directory,
+ * stays cached until the TTL.
+ * <p>
  * The cache does not keep a size either within {@link #RACY_WINDOW_MILLIS} of the call that first
  * saw the partition's {@code _txn} entry change. A commit that merges late rows into a partition
  * in place reserves file space, commits {@code _txn} and only then gives back the space it did
@@ -479,8 +484,10 @@ public class TableDiskSizeCache {
             }
 
             final long size = ff.getDirSize(path);
+            // a walk that could not open the directory measures 0 bytes, which no partition with files has
             if (
-                    dirMtime > 0
+                    size > 0
+                            && dirMtime > 0
                             && now - dirMtime >= RACY_WINDOW_MILLIS
                             && now - partition.txnEntryChangedAt >= RACY_WINDOW_MILLIS
             ) {

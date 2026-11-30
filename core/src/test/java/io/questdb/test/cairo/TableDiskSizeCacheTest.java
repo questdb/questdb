@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
@@ -303,6 +304,39 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         // with merge-append on, a WAL table's writer holds no partition open for appends
         Assume.assumeFalse(isMergeAppend);
         assertDetectsAttachOfNewerPartitionMeasuredMidway(true, false);
+    }
+
+    @Test
+    public void testDetectsColumnPurgeAfterWalUpdate() throws Exception {
+        // A reader older than the UPDATE leaves the replaced column file to the purge job, which deletes it
+        // later. Nothing in _txn changes then: only the directory modification time shows the purge.
+        // Under adaptive mode the purge job keeps the file until a save point no longer names it.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY, 1);
+        assertMemoryLeak(() -> {
+            try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {
+                createDailyTable("x", true);
+                try (TableReader ignore = engine.getReader("x")) {
+                    execute("UPDATE x SET s = rpad(s, 2_000, 'z') WHERE ts IN '2024-01-02'");
+                    drainWalQueue();
+                }
+                engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                Assert.assertTrue(partitionFileExists("2024-01-02", "s.d"));
+                setPartitionModifiedTime("2024-01-02", System.currentTimeMillis() - 60_000);
+                setClockPastRacyWindow();
+                assertDiskSize("x");
+
+                // steps of 20 seconds: past the retry delay, far below the expiry of a cached size
+                for (int i = 0; i < 3; i++) {
+                    setCurrentMicros(currentMicros + 20_000_000L);
+                    purgeJob.run();
+                }
+                // the test relies on the purge deleting the replaced column file
+                Assert.assertFalse(partitionFileExists("2024-01-02", "s.d"));
+                assertDiskSize("x");
+            }
+        });
     }
 
     @Test
@@ -638,6 +672,24 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDetectsUpdateOfSealedPartition() throws Exception {
+        // UPDATE of a non-WAL table writes a new version of the column file and deletes the old one at once.
+        // The partition's _txn entry stays the same: only the directory modification time shows the UPDATE.
+        assertMemoryLeak(() -> {
+            createDailyTable("x", false);
+            setPartitionModifiedTime("2024-01-02", System.currentTimeMillis() - 60_000);
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            execute("UPDATE x SET s = rpad(s, 2_000, 'z') WHERE ts IN '2024-01-02'");
+            // the test relies on the UPDATE deleting the replaced column file
+            Assert.assertFalse(partitionFileExists("2024-01-02", "s.d"));
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+        });
+    }
+
+    @Test
     public void testDetectsUpdateOfSealedWalPartitionMeasuredMidway() throws Exception {
         // UPDATE creates a new version of the column file and then fills it in place, so from then on
         // the directory keeps its name, row count and modification time. A call that measures the
@@ -692,6 +744,32 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("TRUNCATE TABLE x");
             assertDiskSize("x");
             Assert.assertEquals(0, engine.getTableDiskSizeCache().getPartitionCount(token("x")));
+        });
+    }
+
+    @Test
+    public void testDoesNotCacheFailedWalk() throws Exception {
+        // A walk that cannot open the partition directory, without permission or out of file descriptors,
+        // measures 0 bytes. The call that fails reports too little; the next one walks the partition again.
+        final AtomicBoolean failsWalk = new AtomicBoolean();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long getDirSize(Path path) {
+                if (Utf8s.endsWithAscii(path, Files.SEPARATOR + "2024-01-02") && failsWalk.compareAndSet(true, false)) {
+                    return 0;
+                }
+                return super.getDirSize(path);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", false);
+            setClockPastRacyWindow();
+            failsWalk.set(true);
+            final long sizeWithFailedWalk = measureDiskSize("x");
+            // the test relies on the walk of 2024-01-02 failing
+            Assert.assertFalse(failsWalk.get());
+            Assert.assertTrue(sizeWithFailedWalk < assertDiskSize("x"));
+            assertDiskSize("x");
         });
     }
 
@@ -1061,6 +1139,57 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadOnlyInstanceForgetsTableRecreatedByPrimary() throws Exception {
+        // A read-only instance learns about a drop only when it reloads the table registry. When the primary
+        // has meanwhile created the table again, the directory name, which a non-WAL table does not tie to its
+        // table id, still resolves, so the cache keeps the entry. The partitions of the new table can then match
+        // the cached ones on name, _txn entry and directory modification time, while their files differ.
+        assertMemoryLeak(() -> {
+            final long modifiedTime = System.currentTimeMillis() - 60_000;
+            createDailyTable("x", false);
+            for (String partition : PARTITIONS) {
+                setPartitionModifiedTime(partition, modifiedTime);
+            }
+            final CairoConfiguration roConfiguration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public boolean getAllowTableRegistrySharedWrite() {
+                    return false;
+                }
+
+                @Override
+                public boolean isReadOnlyInstance() {
+                    return true;
+                }
+            };
+            try (
+                    CairoEngine roEngine = new CairoEngine(roConfiguration);
+                    SqlExecutionContext roContext = TestUtils.createSqlExecutionCtx(roEngine)
+            ) {
+                roEngine.reloadTableNames();
+                assertDiskSize(roEngine, roContext);
+                final String dirName = token("x").getDirName();
+
+                // Both instances share the process-wide file descriptor cache, which a separate process would not.
+                // Files of the old table that the read-only instance still holds would serve the new table.
+                roEngine.releaseInactive();
+                execute("DROP TABLE x");
+                execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), (x % 3)::SYMBOL, x, rpad(x::VARCHAR, 2_000, 'z') FROM long_sequence(50)");
+                engine.releaseAllWriters();
+                for (String partition : PARTITIONS) {
+                    setPartitionModifiedTime(partition, modifiedTime);
+                }
+                // the test relies on the new table taking the directory name of the old one
+                Assert.assertEquals(dirName, token("x").getDirName());
+
+                roEngine.reloadTableNames();
+                Assert.assertEquals(1, roEngine.getTableDiskSizeCache().getTableCount());
+                assertDiskSize(roEngine, roContext);
+            }
+        });
+    }
+
+    @Test
     public void testTtlChangeAppliesToCachedSizes() throws Exception {
         // a configuration reload changes the TTL of the sizes the cache already holds
         final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
@@ -1243,6 +1372,22 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         });
     }
 
+    // Asserts that table_storage() of the given instance reports the size of a fresh walk of the directory of x.
+    private static void assertDiskSize(CairoEngine cairoEngine, SqlExecutionContext context) throws SqlException {
+        final long expected;
+        try (Path path = new Path()) {
+            expected = Files.getDirSize(tableDir(path, "x"));
+        }
+        try (
+                RecordCursorFactory factory = cairoEngine.select("SELECT diskSize FROM table_storage() WHERE tableName = 'x'", context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(expected, cursor.getRecord().getLong(0));
+            Assert.assertFalse(cursor.hasNext());
+        }
+    }
+
     // Asserts that table_storage() reports the size of a fresh walk of the table directory.
     private static long assertDiskSize(String tableName) throws SqlException {
         final long expected;
@@ -1395,6 +1540,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     // Moves the test clock far enough ahead of every directory written so far to let the cache keep them.
+    private static boolean partitionFileExists(String partition, String fileName) {
+        try (Path path = new Path()) {
+            return Files.exists(tableDir(path, "x").concat(partition).concat(fileName).$());
+        }
+    }
+
     private static long partitionSize(String partition) {
         try (Path path = new Path()) {
             return Files.getDirSize(tableDir(path, "x").concat(partition));
@@ -1403,6 +1554,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
     private static void setClockPastRacyWindow() {
         setCurrentMicros((System.currentTimeMillis() + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS) * 1000L);
+    }
+
+    private static void setPartitionModifiedTime(String partition, long millis) {
+        try (Path path = new Path()) {
+            Assert.assertTrue(Files.setLastModified(tableDir(path, "x").concat(partition).$(), millis));
+        }
     }
 
     private static Path tableDir(Path path, String tableName) {

@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolver;
@@ -35,6 +36,7 @@ import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRW;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
@@ -63,6 +65,8 @@ import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -345,6 +349,67 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         // the reader of the live table does not open: the failure says nothing about a DROP or
         // RENAME, so the query fails instead of hiding the table behind NULLs
         assertRowWhenReaderOpenFails(false);
+    }
+
+    @Test
+    public void testRowCountNeverNegativeWhileCommitting() throws Exception {
+        // rowCount comes from a consistent _txn snapshot. A read of _txn that a commit overlaps is repeated,
+        // not reported as -1.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            engine.releaseAllWriters();
+            final AtomicBoolean isStopped = new AtomicBoolean();
+            final AtomicLong commits = new AtomicLong();
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final CountDownLatch started = new CountDownLatch(1);
+            final Thread writerThread = new Thread(() -> {
+                try (TableWriter writer = getWriter("x")) {
+                    long timestamp = MicrosTimestampDriver.floor("2024-01-01T00:00:00.000001Z");
+                    started.countDown();
+                    while (!isStopped.get()) {
+                        final TableWriter.Row row = writer.newRow(timestamp++);
+                        row.putLong(1, timestamp);
+                        row.append();
+                        writer.commit();
+                        commits.incrementAndGet();
+                    }
+                } catch (Throwable th) {
+                    error.set(th);
+                } finally {
+                    started.countDown();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
+                    Path.clearThreadLocals();
+                }
+            });
+            writerThread.start();
+            long negativeReads = 0;
+            long commitsDuringReads;
+            try {
+                started.await();
+                final long commitsBefore = commits.get();
+                try (RecordCursorFactory factory = select("SELECT rowCount FROM table_storage() WHERE tableName = 'x'")) {
+                    for (int i = 0; i < 5_000; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            if (cursor.getRecord().getLong(0) < 0) {
+                                negativeReads++;
+                            }
+                        }
+                    }
+                }
+                commitsDuringReads = commits.get() - commitsBefore;
+            } finally {
+                isStopped.set(true);
+                writerThread.join();
+            }
+            if (error.get() != null) {
+                throw new AssertionError("the writer failed", error.get());
+            }
+            // the test relies on the writer committing while the reads run
+            Assert.assertTrue(commitsDuringReads > 0);
+            Assert.assertEquals(0, negativeReads);
+        });
     }
 
     @Test
