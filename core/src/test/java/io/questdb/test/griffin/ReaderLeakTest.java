@@ -25,8 +25,10 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.DelegatingRecordCursor;
@@ -38,6 +40,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
@@ -50,6 +53,170 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class ReaderLeakTest extends AbstractCairoTest {
+
+    @Test
+    public void testLeakExpelsIntervalCursorReaderWithoutDoubleClose() throws Exception {
+        // AbstractIntervalPartitionFrameCursor.close() frees its reader unconditionally without an
+        // isActive() guard. Expelling the leaked reader on QueryProgress cleanup marks it closed
+        // and detaches it from ReaderPool, so closing the leaking factory later neither throws a
+        // pool double-close error nor closes a concurrent query's reader.
+        assertMemoryLeak(() -> {
+            staticOverrides.freeLeakedReaders(true);
+            execute(
+                    """
+                            CREATE TABLE x AS (
+                                SELECT
+                                    x AS id,
+                                    timestamp_sequence('2026-01-01T00:00:00.000000Z', 1_000_000L) AS ts
+                                FROM long_sequence(20)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            TableToken token = engine.verifyTableName("x");
+            // Warm ReaderPool slot 0 so the leaking query and concurrent query compete for slot 0.
+            try (TableReader warm = engine.getReader(token)) {
+                Assert.assertTrue(warm.isActive());
+            }
+
+            try (
+                    SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(engine, 1);
+                    SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                ctx1.with(sqlExecutionContext.getSecurityContext(), null);
+                ctx2.with(sqlExecutionContext.getSecurityContext(), null);
+
+                RecordCursorFactory inner = unwrapQueryProgress(
+                        engine.select("SELECT id FROM x WHERE ts >= '2026-01-01T00:00:00.000000Z'", ctx1)
+                );
+                RecordCursorFactory leakingFactory = new QueryProgress(
+                        engine.getQueryRegistry(),
+                        "SELECT id FROM x WHERE ts >= '2026-01-01T00:00:00.000000Z'",
+                        new LeakingRecordCursorFactory(inner)
+                );
+
+                // First: zero-concurrency close of the leaking factory must not throw double close.
+                try (RecordCursor cursor = leakingFactory.getCursor(ctx1)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertEquals(1, engine.getMetrics().healthMetrics().readerLeakCounter());
+                leakingFactory.close();
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                // Second: with a concurrent query holding slot 0 before the leaking factory closes,
+                // closing the leaking factory must leave the concurrent reader active and locked.
+                RecordCursorFactory inner2 = unwrapQueryProgress(
+                        engine.select("SELECT id FROM x WHERE ts >= '2026-01-01T00:00:00.000000Z'", ctx1)
+                );
+                RecordCursorFactory leakingFactory2 = new QueryProgress(
+                        engine.getQueryRegistry(),
+                        "SELECT id FROM x WHERE ts >= '2026-01-01T00:00:00.000000Z'",
+                        new LeakingRecordCursorFactory(inner2)
+                );
+                try (RecordCursor cursor = leakingFactory2.getCursor(ctx1)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertEquals(2, engine.getMetrics().healthMetrics().readerLeakCounter());
+
+                try (
+                        RecordCursorFactory q2Factory = engine.select("SELECT id FROM x", ctx2);
+                        RecordCursor q2Cursor = q2Factory.getCursor(ctx2)
+                ) {
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+                    leakingFactory2.close();
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+
+                    try {
+                        execute("DROP TABLE x");
+                        Assert.fail("Expected DROP TABLE to fail while Q2 holds an open cursor");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "busyReader");
+                    }
+
+                    int rowCount = 0;
+                    while (q2Cursor.hasNext()) {
+                        rowCount++;
+                    }
+                    Assert.assertEquals(20, rowCount);
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            }
+        });
+    }
+
+    @Test
+    public void testLeakExpelsReaderSoDelayedFactoryCloseCannotDoubleCloseConcurrentQuery() throws Exception {
+        // When QueryProgress reclaims a leaked reader with freeLeakedReaders=true, expelling the
+        // reader prevents ReaderPool from handing the same ReaderPool.R instance to a concurrent
+        // query whose live slot would otherwise be closed when the leaking factory shuts down.
+        assertMemoryLeak(() -> {
+            staticOverrides.freeLeakedReaders(true);
+            execute("CREATE TABLE x AS (SELECT rnd_int() a FROM long_sequence(20))");
+            TableToken token = engine.verifyTableName("x");
+            try (TableReader warm = engine.getReader(token)) {
+                Assert.assertTrue(warm.isActive());
+            }
+
+            try (
+                    SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(engine, 1);
+                    SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(engine, 1);
+                    SqlExecutionContextImpl ctx3 = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                ctx1.with(sqlExecutionContext.getSecurityContext(), null);
+                ctx2.with(sqlExecutionContext.getSecurityContext(), null);
+                ctx3.with(sqlExecutionContext.getSecurityContext(), null);
+
+                RecordCursorFactory inner = unwrapQueryProgress(engine.select("SELECT a FROM x", ctx1));
+                RecordCursorFactory leakingFactory = new QueryProgress(
+                        engine.getQueryRegistry(),
+                        "SELECT a FROM x",
+                        new LeakingRecordCursorFactory(inner)
+                );
+
+                try (RecordCursor cursor = leakingFactory.getCursor(ctx1)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertEquals(1, engine.getMetrics().healthMetrics().readerLeakCounter());
+
+                try (
+                        RecordCursorFactory q2Factory = engine.select("SELECT a FROM x", ctx2);
+                        RecordCursor q2Cursor = q2Factory.getCursor(ctx2)
+                ) {
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+
+                    // Closing the leaking factory must not affect Q2's reader in slot 0.
+                    leakingFactory.close();
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+
+                    // A third concurrent query must borrow a distinct slot rather than aliasing Q2.
+                    try (
+                            RecordCursorFactory q3Factory = engine.select("SELECT a FROM x", ctx3);
+                            RecordCursor q3Cursor = q3Factory.getCursor(ctx3)
+                    ) {
+                        Assert.assertEquals(2, engine.getBusyReaderCount());
+                        Assert.assertTrue(q3Cursor.hasNext());
+                    }
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+
+                    try {
+                        execute("DROP TABLE x");
+                        Assert.fail("Expected DROP TABLE to fail while Q2 holds an open cursor");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "busyReader");
+                    }
+
+                    int rowCount = 0;
+                    while (q2Cursor.hasNext()) {
+                        rowCount++;
+                    }
+                    Assert.assertEquals(20, rowCount);
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            }
+        });
+    }
 
     @Test
     public void testLeakPrevention() throws Exception {
@@ -179,6 +346,13 @@ public class ReaderLeakTest extends AbstractCairoTest {
         });
     }
 
+    private static RecordCursorFactory unwrapQueryProgress(RecordCursorFactory factory) {
+        while (factory instanceof QueryProgress qp) {
+            factory = qp.getBaseFactory();
+        }
+        return factory;
+    }
+
     private static class LeakingRecordCursor implements DelegatingRecordCursor {
         private RecordCursor base;
 
@@ -268,7 +442,7 @@ public class ReaderLeakTest extends AbstractCairoTest {
 
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-            cursor.of(baseFactory.getCursor(sqlExecutionContext), sqlExecutionContext);
+            cursor.of(baseFactory.getCursor(executionContext), executionContext);
             return cursor;
         }
 

@@ -230,8 +230,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             if (fanOut != null) {
                 final long fanOutRowLimit = getFanOutRowLimit(fanOutLimitFunction, frameSequence.getSymbolTableSource(), executionContext, maxNegativeLimit);
                 if (fanOutRowLimit > 0) {
+                    // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open
+                    // and leak its TableReader or worker fan-out buffers.
+                    final DirectLongList rows = getNegativeLimitRows();
                     atom.setFanOutRowLimit(fanOutRowLimit);
-                    negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, getNegativeLimitRows(), fanOut);
+                    negativeLimitCursor.of(execute(executionContext, collectSubSeq, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
                     return negativeLimitCursor;
                 }
             }
@@ -246,7 +249,9 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             if (rowsRemaining < 0 || rowsRemaining > maxNegativeLimit) {
                 throw SqlException.position(limitLoPos).put("absolute LIMIT value is too large, maximum allowed value: ").put(maxNegativeLimit);
             }
-            negativeLimitCursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining, getNegativeLimitRows(), null);
+            // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open.
+            final DirectLongList rows = getNegativeLimitRows();
+            negativeLimitCursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining, rows, null);
             return negativeLimitCursor;
         }
 

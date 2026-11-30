@@ -246,6 +246,34 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
             }
         }
 
+        /**
+         * Closes this reader permanently and expels it from its pool slot instead of returning it
+         * for reuse. QueryProgress calls this when reclaiming a leaked reader so a stale reference
+         * still held by the leaking cursor cannot later close another query's active reader or
+         * trigger a pool double-close error.
+         */
+        public void closeAndExpel() {
+            if (isOpen()) {
+                if (!detached) {
+                    if (supervisor != null) {
+                        supervisor.onResourceReturned(this);
+                        supervisor = null;
+                    }
+                    final AbstractMultiTenantPool<R> pool = this.pool;
+                    try {
+                        super.close();
+                    } finally {
+                        if (pool != null) {
+                            pool.expelFromPool(this);
+                        }
+                        goodbye();
+                    }
+                } else {
+                    close();
+                }
+            }
+        }
+
         public void detach() {
             detached = true;
             detachedRefCount = 0;

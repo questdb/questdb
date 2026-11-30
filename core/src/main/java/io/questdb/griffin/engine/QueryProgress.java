@@ -32,6 +32,7 @@ import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.pool.ReaderPool;
 import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
@@ -542,13 +543,20 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                     // Each leaked reader still references this QueryProgress as its pool supervisor,
                     // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
                     // walk (Misc.freeObjListAndClear) would resize the list mid-iteration and skip
-                    // every other reader. Detach each entry from the list BEFORE freeing it, so the
+                    // every other reader. Detach each entry from the list BEFORE closing it, so the
                     // re-entrant remove() is a harmless no-op and no leaked reader is missed.
+                    // Expel pooled readers permanently instead of returning them alive to ReaderPool:
+                    // the leaking cursor still holds a reference to the reader and would otherwise
+                    // double-close another query's active reader once the pool reuses that instance.
                     while (readers.size() > 0) {
                         int last = readers.size() - 1;
                         TableReader reader = readers.getQuick(last);
                         readers.remove(last);
-                        Misc.free(reader);
+                        if (reader instanceof ReaderPool.R pooled) {
+                            pooled.closeAndExpel();
+                        } else {
+                            Misc.free(reader);
+                        }
                     }
                 } else {
                     // just clearing readers should fail leak test

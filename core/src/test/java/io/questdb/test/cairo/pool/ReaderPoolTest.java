@@ -213,6 +213,51 @@ public class ReaderPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCloseAndExpelDetachedReaderPreservesRefCount() throws Exception {
+        assertWithPool(pool -> {
+            ReaderPool.R reader = pool.get(uTableToken);
+            pool.detach(reader);
+            pool.incDetachedRefCount(reader);
+            Assert.assertEquals(1, pool.getDetachedRefCount(reader));
+
+            reader.closeAndExpel();
+            Assert.assertTrue(reader.isOpen());
+            Assert.assertEquals(0, pool.getDetachedRefCount(reader));
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            pool.attach(reader);
+            reader.close();
+            Assert.assertEquals(0, pool.getBusyCount());
+        });
+    }
+
+    @Test
+    public void testCloseAndExpelDetachesReaderFromPool() throws Exception {
+        assertWithPool(pool -> {
+            ReaderPool.R reader1 = pool.get(uTableToken);
+            Assert.assertEquals(1, pool.getBusyCount());
+            Assert.assertTrue(reader1.isOpen());
+
+            reader1.closeAndExpel();
+            Assert.assertFalse(reader1.isOpen());
+            Assert.assertFalse(reader1.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            try (ReaderPool.R reader2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(reader1, reader2);
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // A late close on the expelled reader must be a no-op and leave reader2 intact.
+                reader1.close();
+                Assert.assertEquals(1, pool.getBusyCount());
+                Assert.assertTrue(reader2.isOpen());
+                Assert.assertTrue(reader2.isActive());
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+        });
+    }
+
+    @Test
     public void testCloseReaderWhenPoolClosed() throws Exception {
         assertWithPool(pool -> {
             TableReader reader = pool.get(uTableToken);
