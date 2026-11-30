@@ -48,6 +48,7 @@ public class DropIndexOperator {
     private final Path path;
     private final PurgingOperator purgingOperator;
     private final LongList rollbackColumnVersions = new LongList();
+    private final LongList rollbackSidecarLinks = new LongList();
     private final int rootLen;
     private final TableWriter tableWriter;
 
@@ -75,6 +76,7 @@ public class DropIndexOperator {
         try {
             purgingOperator.clear();
             rollbackColumnVersions.clear();
+            rollbackSidecarLinks.clear();
             for (int pIndex = 0; pIndex < partitionCount; pIndex++) {
                 long pTimestamp = tableWriter.getPartitionTimestamp(pIndex);
                 long pVersion = tableWriter.getPartitionNameTxn(pIndex);
@@ -117,6 +119,8 @@ public class DropIndexOperator {
                         rollbackColumnVersions.add(columnIndex, columnDropIndexVersion, pTimestamp, pVersion);
                     }
                     // The column keeps its data under the new version, and so do the indexes that INCLUDE it.
+                    // Recorded first, so a failure halfway through the links still removes the ones made.
+                    rollbackSidecarLinks.add(columnIndex, columnDropIndexVersion, pTimestamp, pVersion);
                     tableWriter.linkCoveringSidecars(columnIndex, pTimestamp, pVersion, columnVersion, columnDropIndexVersion);
                     // Under SYNC, the linked names must survive a power loss before the commit that names them.
                     tableWriter.fsyncPartitionDirUnderSync(pTimestamp, pVersion);
@@ -129,18 +133,18 @@ public class DropIndexOperator {
             LOG.error().$("Could not DROP INDEX: ").$safe(th.getMessage()).$();
             purgingOperator.clear();
 
-            // cleanup successful links prior to the failed link operation
-            int limit = rollbackColumnVersions.size();
-            if (limit / 4 < partitionCount) {
-                for (int i = 0; i < limit; i += 4) {
-                    final long columnDropIndexVersion = rollbackColumnVersions.getQuick(i + 1);
-                    final long pTimestamp = rollbackColumnVersions.getQuick(i + 2);
-                    final long partitionNameTxn = rollbackColumnVersions.getQuick(i + 3);
-                    partitionDFile(other, rootLen, timestampType, partitionBy, pTimestamp, partitionNameTxn, columnName, columnDropIndexVersion);
-                    if (!ff.removeQuiet(other.$())) {
-                        LOG.info().$("Please remove this file \"").$(other).$('"').I$();
-                    }
+            // remove every link made before the failure: nothing names them until the commit after this call
+            for (int i = 0, n = rollbackColumnVersions.size(); i < n; i += 4) {
+                final long columnDropIndexVersion = rollbackColumnVersions.getQuick(i + 1);
+                final long pTimestamp = rollbackColumnVersions.getQuick(i + 2);
+                final long partitionNameTxn = rollbackColumnVersions.getQuick(i + 3);
+                partitionDFile(other, rootLen, timestampType, partitionBy, pTimestamp, partitionNameTxn, columnName, columnDropIndexVersion);
+                if (!ff.removeQuiet(other.$())) {
+                    LOG.info().$("Please remove this file \"").$(other).$('"').I$();
                 }
+            }
+            for (int i = 0, n = rollbackSidecarLinks.size(); i < n; i += 4) {
+                tableWriter.unlinkCoveringSidecars(columnIndex, rollbackSidecarLinks.getQuick(i + 2), rollbackSidecarLinks.getQuick(i + 3), rollbackSidecarLinks.getQuick(i + 1));
             }
             throw th;
         } finally {

@@ -4583,7 +4583,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     /**
      * Keeps the covered values of the posting indexes that INCLUDE a column readable after the column moved to a new
      * name txn in a partition without its data changing, as DROP INDEX moves it, and UPDATE moves the column of an
-     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long)}.
+     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long, boolean)}.
      */
     public void linkCoveringSidecars(
             int coveredColumnIndex,
@@ -4595,7 +4595,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
             setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn, false);
         } finally {
             path.trimTo(pathSize);
             other.trimTo(pathSize);
@@ -6298,6 +6298,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Removes the links {@link #linkCoveringSidecars(int, long, long, long, long)} makes under the new name txn, for
+     * an operation that fails before the commit that names them.
+     */
+    public void unlinkCoveringSidecars(
+            int coveredColumnIndex,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            long newCoveredColumnNameTxn
+    ) {
+        try {
+            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, TableUtils.COLUMN_NAME_TXN_NONE, newCoveredColumnNameTxn, true);
+        } finally {
+            path.trimTo(pathSize);
+            other.trimTo(pathSize);
+        }
     }
 
     public void updateTableToken(TableToken tableToken) {
@@ -9239,7 +9259,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * Points the live posting indexes that INCLUDE the column at its current name and name txn in the last open
      * partition, after RENAME or DROP INDEX moved it to a new one. A seal names the covered values it writes after
      * the name txn the index was configured with, while readers look them up under the column's current one. See
-     * {@link #linkCoveringSidecars(int, int, long, long, long)} for the values sealed before the move.
+     * {@link #linkCoveringSidecars(int, int, long, long, long, boolean)} for the values sealed before the move.
      */
     private void configureCoveringIndexesOf(int coveredColumnIndex) {
         if (lastOpenPartitionTs == Long.MIN_VALUE) {
@@ -12273,7 +12293,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         valueFileName(indexType, other.trimTo(plen), newName, newColumnNameTxn, newColumnNameTxn));
             }
         }
-        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn);
+        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn, false);
         // The links are the last names this rename adds to the partition directory.
         fsyncPartitionDirUnderSync(path, plen);
         path.trimTo(pathSize);
@@ -13309,7 +13329,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             int coveredColumnIndex,
             long partitionTimestamp,
             long coveredColumnNameTxn,
-            long newCoveredColumnNameTxn
+            long newCoveredColumnNameTxn,
+            boolean isUnlink
     ) {
         for (int i = 0; i < columnCount; i++) {
             if (i == coveredColumnIndex || metadata.getColumnType(i) <= 0 || !metadata.isColumnIndexed(i)
@@ -13330,9 +13351,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 if (coveredColumns.getQuick(includeIdx) != coveredColumnIndex) {
                     continue;
                 }
+                final LPSZ dst = PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn);
+                if (isUnlink) {
+                    ff.removeQuiet(dst);
+                    continue;
+                }
                 final LPSZ src = PostingIndexUtils.coverDataFileName(path.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, coveredColumnNameTxn, sealTxn);
                 if (ff.exists(src)) {
-                    linkFile(ff, src, PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn));
+                    linkFile(ff, src, dst);
                 }
             }
         }

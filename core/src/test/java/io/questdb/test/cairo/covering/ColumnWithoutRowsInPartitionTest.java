@@ -36,6 +36,7 @@ import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Files;
+import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -45,6 +46,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.File;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -63,7 +66,7 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
 
     @Test
     public void testDropIndexOfColumnBackdatedByDropPartitionMergeAppend() throws Exception {
-        // the partition DROP PARTITION leaves newest stays closed, so nothing creates the column's file there
+        // with merge-append on, the partition left newest by DROP PARTITION stays closed, so nothing creates the column's file there
         testDropIndexOfColumnBackdatedByDropPartition(true);
     }
 
@@ -84,6 +87,89 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
                     2024-01-01T01:00:00.000000Z\tshort\tnull
                     2024-01-01T02:00:00.000000Z\ta longer value\t[1.0,2.0]
                     """);
+        });
+    }
+
+    @Test
+    public void testDropIndexRemovesItsLinksWhenItFailsAfterSkippingNewestPartition() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        final AtomicBoolean isLinkFailing = new AtomicBoolean();
+        final String sidecarName = Files.SEPARATOR + "sym.pc";
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ hardLink) {
+                // the newest partition fails after DROP INDEX skipped its .d link: the column has no file there
+                return isLinkFailing.get() && Utf8s.containsAscii(src, OLD_DAY) && Utf8s.containsAscii(src, sidecarName)
+                        ? -1 : super.hardLink(src, hardLink);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createTableWithTwoDays();
+            final TableToken token = engine.verifyTableName("t");
+            execute("ALTER TABLE t ADD COLUMN s2 SYMBOL");
+            // a partition older than the column, which gets rows of it
+            execute("INSERT INTO t VALUES ('2022-02-24T01:00:00.000000Z', 'a', 0, 'x')");
+            execute("ALTER TABLE t ALTER COLUMN s2 ADD INDEX");
+            execute("ALTER TABLE t DROP PARTITION LIST '2022-02-26'");
+            execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (s2)");
+            drainWalQueue();
+            Assert.assertEquals("precondition: DROP PARTITION must record the column at the row count", 2, columnTop(token, "s2"));
+            final String files = partitionFiles(token, "20");
+
+            isLinkFailing.set(true);
+            try {
+                execute("ALTER TABLE t ALTER COLUMN s2 DROP INDEX");
+                drainWalQueue();
+            } finally {
+                isLinkFailing.set(false);
+            }
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 't'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+            Assert.assertEquals(files, partitionFiles(token, "20"));
+        });
+    }
+
+    @Test
+    public void testDropIndexRemovesItsLinksWhenNewestPartitionFails() throws Exception {
+        final AtomicBoolean isLinkFailing = new AtomicBoolean();
+        final String sidecarName = Files.SEPARATOR + "s3.pc";
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ hardLink) {
+                // the last link of DROP INDEX: every partition's .d and the newest partition's sym sidecar are linked
+                return isLinkFailing.get() && Utf8s.containsAscii(src, "2022-02-26") && Utf8s.containsAscii(src, sidecarName)
+                        ? -1 : super.hardLink(src, hardLink);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, s2 SYMBOL INDEX, s3 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-25T01:00:00.000000Z', 'a', 'x', 'k'),
+                        ('2022-02-26T01:00:00.000000Z', 'a', 'y', 'k')
+                    """);
+            execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (s2)");
+            execute("ALTER TABLE t ALTER COLUMN s3 ADD INDEX TYPE POSTING INCLUDE (s2)");
+            final TableToken token = engine.verifyTableName("t");
+            final String oldDayFiles = partitionFiles(token, OLD_DAY);
+            final String newDayFiles = partitionFiles(token, "2022-02-26");
+
+            isLinkFailing.set(true);
+            try {
+                execute("ALTER TABLE t ALTER COLUMN s2 DROP INDEX");
+                Assert.fail("the sidecar link must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not create hard link");
+            } finally {
+                isLinkFailing.set(false);
+            }
+            Assert.assertEquals(oldDayFiles, partitionFiles(token, OLD_DAY));
+            // Windows cannot remove a link while the writer holds the newest partition's files open
+            if (!Os.isWindows()) {
+                Assert.assertEquals(newDayFiles, partitionFiles(token, "2022-02-26"));
+            }
         });
     }
 
@@ -402,6 +488,22 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
             );
         }
         drainWalQueue();
+    }
+
+    // the files of the partition directories whose names start with the prefix, one line per partition
+    private static String partitionFiles(TableToken token, String partitionPrefix) {
+        final File tableDir = new File(configuration.getDbRoot(), token.getDirName());
+        final String[] partitions = tableDir.list((dir, name) -> name.startsWith(partitionPrefix));
+        Assert.assertNotNull(partitions);
+        Arrays.sort(partitions);
+        final StringBuilder files = new StringBuilder();
+        for (String partition : partitions) {
+            final String[] names = new File(tableDir, partition).list();
+            Assert.assertNotNull(names);
+            Arrays.sort(names);
+            files.append(partition).append(": ").append(String.join(" ", names)).append('\n');
+        }
+        return files.toString();
     }
 
     private void createTableWithTwoDays() throws Exception {
