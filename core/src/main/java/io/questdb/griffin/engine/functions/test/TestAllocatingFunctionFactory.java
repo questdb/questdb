@@ -48,6 +48,11 @@ public class TestAllocatingFunctionFactory implements FunctionFactory {
     private static final long MAX_BYTES = Numbers.SIZE_1MB;
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG;
     }

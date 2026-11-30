@@ -37,6 +37,11 @@ import io.questdb.std.ObjList;
 
 public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public int getExecutionRequirements() {
         return SqlExecutionRequirements.REQUIRES_LIVE_WAL_PROGRESS;
     }

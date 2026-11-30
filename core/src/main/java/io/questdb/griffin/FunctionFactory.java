@@ -64,8 +64,8 @@ public interface FunctionFactory {
      * arguments, see {@link Constness}. Every function the factory builds is at least as constant as its declaration
      * says of the arguments it receives, and may be more, as a factory that folds its call is. A rewrite that puts a
      * constant or a runtime constant in place of an argument of a bound call reads it, see
-     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against the function
-     * built from the rewritten call. The default follows the arguments, or, for a factory that builds runtime-constant
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against every
+     * function built for a call. The default follows the arguments, or, for a factory that builds runtime-constant
      * functions, see {@link #isRuntimeConstant}, holds the call runtime constant over them; a random or stateful
      * function, and one whose value changes from row to row by itself, declares {@link Constness#ROW}.
      */
@@ -417,12 +417,14 @@ public interface FunctionFactory {
          */
         ARGUMENTS,
         /**
-         * Runtime constant over constants and runtime constants, as {@code now()} is, and neither over any other
-         * argument.
+         * Runtime constant over constants and runtime constants, as {@code now()} is, and as a function whose value is
+         * known only once it initializes, such as {@code json_extract()} over a constant document or
+         * {@code wait_wal_table()}, is; neither over any other argument.
          */
         RUNTIME_CONSTANT,
         /**
-         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are.
+         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are, and as a function that
+         * acts on every row it reads, such as {@code cancel_query()}, is.
          */
         ROW;
 

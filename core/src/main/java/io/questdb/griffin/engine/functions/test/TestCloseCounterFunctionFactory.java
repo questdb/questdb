@@ -103,6 +103,11 @@ public class TestCloseCounterFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return "test_close_counter(s)";
     }

@@ -52,6 +52,11 @@ public class TestRuntimeConstTimestampCounterFactory implements FunctionFactory 
     private static final String NAME = "test_rt_const_ts_counter";
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return NAME + "(N)";
     }
