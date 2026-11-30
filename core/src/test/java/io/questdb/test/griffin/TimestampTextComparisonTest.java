@@ -499,12 +499,288 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testRuntimeConstantSubPrecisionTextMatchesConstantText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (t2 TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000001000Z', 2),
+                        (NULL, NULL, 3)
+                    """);
+            final String betweenRows = """
+                    v	lt	le	gt	ge	eq	ne	rlt	rge	bt
+                    1	true	true	false	false	false	true	false	true	false
+                    2	false	false	true	true	false	true	true	false	true
+                    3	false	false	false	false	false	true	false	false	false
+                    """;
+            final String atSecondRow = """
+                    v	lt	le	gt	ge	eq	ne	rlt	rge	bt
+                    1	true	true	false	false	false	true	false	true	false
+                    2	false	true	false	true	true	false	false	true	true
+                    3	false	false	false	false	false	true	false	false	false
+                    """;
+            final String inside = "2024-01-02T00:00:00.0000005Z";
+            final String insideEnd = "2024-01-02T00:00:00.0000015Z";
+            for (String column : new String[]{"t2", "tn"}) {
+                final String query = TEXT_COMPARISONS.replace("?", column);
+                assertQuery(query.replace(":s", "'" + inside + "'").replace(":e", "'" + insideEnd + "'"))
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(betweenRows);
+                for (String textType : TEXT_TYPES) {
+                    final ObjList<BindVarTuple> cases = new ObjList<>();
+                    cases.add(BindVarTuple.ok("text between rows", betweenRows, texts(textType, inside, insideEnd)));
+                    cases.add(BindVarTuple.ok("text rebound at a row", atSecondRow, texts(textType, "2024-01-02T00:00:00.000001Z", "2024-01-03")));
+                    cases.add(BindVarTuple.ok("text rebound between rows", betweenRows, texts(textType, inside, insideEnd)));
+                    assertQuery(query).noLeakCheck().expectSize().assertBinds(cases);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextCaseKeyComparedWithTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT v, CASE :s WHEN '2024-03-01'::timestamp THEN 'march' WHEN '2024-01-31T23:00:00.000000Z'::timestamp THEN 'hour' ELSE 'miss' END k FROM x";
+            for (String textType : TEXT_TYPES) {
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                cases.add(BindVarTuple.ok("hour", """
+                        v	k
+                        1	hour
+                        2	hour
+                        3	hour
+                        4	hour
+                        5	hour
+                        """, bindVariableService -> bindText(bindVariableService, textType, "s", "2024-01-31T23")));
+                cases.add(BindVarTuple.ok("text rebound", """
+                        v	k
+                        1	march
+                        2	march
+                        3	march
+                        4	march
+                        5	march
+                        """, bindVariableService -> bindText(bindVariableService, textType, "s", "2024-03-01")));
+                cases.add(BindVarTuple.ok("text matching no WHEN", """
+                        v	k
+                        1	miss
+                        2	miss
+                        3	miss
+                        4	miss
+                        5	miss
+                        """, bindVariableService -> bindText(bindVariableService, textType, "s", "2024-03-01T00:00:00.000001Z")));
+                assertQuery(query).noLeakCheck().expectSize().assertBinds(cases);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextFilterReachesJoinedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT x.v, x2.v v2 FROM x JOIN x x2 ON x.t2 = x2.t2 WHERE x.t2 = :s";
+            for (String textType : TEXT_TYPES) {
+                bindVariableService.clear();
+                bindText(bindVariableService, textType, "s", "2024-01-31T23");
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlan(selected("""
+                                Hash Join Light
+                                  condition: x2.t2=x.t2
+                                    Async Filter workers: 1
+                                      filter: t2=:s::#
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Hash
+                                        Async Filter workers: 1
+                                          filter: t2=:s::#
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                """.replace("#", textType.toLowerCase())))
+                        .returns("""
+                                v	v2
+                                2	2
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextLiftedIntoJoinCondition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = """
+                    SELECT x.v, y.s, y.c
+                    FROM x LEFT JOIN LATERAL (SELECT :s s, count() c FROM x x2 WHERE x2.v = x.v) y ON x.t2 > y.s
+                    ORDER BY x.v
+                    """;
+            for (String textType : TEXT_TYPES) {
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                cases.add(BindVarTuple.ok("hour", """
+                        v	s	c
+                        1		null
+                        2		null
+                        3	2024-01-31T23	1
+                        4	2024-01-31T23	1
+                        5	2024-01-31T23	1
+                        """, bindVariableService -> bindText(bindVariableService, textType, "s", "2024-01-31T23")));
+                cases.add(BindVarTuple.ok("text rebound", """
+                        v	s	c
+                        1		null
+                        2		null
+                        3		null
+                        4		null
+                        5	2024-03-01	1
+                        """, bindVariableService -> bindText(bindVariableService, textType, "s", "2024-03-01")));
+                cases.add(BindVarTuple.fails("invalid text", query.lastIndexOf("y.s"), "inconvertible value: `abc` [" + textType + " -> TIMESTAMP]",
+                        bindVariableService -> bindText(bindVariableService, textType, "s", "abc")));
+                assertQuery(query).noLeakCheck().assertBinds(cases);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextKeepsPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String textType : TEXT_TYPES) {
+                final String type = textType.toLowerCase();
+                bindVariableService.clear();
+                bindText(bindVariableService, textType, "s", "2024-01-31T23");
+                bindText(bindVariableService, textType, "e", "2024-03-01");
+                assertQuery("SELECT v FROM x WHERE t2 > :s")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                Async Filter workers: 1
+                                  filter: :s::#<t2
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                """.replace("#", type)))
+                        .returns("v\n3\n4\n5\n");
+                assertQuery("SELECT v FROM x WHERE ts > :s")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: x
+                                      intervals: [("2024-01-31T23:00:00.000001Z","MAX")]
+                                """))
+                        .returns("v\n3\n4\n5\n");
+                assertQuery("SELECT v FROM x WHERE ts BETWEEN :s AND :e")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: x
+                                      intervals: [("2024-01-31T23:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
+                                """))
+                        .returns("v\n2\n3\n4\n");
+                assertQuery("SELECT v FROM x WHERE ts = :s OR ts = :e")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                Async Filter workers: 1
+                                  filter: (ts=:s::# or ts=:e::#)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                """.replace("#", type)))
+                        .returns("v\n2\n4\n");
+                assertQuery("SELECT v FROM x WHERE dateadd('d', 1, ts) > :s")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                Async Filter workers: 1
+                                  filter: :s::#<dateadd('d',1,ts)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                """.replace("#", type)))
+                        .returns("v\n2\n3\n4\n5\n");
+                assertQuery("SELECT v FROM x WHERE ts > :s AND t2 < :e")
+                        .noLeakCheck()
+                        .withPlan(selected("""
+                                Async Filter workers: 1
+                                  filter: t2<:e::#
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: x
+                                          intervals: [("2024-01-31T23:00:00.000001Z","MAX")]
+                                """.replace("#", type)))
+                        .returns("v\n3\n");
+                assertQuery("SELECT dateadd('d', 1, :s) d FROM x LIMIT 1")
+                        .noLeakCheck()
+                        .withPlan("""
+                                Limit value: 1 skip-rows: 0 take-rows: 1
+                                    VirtualRecord
+                                      functions: [dateadd('d',1,:s::#)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                """.replace("#", type))
+                        .expectSize()
+                        .returns("d\n2024-02-01T23:00:00.000000000Z\n");
+                final String sampled = "SELECT ts, count() c FROM x SAMPLE BY 1d FROM :s TO :e";
+                assertQuery(sampled)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .withPlan("""
+                                Sample By
+                                  fill: none
+                                  range: (:s::#,:e::#)
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: x
+                                          intervals: [("2024-01-31T23:00:00.000000Z","2024-02-29T23:59:59.999999Z")]
+                                """.replace("#", type))
+                        .returns("""
+                                ts	c
+                                2024-01-31T23:00:00.000000Z	1
+                                2024-02-08T23:00:00.000000Z	1
+                                """);
+                assertQuery("SELECT ts, count() c FROM x SAMPLE BY 1d FROM '2024-01-31T23' TO '2024-03-01'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts	c
+                                2024-01-31T23:00:00.000000Z	1
+                                2024-02-08T23:00:00.000000Z	1
+                                """);
+                assertQuery("SELECT v FROM x WHERE t2 > (SELECT :s)")
+                        .noLeakCheck()
+                        .returns("v\n3\n4\n5\n");
+                assertQuery("SELECT dateadd('d', 1, k) d FROM (SELECT :s k, count() FROM x GROUP BY k)")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("d\n2024-02-01T23:00:00.000000000Z\n");
+            }
+            for (String table : TABLES) {
+                final String targetType = table.equals("x") ? "TIMESTAMP" : "TIMESTAMP_NS";
+                final String compared = "SELECT v FROM " + table + " WHERE t2 > current_user()";
+                assertQuery(compared).noLeakCheck().fails(compared.indexOf("current_user"), "inconvertible value: `admin` [STRING -> " + targetType + "]");
+            }
+            final String shifted = "SELECT dateadd('d', 1, current_user()) FROM x";
+            assertQuery(shifted).noLeakCheck().fails(shifted.indexOf("current_user"), "inconvertible value: `admin` [STRING -> TIMESTAMP_NS]");
+        });
+    }
+
     private static void bindText(BindVariableService bindVariableService, String textType, String name, String value) throws SqlException {
         if (textType.equals("STRING")) {
             bindVariableService.setStr(name, value);
         } else {
             bindVariableService.setVarchar(name, value != null ? new Utf8String(value) : null);
         }
+    }
+
+    private static String selected(String plan) {
+        return "SelectedRecord\n" + plan.indent(4);
     }
 
     private static BindVariableTestSetter texts(String textType, String start, String end) {

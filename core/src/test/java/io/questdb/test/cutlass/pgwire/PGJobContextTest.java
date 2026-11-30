@@ -9298,6 +9298,51 @@ nodejs code:
     }
 
     @Test
+    public void testPreparedStatementTextBoundsTemporalColumns() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            connection.prepareStatement("""
+                    CREATE TABLE tt AS (
+                        SELECT timestamp_sequence('2024-01-01', 21_600_000_000) ts, timestamp_sequence('2024-01-01', 21_600_000_000) t2,
+                            timestamp_sequence('2024-01-01', 21_600_000_000)::DATE d, x v
+                        FROM long_sequence(8)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """).execute();
+            mayDrainWalQueue();
+            try (PreparedStatement statement = connection.prepareStatement("SELECT v FROM tt WHERE ts > ? AND t2 <= ? AND d < ?")) {
+                statement.setString(1, "2024-01-01T06");
+                statement.setString(2, "2024-01-02");
+                statement.setString(3, "2024-01-03");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n3\n4\n5\n", sink, rs);
+                }
+                statement.setString(1, "2024-01-01T12:00:00.0000005");
+                statement.setString(2, "2024-01-02T06");
+                statement.setString(3, "2024-01-02T06:00:00.001");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n4\n5\n6\n", sink, rs);
+                }
+                statement.setString(1, "2024-01-01T12");
+                statement.setString(2, "abc");
+                statement.setString(3, "2024-01-03");
+                try (ResultSet ignore = statement.executeQuery()) {
+                    Assert.fail("text that spells no timestamp must fail");
+                } catch (PSQLException ex) {
+                    TestUtils.assertContains(ex.getMessage(), "inconvertible value: `abc` [" + stringTypeName + " -> TIMESTAMP]");
+                }
+                statement.setString(1, "2024-01-01T12");
+                statement.setString(2, "2024-01-02T06");
+                statement.setString(3, "2024-01-03");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n4\n5\n6\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPreparedStatementWithBindVariablesOnDifferentConnection() throws Exception {
         assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, _, port) -> {
             try (PreparedStatement statement = connection.prepareStatement(createDatesTblStmt)) {
