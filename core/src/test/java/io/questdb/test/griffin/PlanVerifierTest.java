@@ -907,6 +907,18 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMarkoutOverTemporalStep() throws Exception {
+        assertMemoryLeak(() -> {
+            createTemporalTables();
+            assertAlgorithmContradicts("SELECT a.ts, b.v FROM a ASOF JOIN b", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.Algorithm.TEMPORAL_TIME_FRAME, step.getAlgorithm());
+                step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
+            }, PlanVerifier.JOIN_ALGORITHM);
+        });
+    }
+
+    @Test
     public void testJoinMaterializedNestedLoopFullOuter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m (ts TIMESTAMP) TIMESTAMP(ts)");

@@ -701,6 +701,12 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             });
             assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
                     latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
+            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM (SELECT * FROM u LIMIT 10) LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                    latestBy -> {
+                        Assert.assertNull(PlanToFactoryRules.latestByScan(latestBy));
+                        Assert.assertNotEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                        Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                    });
         });
     }
 
