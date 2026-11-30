@@ -26,17 +26,14 @@ package io.questdb.std.json;
 
 import io.questdb.cairo.Reopenable;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
-import org.jetbrains.annotations.Nullable;
 
 public class SimdJsonResult implements QuietCloseable, Reopenable {
     private static final int JSON_RESULT_STRUCT_NUMBER_TYPE_OFFSET = 8;
     private static final int JSON_RESULT_STRUCT_SIZE = 16;
     private static final int JSON_RESULT_STRUCT_TYPE_OFFSET = 4;
     private long impl;
-    private @Nullable MemoryTracker memoryTracker;
 
     public SimdJsonResult() {
         this(false);
@@ -51,7 +48,7 @@ public class SimdJsonResult implements QuietCloseable, Reopenable {
     @Override
     public void close() {
         if (impl != 0) {
-            impl = Unsafe.free(impl, JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT, memoryTracker);
+            impl = Unsafe.free(impl, JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
         }
     }
 
@@ -88,12 +85,7 @@ public class SimdJsonResult implements QuietCloseable, Reopenable {
     @Override
     public void reopen() {
         if (impl == 0) {
-            impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT, memoryTracker);
+            impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
         }
-    }
-
-    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
-        assert impl == 0 || tracker == memoryTracker : "SimdJsonResult is still open with tracked native memory";
-        this.memoryTracker = tracker;
     }
 }

@@ -25,6 +25,8 @@
 package io.questdb.test.std.json;
 
 import io.questdb.log.LogFactory;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.json.SimdJsonError;
 import io.questdb.std.json.SimdJsonNumberType;
 import io.questdb.std.json.SimdJsonParser;
@@ -1056,6 +1058,49 @@ public class SimdJsonParserTest {
                 Assert.assertEquals(SimdJsonNumberType.UNSET, result.getNumberType());
                 Assert.assertEquals(0, dest.size());
             }
+        });
+    }
+
+    @Test
+    public void testResultKeepClosedReopenAndClose() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            try (SimdJsonResult r = new SimdJsonResult(true)) {
+                Assert.assertEquals(0, r.ptr());
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+
+                // Closing an already closed result is a no-op.
+                r.close();
+                Assert.assertEquals(0, r.ptr());
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+
+                // reopen() allocates the fixed 16-byte struct once and is idempotent.
+                r.reopen();
+                final long ptr = r.ptr();
+                Assert.assertNotEquals(0, ptr);
+                Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                r.reopen();
+                Assert.assertEquals(ptr, r.ptr());
+                Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+
+                Assert.assertEquals(30, parser.queryPointerLong(json, path2Pointer(".age"), r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+                Assert.assertEquals(SimdJsonType.NUMBER, r.getType());
+
+                // close() releases back to 0 and is idempotent; reopening works again.
+                r.close();
+                Assert.assertEquals(0, r.ptr());
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                r.close();
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+
+                r.reopen();
+                Assert.assertNotEquals(0, r.ptr());
+                Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(30, parser.queryPointerLong(json, path2Pointer(".age"), r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+            }
+            Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
         });
     }
 
