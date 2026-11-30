@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -118,6 +119,41 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 final BoundExpression substituted = rewriter.substituteColumn(call, 21, bindViaApi(binder, compiler.parseExpression("1"), input));
                 Assert.assertEquals(randomFlags, substituted.getFunctionFlags() & (CONSTNESS | randomFlags));
             }
+        });
+    }
+
+    @Test
+    public void testFilterPushedThroughProjectionKeepsCallConstness() throws Exception {
+        // A filter crossing a computed projection rebuilds every call it reads over the projected expressions; a call
+        // whose arguments keep their constness, a call without arguments included, keeps its own: test_fault() reads
+        // no argument, yet is no constant, and a constant predicate would have been folded.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (1, '2024-01-01'), (2, '2024-01-02'), (2, '2024-01-03')");
+            assertQuery("SELECT v FROM (SELECT v, v + 1 w FROM t) WHERE test_fault()")
+                    .noLeakCheck()
+                    .returns("""
+                            v
+                            1
+                            2
+                            2
+                            """);
+            assertQuery("SELECT v, w FROM (SELECT v, v + 1 w, ts FROM t) WHERE test_fault() LATEST ON ts PARTITION BY v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v\tw
+                            1\t2
+                            2\t3
+                            """);
+            assertQuery("SELECT v, w FROM (SELECT v, v + 1 w, ts FROM t) WHERE test_fault() AND w > 2 LATEST ON ts PARTITION BY v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v\tw
+                            2\t3
+                            """);
         });
     }
 
