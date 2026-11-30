@@ -388,6 +388,14 @@ public class InStrTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastSymbolOfUnknownFunctionNamesText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL)");
+            assertException("SELECT no_such_function(s::STRING) FROM x", 7, "unknown function name: no_such_function(STRING)");
+        });
+    }
+
+    @Test
     public void testCastSymbolResolvesKeysOncePerDictionary() throws Exception {
         assertMemoryLeak(() -> {
             final String[][] cases = {

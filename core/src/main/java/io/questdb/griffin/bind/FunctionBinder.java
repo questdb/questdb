@@ -2400,8 +2400,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * other first argument.
      */
     private @Nullable FunctionExpression symbolText(@Nullable ObjList<Function> args) {
-        return args != null && args.size() > 0 && arguments.getQuick(0) instanceof FunctionExpression text
-                && text.getOverload().getFactory().isSymbolText() ? text : null;
+        return args != null && arguments.getQuick(0) instanceof FunctionExpression text && text.getOverload().getFactory().isSymbolText()
+                ? text : null;
     }
 
     /**
@@ -2429,8 +2429,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         if (symbol instanceof ColumnExpression column) {
             final OutputSchema input = ctx.scope().expressionInput;
-            final int index = input.getColumnIndexById(column.getColumnId());
-            return index >= 0 && input.isSymbolTableStatic(index);
+            return input.isSymbolTableStatic(input.getColumnIndexById(column.getColumnId()));
         }
         return false;
     }
