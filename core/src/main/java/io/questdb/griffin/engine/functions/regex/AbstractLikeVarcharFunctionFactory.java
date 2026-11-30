@@ -261,6 +261,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");

@@ -83,6 +83,11 @@ public class DoubleArrayDotProductFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
+        }
+
+        @Override
         public double getDouble(Record rec) {
             ArrayView left = leftArg.getArray(rec);
             ArrayView right = rightArg.getArray(rec);

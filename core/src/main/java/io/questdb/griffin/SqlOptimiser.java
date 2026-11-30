@@ -436,8 +436,9 @@ public class SqlOptimiser implements Mutable {
     private final IntHashSet scanFilterCopyCandidates = new IntHashSet();
     private final IntIntHashMap scanFilterNullRejectorByTable = new IntIntHashMap(8, 0.5, -1);
     private final IntHashSet scanFilteredTables = new IntHashSet();
-    // Complexity of the most recent Function parsed by isFalseOnNullRecord() (0 when no function was parsed).
-    private int lastNullProbeComplexity;
+    // Whether the most recent Function parsed by evaluateOnNullRecord() is expensive for a DIRECT
+    // scan-filter copy (false when no function was parsed).
+    private boolean lastNullProbeExpensive;
     // Monotonic per-optimise() counter linking scan-filter copies (ExpressionNode.scanFilterCopyId)
     // to their post-join origins (ExpressionNode.scanFilterOriginId).
     private int nextScanFilterCopyId;
@@ -2902,9 +2903,9 @@ public class SqlOptimiser implements Mutable {
     // join: it records the conjunct in scanFilterCopyCandidates when it is stable within an execution,
     // and the table in scanFilteredTables when the conjunct is also false on the NULL row of the table.
     // One null-rejecting conjunct per table goes to scanFilterNullRejectorByTable, preferring a cheap
-    // conjunct (complexity < Function.COMPLEXITY_GEO) over an earlier expensive one such as
-    // md5(s) IS NOT NULL, see addNullExtensionFilters. A SPLICE join on the level allows no copy, see
-    // hasSpliceJoin.
+    // conjunct (!SqlCodeGenerator.isExpensiveDirectScanFilter) over an earlier expensive one such as
+    // md5(s) IS NOT NULL or concat(s, s) > '', see addNullExtensionFilters. A SPLICE join on the
+    // level allows no copy, see hasSpliceJoin.
     private void addScanFilterCopyCandidate(
             IQueryModel parent,
             int index,
@@ -2946,14 +2947,14 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         scanFilterCopyCandidates.add(index);
-        lastNullProbeComplexity = 0;
+        lastNullProbeExpensive = false;
         final int eval = nullProbeCollectable
                 ? evaluateCollectedNullRow(node, sqlExecutionContext)
                 : NULL_ROW_UNKNOWN;
         final boolean isRejecting = eval == NULL_ROW_FALSE
                 || (eval == NULL_ROW_UNKNOWN && hasNullOnNullRowOperand(node, columnTypes, sqlExecutionContext));
         if (isRejecting) {
-            recordScanFilterNullRejector(tableIndex, index, lastNullProbeComplexity < Function.COMPLEXITY_GEO);
+            recordScanFilterNullRejector(tableIndex, index, !lastNullProbeExpensive);
         } else if (nullProbeHasRuntimeValue) {
             conditionalScanFilteredTables.add(tableIndex);
         }
@@ -9665,7 +9666,7 @@ public class SqlOptimiser implements Mutable {
         for (int i = 0, n = nullRejectionConjunctNodes.size(); i < n; i++) {
             if (nullRejectionConjunctStates.getQuick(i) == NULL_REJECTION_UNCHECKED && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
                 nullRejectionChecks++;
-                lastNullProbeComplexity = 0;
+                lastNullProbeExpensive = false;
                 final ExpressionNode conjunctNode = nullRejectionConjunctNodes.getQuick(i);
                 final boolean isRejecting = isNullRejectingColumnPredicate(
                         parent.getJoinModels().getQuick(nullRejectionConjunctModels.getQuick(i)),
@@ -9674,7 +9675,7 @@ public class SqlOptimiser implements Mutable {
                 );
                 final int state = !isRejecting
                         ? NULL_REJECTION_NOT_REJECTING
-                        : (lastNullProbeComplexity < Function.COMPLEXITY_GEO
+                        : (!lastNullProbeExpensive
                            ? NULL_REJECTION_REJECTING_CHEAP
                            : NULL_REJECTION_REJECTING_EXPENSIVE);
                 nullRejectionConjunctStates.setQuick(i, state);
@@ -20705,7 +20706,8 @@ public class SqlOptimiser implements Mutable {
 
     // Evaluates the predicate, whose columns are the probe columns of the metadata, on the NULL record of
     // their types, which an outer join puts in the rows that it NULL-extends. Returns NULL_ROW_FALSE when
-    // the predicate is false there (recording its complexity in lastNullProbeComplexity), NULL_ROW_TRUE
+    // the predicate is false there (recording whether it is expensive for a DIRECT scan filter in
+    // lastNullProbeExpensive), NULL_ROW_TRUE
     // when it is true there, or NULL_ROW_UNKNOWN when parsing or evaluation fails or yields non-boolean.
     // Evaluating the predicate keeps the NULL semantics of each type: a BOOLEAN, BYTE or SHORT column holds
     // false or 0, and a constant such as 'NaN' or NULL::int may read as NULL.
@@ -20727,7 +20729,7 @@ public class SqlOptimiser implements Mutable {
             // some functions, such as IN on a SYMBOL column, read their state from init()
             function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
             if (!function.getBool(nullRecord)) {
-                lastNullProbeComplexity = function.getComplexity();
+                lastNullProbeExpensive = SqlCodeGenerator.isExpensiveDirectScanFilter(function);
                 return NULL_ROW_FALSE;
             }
             return NULL_ROW_TRUE;

@@ -31,7 +31,7 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 public interface CaseFunction extends MultiArgFunction {
     @Override
     default int getComplexity() {
-        return Function.addComplexity(5, MultiArgFunction.super.getComplexity());
+        return Function.addComplexity(5, childrenComplexity());
     }
 
     @Override

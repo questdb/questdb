@@ -72,7 +72,7 @@ public class SHA256VarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_HASH, UnaryFunction.super.getComplexity());
+            return Function.addComplexity(COMPLEXITY_HASH, childrenComplexity());
         }
 
         @Override

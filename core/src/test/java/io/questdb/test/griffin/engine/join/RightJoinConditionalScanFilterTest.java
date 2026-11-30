@@ -246,6 +246,54 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         s.setStr(1, "not-null");
                     }
             );
+
+            // Expensive string-op DIRECT (concat(a.s, '_x') = $1) alone: pruned completely (no Conditional Filter)
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "alpha1_x");
+            final String concatAlone = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE concat(a.s, '_x') = $1 ORDER BY a.id, b.k";
+            final String concatAlonePlan = planFrom(concatAlone, "Hash Right Outer Join Light");
+            Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("Conditional Filter"));
+            Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("concat("));
+            assertMatchesReferenceForBinds(concatAlone,
+                    s -> s.setStr(0, "alpha1_x"),
+                    s -> s.setStr(0, null)
+            );
+
+            // Mixed cheap bind + concat/trim/substring on DIRECT RIGHT and FULL joins:
+            // cheap c >= $1 stays on Conditional Filter with Async JIT Filter while string-op stays post-join only
+            // (eliminating double evaluation on non-null executions) and probe guard retains full conjunction.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            for (String[] pair : new String[][]{
+                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k"},
+                    {"Hash Full Outer Join Light", "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.c >= $1 AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k"},
+                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND trim(a.s) != '' ORDER BY a.id, b.k"},
+                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND substring(a.s, 1, 3) != '' ORDER BY a.id, b.k"},
+            }) {
+                final String below = planFrom(pair[1], pair[0]);
+                Assert.assertTrue(pair[1] + '\n' + below, below.contains("Conditional Filter"));
+                Assert.assertTrue(pair[1] + '\n' + below, below.contains("Async JIT Filter") && below.contains("filter: c>=$0::int"));
+                // The scan filter line itself must only carry c>=$0::int (guard retains full conjunction)
+                Assert.assertFalse(pair[1] + '\n' + below, below.contains("filter: (c>=$0::int and "));
+                assertMatchesReferenceForBinds(pair[1],
+                        s -> s.setInt(0, 1),
+                        s -> s.setInt(0, Numbers.INT_NULL),
+                        s -> s.setInt(0, 0),
+                        s -> s.setInt(0, 2)
+                );
+            }
+
+            // Runtime now() + concat on DIRECT RIGHT JOIN: concat dropped from scan filter, interval/cheap sibling kept
+            setCurrentMicros(1_704_416_400_000_000L);
+            final String nowConcat = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k";
+            final String nowConcatBelow = planFrom(nowConcat, "Hash Right Outer Join Light");
+            Assert.assertTrue(nowConcatBelow, nowConcatBelow.contains("Conditional Filter"));
+            Assert.assertFalse(nowConcatBelow, nowConcatBelow.contains("filter: (now()>=ts and "));
+            try (RecordCursorFactory factory = select(nowConcat)) {
+                assertFactoryMatchesReference(factory, nowConcat);
+                setCurrentMicros(1_704_506_400_000_000L);
+                assertFactoryMatchesReference(factory, nowConcat);
+            }
         });
     }
 

@@ -82,6 +82,11 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public int getInt(Record rec) {
             final Utf8Sequence str = this.varcharFunc.getVarcharA(rec);
             if (str == null) {
@@ -104,6 +109,11 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
         public Func(Function strFunc, Function substrFunc) {
             this.strFunc = strFunc;
             this.substrFunc = substrFunc;
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
         }
 
         @Override

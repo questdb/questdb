@@ -84,6 +84,11 @@ public class VarcharToDateFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public long getDate(Record rec) {
             Utf8Sequence value = arg.getVarcharA(rec);
             try {

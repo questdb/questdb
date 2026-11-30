@@ -107,6 +107,11 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
             CharSequence value = arg.getStrA(rec);
             try {

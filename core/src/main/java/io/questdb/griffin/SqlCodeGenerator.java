@@ -79,10 +79,15 @@ import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.RecordComparator;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
@@ -538,11 +543,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
-    // Complexity cutoff for dropping a DIRECT scan-filter copy (see ExpressionNode.SCAN_FILTER_COPY_DIRECT).
-    // Cheap predicates (comparisons, arithmetic, casts, SWAR LIKE, length, static-symbol regex) sit well
-    // below Function.COMPLEXITY_GEO (30); expensive per-row operations (geo_distance, regex, regexp_replace,
-    // md5/sha, json_extract) sit at or above it and stay post-join only.
-    private static final int SCAN_FILTER_COPY_MAX_COMPLEXITY = Function.COMPLEXITY_GEO;
+    // Per-node own-complexity cutoff for dropping a DIRECT scan-filter copy (see
+    // ExpressionNode.SCAN_FILTER_COPY_DIRECT and isExpensiveDirectScanFilter()). Checked per node
+    // rather than as a subtree sum, so arbitrarily many cheap comparisons, arithmetic, fixed-width
+    // casts, SWAR LIKE, length, static-symbol regex, and OR branches stay on the scan, while any
+    // single allocating/copying/parsing/O(N) operator (concat, substring, trim, replace, lower/upper,
+    // date/string parsers, array ops, geo, regex, md5/sha, json_extract, subqueries) stays post-join.
+    private static final int SCAN_FILTER_COPY_MAX_COMPLEXITY = Function.COMPLEXITY_STRING_OP;
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
     public static boolean ALLOW_FUNCTION_MEMOIZATION = true;
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
@@ -3888,7 +3895,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final Function filter = compileScanFilterLeaf(node, metadata, executionContext, inAnd);
         if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT
-                && filter.getComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                && isExpensiveDirectScanFilter(filter)) {
             if (node.scanFilterCopyId > 0) {
                 prunedScanFilterCopyIds.add(node.scanFilterCopyId);
             }
@@ -3921,10 +3928,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // performance (the post-join filter of the downstream master-nulling join always keeps them):
     // 1) SCAN_FILTER_COPY_RESCANNED conjuncts are dropped before compiling, because a nested-loop parent
     //    rewinds the scan once per outer row.
-    // 2) SCAN_FILTER_COPY_DIRECT conjuncts whose compiled Function complexity reaches
-    //    SCAN_FILTER_COPY_MAX_COMPLEXITY (e.g. regex, md5/sha, json_extract, geo_distance) are dropped
-    //    in a single pass while keeping cheap sibling conjuncts (retaining JIT compilation) and
-    //    compiling sibling subqueries at most once.
+    // 2) SCAN_FILTER_COPY_DIRECT conjuncts where isExpensiveDirectScanFilter() holds (any node with
+    //    own complexity >= Function.COMPLEXITY_STRING_OP, e.g. concat, substring, trim, replace,
+    //    date/string parsers, array ops, geo, regex, md5/sha, json_extract) are dropped in a single
+    //    pass while keeping cheap sibling conjuncts (retaining JIT compilation) and compiling sibling
+    //    subqueries at most once.
     // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
     // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
     // case this method returns null).
@@ -4031,6 +4039,94 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private boolean isScanFilterCopyEnforced(int copyId) {
         return copyId > 0 && seenScanFilterCopyIds.contains(copyId) && !prunedScanFilterCopyIds.contains(copyId);
+    }
+
+    static boolean isExpensiveDirectScanFilter(@Nullable Function f) {
+        if (f == null || f.isConstant() || f instanceof RuntimeConstFunction || f instanceof ColumnFunction) {
+            return false;
+        }
+        final int complexity = f.getComplexity();
+        if (complexity >= Function.COMPLEXITY_MAX) {
+            return true;
+        }
+        if (f instanceof UnaryFunction u) {
+            final Function arg = u.getArg();
+            final int childSum = arg != null ? arg.getComplexity() : 0;
+            return isNodeOwnComplexityExpensive(complexity, childSum)
+                    || isExpensiveDirectScanFilter(arg);
+        }
+        if (f instanceof BinaryFunction b) {
+            final Function left = b.getLeft();
+            final Function right = b.getRight();
+            final int childSum = Function.addComplexity(
+                    left != null ? left.getComplexity() : 0,
+                    right != null ? right.getComplexity() : 0
+            );
+            return isNodeOwnComplexityExpensive(complexity, childSum)
+                    || isExpensiveDirectScanFilter(left)
+                    || isExpensiveDirectScanFilter(right);
+        }
+        if (f instanceof TernaryFunction t) {
+            final Function left = t.getLeft();
+            final Function center = t.getCenter();
+            final Function right = t.getRight();
+            final int childSum = Function.addComplexity(
+                    left != null ? left.getComplexity() : 0,
+                    Function.addComplexity(
+                            center != null ? center.getComplexity() : 0,
+                            right != null ? right.getComplexity() : 0
+                    )
+            );
+            return isNodeOwnComplexityExpensive(complexity, childSum)
+                    || isExpensiveDirectScanFilter(left)
+                    || isExpensiveDirectScanFilter(center)
+                    || isExpensiveDirectScanFilter(right);
+        }
+        if (f instanceof QuaternaryFunction q) {
+            final Function f0 = q.getFunc0();
+            final Function f1 = q.getFunc1();
+            final Function f2 = q.getFunc2();
+            final Function f3 = q.getFunc3();
+            final int childSum = Function.addComplexity(
+                    Function.addComplexity(f0 != null ? f0.getComplexity() : 0, f1 != null ? f1.getComplexity() : 0),
+                    Function.addComplexity(f2 != null ? f2.getComplexity() : 0, f3 != null ? f3.getComplexity() : 0)
+            );
+            return isNodeOwnComplexityExpensive(complexity, childSum)
+                    || isExpensiveDirectScanFilter(f0)
+                    || isExpensiveDirectScanFilter(f1)
+                    || isExpensiveDirectScanFilter(f2)
+                    || isExpensiveDirectScanFilter(f3);
+        }
+        if (f instanceof MultiArgFunction m) {
+            final ObjList<Function> args = m.args();
+            int childSum = 0;
+            if (args != null) {
+                for (int i = 0, n = args.size(); i < n; i++) {
+                    final Function arg = args.getQuick(i);
+                    if (arg != null) {
+                        childSum = Function.addComplexity(childSum, arg.getComplexity());
+                    }
+                }
+            }
+            if (isNodeOwnComplexityExpensive(complexity, childSum)) {
+                return true;
+            }
+            if (args != null) {
+                for (int i = 0, n = args.size(); i < n; i++) {
+                    if (isExpensiveDirectScanFilter(args.getQuick(i))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return complexity >= SCAN_FILTER_COPY_MAX_COMPLEXITY;
+    }
+
+    private static boolean isNodeOwnComplexityExpensive(int complexity, int childSum) {
+        final int own = complexity - childSum;
+        return own >= SCAN_FILTER_COPY_MAX_COMPLEXITY
+                || (own < 0 && complexity >= SCAN_FILTER_COPY_MAX_COMPLEXITY);
     }
 
     private void markExtractedScanFilterCopiesSeen(@Nullable IntList preExtractCopyIds, @Nullable ExpressionNode residualFilter) {

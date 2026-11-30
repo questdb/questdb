@@ -36,6 +36,10 @@ import io.questdb.std.Misc;
  */
 public interface BinaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(getLeft().getComplexity(), getRight().getComplexity());
+    }
+
     @Override
     default void close() {
         Misc.free(getLeft());
@@ -50,7 +54,7 @@ public interface BinaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(getLeft().getComplexity(), getRight().getComplexity());
+        return UnaryFunction.defaultCompositeComplexity(this, childrenComplexity());
     }
 
     /**

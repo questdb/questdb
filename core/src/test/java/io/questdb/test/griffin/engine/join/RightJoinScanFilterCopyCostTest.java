@@ -742,6 +742,27 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.str, 10) > ''",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rpad(a.str, 10, 'x') > ''",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE to_str(a.ts, 'yyyy-MM-dd') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE concat(a.s, a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE concat(a.str, a.str) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE substring(a.s, 1, 3) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE substring(a.str, 1, 3) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE trim(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE ltrim(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE rtrim(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE trim(a.str) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE left(a.s, 3) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE right(a.s, 3) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE quote_ident(a.s) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE base64(a.bin, 16) > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c::string = '1'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str::double > 0",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE to_timestamp(a.s, 'yyyy-MM-dd') IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE to_date(a.str, 'yyyy-MM-dd') IS NOT NULL",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE strpos(a.s, 'a') > 0",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE strpos(a.str, 'a') > 0",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s LIKE '%alpha1234%'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.str ILIKE '%alpha%'",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE geo_within_radius_latlon(a.lat, a.lon, a.lat, a.lon, 100.0)",
             };
 
             for (String sql : queries) {
@@ -767,13 +788,19 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createRichTables();
 
-            // Cheap scalar, VARCHAR equality, SWAR LIKE, length(), and non-indexed static SYMBOL regex stay on scan
+            // Cheap scalar, VARCHAR equality, SWAR LIKE, length(), static SYMBOL regex, passthroughs,
+            // and SYMBOL->STRING cast stay on scan
             final String[][] cheapCases = {
                     {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0", "filter: 0<id"},
                     {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s = 'alpha1'", "filter: s='alpha1'"},
                     {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.s LIKE '%alpha%'", "filter: s like %alpha%"},
                     {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE length(a.s) > 3", "filter: 3<length(s)"},
                     {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.sym ~ '^s1'", "filter: sym ~ ^s1"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.sym::string = 's1'", "filter: sym::string='s1'"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE coalesce(a.s, 'z') = 'alpha1'", "coalesce(s,'z')='alpha1'"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE nullif(a.s, 'zzz') = 'alpha1'", "nullif(s,'zzz')='alpha1'"},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE CASE WHEN a.id > 0 THEN a.s ELSE 'z' END = 'alpha1'", "case("},
+                    {"SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE (a.id::double + a.c::double) * 1.5 > 0", "Filter"},
             };
             for (String[] c : cheapCases) {
                 assertMatchesReference(c[0]);
@@ -781,7 +808,40 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 Assert.assertTrue(c[0] + '\n' + below, below.contains(c[1]));
             }
 
-            // 35 cheap AND conjuncts: combined complexity >= 30, but each conjunct < 30, so NONE are dropped
+            // Folded RuntimeConstFunction (to_timestamp($1, fmt) and strpos($1, 'a') cached once at init)
+            // stays cheap on DIRECT scan — both as interval bound and inside scan Filter
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            final String foldedRtIntervalSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND a.ts >= to_timestamp($1, 'yyyy-MM-dd')";
+            assertMatchesReference(foldedRtIntervalSql);
+            final String foldedRtIntervalBelow = planFrom(foldedRtIntervalSql, "Hash Join Light");
+            Assert.assertTrue(foldedRtIntervalBelow, foldedRtIntervalBelow.contains("0<id"));
+            Assert.assertTrue(foldedRtIntervalBelow, foldedRtIntervalBelow.contains("Interval forward scan on: a"));
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "alpha");
+            final String foldedRtFilterSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND a.c >= strpos($1, 'a')";
+            assertMatchesReference(foldedRtFilterSql);
+            final String foldedRtFilterBelow = planFrom(foldedRtFilterSql, "Hash Join Light");
+            Assert.assertTrue(foldedRtFilterBelow, foldedRtFilterBelow.contains("0<id"));
+            Assert.assertTrue(foldedRtFilterBelow, foldedRtFilterBelow.contains("strpos($0::string,'a')"));
+
+            // 35-branch OR of cheap comparisons: additive subtree complexity >= 35 >= COMPLEXITY_GEO,
+            // yet per-node own complexity is < COMPLEXITY_STRING_OP, so the OR stays on the DIRECT scan.
+            final StringBuilder manyOr = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE (a.c = 1");
+            for (int i = 2; i <= 35; i++) {
+                manyOr.append(" OR a.c = ").append(i);
+            }
+            manyOr.append(')');
+            final String manyOrSql = manyOr.toString();
+            assertMatchesReference(manyOrSql);
+            final String manyOrBelow = planFrom(manyOrSql, "Hash Join Light");
+            Assert.assertTrue(manyOrBelow, manyOrBelow.contains("Filter"));
+            Assert.assertTrue(manyOrBelow, manyOrBelow.contains("c=35"));
+
+            // 35 cheap AND conjuncts: combined complexity >= 30, but each conjunct < 10, so NONE are dropped
             final StringBuilder manyCheap = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0");
             for (int i = 1; i <= 35; i++) {
                 manyCheap.append(" AND a.c != ").append(-i);
@@ -791,6 +851,17 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String manyBelow = planFrom(manyCheapSql, "Hash Join Light");
             Assert.assertTrue(manyBelow, manyBelow.contains("Async JIT Filter") || manyBelow.contains("Filter"));
             Assert.assertTrue(manyBelow, manyBelow.contains("c!=-35"));
+
+            // AMPLIFIED (CROSS JOIN prefix) still keeps concat/trim/cast-to-string on the scan to avoid O(|t1|) blowup
+            for (String amplifiedSql : new String[]{
+                    "SELECT a.id, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE concat(a.s, a.s) > ''",
+                    "SELECT a.id, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE trim(a.s) > ''",
+                    "SELECT a.id, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE a.c::string = '1'",
+            }) {
+                assertMatchesReference(amplifiedSql);
+                final String ampBelow = planFrom(amplifiedSql, "Cross Join");
+                Assert.assertTrue(amplifiedSql + '\n' + ampBelow, ampBelow.contains("Filter"));
+            }
         });
     }
 
@@ -810,6 +881,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND json_extract(a.j, '$.k') = 'v1'",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NULL",
                     "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND (md5(a.s) IS NOT NULL OR a.c = 1)",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND concat(a.s, '_x', a.s) != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND substring(a.s, 1, 3) != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND trim(a.s) != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND coalesce(trim(a.s), 'z') > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND CASE WHEN a.c > 0 THEN concat(a.s, '_x') ELSE 'z' END > ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.c::string != ''",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND strpos(a.s, 'a') > 0",
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND to_timestamp(a.s, 'yyyy-MM-dd') IS NULL",
             };
 
             for (String sql : queries) {
@@ -819,7 +898,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
                 Assert.assertFalse("Expected expensive conjunct dropped from scan for: " + sql + '\n' + below,
                         below.contains("md5(") || below.contains("sha256(") || below.contains("regexp_replace")
-                                || below.contains(" ~ ") || below.contains("!~") || below.contains("json_extract"));
+                                || below.contains(" ~ ") || below.contains("!~") || below.contains("json_extract")
+                                || below.contains("concat(") || below.contains("substring(") || below.contains("trim(")
+                                || below.contains("::string") || below.contains("strpos(") || below.contains("to_timestamp("));
             }
         });
     }
@@ -984,17 +1065,84 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertTrue(exprComplexity("array_sort(ARRAY[lat, lon], true)[1] >= 0") >= Function.COMPLEXITY_GEO);
             Assert.assertTrue(exprComplexity("array_sort(ARRAY[lat, lon], true, true)[1] >= 0") >= Function.COMPLEXITY_GEO);
             Assert.assertTrue(exprComplexity("matmul(ARRAY[[lat, lon]], ARRAY[[lat], [lon]])[1, 1] >= 0") >= Function.COMPLEXITY_GEO);
+            Assert.assertTrue(exprComplexity("geo_within_radius_latlon(lat, lon, lat, lon, 100.0)") >= Function.COMPLEXITY_GEO);
+
+            // Variable-length producers, string/date parsers, and non-SWAR scans >= COMPLEXITY_STRING_OP (10)
+            Assert.assertTrue(exprComplexity("concat(s, '_x') > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("substring(s, 1, 3) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("substring(str, 1, 3) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("trim(s) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("ltrim(s) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("rtrim(s) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("trim(str) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("left(s, 3) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("right(s, 3) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("quote_ident(s) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("base64(bin, 16) > ''") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("c::string = '1'") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("str::double > 0") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_timestamp(s, 'yyyy-MM-dd') IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_timestamp(str, 'yyyy-MM-dd') IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_date(s, 'yyyy-MM-dd') IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_date(str, 'yyyy-MM-dd') IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_pg_date(s) IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("to_pg_date(str) IS NOT NULL") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("strpos(s, 'a') > 0") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("strpos(str, 'a') > 0") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("s LIKE '%alpha1234%'") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("str ILIKE '%alpha%'") >= Function.COMPLEXITY_STRING_OP);
+
+            // Real DOUBLE[] column: O(N) reductions and array producers are expensive, while O(1) element/dim access stays cheap
+            execute("CREATE TABLE a_arr (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_arr VALUES (1, ARRAY[1.0, 2.0, 3.0], '2024-01-05T01:00:00.000000Z'), (2, ARRAY[4.0, 5.0], '2024-01-05T02:00:00.000000Z')");
+            for (String arrExpr : new String[]{
+                    "array_sum(arr) > 0",
+                    "array_avg(arr) > 0",
+                    "array_min(arr) > 0",
+                    "array_max(arr) > 0",
+                    "array_count(arr) > 0",
+                    "array_stddev(arr) >= 0",
+                    "dot_product(arr, arr) > 0",
+                    "array_position(arr, 1.0) > 0",
+            }) {
+                Assert.assertTrue(arrExpr, exprComplexityOn("a_arr", arrExpr) >= Function.COMPLEXITY_GEO);
+            }
+            for (String arrStrOpExpr : new String[]{
+                    "insertion_point(arr, 2.0) > 0",
+                    "array_cum_sum(arr)[1] > 0",
+                    "array_reverse(arr)[1] > 0",
+                    "(arr + arr)[1] > 0",
+            }) {
+                Assert.assertTrue(arrStrOpExpr, exprComplexityOn("a_arr", arrStrOpExpr) >= Function.COMPLEXITY_STRING_OP);
+            }
+            Assert.assertTrue(exprComplexityOn("a_arr", "arr[1] > 0") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexityOn("a_arr", "dim_length(arr, 1) > 0") < Function.COMPLEXITY_STRING_OP);
+
+            // DIRECT RIGHT JOIN over real array column drops array_sum and array_cum_sum while keeping cheap id > 0 on JIT scan
+            for (String arrSql : new String[]{
+                    "SELECT a.id, b.k FROM a_arr a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND array_sum(a.arr) > 0",
+                    "SELECT a.id, b.k FROM a_arr a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND array_cum_sum(a.arr)[1] > 0",
+            }) {
+                final String arrBelow = planFrom(arrSql, "Hash Join Light");
+                Assert.assertTrue(arrSql + '\n' + arrBelow, arrBelow.contains("filter: 0<id"));
+                Assert.assertFalse(arrSql + '\n' + arrBelow, arrBelow.contains("array_sum") || arrBelow.contains("array_cum_sum"));
+            }
 
             bindVariableService.clear();
             bindVariableService.setStr(0, "%a%");
             Assert.assertTrue(exprComplexity("s LIKE $1") >= Function.COMPLEXITY_REGEX);
 
-            // Cheap functions < COMPLEXITY_GEO (30)
-            Assert.assertTrue(exprComplexity("id > 0") < Function.COMPLEXITY_GEO);
-            Assert.assertTrue(exprComplexity("s = 'alpha1'") < Function.COMPLEXITY_GEO);
-            Assert.assertTrue(exprComplexity("s LIKE '%alpha%'") < Function.COMPLEXITY_GEO);
-            Assert.assertTrue(exprComplexity("length(s) > 3") < Function.COMPLEXITY_GEO);
-            Assert.assertTrue(exprComplexity("sym ~ '^s1'") < Function.COMPLEXITY_GEO);
+            // Cheap functions < COMPLEXITY_STRING_OP (10)
+            Assert.assertTrue(exprComplexity("id > 0") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("s = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("s LIKE '%alpha%'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("length(s) > 3") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("sym ~ '^s1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("sym::string = 's1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("coalesce(s, 'z') = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("nullif(s, 'z') = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("CASE WHEN id > 0 THEN s ELSE 'z' END = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexity("trim('  abc  ') = 'abc'") < Function.COMPLEXITY_STRING_OP);
         });
     }
 
@@ -1041,6 +1189,17 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertFalse(planEq, planEq.contains("Hash Right Outer Join"));
             Assert.assertFalse(planEq, planEq.contains("a.c=1"));
             Assert.assertTrue(planEq, planEq.contains("filter: c=1"));
+
+            // Also verify null-rejecting concat/trim written BEFORE cheap a.c > 0 still prefer cheap a.c > 0
+            final String sqlConcat = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
+                    + " WHERE concat(a.s, a.s) > '' AND a.c > 0";
+            assertMatchesReference(sqlConcat);
+            final String planConcat = explainPlan(sqlConcat);
+            Assert.assertEquals(planConcat, 1, countOccurrences(planConcat, "concat("));
+            Assert.assertEquals(planConcat, 2, countOccurrences(planConcat, "Hash Join Light"));
+            Assert.assertFalse(planConcat, planConcat.contains("Hash Right Outer Join"));
+            Assert.assertFalse(planConcat, planConcat.contains("0<a.c"));
+            Assert.assertTrue(planConcat, planConcat.contains("filter: 0<c"));
         });
     }
 
@@ -1646,7 +1805,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     private int exprComplexity(String expr) throws SqlException {
-        try (RecordCursorFactory factory = select("SELECT " + expr + " FROM a")) {
+        return exprComplexityOn("a", expr);
+    }
+
+    private int exprComplexityOn(String table, String expr) throws SqlException {
+        try (RecordCursorFactory factory = select("SELECT " + expr + " FROM " + table)) {
             RecordCursorFactory current = factory;
             while (current != null && !(current instanceof VirtualRecordCursorFactory)) {
                 current = current.getBaseFactory();

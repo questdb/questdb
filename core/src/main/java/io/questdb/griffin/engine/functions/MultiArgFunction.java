@@ -37,6 +37,15 @@ public interface MultiArgFunction extends Function {
 
     ObjList<Function> args();
 
+    default int childrenComplexity() {
+        final ObjList<Function> args = args();
+        int total = 0;
+        for (int i = 0, n = args.size(); i < n; i++) {
+            total = Function.addComplexity(total, args.getQuick(i).getComplexity());
+        }
+        return total;
+    }
+
     @Override
     default void close() {
         Misc.freeObjList(args());
@@ -49,12 +58,7 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default int getComplexity() {
-        final ObjList<Function> args = args();
-        int total = 0;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            total = Function.addComplexity(total, args.getQuick(i).getComplexity());
-        }
-        return total;
+        return UnaryFunction.defaultCompositeComplexity(this, childrenComplexity());
     }
 
     @Override

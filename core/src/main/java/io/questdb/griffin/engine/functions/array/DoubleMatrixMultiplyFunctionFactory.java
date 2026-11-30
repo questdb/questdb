@@ -162,7 +162,7 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
 
         @Override
         public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_GEO, BinaryFunction.super.getComplexity());
+            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
         }
 
         @Override

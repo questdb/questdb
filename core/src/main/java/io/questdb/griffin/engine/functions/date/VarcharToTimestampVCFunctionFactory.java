@@ -94,6 +94,11 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
             Utf8Sequence value = arg.getVarcharA(rec);
             try {

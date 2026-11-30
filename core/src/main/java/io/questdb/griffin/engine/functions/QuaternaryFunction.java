@@ -32,6 +32,13 @@ import io.questdb.griffin.SqlExecutionContext;
 
 public interface QuaternaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(
+                Function.addComplexity(getFunc0().getComplexity(), getFunc1().getComplexity()),
+                Function.addComplexity(getFunc2().getComplexity(), getFunc3().getComplexity())
+        );
+    }
+
     @Override
     default void close() {
         getFunc0().close();
@@ -50,10 +57,7 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(
-                Function.addComplexity(getFunc0().getComplexity(), getFunc1().getComplexity()),
-                Function.addComplexity(getFunc2().getComplexity(), getFunc3().getComplexity())
-        );
+        return UnaryFunction.defaultCompositeComplexity(this, childrenComplexity());
     }
 
     Function getFunc0();

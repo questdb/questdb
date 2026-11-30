@@ -413,6 +413,11 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             latFunc.init(symbolTableSource, executionContext);
             lonFunc.init(symbolTableSource, executionContext);

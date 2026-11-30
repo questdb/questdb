@@ -78,6 +78,11 @@ public class DoubleArrayStdDevSampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
+        }
+
+        @Override
         public double getDouble(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             if (arr.isNull()) {

@@ -73,6 +73,11 @@ public class DoubleArrayAndScalarDotProductFunctionFactory implements FunctionFa
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
+        }
+
+        @Override
         public double getDouble(Record rec) {
             ArrayView arr = leftArg.getArray(rec);
             if (arr.isNull()) {

@@ -68,6 +68,11 @@ public final class VarcharToTimestampFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        }
+
+        @Override
         public String getName() {
             return name;
         }

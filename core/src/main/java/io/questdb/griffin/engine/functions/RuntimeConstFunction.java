@@ -184,6 +184,12 @@ public interface RuntimeConstFunction extends UnaryFunction {
     }
 
     @Override
+    default int getComplexity() {
+        // Evaluated once per cursor in init() and served from a cached primitive field per row.
+        return COMPLEXITY_NONE;
+    }
+
+    @Override
     default boolean isConstant() {
         return false;
     }

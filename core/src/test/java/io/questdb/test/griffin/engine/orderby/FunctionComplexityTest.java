@@ -25,8 +25,17 @@
 package io.questdb.test.griffin.engine.orderby;
 
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.columns.IntColumn;
+import io.questdb.griffin.engine.functions.columns.StrColumn;
+import io.questdb.griffin.engine.functions.columns.VarcharColumn;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -109,5 +118,91 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             int result = Function.addComplexity(Integer.MAX_VALUE, Integer.MAX_VALUE);
             Assert.assertEquals(Function.COMPLEXITY_MAX, result);
         });
+    }
+
+    @Test
+    public void testRuntimeConstAndVarLenComplexityDefaults() throws Exception {
+        assertMemoryLeak(() -> {
+            // Leaf variable-length columns and constants stay at COMPLEXITY_COLUMN / COMPLEXITY_NONE
+            try (
+                    Function strCol = new StrColumn(0);
+                    Function vcCol = new VarcharColumn(1);
+                    Function strConst = StrConstant.newInstance("abc");
+                    Function vcConst = new VarcharConstant("abc")
+            ) {
+                Assert.assertEquals(Function.COMPLEXITY_COLUMN, strCol.getComplexity());
+                Assert.assertEquals(Function.COMPLEXITY_COLUMN, vcCol.getComplexity());
+                Assert.assertEquals(Function.COMPLEXITY_NONE, strConst.getComplexity());
+                Assert.assertEquals(Function.COMPLEXITY_NONE, vcConst.getComplexity());
+            }
+
+            // RuntimeConstFunction caches its argument once in init() -> per-row complexity is COMPLEXITY_NONE
+            final RuntimeConstFunction folded = RuntimeConstFunction.newInstance(new IntFunction() {
+                @Override
+                public int getComplexity() {
+                    return Function.COMPLEXITY_GEO;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 42;
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            });
+            try (folded) {
+                Assert.assertEquals(Function.COMPLEXITY_NONE, folded.getComplexity());
+            }
+
+            // Composite variable-length producers default to COMPLEXITY_STRING_OP, while zero-copy passthroughs
+            // (coalesce, nullif, case) and SYMBOL->STRING casts do not incur COMPLEXITY_STRING_OP
+            execute("CREATE TABLE t (a INT, s VARCHAR, str STRING, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            Assert.assertEquals(
+                    Function.COMPLEXITY_STRING_OP + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT trim(s) FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_STRING_OP + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT concat(s, '_x') FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_STRING_OP + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT a::STRING FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_STRING_OP + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT s::DOUBLE FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_CAST + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT sym::STRING FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT coalesce(s, 'z') FROM t")
+            );
+            Assert.assertEquals(
+                    Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT nullif(s, 'z') FROM t")
+            );
+            Assert.assertEquals(
+                    5 + Function.COMPLEXITY_COLUMN + Function.COMPLEXITY_COLUMN,
+                    columnComplexity("SELECT CASE WHEN a > 0 THEN s ELSE 'z' END FROM t")
+            );
+        });
+    }
+
+    private int columnComplexity(String sql) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            RecordCursorFactory current = factory;
+            while (current != null && !(current instanceof VirtualRecordCursorFactory)) {
+                current = current.getBaseFactory();
+            }
+            Assert.assertNotNull(current);
+            return ((VirtualRecordCursorFactory) current).getColumnComplexity(0);
+        }
     }
 }

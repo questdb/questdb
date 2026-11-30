@@ -127,7 +127,7 @@ public class RPadVarcharVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_GEO, TernaryFunction.super.getComplexity());
+            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
         }
 
         @Override
