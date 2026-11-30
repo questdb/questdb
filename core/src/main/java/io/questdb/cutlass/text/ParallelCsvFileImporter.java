@@ -71,12 +71,14 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.str.DirectUtf16Sink;
+import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -648,17 +650,17 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 updateImportStatus(CopyImportTask.STATUS_STARTED, Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
 
                 try {
-                    fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
-                } catch (CairoException e) {
-                    throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
-                }
+                    try {
+                        fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
+                    } catch (CairoException e) {
+                        throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
+                    }
 
-                long length = ff.length(fd);
-                if (length < 1) {
-                    throw TextImportException.instance(CopyImportTask.PHASE_SETUP, "ignored empty input file [file='").put(inputFilePath).put(']');
-                }
+                    long length = ff.length(fd);
+                    if (length < 1) {
+                        throw TextImportException.instance(CopyImportTask.PHASE_SETUP, "ignored empty input file [file='").put(inputFilePath).put(']');
+                    }
 
-                try {
                     parseStructure(fd, securityContext);
                     phaseBoundaryCheck(length);
                     phaseIndexing();
@@ -1023,7 +1025,30 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                 if (unused) {
                     names.add(metadata.getColumnName(i));
-                    types.add(typeManager.getTypeAdapter(metadata.getColumnType(i)));
+                    final int columnType = metadata.getColumnType(i);
+                    if (ColumnType.isArray(columnType) || columnType == ColumnType.BINARY) {
+                        // Workers need the type for temporary table metadata, not a text parser.
+                        types.add(new TypeAdapter() {
+                            @Override
+                            public int getType() {
+                                return columnType;
+                            }
+
+                            @Override
+                            public boolean probe(DirectUtf8Sequence text) {
+                                return false;
+                            }
+
+                            @Override
+                            public void write(TableWriter.Row row, int column, DirectUtf8Sequence value) throws NumericException {
+                                // An extra field on a partition's first row can reach this adapter.
+                                // Use the conversion-error path so workers apply the ON ERROR policy.
+                                throw NumericException.INSTANCE;
+                            }
+                        });
+                    } else {
+                        types.add(typeManager.getTypeAdapter(columnType));
+                    }
                     remapIndex.add(i);
                 }
             }

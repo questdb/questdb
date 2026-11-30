@@ -27,20 +27,40 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnPurgeJob;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnVersionReader;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.mp.MPSequence;
+import io.questdb.mp.WorkerPool;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
+import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TableModel;
 import io.questdb.test.fuzz.FuzzAddCoveringIndexOperation;
 import io.questdb.test.fuzz.FuzzDropIndexOperation;
 import io.questdb.test.fuzz.FuzzTransaction;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -49,6 +69,7 @@ import org.junit.Test;
 import java.io.File;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -150,6 +171,27 @@ public class FuzzRunnerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testApplyNonWalFailsWhenWriterColumnVersionsAreNotOnDisk() throws Exception {
+        assertMemoryLeak(() -> {
+            createTableWithAddedColumn("t", false);
+            final ObjList<FuzzTransaction> transactions = new ObjList<>();
+            final FuzzTransaction transaction = new FuzzTransaction();
+            // changes the cached records of the writer as a change that commit() does not write would
+            transaction.operationList.add((rnd, cairoEngine, writer, timestampIndex, excludedIntervals) -> {
+                changeCachedColumnTop(((TableWriter) writer).columnVersionReader().getCachedColumnVersionList());
+                return false;
+            });
+            transactions.add(transaction);
+            try {
+                newRunner().applyNonWal(transactions, "t", new Rnd());
+                Assert.fail("the check must find the writer's records missing from _cv");
+            } catch (AssertionError e) {
+                TestUtils.assertContains(e.getMessage(), "the writer's _cv records are not on disk [table=t, writer=");
+            }
+        });
+    }
+
+    @Test
     public void testApplyNonWalKeepsColumnPurgeOffWhilePlantedFailurePending() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY, 0);
         final FuzzRunner runner = newRunner();
@@ -174,14 +216,45 @@ public class FuzzRunnerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final File staleFile = createStaleColumnVersion("t", false);
             final ObjList<FuzzTransaction> transactions = new ObjList<>();
-            transactions.add(assertingTransaction(() -> Assert.assertTrue(staleFile.exists())));
-            transactions.add(assertingTransaction(() -> Assert.assertFalse(staleFile.exists())));
+            transactions.add(rolledBackTransaction(() -> Assert.assertTrue(staleFile.exists())));
+            transactions.add(rolledBackTransaction(() -> Assert.assertFalse(staleFile.exists())));
             // the first draw of the reload Rnd is false, so applyNonWal purges and reloads after every transaction
             Assert.assertFalse(new Rnd().nextBoolean());
 
             newRunner().applyNonWal(transactions, "t", new Rnd());
 
             assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
+    public void testApplyNonWalRecoversFromFailureAtEveryCallOfReopen() throws Exception {
+        // A pooled reader that fails to go passive in close() is closed and dropped from the pool. Fail each file
+        // call in turn, from the point the runner's readers hold an old txn to the end of the reopen that closes them.
+        final FuzzRunner runner = newRunner();
+        final FailureFileFacade ff = runner.getFileFacade();
+        final AtomicInteger expelledReaders = new AtomicInteger();
+        assertMemoryLeak(ff, () -> {
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_READER && event == PoolListener.EV_OUT_OF_POOL_CLOSE) {
+                    expelledReaders.incrementAndGet();
+                }
+            });
+            try {
+                final AtomicBoolean isFired = new AtomicBoolean();
+                int failAfter = 0;
+                do {
+                    failAfter++;
+                    execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO t VALUES (0, '1970-01-01')");
+                    runner.applyNonWal(reopenAfterReadersFallBehind(ff, failAfter, isFired), "t", newLaggingReloadRnd());
+                    assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n5\n");
+                    execute("DROP TABLE t");
+                } while (isFired.get());
+            } finally {
+                engine.setPoolListener(null);
+            }
+            Assert.assertTrue("no failure closed a reader", expelledReaders.get() > 0);
         });
     }
 
@@ -224,6 +297,25 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
             // no transactions: applyToWal() draws nothing, so the drains must leave applyRnd at its seeds
             Assert.assertEquals(new Rnd(7, 11).nextLong(), applyRnd.nextLong());
+        });
+    }
+
+    @Test
+    public void testApplyWalFailsWhenPooledWriterColumnVersionsAreNotOnDisk() throws Exception {
+        assertMemoryLeak(() -> {
+            createTableWithAddedColumn("t", true);
+            final FuzzRunner runner = newRunner();
+            // the drain checks the writer the WAL apply leaves in the pool, which agrees with _cv
+            runner.applyWal(new ObjList<>(), "t", 1, new Rnd());
+            try (TableWriter writer = getWriter("t")) {
+                changeCachedColumnTop(writer.columnVersionReader().getCachedColumnVersionList());
+            }
+            try {
+                runner.applyWal(new ObjList<>(), "t", 1, new Rnd());
+                Assert.fail("the check must find the pooled writer's records missing from _cv");
+            } catch (AssertionError e) {
+                TestUtils.assertContains(e.getMessage(), "the writer's _cv records are not on disk [table=t, writer=");
+            }
         });
     }
 
@@ -441,6 +533,100 @@ public class FuzzRunnerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPoolPostingSealJobReopensLogAfterFault() throws Exception {
+        // The PostingSealPurgeJob of a worker pool meets a fault planted on its log as it logs an entry: the open of the
+        // first partition of the log fails. It purges without the log, reopens the log in the same run and writes the
+        // entry back, then completes it there.
+        final FuzzRunner runner = newRunner();
+        final FailureFileFacade ff = runner.getFileFacade();
+        final String logTableName = configuration.getSystemTableNamePrefix() + "posting_seal_purge_log";
+        ff.watchTable(logTableName);
+        assertMemoryLeak(ff, () -> {
+            final TableToken token = createTable(new TableModel(configuration, "ps", PartitionBy.NONE).col("c", ColumnType.INT).timestamp("ts"));
+            final long sealTxn = writeAndSealTwice(token, "c");
+            final WorkerPool pool = new TestWorkerPool(1);
+            final PostingSealPurgeJob job = new PostingSealPurgeJob(engine);
+            pool.assign(job);
+            pool.freeOnExit(job);
+            ff.armTableFailure(logTableName, FailureFileFacade.TableFailureKind.PARTITION_OPEN, PostingSealPurgeJob.class.getName(), "persistReadyTasksDirect");
+            pool.start(LOG);
+            try (Path path = partitionPathOf(token)) {
+                final int pLen = path.size();
+                publishPostingSealPurgeTask(token, "c", sealTxn);
+                TestUtils.assertEventually(() -> {
+                    Assert.assertFalse(configuration.getFilesFacade().exists(
+                            PostingIndexUtils.valueFileName(path.trimTo(pLen), "c", TableUtils.COLUMN_NAME_TXN_NONE, sealTxn)
+                    ));
+                    assertQuery("SELECT column_name, seal_txn, completed != null done FROM '" + logTableName + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("column_name\tseal_txn\tdone\nc\t" + sealTxn + "\ttrue\n");
+                });
+            } finally {
+                pool.halt();
+            }
+            Assert.assertEquals(1, ff.getTableFailuresFired(logTableName, FailureFileFacade.TableFailureKind.PARTITION_OPEN));
+            Assert.assertEquals(0, ff.getTableFailuresFired(logTableName, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE));
+        });
+    }
+
+    @Test
+    public void testPurgeLogFaultShapesFire() throws Exception {
+        // At chance 1, each run of the column purge job of an apply plants a fault of a random kind on each purge log.
+        // Each transaction sets the clock to a month of its own, queues a purge for each purge job and runs the posting
+        // seal purge job, as a worker pool does in a fuzz run, and applyNonWal runs the column purge job after it. A
+        // job writes the purge to a new partition of its log, or reopens its log writer, which opens the last
+        // partition, before it writes the purge back: either way it opens partition files and allocates their pages,
+        // so each fault fires in the next run of its job, of either kind. Two of the 42 faults do not fire: the column
+        // purge job logs nothing in the run after the last transaction, and the next fault replaces the one planted on
+        // the posting seal purge log after the last transaction.
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY, 0);
+        final FuzzRunner runner = newRunner();
+        runner.setPurgeLogFaultProbability(1, 42L, 7L);
+        assertMemoryLeak(runner.getFileFacade(), () -> {
+            final long firstMonth = MicrosTimestampDriver.floor("2024-01-01");
+            setCurrentMicros(firstMonth);
+            final File staleFile = createStaleColumnVersion("t", false);
+            final TableToken goneToken = new TableToken("gone", "gone", null, 123, false, false, false);
+            try (PostingSealPurgeJob postingSealPurgeJob = new PostingSealPurgeJob(engine)) {
+                final ObjList<FuzzTransaction> transactions = new ObjList<>();
+                for (int i = 0; i < 20; i++) {
+                    final int month = i;
+                    transactions.add(rolledBackTransaction(() -> {
+                        setCurrentMicros(Micros.addMonths(firstMonth, month));
+                        publishColumnPurgeTask(goneToken);
+                        publishPostingSealPurgeTask(goneToken, "c", 1);
+                        postingSealPurgeJob.run();
+                    }));
+                }
+                // the first draw of the reload Rnd is false, so applyNonWal runs the column purge job after every transaction
+                Assert.assertFalse(new Rnd().nextBoolean());
+                runner.applyNonWal(transactions, "t", new Rnd());
+                // the posting seal purge job meets the fault planted last in the next month
+                setCurrentMicros(Micros.addMonths(firstMonth, 20));
+                publishPostingSealPurgeTask(goneToken, "c", 1);
+                postingSealPurgeJob.run();
+            }
+            for (boolean isPostingSealLog : new boolean[]{false, true}) {
+                final String logName = isPostingSealLog ? "posting seal purge log " : "column purge log ";
+                int plantedCount = 0;
+                int firedCount = 0;
+                for (FailureFileFacade.TableFailureKind kind : FailureFileFacade.TableFailureKind.values()) {
+                    final int kindFiredCount = runner.getFiredPurgeLogFaultCount(isPostingSealLog, kind);
+                    Assert.assertTrue(logName + kind, kindFiredCount > 0);
+                    plantedCount += runner.getPlantedPurgeLogFaultCount(isPostingSealLog, kind);
+                    firedCount += kindFiredCount;
+                }
+                Assert.assertEquals(logName, 21, plantedCount);
+                Assert.assertEquals(logName, 20, firedCount);
+            }
+            // the faults of the logs leave the purges and the table intact
+            Assert.assertFalse(staleFile.exists());
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
     public void testPurgePartitionReadersUseRetries() throws Exception {
         assertMemoryLeak(() -> {
             createWalTable("purge");
@@ -576,15 +762,11 @@ public class FuzzRunnerTest extends AbstractCairoTest {
         Assert.assertEquals(expectedCancellableCalls, fuzzer.cancellableCalls.get());
     }
 
-    // a transaction that checks the assertion when it applies, and rolls back
-    private static FuzzTransaction assertingTransaction(Runnable assertion) {
-        final FuzzTransaction transaction = new FuzzTransaction();
-        transaction.operationList.add((rnd, cairoEngine, writer, timestampIndex, excludedIntervals) -> {
-            assertion.run();
-            return false;
-        });
-        transaction.rollback = true;
-        return transaction;
+    // moves the column top of the last record, the one ADD COLUMN gave the partition it was added at
+    private static void changeCachedColumnTop(LongList records) {
+        final int columnTopIndex = records.size() - ColumnVersionReader.BLOCK_SIZE + ColumnVersionReader.COLUMN_TOP_OFFSET;
+        Assert.assertNotEquals(ColumnVersionReader.COL_TOP_DEFAULT_PARTITION, records.getQuick(records.size() - ColumnVersionReader.BLOCK_SIZE));
+        records.setQuick(columnTopIndex, records.getQuick(columnTopIndex) + 1);
     }
 
     // A reader pins the first version of x while UPDATE replaces it, so the writer queues its purge instead of
@@ -608,6 +790,96 @@ public class FuzzRunnerTest extends AbstractCairoTest {
         return staleFile;
     }
 
+    // the default partition of a non-partitioned table, created
+    private static Path partitionPathOf(TableToken token) {
+        final Path path = new Path().of(configuration.getDbRoot()).concat(token.getDirName());
+        TableUtils.setPathForNativePartition(path, ColumnType.TIMESTAMP_MICRO, PartitionBy.NONE, 0L, -1L);
+        configuration.getFilesFacade().mkdirs(path.slash(), configuration.getMkDirMode());
+        return path;
+    }
+
+    // queues the purge of a column version of a table, which the column purge job completes at once when the table does
+    // not exist
+    private static void publishColumnPurgeTask(TableToken token) {
+        final MPSequence pubSeq = engine.getMessageBus().getColumnPurgePubSeq();
+        long cursor;
+        while ((cursor = pubSeq.next()) == -2) {
+            Os.pause();
+        }
+        Assert.assertTrue("purge queue must accept the task", cursor >= 0);
+        try {
+            final ColumnPurgeTask task = engine.getMessageBus().getColumnPurgeQueue().get(cursor);
+            task.of(token, "c", token.getTableId(), 0, ColumnType.INT, IndexType.NONE, ColumnType.TIMESTAMP_MICRO, PartitionBy.NONE, 1);
+            task.appendColumnInfo(1, 0, -1);
+        } finally {
+            pubSeq.done(cursor);
+        }
+    }
+
+    // queues the purge of a superseded sealed generation of the POSTING index of colName
+    private static void publishPostingSealPurgeTask(TableToken token, String colName, long sealTxn) {
+        final MPSequence pubSeq = engine.getMessageBus().getPostingSealPurgePubSeq();
+        long cursor;
+        while ((cursor = pubSeq.next()) == -2) {
+            Os.pause();
+        }
+        Assert.assertTrue("purge queue must accept the task", cursor >= 0);
+        try {
+            engine.getMessageBus().getPostingSealPurgeQueue().get(cursor).of(
+                    token, colName, TableUtils.COLUMN_NAME_TXN_NONE, sealTxn, 0L, -1L, PartitionBy.NONE, ColumnType.TIMESTAMP_MICRO, 0L, 1L
+            );
+        } finally {
+            pubSeq.done(cursor);
+        }
+    }
+
+    // a transaction that runs the step of the test when it applies, and rolls back
+    private static FuzzTransaction rolledBackTransaction(Runnable step) {
+        final FuzzTransaction transaction = new FuzzTransaction();
+        transaction.operationList.add((rnd, cairoEngine, writer, timestampIndex, excludedIntervals) -> {
+            step.run();
+            return false;
+        });
+        transaction.rollback = true;
+        return transaction;
+    }
+
+    // writes a POSTING index of colName in the default partition and seals it twice, returning the superseded sealTxn
+    private static long writeAndSealTwice(TableToken token, String colName) {
+        try (Path path = partitionPathOf(token)) {
+            final int pLen = path.size();
+            final long supersededSealTxn;
+            try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, colName, TableUtils.COLUMN_NAME_TXN_NONE)) {
+                for (int i = 0; i < 8; i++) {
+                    writer.add(i % 4, i);
+                }
+                writer.setMaxValue(7);
+                writer.commit();
+                writer.seal();
+                supersededSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(
+                        configuration.getFilesFacade(),
+                        PostingIndexUtils.keyFileName(path.trimTo(pLen), colName, TableUtils.COLUMN_NAME_TXN_NONE)
+                );
+                path.trimTo(pLen);
+                for (int i = 8; i < 16; i++) {
+                    writer.add(i % 4, i);
+                }
+                writer.setMaxValue(15);
+                writer.commit();
+                writer.seal();
+            }
+            return supersededSealTxn;
+        }
+    }
+
+    private void createTableWithAddedColumn(String tableName, boolean isWal) throws Exception {
+        execute("CREATE TABLE " + tableName + " (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + (isWal ? "WAL" : "BYPASS WAL"));
+        execute("INSERT INTO " + tableName + " VALUES (1, '2024-01-01T00:00:00Z')");
+        // a column top record for 2024-01-01, which holds a row without y
+        execute("ALTER TABLE " + tableName + " ADD COLUMN y INT");
+        drainWalQueue();
+    }
+
     private void createWalTable(String tableName) throws Exception {
         execute("CREATE TABLE " + tableName + " (sym SYMBOL, str STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
     }
@@ -628,10 +900,64 @@ public class FuzzRunnerTest extends AbstractCairoTest {
         return retryingFuzzer;
     }
 
+    // reload probability 0.25: the readers keep their txn after the first transaction and reload after every later one
+    private static Rnd newLaggingReloadRnd() {
+        return new Rnd() {
+            private int doubleDraws;
+
+            @Override
+            public boolean nextBoolean() {
+                return true;
+            }
+
+            @Override
+            public double nextDouble() {
+                return doubleDraws++ == 0 ? 0.9 : 0.0;
+            }
+        };
+    }
+
     private FuzzRunner newRunner() {
         final FuzzRunner runner = new FuzzRunner();
         runner.withDb(engine, sqlExecutionContext);
         return runner;
+    }
+
+    // The first transaction adds partitions and reads its own txn, so closing the runner's readers of the older txn
+    // extends their _txn mapping, then arms the failure. The second reopens the table. The last one reports whether
+    // the failure fired before it and disarms it.
+    private static ObjList<FuzzTransaction> reopenAfterReadersFallBehind(FailureFileFacade ff, int failAfter, AtomicBoolean isFired) {
+        final ObjList<FuzzTransaction> transactions = new ObjList<>();
+        final FuzzTransaction growTransaction = new FuzzTransaction();
+        // a failure in the commit after the operation runs the transaction again
+        final AtomicBoolean isGrown = new AtomicBoolean();
+        growTransaction.operationList.add((rnd, cairoEngine, writer, timestampIndex, excludedIntervals) -> {
+            if (isGrown.compareAndSet(false, true)) {
+                for (int day = 1; day <= 4; day++) {
+                    final TableWriter.Row row = writer.newRow(day * Micros.DAY_MICROS);
+                    row.putInt(0, day);
+                    row.append();
+                }
+                writer.commit();
+                try (TableReader reader = cairoEngine.getReader("t")) {
+                    Assert.assertEquals(5, reader.size());
+                }
+                ff.setToFailAfterOnCurrentThread(failAfter);
+            }
+            return false;
+        });
+        transactions.add(growTransaction);
+        final FuzzTransaction reopenTransaction = new FuzzTransaction();
+        reopenTransaction.reopenTable = true;
+        transactions.add(reopenTransaction);
+        final FuzzTransaction endTransaction = new FuzzTransaction();
+        endTransaction.operationList.add((rnd, cairoEngine, writer, timestampIndex, excludedIntervals) -> {
+            isFired.set(ff.getOsCallsCount() <= 0);
+            ff.setToFailAfterOnCurrentThread(Integer.MAX_VALUE);
+            return false;
+        });
+        transactions.add(endTransaction);
+        return transactions;
     }
 
     // Counts every open the harness routes through the retry helper, along with the policy each caller

@@ -152,6 +152,13 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     Decimal64 getDecimal64();
 
+    /**
+     * Returns the resources of the execution that runs on this context, or null when none runs.
+     */
+    default @Nullable SqlExecutionResources getExecutionResources() {
+        return null;
+    }
+
     default @Nullable ExecutionState getExecutionState() {
         return null;
     }
@@ -221,11 +228,15 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     Rnd getRandom();
 
     default TableReader getReader(TableToken tableToken, long version) {
-        return getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     default TableReader getReader(TableToken tableToken) {
-        return getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     /**
@@ -475,16 +486,18 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     /**
      * Returns whether a factory may keep the plan choices that its compile took from the tables'
      * row counts after the tables change size. A context that runs a factory which no holder
-     * compiles again, such as a queued export, tolerates the change: a fused GROUP BY over a hash
-     * join then keeps its compile-time build side and key table presizing, which cost memory and
-     * never change the rows, instead of throwing {@link TableReferenceOutOfDateException} to ask
-     * for a recompile. A RIGHT join that took the fused plan while the table before it held no
-     * more rows than the table after it therefore keeps building the table before it, however
-     * large that table grows.
+     * compiles again tolerates the change: a fused GROUP BY over a hash join then keeps its
+     * compile-time build side and key table presizing, which cost memory and never change the
+     * rows, instead of throwing {@link TableReferenceOutOfDateException} to ask for a recompile.
+     * A RIGHT join that took the fused plan while the table before it held no more rows than the
+     * table after it therefore keeps building the table before it, however large that table
+     * grows.
      */
     default boolean isTableRowCountChangeTolerated() {
         return false;
     }
+
+    boolean isStreamGroupByEnabled();
 
     boolean isTimestampRequired();
 
@@ -493,6 +506,22 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     boolean isValidationOnly();
+
+    /**
+     * Whether the current compile derives an ordinary view's metadata, at CREATE, ALTER or
+     * recompilation. PIVOT IN subqueries execute now and must also work without the caller later.
+     */
+    default boolean isViewCompile() {
+        return false;
+    }
+
+    /**
+     * Whether this compile is inside a PIVOT IN subquery that derives an ordinary view's metadata.
+     * Unlike the rest of the view's SELECT, its functions execute during detached recompilation.
+     */
+    default boolean isViewMetadataSubquery() {
+        return false;
+    }
 
     boolean isWalApplication();
 
@@ -600,6 +629,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void setLiveViewCompile(boolean value) {
     }
 
+    default void setExecutionResources(@Nullable SqlExecutionResources resources) {
+    }
+
     /**
      * Stashes the active per-workload memory tracker on this context. Set at
      * workload start by the entry point that called
@@ -666,6 +698,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         }
     }
 
+    void setStreamGroupByEnabled(boolean isEnabled);
+
     // For a materialized view refresh, the compiler reports whether the SELECT it has just parsed has a wildcard
     // in its top-level select list, before the optimiser expands it. The refresh compares the query's column
     // names with the view's only then: without a wildcard the query text fixes what every column computes, and
@@ -674,6 +708,12 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     void setUseSimpleCircuitBreaker(boolean value);
+
+    default void setViewCompile(boolean value) {
+    }
+
+    default void setViewMetadataSubquery(boolean value) {
+    }
 
     default boolean shouldLogSql() {
         return true;

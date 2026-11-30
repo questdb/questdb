@@ -40,15 +40,14 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
-import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.PurgingOperator;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
@@ -154,6 +153,63 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
                     "the STARTUP_ONLY replay deleted the re-created live generation: " + generationZero,
                     generationZero.exists()
             );
+            assertDayResolvesItsPieces(tt);
+        });
+    }
+
+    /**
+     * The purge log fails while a retire note for generation 0 waits in it, and the job writes the note back to the
+     * log. The run that takes the note completes the written-back row and leaves the first row pending, which a
+     * restart replays. The note retired an older incarnation of generation 0, which a later commit re-created: the
+     * replay must leave the live file alone, as the run did.
+     */
+    @Test
+    public void testAReusedGenerationZeroSurvivesTheReplayOfAWrittenBackNote() throws Exception {
+        final AtomicBoolean isLogOpenFailureArmed = new AtomicBoolean();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (isLogOpenFailureArmed.get()
+                        && Utf8s.containsAscii(name, "column_versions_purge_log")
+                        && Utf8s.endsWithAscii(name, Files.SEPARATOR + "ts.d")
+                        && isLogOpenFailureArmed.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(() -> {
+            setCurrentMicros(0);
+            final TableToken tt = buildNearFullGenerationZero();
+            final File generationZero = geometryFileOfDay(0);
+            Assert.assertTrue("fixture wrote no generation-0 file", generationZero.exists());
+            final long firstWriterTxn = firstWriterTxnOfGeneration(0);
+            final String logTableName;
+            try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {
+                logTableName = purgeJob.getLogTableName();
+                // the log takes the stale note, which the job tries a retry delay later
+                queueRetiredGeometryGeneration(tt, 0, firstWriterTxn - 1);
+                purgeJob.run();
+                // the note of generation 1, which has no file, goes to a new month of the log, whose first partition
+                // file fails to open once: the job reopens the log and writes both notes back
+                setCurrentMicros(45 * Micros.DAY_MICROS);
+                isLogOpenFailureArmed.set(true);
+                queueRetiredGeometryGeneration(tt, 1, firstWriterTxn);
+                purgeJob.run();
+                Assert.assertFalse("the log open did not fail", isLogOpenFailureArmed.get());
+            }
+            Assert.assertTrue("BAU processing deleted the re-created live generation: " + generationZero, generationZero.exists());
+            assertQuery("SELECT count(), count(completed) FROM '" + logTableName + "' WHERE column_name = '"
+                    + TableUtils.PARTITION_GEOMETRY_FILE_NAME + "' AND column_version = 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tcount1\n2\t1\n");
+            engine.releaseInactive();
+            try (ColumnPurgeJob replay = new ColumnPurgeJob(engine)) {
+                Assert.assertEquals(0, replay.getOutstandingPurgeTasks());
+            }
+            Assert.assertTrue("the replay deleted the re-created live generation: " + generationZero, generationZero.exists());
             assertDayResolvesItsPieces(tt);
         });
     }
@@ -312,11 +368,10 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
      * partition it failed on - it does NOT silently overwrite one. Emptying a single generation's file is enough for
      * the very same publish to succeed, which is what keeps a stray file from costing a generation permanently.
      * <p>
-     * The exception is the last resort for a publish site that cannot rewrite the directory - the compaction, squash
-     * and trim sites in {@code TableWriter}, none of which can start a chain, so only a size-cap rotation reaches it
-     * there. The COMMIT path no longer does: see
-     * {@link #testEveryGenerationHoldingARecordRewritesTheDayIntoAFreshVersion}. So the publish is driven directly,
-     * off the same fixture, rather than through an apply that now recovers.
+     * The exception is the last resort for a publish whose caller did not ask first. The commit path asks, see
+     * {@link #testEveryGenerationHoldingARecordRewritesTheDayIntoAFreshVersion}, and so do the compaction, squash and
+     * split removal sites in {@code TableWriter}. So the publish is driven directly, off the same fixture, rather than
+     * through an apply that now recovers.
      */
     @Test
     public void testEveryGenerationHoldingARecordFailsAPublishThatCannotRewriteTheDirectory() throws Exception {
@@ -864,7 +919,7 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
                     reader.getTxFile().isPartitionComposite(reader.getTxFile().getPartitionIndex(DAY_03))
             );
         }
-        plantFakeGeometryRecordNearFileLimit("x", DAY_03, 0);
+        NearFullGeometryFixture.plantCommittedRecord(engine, "x", DAY_03, 0);
         return tt;
     }
 
@@ -1174,38 +1229,6 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
         final File emptyGeneration = geometryFileOfDay(generation);
         Assert.assertTrue("generation " + generation + " already has a file", emptyGeneration.createNewFile());
         Assert.assertEquals("planted generation " + generation + " is not empty", 0, emptyGeneration.length());
-    }
-
-    /**
-     * Plants a byte-identical copy of the day's currently-committed {@code _geometry} record 8 bytes short of {@link
-     * PartitionGeometryFile#MAX_FILE_SIZE} - a sparse write, not 100MB of real I/O - and re-points {@code _txn}'s
-     * geometry ref at that copy, so the next commit sees a genuinely near-full generation. Same fake-up as {@code
-     * O3PartitionPreSplitTest.plantFakeGeometryRecordNearFileLimit}.
-     */
-    private static void plantFakeGeometryRecordNearFileLimit(String tableName, long partitionTs, int fakeGeneration) throws Exception {
-        try (TableWriter writer = getWriter(tableName)) {
-            final TxWriter tx = writer.getTxWriter();
-            final int partitionIndex = tx.getPartitionIndex(partitionTs);
-            final long committedRef = tx.getGeometryRef(partitionIndex);
-            Assert.assertTrue("partition is not composite ahead of the fake-up", tx.isPartitionComposite(partitionIndex));
-            final int realGeneration = TxReader.geometryGeneration(committedRef);
-            final long realOffset = TxReader.geometryOffset(committedRef);
-            final long partitionNameTxn = tx.getPartitionNameTxn(partitionIndex);
-
-            final long fakeOffset = PartitionGeometryFile.MAX_FILE_SIZE - 8;
-            final FilesFacade geometryFf = configuration.getFilesFacade();
-            try (Path path = new Path()) {
-                path.of(configuration.getDbRoot()).concat(writer.getTableToken());
-                TableUtils.setPathForNativePartition(path, ColumnType.TIMESTAMP, PartitionBy.DAY, partitionTs, partitionNameTxn);
-                try (PartitionGeometryFile geometryFile = new PartitionGeometryFile(MemoryTag.NATIVE_TABLE_WRITER)) {
-                    geometryFile.read(geometryFf, path, realGeneration, realOffset);
-                    geometryFile.append(geometryFf, path, fakeGeneration, fakeOffset, configuration.getCommitMode());
-                }
-            }
-
-            writer.setPartitionGeometryRefForTest(partitionTs, TxReader.packGeometryRef(fakeGeneration, fakeOffset));
-            tx.commit(new ObjList<>());
-        }
     }
 
     /**

@@ -196,6 +196,7 @@ public class SqlOptimiser implements Mutable {
     private final CharSequenceObjHashMap<ExpressionNode> constNameToNode = new CharSequenceObjHashMap<>();
     private final CharSequenceObjHashMap<CharSequence> constNameToToken = new CharSequenceObjHashMap<>();
     private final ObjectPool<JoinContext> contextPool;
+    private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
     private final FunctionParser functionParser;
@@ -265,6 +266,9 @@ public class SqlOptimiser implements Mutable {
     // lazily to the deepest wrapper nesting seen and is never shrunk.
     private final ObjList<SubsampleNameScope> subsampleNameScopes = new ObjList<>();
     private final ObjList<RecordCursorFactory> tableFactoriesInFlight = new ObjList<>();
+    // What the creation of each entry of tableFactoriesInFlight recorded instead of rejecting, at the same
+    // index, or null, see checkDeferredViewMetadataRequirements().
+    private final ObjList<SqlExecutionRequirements> tableFactoryDeferredRequirementsInFlight = new ObjList<>();
     // The model each entry of tableFactoriesInFlight hangs on, at the same index. A factory that is
     // still its model's table name function has no owner yet: code generation detaches the ones it
     // takes over.
@@ -312,6 +316,9 @@ public class SqlOptimiser implements Mutable {
     private boolean hasOptimiserAndOffsets;
     // True when the execution-order anchors are valid (ordered join models are a full permutation).
     private boolean isNullingExecOrderValid;
+    // Whether the optimiser optimises a sub-query nested in a PIVOT IN subquery that derives an ordinary
+    // view's metadata, see optimiseExpressionModels()
+    private boolean isViewMetadataCheckDeferred;
     private OperatorExpression opAnd;
     private OperatorExpression opGeq;
     private OperatorExpression opLt;
@@ -452,6 +459,7 @@ public class SqlOptimiser implements Mutable {
         hasNonEquiNullingJoin = false;
         hasOptimiserAndOffsets = false;
         isNullingExecOrderValid = false;
+        isViewMetadataCheckDeferred = false;
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
@@ -462,7 +470,9 @@ public class SqlOptimiser implements Mutable {
         tempCursorAliases.clear();
         tempCursorAliasSequenceMap.clear();
         tableFactoriesInFlight.clear();
+        tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
+        deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
         groupingSetBareKeyQualifiedForms.clear();
@@ -792,6 +802,21 @@ public class SqlOptimiser implements Mutable {
         };
     }
 
+    private static boolean hasTimeSeriesJoin(IQueryModel model) {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            switch (joinModels.getQuick(i).getJoinType()) {
+                case IQueryModel.JOIN_ASOF:
+                case IQueryModel.JOIN_LT:
+                case IQueryModel.JOIN_SPLICE:
+                case IQueryModel.JOIN_WINDOW:
+                case IQueryModel.JOIN_HORIZON:
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns true for join types that NULL-extend the master (left) side: SPLICE, FULL OUTER and
      * RIGHT OUTER, plus the JOIN_CROSS_RIGHT / JOIN_CROSS_FULL variants {@code homogenizeCrossJoins}
@@ -829,6 +854,16 @@ public class SqlOptimiser implements Mutable {
         return model.getTimestamp() != null
                 && model.getOrderBy().size() == 1
                 && Chars.equals(model.getOrderBy().getQuick(0).token, model.getTimestamp().token);
+    }
+
+    private static boolean isPivotInSubquery(IQueryModel model, ExpressionNode node) {
+        final ObjList<PivotForColumn> columns = model.getPivotForColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getSelectSubqueryExpr() == node) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether the model reads the table through the view it was expanded from. The view lends its authority
@@ -2632,6 +2667,20 @@ public class SqlOptimiser implements Mutable {
         return current;
     }
 
+    // The optimiser creates the cursor factories of a sub-query nested in a view's PIVOT IN subquery before it knows
+    // whether the subquery's plan keeps the sub-query, which it does not for one in a column that nothing reads. So
+    // it records what such a factory may not run instead of rejecting it, see optimiseExpressionModels(). Code
+    // generation detaches the factories it takes into the plan from their models, see tableFactoryModelsInFlight:
+    // once it has generated the subquery's plan, this rejects the ones the plan reads, before their cursors open.
+    private void checkDeferredViewMetadataRequirements() throws SqlException {
+        for (int i = 0, n = tableFactoryDeferredRequirementsInFlight.size(); i < n; i++) {
+            final SqlExecutionRequirements requirements = tableFactoryDeferredRequirementsInFlight.getQuick(i);
+            if (requirements != null && tableFactoryModelsInFlight.getQuick(i).getTableNameFunction() != tableFactoriesInFlight.getQuick(i)) {
+                requirements.checkViewMetadataSubquery();
+            }
+        }
+    }
+
     private boolean checkForChildAggregates(ExpressionNode node) {
         sqlNodeStack.clear();
         while (node != null) {
@@ -3527,6 +3576,15 @@ public class SqlOptimiser implements Mutable {
                 throw SqlException.$(timestamp.position, "not a TIMESTAMP");
             }
         }
+    }
+
+    private void copyTableScan(IQueryModel from, IQueryModel to) {
+        to.setTableNameExpr(from.getTableNameExpr());
+        to.setMetadataVersion(from.getMetadataVersion());
+        to.setModelType(from.getModelType());
+        to.setTimestamp(from.getTimestamp());
+        to.setWhereClause(from.getWhereClause());
+        to.copyColumnsFrom(from, queryColumnPool, expressionNodePool);
     }
 
     private CharSequence createColumnAlias(CharSequence name, IQueryModel model, boolean nonLiteral) {
@@ -6602,24 +6660,10 @@ public class SqlOptimiser implements Mutable {
         if (isLatestKeyLiteral(value)) {
             return true;
         }
-        if (!isBindAllowed || value == null || value.type != BIND_VARIABLE
-                || executionContext.getBindVariableService() == null) {
+        if (!isBindAllowed || value == null || value.type != BIND_VARIABLE) {
             return false;
         }
-        Function bind;
-        if (Chars.startsWith(value.token, ':')) {
-            bind = executionContext.getBindVariableService().getFunction(value.token);
-        } else {
-            try {
-                int index = Numbers.parseInt(value.token, 1, value.token.length());
-                if (index < 1) {
-                    return false;
-                }
-                bind = executionContext.getBindVariableService().getFunction(index - 1);
-            } catch (NumericException e) {
-                return false;
-            }
-        }
+        final Function bind = SqlUtil.getBindVariableFunction(executionContext.getBindVariableService(), value.token);
         if (bind == null || (bind.getType() != ColumnType.STRING && bind.getType() != ColumnType.VARCHAR)) {
             return false;
         }
@@ -8030,7 +8074,8 @@ public class SqlOptimiser implements Mutable {
             try (TableReader reader = executionContext.getReader(tableToken)) {
                 enumerateColumns(model, reader.getMetadata());
             } catch (EntryLockedException e) {
-                throw SqlException.position(tableNamePosition).put("table is locked: ").put(tableToken.getTableName());
+                // Keep the SQL error contract while letting the view compiler identify a table lock.
+                throw SqlException.position(tableNamePosition).put("table is locked: ").put(tableToken.getTableName()).setTableLocked(true);
             } catch (CairoException e) {
                 if (e.isOutOfMemory() || e.isTableDoesNotExist()) {
                     throw e;
@@ -8179,6 +8224,18 @@ public class SqlOptimiser implements Mutable {
                     // the joins, the query model will be set to null.
                     if (node.queryModel != null) {
                         node.tableFunctionView = executionContext.getTableFunctionView();
+                        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+                        final boolean wasViewMetadataCheckDeferred = isViewMetadataCheckDeferred;
+                        if (executionContext.isViewCompile() && isPivotInSubquery(model, node)) {
+                            // Optimising instantiates functions too, before preparePivotForSelectSubquery
+                            // opens their cursors. Reject caller-dependent ones before either can run.
+                            executionContext.setViewMetadataSubquery(true);
+                            isViewMetadataCheckDeferred = false;
+                        } else if (wasViewMetadataSubquery) {
+                            // A sub-query nested in the PIVOT IN subquery runs only if the subquery's plan
+                            // keeps it, see checkDeferredViewMetadataRequirements()
+                            isViewMetadataCheckDeferred = true;
+                        }
                         final boolean outerViewText = optimisingViewText;
                         optimisingViewText = viewText;
                         final IQueryModel optimised;
@@ -8186,6 +8243,8 @@ public class SqlOptimiser implements Mutable {
                             optimised = optimise(node.queryModel, executionContext, sqlParserCallback);
                         } finally {
                             optimisingViewText = outerViewText;
+                            executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+                            isViewMetadataCheckDeferred = wasViewMetadataCheckDeferred;
                         }
                         if (optimised != node.queryModel) {
                             node.queryModel = optimised;
@@ -8449,12 +8508,17 @@ public class SqlOptimiser implements Mutable {
         final int previousRequirementPosition = viewNameExpr != null
                 ? functionParser.enterExecutionRequirementPosition(viewNameExpr.position)
                 : -1;
+        // a factory created for a sub-query nested in a view's PIVOT IN subquery records what the subquery may not
+        // run, rather than rejecting it, see checkDeferredViewMetadataRequirements()
+        final SqlExecutionRequirements deferredRequirements = isViewMetadataCheckDeferred ? deferredRequirementsPool.next() : null;
+        final SqlExecutionRequirements previousDeferredRequirements = functionParser.deferViewMetadataChecks(deferredRequirements);
         try {
             if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_SHOW) {
                 final RecordCursorFactory showFactory = createShowFactory(functionParser, model, executionContext, sqlParserCallback, path);
                 model.setTableNameFunction(showFactory);
                 // like a table function's, owned by nothing until code generation takes it over
                 tableFactoriesInFlight.add(showFactory);
+                tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
                 tableFactoryModelsInFlight.add(model);
             } else {
                 // if we haven't initialised the model, initialise it
@@ -8462,10 +8526,12 @@ public class SqlOptimiser implements Mutable {
                     final RecordCursorFactory tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
                     model.setTableNameFunction(tableFactory);
                     tableFactoriesInFlight.add(tableFactory);
+                    tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
                     tableFactoryModelsInFlight.add(model);
                 }
             }
         } finally {
+            functionParser.deferViewMetadataChecks(previousDeferredRequirements);
             if (viewNameExpr != null) {
                 functionParser.restoreExecutionRequirementPosition(previousRequirementPosition);
             }
@@ -8564,17 +8630,32 @@ public class SqlOptimiser implements Mutable {
                 }
             }
 
+            // A function written in a view surfaces its execution requirements at the name of the outermost view in
+            // the compiled SQL, see FunctionParser.enterExecutionRequirementPosition(). optimiseExpressionModels()
+            // enters that name while it optimises a sub-query of a view; otherwise this PIVOT carries the name of
+            // the view it is expanded from, if any.
+            final ExpressionNode viewNameExpr = model.getViewNameExpr();
+            final int enteredRequirementPosition = functionParser.getExecutionRequirementPosition();
+            final int requirementPosition = enteredRequirementPosition > -1
+                    ? enteredRequirementPosition
+                    : viewNameExpr != null ? viewNameExpr.position : -1;
+
             for (int i = 0, n = pivotForColumns.size(); i < n; i++) {
                 PivotForColumn pivotForColumn = pivotForColumns.getQuick(i);
                 if (!pivotForColumn.isValueList()) {
                     ExpressionNode subQueryNode = pivotForColumn.getSelectSubqueryExpr();
                     assert subQueryNode != null;
                     assert compiler != null;
+                    // Code generation creates the sub-query's scalar functions after optimiseExpressionModels()
+                    // has left the sub-query, so a view compile flags the sub-query again for them.
+                    final boolean wasViewMetadataSubquery = sqlExecutionContext.isViewMetadataSubquery();
+                    sqlExecutionContext.setViewMetadataSubquery(wasViewMetadataSubquery || sqlExecutionContext.isViewCompile());
                     // The borrowed compiler did not parse this model, so it must not retry: a retry
                     // re-parses its lexer, which holds the statement it compiled last. When a table
                     // the sub-query reads goes out of date, the exception propagates to whatever
                     // compiles this statement, which holds the statement's text and can retry it.
                     try (RecordCursorFactory inListFactory = compiler.generateSelectWithoutRetries(subQueryNode.queryModel, sqlExecutionContext, true)) {
+                        checkDeferredViewMetadataRequirements();
                         final RecordMetadata inListMetadata = inListFactory.getMetadata();
                         final int columnCount = inListMetadata.getColumnCount();
                         if (columnCount != 1) {
@@ -8634,6 +8715,15 @@ public class SqlOptimiser implements Mutable {
                         if (valueCount == 0) {
                             throw SqlException.$(subQueryNode.position, "PIVOT IN subquery returned empty result set");
                         }
+                    } catch (SqlException e) {
+                        // The borrowed compiler sees the sub-query only, so it reports a function that a view's
+                        // definition writes at its position in that definition, not in the compiled SQL.
+                        if (e.isFunctionNotAllowed() && requirementPosition > -1) {
+                            e.setPosition(requirementPosition);
+                        }
+                        throw e;
+                    } finally {
+                        sqlExecutionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
                     }
                     pivotForColumn.setSelectSubqueryExpr(null);
                     pivotForColumn.setIsValueList(true);
@@ -9072,6 +9162,24 @@ public class SqlOptimiser implements Mutable {
                 jm2.setAllowPropagationOfOrderByAdvice(false);
             }
         }
+        // time series joins require ascending timestamp order, external advice must not
+        // influence them, especially passing INVARIANT mnemonic is dangerous,
+        // because existing ordering might be omitted
+        if (hasTimeSeriesJoin(jm1)) {
+            optimiseOrderBy(jm1, OrderByMnemonic.ORDER_BY_UNKNOWN);
+            return;
+        }
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
+            if (jm1.getAllowPropagationOfOrderByAdvice()) {
+                jm1.setOrderByAdviceMnemonic(orderByMnemonic);
+                jm1.getOrderByAdvice().clear();
+                jm1.getOrderByDirectionAdvice().clear();
+            } else {
+                orderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
+            }
+            optimiseOrderBy(jm1, orderByMnemonic);
+            return;
+        }
         // placeholder for prefix-stripped advice
         ObjList<ExpressionNode> advice;
         // Check if the orderByAdvice has names qualified by table names i.e 't1.ts' versus 'ts'
@@ -9098,24 +9206,7 @@ public class SqlOptimiser implements Mutable {
         }
         // order by advice is pushable, so now we copy it and strip the table prefix
         advice = duplicateAdviceAndTakeSuffix();
-        // if there's a join, we need to handle it differently.
-        if (jm2 != null) {
-            final int joinType = jm2.getJoinType();
-            switch (joinType) {
-                case IQueryModel.JOIN_ASOF:
-                case IQueryModel.JOIN_LT:
-                    // asof joins required ascending timestamp order, external advice must not
-                    // influence them, especially passing INVARIANT mnemonic is dangerous,
-                    // because existing ordering might be omitted
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
-                    break;
-                default:
-                    orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
-            }
-        } else {
-            // fallback to copy the advice to primary
-            orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
-        }
+        orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
         // recursive call
         optimiseOrderBy(jm1, orderByMnemonic);
     }
@@ -9168,11 +9259,7 @@ public class SqlOptimiser implements Mutable {
             if (nested.hasSharedRefs()) {
                 // nested is shared — create new model referencing same table
                 target = queryModelPool.next();
-                target.setTableNameExpr(nested.getTableNameExpr());
-                target.setModelType(nested.getModelType());
-                target.setTimestamp(nested.getTimestamp());
-                target.setWhereClause(nested.getWhereClause());
-                target.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                copyTableScan(nested, target);
                 for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
                     target.addOrderBy(nested.getOrderBy().get(i), nested.getOrderByDirection().get(i));
                 }
@@ -10864,11 +10951,7 @@ public class SqlOptimiser implements Mutable {
                 // nested is shared — create a new model with reversed ORDER BY
                 // referencing the same table, leave nested untouched
                 IQueryModel reversedNested = queryModelPool.next();
-                reversedNested.setTableNameExpr(nested.getTableNameExpr());
-                reversedNested.setModelType(nested.getModelType());
-                reversedNested.setTimestamp(nested.getTimestamp());
-                reversedNested.setWhereClause(nested.getWhereClause());
-                reversedNested.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                copyTableScan(nested, reversedNested);
 
                 for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
                     int orderDirection = nested.getOrderByDirection().get(i) == IQueryModel.ORDER_DIRECTION_DESCENDING
@@ -14946,11 +15029,7 @@ public class SqlOptimiser implements Mutable {
                 if (nested.hasSharedRefs()) {
                     newNested.setNestedModel(nested);
                 } else {
-                    newNested.setTableNameExpr(nested.getTableNameExpr());
-                    newNested.setModelType(nested.getModelType());
-                    newNested.setTimestamp(nested.getTimestamp());
-                    newNested.setWhereClause(nested.getWhereClause());
-                    newNested.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                    copyTableScan(nested, newNested);
                 }
                 model.setNestedModel(newNested);
             }
@@ -16369,8 +16448,14 @@ public class SqlOptimiser implements Mutable {
             final CharSequence objectDisclosingStatement = getObjectDisclosingStatement(model.getShowKind());
             if (objectDisclosingStatement != null) {
                 // a materialized or live view may store what the statement lists only on the terms
-                // of a function that does so, see SqlExecutionRequirements.DISCLOSES_OBJECTS
-                functionParser.addObjectDisclosingStatement(model.getModelPosition(), objectDisclosingStatement, executionContext);
+                // of a function that does so, see SqlExecutionRequirements.DISCLOSES_OBJECTS, and
+                // the parser callback adds what its own factory for the statement requires
+                functionParser.addStatementRequirements(
+                        model.getModelPosition(),
+                        objectDisclosingStatement,
+                        SqlExecutionRequirements.DISCLOSES_OBJECTS | sqlParserCallback.getShowExecutionRequirements(model),
+                        executionContext
+                );
             }
             showFactory = generateShowFactory(model, executionContext, sqlParserCallback, path);
         } finally {
@@ -16697,6 +16782,7 @@ public class SqlOptimiser implements Mutable {
             }
         }
         tableFactoriesInFlight.clear();
+        tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
         return failure;
     }

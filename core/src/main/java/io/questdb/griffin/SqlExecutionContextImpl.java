@@ -99,6 +99,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean clockUseNow = false;
     private boolean cloneSymbolTables;
     private boolean containsSecret;
+    private SqlExecutionResources executionResources;
     private CharSequence expiryMaterializingViewName;
     private TableToken expiryRawReadTable;
     private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
@@ -106,6 +107,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGeneration;
     private long intervalPlanGenerationCounter;
     private boolean isMetadataProbe;
+    private boolean isViewCompile;
+    private boolean isViewMetadataSubquery;
     private int jitMode;
     private boolean liveViewCompile;
     private MemoryTracker memoryTracker;
@@ -128,6 +131,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private Rnd random;
     private ResourcePoolSupervisor<TableReader> readerPoolSupervisor;
     private long requestFd = -1;
+    private boolean streamGroupByEnabled;
     private TableFunctionView tableFunctionView;
     private boolean useSimpleCircuitBreaker;
     private boolean validationOnly = false;
@@ -154,6 +158,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         parallelWindowJoinEnabled = cairoConfiguration.isSqlParallelWindowJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelReadParquetEnabled = cairoConfiguration.isSqlParallelReadParquetEnabled() && sharedQueryWorkerCount > 0;
         parquetRowGroupPruningEnabled = cairoConfiguration.isSqlParquetRowGroupPruningEnabled();
+        streamGroupByEnabled = cairoConfiguration.isSqlStreamGroupByEnabled();
         telemetry = cairoEngine.getTelemetry();
         telemetryFacade = telemetry.isEnabled() ? this::doStoreTelemetry : this::storeTelemetryNoOp;
         // default set to micro
@@ -327,6 +332,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     public Decimal64 getDecimal64() {
         return decimal64;
+    }
+
+    @Override
+    public @Nullable SqlExecutionResources getExecutionResources() {
+        return executionResources;
     }
 
     @Override
@@ -547,6 +557,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isStreamGroupByEnabled() {
+        return streamGroupByEnabled;
+    }
+
+    @Override
     public boolean isTimestampRequired() {
         return timestampRequiredStack.notEmpty() && timestampRequiredStack.peek() == 1;
     }
@@ -554,6 +569,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isValidationOnly() {
         return validationOnly;
+    }
+
+    @Override
+    public boolean isViewCompile() {
+        return isViewCompile;
+    }
+
+    @Override
+    public boolean isViewMetadataSubquery() {
+        return isViewMetadataSubquery;
     }
 
     @Override
@@ -734,6 +759,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setExecutionResources(@Nullable SqlExecutionResources resources) {
+        this.executionResources = resources;
+    }
+
+    @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         this.memoryTracker = tracker;
     }
@@ -812,6 +842,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setStreamGroupByEnabled(boolean isEnabled) {
+        this.streamGroupByEnabled = isEnabled;
+    }
+
+    @Override
     public void setTableFunctionView(TableFunctionView view) {
         this.tableFunctionView = view;
     }
@@ -828,6 +863,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             // Route all authorization through a no-op view of the security context.
             validationSecurityContext = securityContext.asValidationContext();
         }
+    }
+
+    @Override
+    public void setViewCompile(boolean value) {
+        isViewCompile = value;
+    }
+
+    @Override
+    public void setViewMetadataSubquery(boolean value) {
+        isViewMetadataSubquery = value;
     }
 
     @Override
@@ -949,8 +994,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         setLiveViewCompile(false);
         this.tableFunctionView = null;
         isMetadataProbe = false;
+        isViewCompile = false;
+        isViewMetadataSubquery = false;
         // QueryRegistry owns the tracker lifecycle; null it defensively so an error
         // unwinding between register() and unregister() cannot leak it into reuse.
+        this.executionResources = null;
         this.memoryTracker = null;
         this.queryRegistryOwnerId = -1;
         // Defensive: a query reusing this per-connection context must never inherit a
