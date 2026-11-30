@@ -1172,9 +1172,12 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
                  MemoryCARWImpl aux = new MemoryCARWImpl(64, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                 final Utf8String text = new Utf8String("βeta longer than inline");
                 values.putVarchar(text);
-                aux.putLong((long) text.size() << 4); aux.putLong(values.getAddress());
-                aux.putLong(2); aux.putLong(0);
-                aux.putLong(4); aux.putLong(0);
+                aux.putLong((long) text.size() << 4);
+                aux.putLong(values.getAddress());
+                aux.putLong(2);
+                aux.putLong(0);
+                aux.putLong(4);
+                aux.putLong(0);
                 final ColumnarRowAppender appender = writer.getColumnarRowAppender();
                 appender.beginColumnarWrite(3);
                 appender.putVarcharSliceColumn(0, aux.getAddress(), 3);

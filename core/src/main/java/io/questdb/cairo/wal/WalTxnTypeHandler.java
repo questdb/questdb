@@ -43,7 +43,9 @@ public interface WalTxnTypeHandler {
 
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
 
-    /** Reclaims direct-write metadata through the same safe prefix used for WAL segments. */
+    /**
+     * Reclaims direct-write metadata through the same safe prefix used for WAL segments.
+     */
     default void purgeDeltaEvents(CairoEngine engine, TableToken tableToken, long safeSeqTxn) {
     }
 

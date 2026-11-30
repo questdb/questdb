@@ -124,7 +124,9 @@ public interface TableTransactionLogFile extends Closeable {
         beginMetadataChangeEntry(newStructureVersion, serializer, instance, timestamp, STRUCTURAL_CHANGE_WAL_ID, -1, -1);
     }
 
-    /** Persists coordinates validated by sequencer admission, using the existing schema body. */
+    /**
+     * Persists coordinates validated by sequencer admission, using the existing schema body.
+     */
     void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp, int walId, int segmentId, int segmentTxn);
 
     /**
@@ -198,8 +200,15 @@ public interface TableTransactionLogFile extends Closeable {
         return getCursor(txnLo, path);
     }
 
-    /** Zero for existing event coordinates; otherwise the first transaction addressed through packs. */
+    /**
+     * Zero for existing event coordinates; otherwise the first transaction addressed through packs.
+     */
     long getPackStartTxn();
+
+    /**
+     * @return Returns true if the last transaction is a Delta table switch, read without checking the record
+     */
+    boolean isDeltaTableSwitchTail();
 
     /**
      * @return Returns true if the table is marked as dropped in the sequencer log files
@@ -219,6 +228,8 @@ public interface TableTransactionLogFile extends Closeable {
      */
     long open(Path path);
 
-    /** One-time activation at the next transaction; persisted before any packed append. */
+    /**
+     * One-time activation at the next transaction; persisted before any packed append.
+     */
     void setPackStartTxn(long packStartTxn);
 }

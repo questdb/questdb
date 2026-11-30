@@ -293,35 +293,30 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMalformedSequencerKindsFailOnReopen() throws Exception {
+    public void testMalformedSwitchRecordsFailOnReopen() throws Exception {
         assertMemoryLeak(() -> {
             for (int partCount : new int[]{0, 2}) {
                 node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, partCount);
-                for (int corruption = 0; corruption < 3; corruption++) {
+                // A SWITCH with the wrong version, then one with the wrong write mode. Reopening validates only a
+                // SWITCH tail; another kind is checked when applied, as on WAL tables.
+                for (int corruption = 1; corruption < 3; corruption++) {
                     String tableName = "invalid_kind_" + partCount + "_" + corruption;
-                    execute("CREATE TABLE " + tableName + " (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY "
-                            + (corruption == 0 ? "WAL" : "DELTA"));
+                    execute("CREATE TABLE " + tableName + " (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
                     TableToken token = engine.verifyTableName(tableName);
                     TableSequencerAPI api = engine.getTableSequencerAPI();
-                    if (corruption > 0) {
-                        api.setPackStartTxn(token, 1);
-                    }
+                    api.setPackStartTxn(token, 1);
                     Assert.assertTrue(api.releaseAll());
                     // Write a malformed, checksummed record to exercise validation on reopening
                     // the real sequencer, independently of admission validation.
                     try (Path path = new Path(); TableTransactionLogFile log = newLog(partCount)) {
                         path.of(root).concat(token).concat(SEQ_DIR);
                         log.open(path);
-                        int walId = corruption == 0 ? Integer.MIN_VALUE : DELTA_TABLE_SWITCH_WAL_ID;
                         int segmentId = corruption == 2 ? DELTA_TABLE_SWITCH_VERSION : 0;
-                        int segmentTxn = corruption == 0 ? 2 : 0;
-                        Assert.assertEquals(1, log.addEntry(0, walId, segmentId, segmentTxn, 10_000_000_001L, 0, 0, 0));
+                        Assert.assertEquals(1, log.addEntry(0, DELTA_TABLE_SWITCH_WAL_ID, segmentId, 0, 10_000_000_001L, 0, 0, 0));
                         log.fdatasyncTxnLog();
                     }
                     CairoException error = Assert.assertThrows(CairoException.class, () -> api.lastTxn(token));
-                    TestUtils.assertContains(error.getFlyweightMessage(), corruption == 0
-                            ? "unsupported sequencer transaction kind"
-                            : "invalid Delta table switch record");
+                    TestUtils.assertContains(error.getFlyweightMessage(), "invalid Delta table switch record");
                 }
             }
         });

@@ -888,7 +888,9 @@ public class TableSequencerImpl implements TableSequencer {
     private void readDeltaTableSwitch() {
         isDeltaTableSwitchPending = false;
         long txn = tableTransactionLog.lastTxn();
-        if (txn > 0 && !tableTransactionLog.isDropped()) {
+        // Only a SWITCH tail is read as a record and validated. Any other tail, a torn one included,
+        // stays with the log's own recovery.
+        if (txn > 0 && tableTransactionLog.isDeltaTableSwitchTail()) {
             // A cursor of its own: the carrier's shared one may be open in the caller, as the
             // apply job reloads this sequencer between two of its transactions.
             try (
@@ -1066,7 +1068,9 @@ public class TableSequencerImpl implements TableSequencer {
         }
     }
 
-    /** The Rust event record is prepared while this table transaction reservation fences other appends. */
+    /**
+     * The Rust event record is prepared while this table transaction reservation fences other appends.
+     */
     long acceptDeltaStructureTxn(long txn, long structureVersion, TableMetadataChange change, int walId, int segmentId, int segmentTxn) {
         PackTransport.checkAppend(getPackStartTxn(), txn, walId, segmentId, segmentTxn);
         return nextStructureTxn(structureVersion, change, walId, segmentId, segmentTxn, txn);

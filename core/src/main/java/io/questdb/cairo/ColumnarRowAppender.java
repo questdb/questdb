@@ -521,10 +521,14 @@ public interface ColumnarRowAppender {
      */
     void putNativeColumn(int columnIndex, long dataAddress, long dataSize, long auxAddress, long auxSize, int rowCount);
 
-    /** Appends source-local symbol keys, resolving them through the source dictionary. */
+    /**
+     * Appends source-local symbol keys, resolving them through the source dictionary.
+     */
     void putNativeSymbolColumn(int columnIndex, long keysAddress, int rowCount, SymbolTable dictionary);
 
-    /** Assigns the caller's captured server timestamp to every row in the batch. */
+    /**
+     * Assigns the caller's captured server timestamp to every row in the batch.
+     */
     void putServerAssignedTimestamp(int rowCount, long timestamp);
 
     /**

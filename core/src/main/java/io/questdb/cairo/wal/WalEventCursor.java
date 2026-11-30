@@ -189,7 +189,9 @@ public class WalEventCursor {
         return true;
     }
 
-    /** Reads caller-owned, validated event-kind/payload bytes without a WAL file wrapper. */
+    /**
+     * Reads caller-owned, validated event-kind/payload bytes without a WAL file wrapper.
+     */
     public void ofEvent(long seqTxn) {
         memSize = eventMem.size();
         nextOffset = memSize;
@@ -205,7 +207,9 @@ public class WalEventCursor {
         type = WalTxnType.NONE;
     }
 
-    /** Restarts the current payload, for validation before applying symbol changes. */
+    /**
+     * Restarts the current payload, for validation before applying symbol changes.
+     */
     public void rewindEvent() {
         offset = recordOffset;
         readRecord();

@@ -1874,10 +1874,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     return;
                 }
 
-                if (durableAckEnabled) {
+                // Only the replicated tier acknowledges Delta commits; the local tier is not supported for them yet.
+                if (durableAckEnabled && DurabilityTier.hasLocal(durableAckTiers)) {
                     final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
                     if (current != null && current.isDelta()) {
-                        throw CairoException.schemaMismatch().put("durable acknowledgements are not supported for Delta tables [table=")
+                        throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
                                 .put(current).put(']');
                     }
                     if (tud.getWriter() instanceof WalWriter walWriter) {

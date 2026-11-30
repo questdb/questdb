@@ -376,6 +376,18 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     }
 
     @Override
+    public boolean isDeltaTableSwitchTail() {
+        long lastTxn = maxTxn.get();
+        if (lastTxn > 0) {
+            long prevTxn = lastTxn - 1;
+            openTxnPart(prevTxn);
+            long lastPartTxn = prevTxn % partTransactionCount;
+            return WalUtils.DELTA_TABLE_SWITCH_WAL_ID == txnPartMem.getInt(lastPartTxn * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
+        }
+        return false;
+    }
+
+    @Override
     public boolean isDropped() {
         long lastTxn = maxTxn.get();
         if (lastTxn > 0) {

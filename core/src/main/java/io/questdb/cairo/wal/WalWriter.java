@@ -3123,7 +3123,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             return false;
         }
         if (!deltaHandoffAllowed) {
-            throw CairoException.schemaMismatch().put("durable acknowledgements are not supported for Delta tables [table=")
+            throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
                     .put(tableToken).put(']');
         }
         if (isCommitRoleFenced) {

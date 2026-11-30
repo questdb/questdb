@@ -2248,13 +2248,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    /** Publishes already durable partition catalogs and canonical symbol counts in one table transaction. */
+    /**
+     * Publishes already durable partition catalogs and canonical symbol counts in one table transaction.
+     */
     public void commitDeltaTxn(long seqTxn, long minTimestamp, long maxTimestamp) {
         if (metadata.getWriteMode() != TableWriteMode.DELTA_RUNS || seqTxn != txWriter.getSeqTxn() + 1) {
             throw CairoException.critical(0).put("invalid Delta table publication [table=").put(tableToken)
                     .put(", applied=").put(txWriter.getSeqTxn()).put(", txn=").put(seqTxn).put(']');
         }
-        final int commitMode = configuration.getCommitMode();
+        // This writer's own grade, as for every other commit here, not the raw global mode.
+        final int commitMode = effectiveCommitMode;
         if (commitMode != CommitMode.NOSYNC) {
             for (int i = 0, n = denseSymbolMapWriters.size(); i < n; i++) {
                 denseSymbolMapWriters.getQuick(i).sync(commitMode == CommitMode.ASYNC);
@@ -3884,7 +3887,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    /** Commit already applied WAL lag without reading or accepting another WAL transaction. */
+    /**
+     * Commit already applied WAL lag without reading or accepting another WAL transaction.
+     */
     public void forceWalLagCommit(TableWriterPressureControl pressureControl) {
         if (txWriter.getLagTxnCount() > 0 || txWriter.getLagRowCount() > 0) {
             commitWalInsertTransactions(null, getAppliedSeqTxn(), pressureControl, configuration.getMicrosecondClock().getTicks());

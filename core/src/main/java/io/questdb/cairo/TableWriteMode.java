@@ -24,7 +24,9 @@
 
 package io.questdb.cairo;
 
-/** How row transactions are persisted, independently of the partition storage format. */
+/**
+ * How row transactions are persisted, independently of the partition storage format.
+ */
 public final class TableWriteMode {
     public static final int DELTA_RUNS = 1;
     public static final int WAL_SEGMENTS = 0;

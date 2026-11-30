@@ -419,6 +419,10 @@ public class TableTransactionLog implements Closeable {
         return cursor;
     }
 
+    boolean isDeltaTableSwitchTail() {
+        return txnLogFile.isDeltaTableSwitchTail();
+    }
+
     boolean isDropped() {
         return txnLogFile.isDropped();
     }

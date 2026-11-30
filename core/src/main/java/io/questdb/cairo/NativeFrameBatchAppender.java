@@ -33,7 +33,9 @@ import io.questdb.std.IntList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 
-/** Adapts a resolved native frame to the writer's columnar API while its memory is pinned. */
+/**
+ * Adapts a resolved native frame to the writer's columnar API while its memory is pinned.
+ */
 public final class NativeFrameBatchAppender implements QuietCloseable {
     private final IntIntHashMap targetIndexes = new IntIntHashMap();
 

@@ -682,10 +682,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 isDeltaTable
                                                         ? TableUtils.META_FORMAT_VERSION_DELTA
                                                         : ColumnType.storageVersion(
-                                                                reader.getTxFile().hasCompositePartitions(),
-                                                                reader.getTxFile().hasDeltaState(),
-                                                                withChecksums
-                                                        )
+                                                        reader.getTxFile().hasCompositePartitions(),
+                                                        reader.getTxFile().hasDeltaState(),
+                                                        withChecksums
+                                                )
                                         );
                                         if (isDeltaTable) {
                                             // A conversion keeps the metadata version, so a pooled reader from before

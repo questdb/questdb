@@ -37,7 +37,9 @@ import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
 
-/** Event-only WAL segments with the same identity, locking and purge lifecycle as row WALs. */
+/**
+ * Event-only WAL segments with the same identity, locking and purge lifecycle as row WALs.
+ */
 public final class WalEventAppender extends WalWriterBase implements QuietCloseable {
     private static final Log LOG = LogFactory.getLog(WalEventAppender.class);
     private boolean hasUnsyncedDirectory;

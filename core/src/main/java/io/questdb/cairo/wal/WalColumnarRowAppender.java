@@ -34,7 +34,9 @@ import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.std.Numbers;
 
-/** WAL storage implementation of the shared columnar appender. */
+/**
+ * WAL storage implementation of the shared columnar appender.
+ */
 public class WalColumnarRowAppender extends AbstractColumnarRowAppender {
     private final WalWriter walWriter;
 

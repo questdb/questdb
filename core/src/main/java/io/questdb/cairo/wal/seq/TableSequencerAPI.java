@@ -504,7 +504,9 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
-    /** Accepts a reserved Delta transaction whose Rust metadata record has a stable local address. */
+    /**
+     * Accepts a reserved Delta transaction whose Rust metadata record has a stable local address.
+     */
     public long acceptDeltaPackTxn(TableToken token, long txn, long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long minTimestamp, long maxTimestamp, long rowCount) {
         try (TableSequencerImpl sequencer = openSequencerLocked(token, SequencerLockType.WRITE)) {
             try {
@@ -515,9 +517,11 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
-    /** Accepts a schema operation whose canonical Rust metadata record already has a stable local address. */
+    /**
+     * Accepts a schema operation whose canonical Rust metadata record already has a stable local address.
+     */
     public long acceptDeltaStructureTxn(TableToken token, long txn, long structureVersion, AlterOperation change,
-                                       int walId, int segmentId, int segmentTxn) {
+                                        int walId, int segmentId, int segmentTxn) {
         return nextStructureTxn(token, structureVersion, change, true, true, walId, segmentId, segmentTxn, txn);
     }
 
@@ -555,7 +559,9 @@ public class TableSequencerAPI implements QuietCloseable {
         return nextStructureTxn(tableToken, structureVersion, alterOp, true);
     }
 
-    /** Retains the local schema codec/log while publishing the SCHEMA frame's pack address. */
+    /**
+     * Retains the local schema codec/log while publishing the SCHEMA frame's pack address.
+     */
     public long nextDeltaStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, int walId, int segmentId, int segmentTxn) {
         return nextStructureTxn(tableToken, structureVersion, alterOp, true, true, walId, segmentId, segmentTxn);
     }
@@ -577,7 +583,9 @@ public class TableSequencerAPI implements QuietCloseable {
         try (TableSequencerImpl tableSequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
             long txn;
             try {
-                if (!tableSequencer.getTableToken().equals(tableToken)) {
+                // A WAL writer holding a token from before a rename catches up through the structure version
+                // check (NO_TXN), as with any other concurrent schema change.
+                if (delta && !tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
                 final boolean deltaTable = isDeltaTable(tableToken);
@@ -899,7 +907,9 @@ public class TableSequencerAPI implements QuietCloseable {
         getSeqTxnTracker(tableToken).setHardSuspended(hardSuspended);
     }
 
-    /** Activates pack transport at the next primary transaction, before publishing any frame address. */
+    /**
+     * Activates pack transport at the next primary transaction, before publishing any frame address.
+     */
     public void setPackStartTxn(TableToken token, long packStartTxn) {
         try (TableSequencerImpl sequencer = openSequencerLocked(token, SequencerLockType.WRITE)) {
             try {

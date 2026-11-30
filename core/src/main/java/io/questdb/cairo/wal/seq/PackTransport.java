@@ -53,7 +53,9 @@ final class PackTransport {
         }
     }
 
-    /** Reject a corrupt persisted boundary before it can silently select legacy coordinate decoding. */
+    /**
+     * Reject a corrupt persisted boundary before it can silently select legacy coordinate decoding.
+     */
     static void checkPackStartTxn(long packStartTxn) {
         if (packStartTxn < 0) {
             throw CairoException.critical(0).put("invalid pack boundary [packStartTxn=").put(packStartTxn).put(']');
@@ -65,7 +67,9 @@ final class PackTransport {
                 && walId != WalUtils.DROP_TABLE_WAL_ID && walId != WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
     }
 
-    /** Validates a record using the boundary belonging to its table's retained history. */
+    /**
+     * Validates a record using the boundary belonging to its table's retained history.
+     */
     static void validateRecord(long txn, long packStartTxn, int walId, int segmentId, int segmentTxn) {
         // Controls retain their meaning even when their transaction follows the pack boundary.
         if (walId == WalUtils.DELTA_TABLE_SWITCH_WAL_ID) {
@@ -79,7 +83,9 @@ final class PackTransport {
         }
     }
 
-    /** Callers exclude DROP/SWITCH first; local records follow a 32-byte header in 8-byte units. */
+    /**
+     * Callers exclude DROP/SWITCH first; local records follow a 32-byte header in 8-byte units.
+     */
     private static void checkEventCoordinates(int walId, int segmentId, int segmentTxn) {
         if (Integer.toUnsignedLong(segmentTxn) < MIN_EVENT_OFFSET8) {
             throw CairoException.critical(0).put("invalid local event coordinates [walId=").put(walId)

@@ -86,12 +86,16 @@ public final class PartitionFrameSource implements Mutable {
         return partitionNameTxn;
     }
 
-    /** PhysicalBase identity whose private directory owns a BASE_LOCAL_PARQUET source. */
+    /**
+     * PhysicalBase identity whose private directory owns a BASE_LOCAL_PARQUET source.
+     */
     public long getPhysicalBaseId() {
         return physicalBaseId;
     }
 
-    /** Appends the private source directory when this source is a replacement local base. */
+    /**
+     * Appends the private source directory when this source is a replacement local base.
+     */
     public Path appendBasePath(Path path) {
         if (kind == BASE_LOCAL_PARQUET) {
             path.concat("_bases").concat(Long.toUnsignedString(physicalBaseId));

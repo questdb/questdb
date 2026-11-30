@@ -3285,7 +3285,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 && (switchTxn < 0 || tableSequencerAPI.getTxnTracker(current).getWriterTxn() >= switchTxn);
     }
 
-    /** True only when a direct Delta writer provider is installed. */
+    /**
+     * True only when a direct Delta writer provider is installed.
+     */
     public boolean isDeltaTableSupported() {
         return false;
     }
@@ -4297,7 +4299,9 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    /** Returns the applied structure version, which the sequencer matches when no schema change is pending. */
+    /**
+     * Returns the applied structure version, which the sequencer matches when no schema change is pending.
+     */
     public long validateDeltaTableSwitch(TableToken tableToken) {
         TableToken current = verifyAndGetTableToken(tableToken);
         if (isReadOnlyMode()) {

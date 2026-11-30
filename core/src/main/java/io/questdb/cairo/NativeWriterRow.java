@@ -40,7 +40,9 @@ import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 
-/** Appends native column values; the owner supplies row, symbol and timestamp lifecycle. */
+/**
+ * Appends native column values; the owner supplies row, symbol and timestamp lifecycle.
+ */
 public abstract class NativeWriterRow implements TableWriter.Row {
     protected final StringSink tempSink = new StringSink();
     private final Decimal256 decimal256Sink = new Decimal256();

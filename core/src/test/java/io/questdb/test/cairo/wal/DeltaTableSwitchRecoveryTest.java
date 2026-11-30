@@ -59,7 +59,9 @@ import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_PARTS_DIR;
 
-/** Tests publication/recovery on empty tables, without pretending to implement F2's writer. */
+/**
+ * Tests publication/recovery on empty tables, without pretending to implement F2's writer.
+ */
 public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
     private static final FilesFacade FAULT_FF = new TestFilesFacadeImpl() {
         @Override
