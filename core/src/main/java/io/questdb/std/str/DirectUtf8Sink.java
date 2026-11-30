@@ -25,6 +25,7 @@
 package io.questdb.std.str;
 
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.bytes.DirectByteSink;
 import io.questdb.std.bytes.NativeByteSink;
 import org.jetbrains.annotations.NotNull;
@@ -85,6 +86,10 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
     @Override
     public boolean isAscii() {
         return sink.isAscii();
+    }
+
+    public boolean isOpen() {
+        return sink.isOpen();
     }
 
     @Override
@@ -164,6 +169,10 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
 
     public void resetCapacity() {
         sink.resetCapacity();
+    }
+
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        sink.setMemoryTracker(tracker);
     }
 
     @Override

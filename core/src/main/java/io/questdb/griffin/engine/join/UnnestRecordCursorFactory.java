@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
@@ -81,17 +82,28 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
             SqlExecutionContext executionContext
     ) throws SqlException {
         RecordCursor baseCursor = baseFactory.getCursor(executionContext);
+        int initializedFunctions = 0;
         try {
-            Function.init(
-                    functions, baseCursor, executionContext, null
-            );
+            final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                sources.getQuick(i).setMemoryTracker(memoryTracker);
+            }
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).init(baseCursor, executionContext);
+                initializedFunctions = i + 1;
+            }
             cursor.of(
                     baseCursor,
-                    executionContext.getCircuitBreaker()
+                    executionContext.getCircuitBreaker(),
+                    functions
             );
             return cursor;
         } catch (Throwable ex) {
-            Misc.free(baseCursor);
+            Throwable cleanupFailure = Misc.freeBestEffort(null, baseCursor);
+            cleanupFailure = clearSourcesAndFunctions(cleanupFailure, sources, functions, initializedFunctions);
+            if (cleanupFailure != null && cleanupFailure != ex) {
+                ex.addSuppressed(cleanupFailure);
+            }
             throw ex;
         }
     }
@@ -104,7 +116,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
      */
     @Override
     public long getFanOut(Record scanRecord) {
-        return initSources(sources, scanRecord);
+        return countSources(sources, scanRecord);
     }
 
     @Override
@@ -181,6 +193,18 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // Counts the rows that the sources produce for baseRecord without extracting column values when possible.
+    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
+        int maxArrayLen = 0;
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            final int len = sources.getQuick(i).count(baseRecord);
+            if (len > maxArrayLen) {
+                maxArrayLen = len;
+            }
+        }
+        return maxArrayLen;
+    }
+
     // Binds the sources to the base row and returns the length of the longest of them, 0 when every array
     // of the row is empty or NULL.
     static int initSources(ObjList<UnnestSource> sources, Record baseRecord) {
@@ -194,12 +218,46 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         return maxArrayLen;
     }
 
+    private static Throwable addFailure(Throwable failure, Throwable th) {
+        if (failure == null) {
+            return th;
+        }
+        if (failure != th) {
+            failure.addSuppressed(th);
+        }
+        return failure;
+    }
+
+    private static Throwable clearSourcesAndFunctions(
+            Throwable failure,
+            ObjList<UnnestSource> sources,
+            ObjList<Function> functions,
+            int initializedFunctionCount
+    ) {
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            try {
+                sources.getQuick(i).clear();
+            } catch (Throwable th) {
+                failure = addFailure(failure, th);
+            }
+        }
+        for (int i = 0; i < initializedFunctionCount; i++) {
+            try {
+                functions.getQuick(i).cursorClosed();
+            } catch (Throwable th) {
+                failure = addFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {
         private final UnnestRecord record;
         private final ObjList<UnnestSource> sources;
         private int arrayIndex;
         private RecordCursor baseCursor;
         private SqlExecutionCircuitBreaker circuitBreaker;
+        private ObjList<Function> functions;
         private boolean isMasterPending;
         private int maxArrayLen;
 
@@ -220,7 +278,19 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
         @Override
         public void close() {
-            baseCursor = Misc.free(baseCursor);
+            if (baseCursor != null) {
+                Throwable failure = Misc.freeBestEffort(null, baseCursor);
+                baseCursor = null;
+                final ObjList<Function> functionsToClose = functions;
+                functions = null;
+                failure = clearSourcesAndFunctions(
+                        failure,
+                        sources,
+                        functionsToClose,
+                        functionsToClose != null ? functionsToClose.size() : 0
+                );
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
 
         @Override
@@ -300,10 +370,12 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
         void of(
                 RecordCursor baseCursor,
-                SqlExecutionCircuitBreaker circuitBreaker
+                SqlExecutionCircuitBreaker circuitBreaker,
+                ObjList<Function> functions
         ) {
             this.baseCursor = baseCursor;
             this.circuitBreaker = circuitBreaker;
+            this.functions = functions;
             this.isMasterPending = true;
             this.arrayIndex = 0;
             this.maxArrayLen = 0;

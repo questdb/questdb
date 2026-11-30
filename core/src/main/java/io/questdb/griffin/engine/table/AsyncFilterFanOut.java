@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.join.UnnestFanOut;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -64,6 +65,8 @@ public class AsyncFilterFanOut implements QuietCloseable {
     private final ObjList<UnnestFanOut> workerFanOuts;
     // the read collects the rows of a frame from its first row, see AsyncFilteredNegativeLimitRecordCursor
     private boolean hasDescendingOrder;
+    private boolean initialized;
+    private int initializedWorkerCount;
     // the rows that the owner counted since the start of the read, see getOwnerCountedRowCount()
     private long ownerCountedRowCount;
     // the rows above the scan that the read collects, 0 for a read that counts none
@@ -98,11 +101,36 @@ public class AsyncFilterFanOut implements QuietCloseable {
 
     public void clear() {
         rowLimit = 0;
+        if (!initialized && initializedWorkerCount == 0) {
+            return;
+        }
+        Throwable failure = null;
+        final int initializedWorkers = initializedWorkerCount;
+        initialized = false;
+        initializedWorkerCount = 0;
+        for (int i = 0; i < initializedWorkers; i++) {
+            try {
+                workerFanOuts.getQuick(i).clear();
+            } catch (Throwable th) {
+                failure = addFailure(failure, th);
+            }
+        }
+        failure = closeAndDetach(failure, ownerCountedRows);
+        for (int i = 0, n = workerCountedRows.size(); i < n; i++) {
+            failure = closeAndDetach(failure, workerCountedRows.getQuick(i));
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
-        Throwable failure = Misc.freeObjListBestEffort(null, workerFanOuts);
+        Throwable failure = null;
+        try {
+            clear();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        failure = Misc.freeObjListBestEffort(failure, workerFanOuts);
         failure = Misc.freeObjListBestEffort(failure, workerCountedRows);
         failure = Misc.freeBestEffort(failure, ownerCountedRows);
         CairoException.rethrowCleanupFailure(failure);
@@ -218,18 +246,36 @@ public class AsyncFilterFanOut implements QuietCloseable {
     }
 
     /**
-     * Initializes the copies of a read that counts rows, with symbol tables of their own.
+     * Initializes the copies of a read that counts rows, with symbol tables of their own,
+     * and binds the query's memory tracker to the counted-row lists and worker copies.
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         if (rowLimit < 1) {
             return;
         }
+        final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+        ownerCountedRows.setMemoryTracker(memoryTracker);
+        for (int i = 0, n = workerCountedRows.size(); i < n; i++) {
+            workerCountedRows.getQuick(i).setMemoryTracker(memoryTracker);
+        }
+        initialized = true;
+        initializedWorkerCount = 0;
         final boolean current = executionContext.getCloneSymbolTables();
         executionContext.setCloneSymbolTables(true);
         try {
             for (int i = 0, n = workerFanOuts.size(); i < n; i++) {
                 workerFanOuts.getQuick(i).init(symbolTableSource, executionContext);
+                initializedWorkerCount = i + 1;
             }
+        } catch (Throwable th) {
+            try {
+                clear();
+            } catch (Throwable cleanupTh) {
+                if (cleanupTh != th) {
+                    th.addSuppressed(cleanupTh);
+                }
+            }
+            throw th;
         } finally {
             executionContext.setCloneSymbolTables(current);
         }
@@ -255,6 +301,22 @@ public class AsyncFilterFanOut implements QuietCloseable {
                 workerCountedRowCounts[i] = 0;
             }
         }
+    }
+
+    private static Throwable addFailure(Throwable failure, Throwable th) {
+        if (failure == null) {
+            return th;
+        }
+        if (failure != th) {
+            failure.addSuppressed(th);
+        }
+        return failure;
+    }
+
+    private static Throwable closeAndDetach(Throwable failure, DirectLongList list) {
+        failure = Misc.freeBestEffort(failure, list);
+        list.setMemoryTracker(null);
+        return failure;
     }
 
     // Keeps the row when it returns rows above the scan, and returns how many.

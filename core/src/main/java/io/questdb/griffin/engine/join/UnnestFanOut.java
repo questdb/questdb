@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -46,29 +47,90 @@ import io.questdb.std.QuietCloseable;
 public class UnnestFanOut implements RecordFanOut, QuietCloseable {
     private final ObjList<Function> functions;
     private final ObjList<UnnestSource> sources;
+    private int initializedFunctionCount;
 
     public UnnestFanOut(ObjList<Function> functions, ObjList<UnnestSource> sources) {
         this.functions = functions;
         this.sources = sources;
     }
 
+    /**
+     * Releases cursor-scoped runtime buffers of the sources and notifies initialized functions
+     * that the cursor closed, leaving this copy reusable for the next execution.
+     */
+    public void clear() {
+        Throwable failure = null;
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            try {
+                sources.getQuick(i).clear();
+            } catch (Throwable th) {
+                failure = addFailure(failure, th);
+            }
+        }
+        final int initialized = initializedFunctionCount;
+        initializedFunctionCount = 0;
+        for (int i = 0; i < initialized; i++) {
+            try {
+                functions.getQuick(i).cursorClosed();
+            } catch (Throwable th) {
+                failure = addFailure(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     @Override
     public void close() {
-        Throwable failure = Misc.freeObjListIfCloseableBestEffort(null, sources);
+        Throwable failure = null;
+        try {
+            clear();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        failure = Misc.freeObjListIfCloseableBestEffort(failure, sources);
         failure = Misc.freeObjListBestEffort(failure, functions);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public long getFanOut(Record scanRecord) {
-        return UnnestRecordCursorFactory.initSources(sources, scanRecord);
+        return UnnestRecordCursorFactory.countSources(sources, scanRecord);
     }
 
     /**
-     * Initializes the functions for a read. The caller clones the symbol tables, as the copy reads them on
-     * another thread than the query.
+     * Initializes the functions and binds the query's memory tracker to the sources for a read.
+     * The caller clones the symbol tables, as the copy reads them on another thread than the query.
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        Function.init(functions, symbolTableSource, executionContext, null);
+        final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            sources.getQuick(i).setMemoryTracker(memoryTracker);
+        }
+        initializedFunctionCount = 0;
+        try {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).init(symbolTableSource, executionContext);
+                initializedFunctionCount = i + 1;
+            }
+        } catch (Throwable th) {
+            try {
+                clear();
+            } catch (Throwable cleanupTh) {
+                if (cleanupTh != th) {
+                    th.addSuppressed(cleanupTh);
+                }
+            }
+            throw th;
+        }
+    }
+
+    private static Throwable addFailure(Throwable failure, Throwable th) {
+        if (failure == null) {
+            return th;
+        }
+        if (failure != th) {
+            failure.addSuppressed(th);
+        }
+        return failure;
     }
 }

@@ -24,16 +24,21 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.join.JsonUnnestSource;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -43,6 +48,119 @@ import org.junit.Test;
  * through every empty array, see UnnestRecordCursorFactory.getFanOut(). Every other document goes to simdjson.
  */
 public class JsonUnnestSourceTest extends AbstractCairoTest {
+
+    @Test
+    public void testCountOnlyMatchesInitAndDeflatesBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            final DocumentFunction document = new DocumentFunction();
+            final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            try (
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                    JsonUnnestSource full = newSource(document)
+            ) {
+                // Count-only allocates no native memory up front.
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore - 32);
+
+                final StringBuilder large = new StringBuilder("[");
+                for (int i = 0; i < 1_000; i++) {
+                    if (i > 0) {
+                        large.append(',');
+                    }
+                    large.append("{\"v\":").append(i).append('}');
+                }
+                large.append(']');
+
+                final String[] docs = {
+                        "", "[]", " \t[\n] ", "[1, 2]", "\uFEFF[4, 5, 6]",
+                        "[null, {\"v\": 1}, {\"v\": 2}]", "{}", "not json", "[1, 2", large.toString()
+                };
+                for (String doc : docs) {
+                    document.value = new Utf8String(doc);
+                    final int expected = full.init(null);
+                    final long parsesBefore = countOnly.getNativeParseCount();
+                    final int actual = countOnly.count(null);
+                    Assert.assertEquals(doc, expected, actual);
+                    if (doc.equals(large.toString())) {
+                        // Count-only parses a >16-element array in a single pass without bulk extraction.
+                        Assert.assertEquals(parsesBefore + 1, countOnly.getNativeParseCount());
+                    }
+                }
+
+                // clear() releases all runtime buffers on both sources, and both remain reusable.
+                countOnly.clear();
+                full.clear();
+                Assert.assertEquals(defBefore + 32, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                Assert.assertEquals(sinkBefore + 32, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                document.value = new Utf8String("[10, 20, 30]");
+                Assert.assertEquals(3, countOnly.count(null));
+                Assert.assertEquals(3, full.init(null));
+                Assert.assertEquals(30, full.getInt(0, 2));
+            }
+        });
+    }
+
+    @Test
+    public void testMemoryTrackerChargesAndReleasesAllBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            final DocumentFunction document = new DocumentFunction();
+            final StringBuilder large = new StringBuilder("[");
+            for (int i = 0; i < 10_000; i++) {
+                if (i > 0) {
+                    large.append(',');
+                }
+                large.append("{\"v\":").append(i).append('}');
+            }
+            large.append(']');
+            document.value = new Utf8String(large.toString());
+
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                    JsonUnnestSource full = newSource(document)
+            ) {
+                // Count-only path charges parser + jsonSink + result and releases to 0 on clear().
+                countOnly.setMemoryTracker(tracker);
+                Assert.assertEquals(10_000, countOnly.count(null));
+                Assert.assertTrue(tracker.getUsed() > large.length() * 5L);
+                countOnly.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // Full extraction path charges bulkResultsPtr + stringBuf + parser + jsonSink + result.
+                full.setMemoryTracker(tracker);
+                Assert.assertEquals(10_000, full.init(null));
+                Assert.assertEquals(9_999, full.getInt(0, 9_999));
+                Assert.assertTrue(tracker.getUsed() > 10_000L * 24L + large.length() * 5L);
+                full.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // Tight limit blocks both countOnly and full and still releases to 0 on clear().
+                tracker.setLimit(64 * 1024);
+                countOnly.setMemoryTracker(tracker);
+                try {
+                    countOnly.count(null);
+                    Assert.fail("expected query memory limit exceeded");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                } finally {
+                    countOnly.clear();
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+
+                full.setMemoryTracker(tracker);
+                try {
+                    full.init(null);
+                    Assert.fail("expected query memory limit exceeded");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                } finally {
+                    full.clear();
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
 
     @Test
     public void testDocumentsThatDoNotOpenWithEmptyArrayGoToSimdjson() throws Exception {

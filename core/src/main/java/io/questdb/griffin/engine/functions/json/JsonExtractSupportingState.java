@@ -82,6 +82,11 @@ public class JsonExtractSupportingState implements QuietCloseable {
 
     public void deflate() {
         Misc.free(destUtf8Sink);
+        jsonSink = Misc.free(jsonSink);
+        jsonSeq = null;
+        if (parser != null) {
+            parser.close();
+        }
     }
 
     public DirectUtf8Sequence initPaddedJson(@NotNull Utf8Sequence json) {
@@ -96,6 +101,9 @@ public class JsonExtractSupportingState implements QuietCloseable {
     public void reopen() {
         if (destUtf8Sink != null) {
             destUtf8Sink.reopen();
+        }
+        if (parser != null) {
+            parser.reopen();
         }
     }
 

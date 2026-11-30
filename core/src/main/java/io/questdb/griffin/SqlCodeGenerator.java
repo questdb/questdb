@@ -3209,7 +3209,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     for (int i = 0; i < exprCount; i++) {
                         final Function function = functionParser.parseFunction(unnestExprs.getQuick(i), parserMetadata, executionContext);
                         functions.add(function);
-                        sources.add(newUnnestSource(unnestModel, i, function));
+                        sources.add(newCountOnlyUnnestSource(unnestModel, i, function));
                     }
                 } catch (Throwable th) {
                     Misc.freeObjListIfCloseableBestEffort(th, sources);
@@ -3225,6 +3225,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } finally {
             Misc.free(parserMetadata);
         }
+    }
+
+    // Returns a count-only source for parallel fan-out counting ahead of UNNEST.
+    private UnnestSource newCountOnlyUnnestSource(IQueryModel unnestModel, int exprIndex, Function function) {
+        if (unnestModel.isUnnestJsonSource(exprIndex)) {
+            return JsonUnnestSource.newCountOnly(function);
+        }
+        return new ArrayUnnestSource(function);
     }
 
     // Returns the source that UNNEST reads the array of the expression at exprIndex through.

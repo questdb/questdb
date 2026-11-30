@@ -110,6 +110,9 @@ public class JsonExtractFunction implements Function {
         if (this.stateB != null) {
             this.stateB.deflate();
         }
+        pointer = Misc.free(pointer);
+        json.cursorClosed();
+        path.cursorClosed();
     }
 
     @Override

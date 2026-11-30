@@ -25,12 +25,15 @@
 package io.questdb.std.bytes;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
+import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByteSink, QuietCloseable, Mutable {
     private static final int BYTE_SINK_PTR_OFFSET = 0;  // 0
@@ -60,6 +63,8 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
      * Capacity before borrowing out as {@link NativeByteSink}.
      */
     private long lastAllocatedCapacity;
+    private @Nullable MemoryTracker memoryTracker;
+    private long trackedBytes;
     private final NativeByteSink byteSink = new NativeByteSink() {
         @Override
         public void close() {
@@ -138,8 +143,23 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
             return p;
         }
         final long initCapacity = allocatedCapacity();
+        final long neededCapacity = (p - getImplLo()) + required;
+        long reservedDelta = 0;
+        if (memoryTracker != null && neededCapacity <= Integer.MAX_VALUE) {
+            final long nextCapacity = Math.min(Numbers.ceilPow2(Math.max(neededCapacity, 32L)), Integer.MAX_VALUE);
+            final long delta = nextCapacity - trackedBytes;
+            if (delta > 0) {
+                Unsafe.reserveMem(delta, memoryTag, memoryTracker);
+                reservedDelta = delta;
+                trackedBytes += delta;
+            }
+        }
         p = implBook(impl, required);
         if (p == 0) {
+            if (reservedDelta > 0) {
+                trackedBytes -= reservedDelta;
+                Unsafe.releaseMem(reservedDelta, memoryTracker);
+            }
             if (getImplOverflow()) {
                 throw CairoException.critical(0).put("buffer overflow, buffer capacity is requested to be over 2 GiB");
             } else {
@@ -150,6 +170,16 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
         if (newCapacity > initCapacity) {
             Unsafe.incrReallocCount();
             Unsafe.recordMemAlloc(newCapacity - initCapacity, memoryTag);
+        }
+        if (memoryTracker != null && newCapacity != trackedBytes) {
+            final long diff = newCapacity - trackedBytes;
+            if (diff > 0) {
+                Unsafe.reserveMem(diff, memoryTag, memoryTracker);
+                trackedBytes += diff;
+            } else {
+                trackedBytes += diff;
+                Unsafe.releaseMem(-diff, memoryTracker);
+            }
         }
         return p;
     }
@@ -275,8 +305,17 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
         }
     }
 
+    public boolean isOpen() {
+        return impl != 0;
+    }
+
     public void setAscii(boolean ascii) {
         Unsafe.putByte(impl + BYTE_SINK_ASCII_OFFSET, (byte) (ascii ? 1 : 0));
+    }
+
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        assert trackedBytes == 0 || tracker == memoryTracker : "DirectByteSink still holds tracked bytes=" + trackedBytes;
+        this.memoryTracker = tracker;
     }
 
     /**
@@ -292,10 +331,18 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
     }
 
     private void closeByteSink() {
-        final long capacityChange = allocatedCapacity() - lastAllocatedCapacity;
+        final long newCapacity = allocatedCapacity();
+        final long capacityChange = newCapacity - lastAllocatedCapacity;
         if (capacityChange != 0) {
             Unsafe.incrReallocCount();
             Unsafe.recordMemAlloc(capacityChange, memoryTag);
+        }
+        if (memoryTracker != null) {
+            final long delta = newCapacity - trackedBytes;
+            if (delta > 0) {
+                Unsafe.reserveMem(delta, memoryTag, memoryTracker);
+                trackedBytes += delta;
+            }
         }
     }
 
@@ -307,6 +354,11 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
         implDestroy(impl);
         Unsafe.incrFreeCount();
         Unsafe.recordMemAlloc(capAdjustment, memoryTag);
+        if (trackedBytes > 0) {
+            final long toRelease = trackedBytes;
+            trackedBytes = 0;
+            Unsafe.releaseMem(toRelease, memoryTracker);
+        }
         impl = 0;
     }
 
@@ -329,12 +381,32 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
     }
 
     private void inflate() {
+        final long expectedCapacity = Math.max(initialCapacity, 32L);
+        if (memoryTracker != null) {
+            Unsafe.reserveMem(expectedCapacity, memoryTag, memoryTracker);
+        }
         impl = implCreate(initialCapacity);
         if (impl == 0) {
+            if (memoryTracker != null) {
+                Unsafe.releaseMem(expectedCapacity, memoryTracker);
+            }
             throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate direct byte sink [maxCapacity=").put(initialCapacity).put(']');
         }
-        Unsafe.recordMemAlloc(this.allocatedCapacity(), memoryTag);
+        final long allocated = allocatedCapacity();
+        Unsafe.recordMemAlloc(allocated, memoryTag);
         Unsafe.incrMallocCount();
+        if (memoryTracker != null) {
+            trackedBytes = expectedCapacity;
+            if (allocated != expectedCapacity) {
+                final long diff = allocated - expectedCapacity;
+                if (diff > 0) {
+                    Unsafe.reserveMem(diff, memoryTag, memoryTracker);
+                } else {
+                    Unsafe.releaseMem(-diff, memoryTracker);
+                }
+                trackedBytes = allocated;
+            }
+        }
     }
 
     private void setImplPtr(long ptr) {

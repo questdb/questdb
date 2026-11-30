@@ -27,7 +27,10 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -42,9 +45,12 @@ import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -576,6 +582,110 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonExtractNegativeLimitDeflatesAfterCursorClose() throws Exception {
+        withPool(context -> {
+            final int elements = 20_000;
+            final StringBuilder sb = new StringBuilder(600_000);
+            sb.append("{\"items\":[");
+            for (int i = 0; i < elements; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append("{\"a\":").append(i).append(",\"s\":\"abcde\"}");
+            }
+            sb.append("]}");
+            createLargeJsonTable(new Utf8String(sb.toString()));
+
+            final String sql = "SELECT t.x, u.a, u.s FROM tl t CROSS JOIN UNNEST(json_extract(t.j, '$.items') COLUMNS(a INT, s VARCHAR)) u WHERE t.x > 0 LIMIT -5";
+            final String expected = """
+                    x\ta\ts
+                    1600\t19995\tabcde
+                    1600\t19996\tabcde
+                    1600\t19997\tabcde
+                    1600\t19998\tabcde
+                    1600\t19999\tabcde
+                    """;
+            try (RecordCursorFactory factory = select(sql, context)) {
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                for (int run = 0; run < 2; run++) {
+                    assertGatedFactoryRows(factory, context, expected);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonNegativeLimitDeflatesBuffersAndChargesMemoryTracker() throws Exception {
+        withPool(context -> {
+            final int elements = 50_000;
+            final StringBuilder sb = new StringBuilder(1_300_000);
+            sb.append('[');
+            for (int i = 0; i < elements; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append("{\"a\":").append(i).append(",\"s\":\"abcde\"}");
+            }
+            sb.append(']');
+            createLargeJsonTable(new Utf8String(sb.toString()));
+
+            final String sql = "SELECT t.x, u.a, u.s FROM tl t CROSS JOIN UNNEST(t.j COLUMNS(a INT, s VARCHAR)) u WHERE t.x > 0 LIMIT -5";
+            final String expected = """
+                    x\ta\ts
+                    1600\t49995\tabcde
+                    1600\t49996\tabcde
+                    1600\t49997\tabcde
+                    1600\t49998\tabcde
+                    1600\t49999\tabcde
+                    """;
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                    for (int run = 0; run < 2; run++) {
+                        assertGatedFactoryRows(factory, context, expected);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        // Held factory releases all grown JSON buffers back to 0 on cursor close.
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                    }
+
+                    // Tight per-query memory limit blocks worker/owner JSON allocations cleanly and recovers.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                    fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected query memory limit exceeded");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    } finally {
+                        fanOut.getLocks().setTestAcquireLatch(null);
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                    // Lifting the limit lets the same cached factory execute cleanly and verifies
+                    // the recycled PerQueryMemoryTracker returns with used == 0.
+                    assertGatedFactoryRows(factory, context, expected);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testJsonRows() throws Exception {
         // Rows 1 to 5 hold an element each, and the rest of the 2_000 rows empty arrays, which the read reads
         // back through: the read counts the rows of each frame from its last row, every row of the 19 frames
@@ -803,6 +913,30 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
             execute("INSERT INTO tp VALUES ("
                     + id + ", 20, ARRAY[" + id + ".0], ARRAY[2.0], '2024-01-02T01:"
                     + String.format("%02d", id) + ":00.000000Z')");
+        }
+    }
+
+    private static void createLargeJsonTable(Utf8String bigJson) throws SqlException {
+        execute("DROP TABLE IF EXISTS tl");
+        execute("CREATE TABLE tl (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken token = engine.verifyTableName("tl");
+        final Utf8String smallJson = new Utf8String("[{\"a\":1,\"s\":\"x\"}]");
+        final long baseDay = 1_704_067_200_000_000L;
+        try (TableWriter writer = engine.getWriter(token, "test-large-json")) {
+            for (int p = 0; p < 16; p++) {
+                final long dayTs = baseDay + p * 86_400_000_000L;
+                for (int r = 0; r < 4; r++) {
+                    final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                    row.putInt(0, p * 10 + r + 1);
+                    row.putVarchar(1, smallJson);
+                    row.append();
+                }
+                final TableWriter.Row bigRow = writer.newRow(dayTs + 100_000L);
+                bigRow.putInt(0, (p + 1) * 100);
+                bigRow.putVarchar(1, bigJson);
+                bigRow.append();
+            }
+            writer.commit();
         }
     }
 
