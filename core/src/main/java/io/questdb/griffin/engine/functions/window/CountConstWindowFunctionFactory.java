@@ -69,6 +69,11 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
     }
 
     @Override
+    public boolean isNonNullRowCount() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         WindowContext windowContext = sqlExecutionContext.getWindowContext();
         windowContext.validate(position, supportNullsDesc());

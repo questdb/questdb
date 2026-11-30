@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -34,6 +35,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -215,6 +217,62 @@ public class CountAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCountOfConstantInPivotAndWindowJoinCountsRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            for (String count : new String[]{"count(1 + 1)", "count(1 = 1)", "count('x')", "count(true)", "count('a'::char)"}) {
+                for (String shape : new String[]{
+                        "SELECT * FROM lp_count PIVOT (%s AS a, count(*) AS b FOR id IN (1, 2))",
+                        "SELECT * FROM lp_count PIVOT (count(*) AS b, %s AS a FOR id IN (1, 2))",
+                        "SELECT l.ts, %s a, count(*) b FROM lp_count l WINDOW JOIN lp_count r RANGE BETWEEN 1 day PRECEDING AND 1 day FOLLOWING",
+                        "SELECT l.ts, count(*) b, %s a FROM lp_count l WINDOW JOIN lp_count r RANGE BETWEEN 1 day PRECEDING AND 1 day FOLLOWING",
+                        "SELECT * FROM (SELECT l.id, %s a, count(*) b FROM lp_count l WINDOW JOIN lp_count r RANGE BETWEEN 1 day PRECEDING AND 1 day FOLLOWING) "
+                                + "PIVOT (sum(a) a FOR id IN (1, 2))"
+                }) {
+                    assertSqlCursors(shape.replace("%s", "count()"), shape.replace("%s", count));
+                    assertSqlCursors("EXPLAIN " + shape.replace("%s", "count()"), "EXPLAIN " + shape.replace("%s", count));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCountOfTypedNullCountsAsCountOfNullColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] types = {
+                    "BOOLEAN", "BYTE", "SHORT", "CHAR", "INT", "LONG", "FLOAT", "DOUBLE", "DATE", "TIMESTAMP", "TIMESTAMP_NS", "STRING",
+                    "VARCHAR", "SYMBOL", "UUID", "IPv4", "LONG256", "GEOHASH(5c)", "DECIMAL(18,2)", "DECIMAL(40,2)", "BINARY", "DOUBLE[]"
+            };
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE t (k SYMBOL, ts TIMESTAMP");
+            for (int i = 0; i < types.length; i++) {
+                ddl.append(", c").append(i).append(' ').append(types[i]);
+            }
+            execute(ddl.append(") TIMESTAMP(ts) PARTITION BY DAY").toString());
+            execute("INSERT INTO t (k, ts) VALUES ('a', '2024-01-01T00:00:00'), ('a', '2024-01-01T00:30:00'), ('b', '2024-01-01T02:00:00')");
+            final String[] shapes = {
+                    "SELECT %s FROM t",
+                    "SELECT k, %s FROM t ORDER BY k",
+                    "SELECT ts, %s FROM t SAMPLE BY 1h",
+                    "SELECT %w FROM t",
+                    "t PIVOT (%p FOR k IN ('a', 'b'))",
+                    "SELECT a.ts, %j FROM t a WINDOW JOIN t b RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING ORDER BY a.ts"
+            };
+            for (int i = 0; i < types.length; i++) {
+                for (String shape : shapes) {
+                    for (boolean isCountFirst : new boolean[]{false, true}) {
+                        // BOOLEAN has no NULL and count no BOOLEAN overload: a BOOLEAN constant counts every row, as the
+                        // literals TRUE and FALSE do, while a BOOLEAN column fails to bind
+                        final String column = (shape.contains("%j") ? "b.c" : "c") + i;
+                        final String reference = countOfNull(shape, types[i].equals("BOOLEAN") ? "*" : column, isCountFirst);
+                        final String actual = countOfNull(shape, "NULL::" + types[i], isCountFirst);
+                        Assert.assertEquals(actual, outcome(reference), outcome(actual));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCountOfNullConstantCountsNoRows() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -313,6 +371,33 @@ public class CountAggregateTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    /**
+     * The query of {@code shape} with a count of {@code argument} named x next to count(*) named y, the row count first
+     * when {@code isCountFirst} holds: %s and %j stand for the counts, %w for them over a window, %p for them as PIVOT
+     * measures.
+     */
+    private static String countOfNull(String shape, String argument, boolean isCountFirst) {
+        final String suffix = shape.contains("%w") ? " OVER ()" : "";
+        final String alias = shape.contains("%p") ? " AS " : " ";
+        final String counted = "count(" + argument + ")" + suffix + alias + "x";
+        final String rows = "count(*)" + suffix + alias + "y";
+        final String counts = isCountFirst ? rows + ", " + counted : counted + ", " + rows;
+        return shape.replace("%s", counts).replace("%w", counts).replace("%p", counts).replace("%j", counts);
+    }
+
+    /**
+     * The rows the query returns, or its error message.
+     */
+    private static String outcome(String sql) throws SqlException {
+        final StringSink rows = new StringSink();
+        try {
+            printSql(sql, rows);
+            return rows.toString();
+        } catch (SqlException | CairoException e) {
+            return "error: " + e.getFlyweightMessage();
+        }
     }
 
     private static int countSorts(LogicalPlan plan) {

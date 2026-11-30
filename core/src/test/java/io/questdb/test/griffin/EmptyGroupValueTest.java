@@ -55,6 +55,7 @@ import org.junit.Test;
 import java.util.HashMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /**
  * Checks what group by factories declare an aggregate reports over a group of no rows, see
@@ -156,10 +157,10 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
 
     @Test
     public void testEveryGroupByOverloadOfANameDeclaresWhetherItCountsNonNullRows() {
-        Assert.assertEquals(
-                "{count=true}",
-                declared(engine.getFunctionFactoryCache(), FunctionFactory::isNonNullRowCount, false).toString()
-        );
+        final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+        Assert.assertEquals("{count=true}", declared(cache, FunctionFactory::isNonNullRowCount, false, FunctionFactory::isGroupBy, FunctionFactory::isWindow).toString());
+        // the binder classifies a window count by the window overload it binds to
+        Assert.assertEquals("{count=true}", declared(cache, FunctionFactory::isNonNullRowCount, false, FunctionFactory::isWindow, FunctionFactory::isGroupBy).toString());
     }
 
     @Test
@@ -365,6 +366,21 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
      * of the name declares the same one and that no other factory declares any value but {@code none}.
      */
     private static <T> TreeMap<String, T> declared(FunctionFactoryCache cache, java.util.function.Function<FunctionFactory, T> property, T none) {
+        return declared(cache, property, none, FunctionFactory::isGroupBy, factory -> false);
+    }
+
+    /**
+     * Reads the property each name of the factories of {@code family} declares, other than {@code none}, checking that
+     * every overload of the name in the family declares the same one and that no factory but those of the family and
+     * of {@code checkedElsewhere} declares any value but {@code none}.
+     */
+    private static <T> TreeMap<String, T> declared(
+            FunctionFactoryCache cache,
+            java.util.function.Function<FunctionFactory, T> property,
+            T none,
+            Predicate<FunctionFactory> family,
+            Predicate<FunctionFactory> checkedElsewhere
+    ) {
         final TreeMap<String, T> declared = new TreeMap<>();
         final TreeMap<String, T> groupBy = new TreeMap<>();
         cache.getFactories().forEach((name, descriptors) -> {
@@ -372,8 +388,10 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
                 final FunctionFactoryDescriptor descriptor = descriptors.getQuick(i);
                 final FunctionFactory factory = descriptor.getFactory();
                 final T value = property.apply(factory);
-                if (!factory.isGroupBy()) {
-                    Assert.assertEquals(factory.getSignature(), none, value);
+                if (!family.test(factory)) {
+                    if (!checkedElsewhere.test(factory)) {
+                        Assert.assertEquals(factory.getSignature(), none, value);
+                    }
                     continue;
                 }
                 final T previous = groupBy.put(descriptor.getName(), value);

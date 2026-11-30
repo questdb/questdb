@@ -616,7 +616,8 @@ final class PivotBinder implements Mutable {
                 }
                 final int position = call.position;
                 final CharSequence name = pivotAggregateName(call, measures);
-                final FunctionExpression measure = (FunctionExpression) ctx.functionBinder.bindGroupByExpression(call, scope, null, executionContext);
+                final FunctionExpression measure = (FunctionExpression) ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), scope, null,
+                        executionContext);
                 final FunctionFactory.PartialMerge merge = measure.getPartialMerge();
                 final WindowJoinPivotAggregate aggregate = bindScope.windowJoinPivotAggregates.getQuick(i);
                 switch (merge) {
@@ -1025,7 +1026,8 @@ final class PivotBinder implements Mutable {
             final ExpressionNode call = scope.aggregateNodes.getQuick(i);
             final BoundExpression bound = windowJoin != null
                     ? bindWindowJoinPivotMerge(call, scope.windowJoinPivotAggregates.getQuick(i), false, source.getOutput(), executionContext)
-                    : ctx.functionBinder.bindGroupByExpression(call, source.getOutput(), sourceAlias(input), windowNodes, windowColumns, executionContext);
+                    : ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), source.getOutput(), sourceAlias(input), windowNodes,
+                    windowColumns, executionContext);
             if (!(bound instanceof FunctionExpression function) || !function.isAggregate()) {
                 throw SqlException.$(call.position, "expected aggregate function [col=").put(call).put(']');
             }

@@ -220,7 +220,6 @@ public final class SqlBinder implements Mutable {
         expiryPolicyBinder.clear();
         aggregateBinder.clear();
         pivotBinder.clear();
-        orderBinder.clear();
         joinBinder.clear();
         temporalJoinBinder.clear();
         lateralBinder.clear();
@@ -1036,8 +1035,7 @@ public final class SqlBinder implements Mutable {
      * Whether the select column counts the rows of its block, see {@link BindContext#isRowCount}.
      */
     private boolean isRowCountColumn(QueryColumn column, SqlExecutionContext executionContext) throws SqlException {
-        ctx.classifyRowCount(column.getAst(), executionContext);
-        return ctx.isRowCount(column.getAst());
+        return ctx.isRowCount(column.getAst(), executionContext);
     }
 
     private LowerCaseCharSequenceObjHashMap<CharSequence> mergeHints(

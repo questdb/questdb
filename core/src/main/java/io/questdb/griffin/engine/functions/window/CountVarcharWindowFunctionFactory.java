@@ -46,6 +46,11 @@ public class CountVarcharWindowFunctionFactory extends AbstractWindowFunctionFac
     }
 
     @Override
+    public boolean isNonNullRowCount() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         return CountFunctionFactoryHelper.newCountWindowFunction(this, position, args, configuration, sqlExecutionContext, isRecordNotNull);
     }

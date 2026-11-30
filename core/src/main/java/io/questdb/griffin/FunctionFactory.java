@@ -252,7 +252,7 @@ public interface FunctionFactory {
     }
 
     /**
-     * Whether the group by function the factory builds counts the rows of a group in which no argument is NULL, as
+     * Whether the group by or window function the factory builds counts the rows in which no argument is NULL, as
      * count() does. A call without arguments counts every row of its group, which the planner answers without reading
      * the rows, see {@link FunctionFactoryDescriptor#isRowCount()}.
      *

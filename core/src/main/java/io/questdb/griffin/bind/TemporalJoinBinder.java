@@ -1097,7 +1097,7 @@ final class TemporalJoinBinder {
                 if (isGroupingCall(node)) {
                     throw groupingCallOutsideGroupingSets(node);
                 }
-                final BoundExpression bound = ctx.functionBinder.bindGroupByExpression(node, scope, null, executionContext);
+                final BoundExpression bound = ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(node, executionContext), scope, null, executionContext);
                 if (!(bound instanceof FunctionExpression function) || !function.isAggregate()) {
                     throw SqlException.$(node.position, "expected aggregate function");
                 }
