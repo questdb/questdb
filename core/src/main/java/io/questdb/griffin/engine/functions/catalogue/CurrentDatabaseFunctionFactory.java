@@ -38,6 +38,11 @@ public class CurrentDatabaseFunctionFactory implements FunctionFactory {
     final static StrFunction INSTANCE = new StrConstant(Constants.DB_NAME);
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
     }

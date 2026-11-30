@@ -543,6 +543,11 @@ public class CatalogueInMaterializedViewsTest extends AbstractCairoTest {
             }
 
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "admin_flag()";
             }

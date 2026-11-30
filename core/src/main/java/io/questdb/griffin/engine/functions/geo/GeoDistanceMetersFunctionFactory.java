@@ -129,6 +129,11 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         );
     }
 
+    // an argument the function reads once per execution, constant or runtime constant
+    private static boolean isFixed(Function function) {
+        return function.isConstant() || function.isRuntimeConstant();
+    }
+
     /**
      * Constant function that always returns NaN (for null/NaN constant inputs).
      */
@@ -232,6 +237,11 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         @Override
         public boolean isConstant() {
             return lat2Func.isConstant() && lon2Func.isConstant();
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return !isConstant() && isFixed(lat2Func) && isFixed(lon2Func);
         }
 
         @Override
@@ -376,6 +386,12 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                     && lon1Func.isConstant()
                     && lat2Func.isConstant()
                     && lon2Func.isConstant();
+        }
+
+        // the factory builds this function only over a first point that is not constant, so it is never constant
+        @Override
+        public boolean isRuntimeConstant() {
+            return isFixed(lat1Func) && isFixed(lon1Func) && isFixed(lat2Func) && isFixed(lon2Func);
         }
 
         @Override

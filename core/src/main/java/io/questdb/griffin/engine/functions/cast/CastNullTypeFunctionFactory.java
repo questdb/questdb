@@ -36,6 +36,11 @@ import io.questdb.std.ObjList;
 
 public class CastNullTypeFunctionFactory implements FunctionFactory {
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(oV)";
     }

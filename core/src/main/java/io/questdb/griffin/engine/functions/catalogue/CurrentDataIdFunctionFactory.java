@@ -37,6 +37,11 @@ import io.questdb.std.Uuid;
 
 public class CurrentDataIdFunctionFactory implements FunctionFactory {
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.UUID;
     }

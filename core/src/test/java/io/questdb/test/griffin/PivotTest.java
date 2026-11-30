@@ -8297,6 +8297,11 @@ public class PivotTest extends AbstractSqlParserTest {
             }
 
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return functionName + "()";
             }
@@ -8358,6 +8363,11 @@ public class PivotTest extends AbstractSqlParserTest {
             }
 
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "admin_scalar()";
             }
@@ -8388,6 +8398,11 @@ public class PivotTest extends AbstractSqlParserTest {
             @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
             }
 
             @Override

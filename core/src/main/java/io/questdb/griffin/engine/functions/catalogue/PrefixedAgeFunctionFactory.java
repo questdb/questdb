@@ -37,6 +37,11 @@ public class PrefixedAgeFunctionFactory implements FunctionFactory {
     private static final Function ZERO_CONST = new LongConstant(0);
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG;
     }

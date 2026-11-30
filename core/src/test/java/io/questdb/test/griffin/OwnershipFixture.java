@@ -121,6 +121,13 @@ final class OwnershipFixture implements AutoCloseable {
         }, TABLE_FUNCTION);
         register(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                // exact while the function reports runtime constness, as it does unless setLongRuntimeConstant(false),
+                // which only legacy planner tests set and the legacy planner never checks against a declaration
+                return Constness.ARGUMENTS;
+            }
+
+            @Override
             public String getSignature() {
                 return LONG_FUNCTION + "(L)";
             }
@@ -569,9 +576,10 @@ final class OwnershipFixture implements AutoCloseable {
             UnaryFunction.super.init(symbolTableSource, executionContext);
         }
 
+        // runtime constant over a constant or a runtime constant, unless the fixture switches it off
         @Override
         public boolean isRuntimeConstant() {
-            return isRuntimeConstant;
+            return isRuntimeConstant && (arg.isConstant() || arg.isRuntimeConstant());
         }
     }
 

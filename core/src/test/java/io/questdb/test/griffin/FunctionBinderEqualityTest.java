@@ -57,6 +57,11 @@ public class FunctionBinderEqualityTest extends AbstractCairoTest {
             final FunctionFactory symmetric = new EqIntFunctionFactory();
             final FunctionFactory flagged = new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
                 public String getSignature() {
                     return "=(Ii)";
                 }

@@ -1252,6 +1252,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         // Zero-arg, per-row (neither constant nor runtime constant) leaf.
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "per_row()";
             }
@@ -1268,6 +1273,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         });
         // Zero-arg runtime-constant leaf that counts how many times it is evaluated.
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.RUNTIME_CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "rc_count()";
@@ -1297,6 +1307,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         // Runtime-constant unary (composite) pass-through.
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.RUNTIME_CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "rc_unary(I)";
             }
@@ -1309,6 +1324,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         });
         // non-runtime-constant boundary; returns only its right arg, so left needs no record
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ARGUMENTS;
+            }
+
             @Override
             public String getSignature() {
                 return "boundary(II)";

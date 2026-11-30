@@ -43,6 +43,11 @@ public class TypeOfFunctionFactory implements FunctionFactory {
     private static final IntObjHashMap<Function> TYPE_NAMES = new IntObjHashMap<>();
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return "typeOf(V)";
     }

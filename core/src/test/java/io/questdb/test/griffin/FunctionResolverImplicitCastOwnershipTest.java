@@ -61,6 +61,11 @@ public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest
             final int[] closeCount = {0};
             final FunctionFactory factory = new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
                 public String getSignature() {
                     return "owned_array()";
                 }

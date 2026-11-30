@@ -61,8 +61,9 @@ public interface FunctionFactory {
 
     /**
      * How the constness of a call of the scalar function the factory builds follows from the constness of its
-     * arguments, see {@link Constness}. Every function the factory builds is at least as constant as its declaration
-     * says of the arguments it receives, and may be more, as a factory that folds its call is. A rewrite that puts a
+     * arguments, see {@link Constness}. Every function the factory builds is exactly as constant as its declaration
+     * says of the arguments it receives: a factory that folds its call to a constant declares the constness that
+     * folds, and a function that reads its arguments' state once per execution reports itself runtime constant. A rewrite that puts a
      * constant or a runtime constant in place of an argument of a bound call reads it, see
      * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against every
      * function built for a call. The default follows the arguments, or, for a factory that builds runtime-constant
@@ -451,6 +452,11 @@ public interface FunctionFactory {
          */
         ARGUMENTS,
         /**
+         * Constant whatever its arguments, as {@code typeOf()} is, and as a function whose arguments do not decide its
+         * value, such as {@code version()} or a catalogue function that answers one value, is.
+         */
+        CONSTANT,
+        /**
          * Runtime constant over constants and runtime constants, as {@code now()} is, and as a function whose value is
          * known only once it initializes, such as {@code json_extract()} over a constant document or
          * {@code wait_wal_table()}, is; neither over any other argument.
@@ -472,6 +478,7 @@ public interface FunctionFactory {
             return switch (this) {
                 case ARGUMENTS -> isEveryArgumentConstant ? BoundExpression.CONSTANT
                         : isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case CONSTANT -> BoundExpression.CONSTANT;
                 case RUNTIME_CONSTANT -> isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
                 case ROW -> 0;
             };

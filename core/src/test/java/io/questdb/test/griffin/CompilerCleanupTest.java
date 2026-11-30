@@ -141,6 +141,11 @@ public class CompilerCleanupTest extends AbstractCairoTest {
             if (original.getClass() == AddIntFunctionFactory.class) {
                 final FunctionFactory tracking = new FunctionFactory() {
                     @Override
+                    public Constness getConstness() {
+                        return original.getConstness();
+                    }
+
+                    @Override
                     public String getSignature() {
                         return original.getSignature();
                     }
