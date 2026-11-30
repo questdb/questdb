@@ -31,7 +31,6 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TimestampDriver;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
@@ -1404,7 +1403,7 @@ public final class IntervalUtils {
     public static int timestampTextType(TimestampDriver timestampDriver, @Nullable CharSequence text) {
         return text == null || ColumnType.isTimestampNano(timestampDriver.getTimestampType())
                 ? timestampDriver.getTimestampType()
-                : FunctionResolver.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
+                : ComparedInstant.getAdaptiveTimestampType(text, ColumnType.TIMESTAMP_MICRO);
     }
 
     /**
@@ -4410,7 +4409,7 @@ public final class IntervalUtils {
             return false;
         }
         try {
-            return FunctionResolver.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
+            return ComparedInstant.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
         } catch (NumericException e) {
             return true;
         }

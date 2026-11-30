@@ -52,6 +52,7 @@ import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
@@ -501,7 +502,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                     return false;
                 }
                 if (ColumnType.isTimestamp(type) && type != timestampType && (constant.getTimestampText() == null
-                        || FunctionResolver.getAdaptiveTimestampType(constant.getTimestampText(), timestampType) != timestampType
+                        || ComparedInstant.getAdaptiveTimestampType(constant.getTimestampText(), timestampType) != timestampType
                         || !isTimestampConvertible(constant.getLongValue(), type, timestampType))) {
                     return false;
                 }
@@ -548,7 +549,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         final CharSequence text = constant.getDataType() == ColumnType.VARCHAR
                 ? constant.getVarcharValue() == null ? null : constant.getVarcharValue().asAsciiCharSequence()
                 : constant.getStrValue();
-        if (text == null || FunctionResolver.getAdaptiveTimestampType(text, timestampType) != timestampType) {
+        if (text == null || ComparedInstant.getAdaptiveTimestampType(text, timestampType) != timestampType) {
             return false;
         }
         try {

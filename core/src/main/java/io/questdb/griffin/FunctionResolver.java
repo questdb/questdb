@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
-import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FunctionArray;
@@ -270,73 +269,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         };
     }
 
-    /**
-     * Determines the appropriate timestamp type based on the string precision and year range.
-     * If the string contains nanosecond precision (more than 6 digits after seconds) and
-     * the timestamp is representable at nanosecond precision, returns nano type;
-     * otherwise returns the original signature type.
-     *
-     * @param timestampStr the timestamp string to analyze
-     * @param sigArgType   the original signature argument type
-     * @return adaptive timestamp type (nano if detected and within range, otherwise original)
-     */
-    public static int getAdaptiveTimestampType(CharSequence timestampStr, int sigArgType) {
-        if (timestampStr == null || timestampStr.isEmpty()) {
-            return FunctionFactoryDescriptor.toType(sigArgType);
-        }
-
-        final int year = extractYearFromTimestamp(timestampStr);
-        if (year < 1677 || year > 2262) {
-            return FunctionFactoryDescriptor.toType(sigArgType);
-        }
-
-        int lastDot = -1;
-        for (int i = timestampStr.length() - 1; i >= 0; i--) {
-            char c = timestampStr.charAt(i);
-            if (c == '.') {
-                lastDot = i;
-                break;
-            }
-            if (c == ' ' || c == 'T') {
-                break;
-            }
-        }
-
-        if (lastDot >= 0 && lastDot < timestampStr.length() - 1) {
-            // Count digits after the dot/colon until we hit non-digit
-            int digitCount = 0;
-            for (int i = lastDot + 1; i < timestampStr.length(); i++) {
-                char c = timestampStr.charAt(i);
-                if (c >= '0' && c <= '9') {
-                    digitCount++;
-                } else {
-                    break; // Stop at timezone or other non-digit characters
-                }
-            }
-
-            // If more than 6 digits (microsecond precision) and within nano range, use nanosecond type
-            if (digitCount > 6) {
-                if (isBeyondNanoRange(year)) {
-                    try {
-                        NanosTimestampDriver.INSTANCE.parseFloorLiteral(timestampStr);
-                    } catch (NumericException e) {
-                        return FunctionFactoryDescriptor.toType(sigArgType);
-                    }
-                }
-                return ColumnType.TIMESTAMP_NANO;
-            }
-        }
-
-        return FunctionFactoryDescriptor.toType(sigArgType); // Use original signature type
-    }
-
-    /**
-     * Whether a timestamp in the given year cannot be represented at nanosecond precision.
-     */
-    public static boolean isBeyondNanoRange(int year) {
-        return year < 1678 || year >= 2262;
-    }
-
     public static boolean isNotEqualsOperator(CharSequence operator) {
         return Chars.equals(operator, "!=") || Chars.equals(operator, "<>");
     }
@@ -430,7 +362,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * it, otherwise at the parameter's precision.
      */
     public static Function timestampConstant(CharSequence text, int sigArgType) throws NumericException {
-        final int adaptiveType = getAdaptiveTimestampType(text, sigArgType);
+        final int adaptiveType = ComparedInstant.getAdaptiveTimestampType(text, FunctionFactoryDescriptor.toType(sigArgType));
         return TimestampConstant.newInstance(ColumnType.getTimestampDriver(adaptiveType).parseFloorLiteral(text), adaptiveType);
     }
 
@@ -1546,45 +1478,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
 
         return new DecimalTypeConstant(precision, scale);
-    }
-
-    /**
-     * Extracts the year from a timestamp string.
-     * Supports formats like "YYYY-MM-DD...", "YYYY/MM/DD...", etc.
-     *
-     * @param timestampStr the timestamp string
-     * @return the year, or -1 if cannot be extracted
-     */
-    private static int extractYearFromTimestamp(CharSequence timestampStr) {
-        if (timestampStr == null || timestampStr.length() < 4) {
-            return -1;
-        }
-
-        // Look for the first 4 consecutive digits at the start
-        int yearStart = 0;
-        int digitCount = 0;
-
-        for (int i = 0; i < timestampStr.length() && i < 10; i++) { // Limit search to first 10 chars
-            char c = timestampStr.charAt(i);
-            if (c >= '0' && c <= '9') {
-                if (digitCount == 0) {
-                    yearStart = i;
-                }
-                digitCount++;
-                if (digitCount == 4) {
-                    // Found 4 consecutive digits, extract as year
-                    try {
-                        return Numbers.parseInt(timestampStr, yearStart, yearStart + 4);
-                    } catch (NumericException e) {
-                        return -1;
-                    }
-                }
-            } else {
-                digitCount = 0; // Reset if non-digit found
-            }
-        }
-
-        return -1; // Could not extract year
     }
 
     @NotNull

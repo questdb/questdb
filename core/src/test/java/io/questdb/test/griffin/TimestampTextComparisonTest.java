@@ -24,15 +24,23 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.time.Instant;
@@ -102,6 +110,52 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                 assertError(table, "ts IN ('abc'::symbol, '2024')", 12, "Invalid date [str=abc]");
             }
         });
+    }
+
+    @Test
+    public void testComparedInstantReadsVarcharAsString() {
+        final String[] texts = {
+                "2024", "2024-01-02", "2024-01-02T10:11:12.123Z", "2024-01-02T10:11:12.123456Z", "2024-01-02T10:11:12.1234567Z",
+                "2024-01-02T10:11:12.123456789+01:00", "1677-09-21T00:12:43.145224191Z", "1677-09-21T00:12:43.145224193Z",
+                "2262-04-11T23:47:16.854775807Z", "2262-04-11T23:47:16.854775808Z", "1677-01-01", "9999-12-31T23:59:59.999999Z",
+                "2024-W01-2", "1704844800000", "2024-01-02 UTC", "2024-01-02 Europe/Berlin", "", "abc", "äö", "2024-01-02Tä",
+                "2024-01-02T10:11:12.1234567ä", "ä2024-01-02", "٢٠٢٤-01-02", "2024-01-02T10:11:12.123456789123Z"
+        };
+        final TimestampDriver[] drivers = {MillisTimestampDriver.INSTANCE, MicrosTimestampDriver.INSTANCE, NanosTimestampDriver.INSTANCE};
+        final ComparedInstant string = new ComparedInstant();
+        final ComparedInstant varchar = new ComparedInstant();
+        for (TimestampDriver driver : drivers) {
+            for (String text : texts) {
+                boolean isStringRead;
+                try {
+                    string.ofText(driver, text);
+                    isStringRead = true;
+                } catch (NumericException e) {
+                    isStringRead = false;
+                }
+                try {
+                    varchar.ofText(driver, new Utf8String(text));
+                    Assert.assertTrue(text, isStringRead);
+                    Assert.assertEquals(text, string.getType(), varchar.getType());
+                    Assert.assertEquals(text, string.getValue(), varchar.getValue());
+                } catch (NumericException e) {
+                    Assert.assertFalse(text, isStringRead);
+                }
+            }
+            Assert.assertEquals(Numbers.LONG_NULL, string.ofText(driver, (CharSequence) null).getValue());
+            Assert.assertEquals(driver.getTimestampType(), string.getType());
+            Assert.assertEquals(Numbers.LONG_NULL, varchar.ofText(driver, (Utf8String) null).getValue());
+            Assert.assertEquals(driver.getTimestampType(), varchar.getType());
+        }
+        final long nanos = Instant.parse("2024-01-02T10:11:12.123456789Z").getEpochSecond() * 1_000_000_000L + 123_456_789L;
+        Assert.assertEquals(nanos, varchar.ofText(MicrosTimestampDriver.INSTANCE, new Utf8String("2024-01-02T10:11:12.123456789Z")).getValue());
+        Assert.assertEquals(ColumnType.TIMESTAMP_NANO, varchar.getType());
+        Assert.assertEquals(nanos / 1_000 + 1, varchar.getCeil(MicrosTimestampDriver.INSTANCE));
+        Assert.assertEquals(nanos / 1_000_000, varchar.getFloor(MillisTimestampDriver.INSTANCE));
+        // the nanosecond range ends at 2262-04-11T23:47:16.854775807Z, so a later instant of 2262 reads in microseconds
+        Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, varchar.ofText(NanosTimestampDriver.INSTANCE, new Utf8String("2262-04-11T23:47:16.854775808Z")).getType());
+        Assert.assertEquals(1_704_844_800_000L, varchar.ofText(MillisTimestampDriver.INSTANCE, new Utf8String("1704844800000")).getValue());
+        Assert.assertEquals(ColumnType.DATE, varchar.getType());
     }
 
     @Test
