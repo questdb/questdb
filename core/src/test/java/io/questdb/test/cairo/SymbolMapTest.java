@@ -240,18 +240,32 @@ public class SymbolMapTest extends AbstractCairoTest {
                     TestUtils.assertEquals("v0", reader.valueOf(0));
                     final long usedBytes = budget.getUsedBytes();
                     budget.setLimit(usedBytes);
-                    for (int i = 0; i < 3; i++) {
-                        CharSequence value = reader.valueOf(keys);
-                        TestUtils.assertEquals("v" + keys, value);
-                        Assert.assertEquals(address(reader.valueOf(keys, mapped)), address(value));
+                    // The refused read stops the cache, and the next STOPPED_CACHE_SKIPPED_LOADS reads come from
+                    // the files, even for key 1, which the cache loaded before it stopped.
+                    final int skippedLoads = SymbolMapReaderImpl.STOPPED_CACHE_SKIPPED_LOADS;
+                    for (int i = 0; i <= skippedLoads; i++) {
+                        final int key = i % 2 == 0 ? keys : 1;
+                        CharSequence value = reader.valueOf(key);
+                        TestUtils.assertEquals("v" + key, value);
+                        Assert.assertEquals(address(reader.valueOf(key, mapped)), address(value));
                     }
+                    // The stopped cache keeps what it loaded: the next read looks it up and finds key 1.
                     CharSequence cached = reader.valueOf(1);
                     TestUtils.assertEquals("v1", cached);
                     Assert.assertNotEquals(address(reader.valueOf(1, mapped)), address(cached));
                     Assert.assertEquals(keys, reader.getCacheSize());
                     Assert.assertEquals(usedBytes, budget.getUsedBytes());
-                    // Room for the refused segment admits again.
+
+                    // A miss without room starts the countdown again. Room for the refused segment admits
+                    // it once the countdown ends.
+                    TestUtils.assertEquals("v" + keys, reader.valueOf(keys));
                     budget.setLimit(1024 * 1024);
+                    for (int i = 0; i < skippedLoads; i++) {
+                        CharSequence skipped = reader.valueOf(2 * keys);
+                        TestUtils.assertEquals("v" + (2 * keys), skipped);
+                        Assert.assertEquals(address(reader.valueOf(2 * keys, mapped)), address(skipped));
+                    }
+                    Assert.assertEquals(keys, reader.getCacheSize());
                     CharSequence resumed = reader.valueOf(2 * keys);
                     TestUtils.assertEquals("v" + (2 * keys), resumed);
                     Assert.assertNotEquals(address(reader.valueOf(2 * keys, mapped)), address(resumed));
@@ -270,6 +284,43 @@ public class SymbolMapTest extends AbstractCairoTest {
                     Assert.assertEquals(keys, reader.getCacheSize());
                 } finally {
                     logs.stop();
+                }
+                Assert.assertEquals(0, budget.getUsedBytes());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCacheBusyViewLoadsOnNextMiss() throws Exception {
+        assertMemoryLeak(() -> {
+            final int keys = SymbolMapSegments.SEGMENT_KEYS;
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                createMap(path, "x", "v", 4 * keys, -1, 0);
+                ProbeBudget budget = new ProbeBudget(1024 * 1024);
+                try (
+                        SymbolMapCachePool pool = new SymbolMapCachePool(budget);
+                        SymbolMapReaderImpl reader = new SymbolMapReaderImpl(configuration, path, "x", COLUMN_NAME_TXN_NONE, 4 * keys, pool, 0)
+                ) {
+                    final SymbolTable view = reader.newSymbolTableView();
+                    final DirectString mapped = new DirectString();
+                    final boolean[] isViewRead = {false};
+                    // The reader's load holds the cache lock while it reserves memory, so the view's
+                    // load finds the cache busy and the view reads the value from the files.
+                    budget.onReserve = () -> {
+                        final CharSequence value = view.valueOf(2 * keys);
+                        TestUtils.assertEquals("v" + (2 * keys), value);
+                        Assert.assertEquals(address(reader.valueOf(2 * keys, mapped)), address(value));
+                        isViewRead[0] = true;
+                    };
+                    TestUtils.assertEquals("v0", reader.valueOf(0));
+                    Assert.assertTrue(isViewRead[0]);
+                    Assert.assertEquals(keys, reader.getCacheSize());
+
+                    // A busy cache still fills: the view's next miss loads its segment.
+                    final CharSequence loaded = view.valueOf(3 * keys);
+                    TestUtils.assertEquals("v" + (3 * keys), loaded);
+                    Assert.assertNotEquals(address(reader.valueOf(3 * keys, mapped)), address(loaded));
+                    Assert.assertEquals(2 * keys, reader.getCacheSize());
                 }
                 Assert.assertEquals(0, budget.getUsedBytes());
             }
@@ -622,6 +673,48 @@ public class SymbolMapTest extends AbstractCairoTest {
                     Assert.assertEquals(SymbolMapSegments.NOT_LOADED, segments.load(0, 2, offsets, chars));
                     Assert.assertNull(segments.get(0, view));
                     Assert.assertEquals(0, segments.size());
+                }
+                Assert.assertEquals(0, budget.getUsedBytes());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCacheStoppedViewAsksToResumeOncePerSkippedLoads() throws Exception {
+        assertMemoryLeak(() -> {
+            final int skippedLoads = SymbolMapReaderImpl.STOPPED_CACHE_SKIPPED_LOADS;
+            final int count = 3 * skippedLoads;
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                createMap(path, "x", "v", count, -1, 0);
+                // A one-byte limit refuses the first allocation, which stops the cache.
+                ProbeBudget budget = new ProbeBudget(1);
+                try (
+                        SymbolMapCachePool pool = new SymbolMapCachePool(budget);
+                        SymbolMapReaderImpl reader = new SymbolMapReaderImpl(configuration, path, "x", COLUMN_NAME_TXN_NONE, count, pool, 0)
+                ) {
+                    for (int key = 0; key < count; key++) {
+                        TestUtils.assertEquals("v" + key, reader.valueOf(key));
+                    }
+                    Assert.assertEquals(0, reader.getCacheSize());
+                    // Read 1 stops the cache. Each check for room follows skippedLoads reads from the files,
+                    // so reads 2 + skippedLoads and 3 + 2 * skippedLoads check, out of 3 * skippedLoads.
+                    Assert.assertEquals(2, budget.roomChecks);
+
+                    // The reads after the second check leave this many loads to skip.
+                    final int skipsLeft = skippedLoads - (count - (3 + 2 * skippedLoads));
+                    Assert.assertEquals(3, skipsLeft);
+
+                    // With room, the next check resumes the cache and loads the segment of the key it misses.
+                    budget.setLimit(1024 * 1024);
+                    for (int key = 1; key <= skipsLeft; key++) {
+                        TestUtils.assertEquals("v" + key, reader.valueOf(key));
+                    }
+                    Assert.assertEquals(2, budget.roomChecks);
+                    Assert.assertEquals(0, reader.getCacheSize());
+                    TestUtils.assertEquals("v" + (skipsLeft + 1), reader.valueOf(skipsLeft + 1));
+                    // load() checks for room once before it takes the lock and once more under it.
+                    Assert.assertEquals(4, budget.roomChecks);
+                    Assert.assertEquals(SymbolMapSegments.SEGMENT_KEYS, reader.getCacheSize());
                 }
                 Assert.assertEquals(0, budget.getUsedBytes());
             }
@@ -3803,6 +3896,33 @@ public class SymbolMapTest extends AbstractCairoTest {
     }
 
     // Fails, once armed, the length or the read of the last offset file opened read-only, and disarms
+    // Counts the checks for room that a stopped cache makes, and runs onReserve once inside the next
+    // reservation, while the cache that reserves holds its load lock.
+    private static class ProbeBudget extends NativeMemoryBudget {
+        private Runnable onReserve;
+        private int roomChecks;
+
+        private ProbeBudget(long limit) {
+            super(limit);
+        }
+
+        @Override
+        public boolean hasRoomFor(long bytes) {
+            roomChecks++;
+            return super.hasRoomFor(bytes);
+        }
+
+        @Override
+        public boolean tryReserve(long bytes) {
+            final Runnable hook = onReserve;
+            if (hook != null) {
+                onReserve = null;
+                hook.run();
+            }
+            return super.tryReserve(bytes);
+        }
+    }
+
     private static class UnreadableOffsetFileFacade extends TestFilesFacadeImpl {
         private boolean isLengthFailing;
         private boolean isReadFailing;

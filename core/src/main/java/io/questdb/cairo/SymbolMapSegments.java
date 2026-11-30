@@ -134,6 +134,13 @@ public class SymbolMapSegments implements QuietCloseable {
     }
 
     /**
+     * Returns false once the cache stops admitting values, until a {@link #load} that finds room resumes it.
+     */
+    public boolean isFilling() {
+        return isFilling;
+    }
+
+    /**
      * Copies the keys of the segment holding {@code key} that are below {@code symbolCount}. Returns LOADED when
      * {@code key} is cached, NOT_LOADED when the cache is busy or stopped, and STOPPED to the one caller whose
      * load first stops admission.

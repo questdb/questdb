@@ -364,7 +364,13 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
                             Assert.assertEquals(cachedCount, symbols.getCacheSize());
                             Assert.assertEquals(cachedBytes, budget.getUsedBytes());
-                            Assert.assertEquals(lowAddress, ((DirectString) symbols.valueOf(0)).lo());
+                            if (isTiny) {
+                                // valueOf(4999) above found the cache stopped, so the reader reads its next
+                                // values from the files, key 0 included
+                                Assert.assertEquals(((DirectString) symbols.valueOf(0, mapped)).lo(), ((DirectString) symbols.valueOf(0)).lo());
+                            } else {
+                                Assert.assertEquals(lowAddress, ((DirectString) symbols.valueOf(0)).lo());
+                            }
                             Assert.assertEquals(highAddress, ((DirectString) symbols.valueOf(4999)).lo());
                             TestUtils.assertEquals("symbol1", symbols.valueOf(0));
                             TestUtils.assertEquals("symbol4097", symbols.valueOf(4096));

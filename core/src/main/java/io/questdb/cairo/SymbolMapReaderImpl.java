@@ -58,6 +58,14 @@ import static io.questdb.cairo.TableUtils.charFileName;
 import static io.questdb.cairo.TableUtils.offsetFileName;
 
 public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
+    /**
+     * Reads that a view takes straight from the symbol files once the shared cache has stopped admitting
+     * values, before it looks the cache up again and asks whether it can resume. The lookup alone starts with
+     * a volatile read, which keeps the file reads from starting early and slows every read of a stopped
+     * cache down. Until then the view reads keys from the files even when the cache loaded them before it
+     * stopped.
+     */
+    public static final int STOPPED_CACHE_SKIPPED_LOADS = 1024;
     private static final Log LOG = LogFactory.getLog(SymbolMapReaderImpl.class);
     private static final VarHandle VALUE_HASH = MethodHandles.arrayElementVarHandle(long[].class);
     private static final int VALUE_HASHES_SIZE = 1024;
@@ -454,7 +462,10 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         private final DirectString csviewInternal = new DirectString();
         // Created on first use: most views never resolve a value through valueOfOnce().
         private DirectString csviewOnce;
+        // Reads left before the view looks stoppedEntry's cache up again and asks whether it can resume.
+        private int loadsToSkip;
         private RowCursor rowCursor;
+        private SymbolMapCachePool.Entry stoppedEntry;
 
         @Override
         public boolean containsNullValue() {
@@ -516,33 +527,36 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             return SymbolMapReaderImpl.this.valueOf(key, view);
         }
 
+        // Keeps the per-row path small and free of recursion: the first read acquires the cache and a miss
+        // loads it in methods of their own.
         private CharSequence bindValueOf(int key, CachedHashView view) {
             // Entry's final fields make this racy read safe.
             final SymbolMapCachePool.Entry entry = cacheEntry;
             if (entry == null) {
-                final SymbolMapCachePool pool = cachePool.getPlain();
-                if (pool != null && key > -1 && key < symbolCount && cachePool.compareAndSet(pool, null)) {
-                    acquireCache(pool);
-                    return bindValueOf(key, view);
-                }
-                return SymbolMapReaderImpl.this.valueOf(key, view);
+                return bindValueOfWithoutEntry(key, view);
             }
             // Shared entries may contain keys committed after this reader's transaction.
             if (key < 0 || key >= symbolCount) {
                 return null;
             }
+            if (loadsToSkip > 0 && stoppedEntry == entry) {
+                loadsToSkip--;
+                return charMem.getStr(offsetMem.getLong(SymbolMapWriter.keyToOffset(key)), view);
+            }
             final SymbolMapSegments segments = entry.getSegments();
             if (segments.get(key, view) != null) {
                 return view;
             }
-            final int result = segments.load(key, symbolCount, offsetMem, charMem);
-            if (result == SymbolMapSegments.LOADED) {
-                return segments.get(key, view);
+            return loadValueOf(entry, segments, key, view);
+        }
+
+        private CharSequence bindValueOfWithoutEntry(int key, CachedHashView view) {
+            final SymbolMapCachePool pool = cachePool.getPlain();
+            if (pool != null && key > -1 && key < symbolCount && cachePool.compareAndSet(pool, null)) {
+                acquireCache(pool);
+                return bindValueOf(key, view);
             }
-            if (result == SymbolMapSegments.STOPPED) {
-                logCacheStopped(entry);
-            }
-            return charMem.getStr(offsetMem.getLong(SymbolMapWriter.keyToOffset(key)), view);
+            return SymbolMapReaderImpl.this.valueOf(key, view);
         }
 
         private CharSequence cachedValueOf(int key, CachedHashView view) {
@@ -555,6 +569,22 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
         private SymbolMapReaderImpl getReader() {
             return SymbolMapReaderImpl.this;
+        }
+
+        private CharSequence loadValueOf(SymbolMapCachePool.Entry entry, SymbolMapSegments segments, int key, CachedHashView view) {
+            final int result = segments.load(key, symbolCount, offsetMem, charMem);
+            if (result == SymbolMapSegments.LOADED) {
+                return segments.get(key, view);
+            }
+            if (result == SymbolMapSegments.STOPPED) {
+                logCacheStopped(entry);
+            }
+            // A cache that another thread is loading still fills, so the next miss asks it again.
+            if (!segments.isFilling()) {
+                stoppedEntry = entry;
+                loadsToSkip = STOPPED_CACHE_SKIPPED_LOADS;
+            }
+            return charMem.getStr(offsetMem.getLong(SymbolMapWriter.keyToOffset(key)), view);
         }
 
         /**
