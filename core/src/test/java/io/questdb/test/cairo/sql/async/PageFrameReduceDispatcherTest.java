@@ -1153,6 +1153,105 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         });
     }
 
+    // A stream GROUP BY publishes frames ahead of what it collects. An owner that can no longer park drops its
+    // dispatch context there too, so the reducers of those frames never wait for the CPU grant the owner holds.
+    @Test
+    public void testDispatchAheadDropsContextOfOwnerThatCannotPark() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE ahead AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final FiberDispatchContext context = new FiberDispatchContext() {
+            };
+            final RecordingFiberDispatchController ownerController = new RecordingFiberDispatchController();
+            final RecordingFiberDispatchController reducerController = new RecordingFiberDispatchController();
+            final FiberRuntime ownerRuntime = ownerController.createRuntime(1);
+            final FiberRuntime dispatcherRuntime = reducerController.createRuntime(2);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                    engine,
+                    engine.getMessageBus(),
+                    dispatcherRuntime
+            );
+            engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+            final PageFrameSequence<StatefulAtom> frameSequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> {
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            final SCSequence collectSubSeq = new SCSequence();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            try (RecordCursorFactory factory = select("SELECT * FROM ahead")) {
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.set(th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        try {
+                            frameSequence.of(factory, sqlExecutionContext, collectSubSeq, PartitionFrameCursorFactory.ORDER_ASC);
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        }
+                        frameSequence.prepareForDispatch();
+                        Assert.assertSame(context, frameSequence.getDispatchContext());
+                        final SuspensionScope.Mode previousMode = SuspensionScope.enter(SuspensionScope.Mode.BLOCKING);
+                        try {
+                            frameSequence.dispatchAhead(Integer.MAX_VALUE);
+                        } finally {
+                            SuspensionScope.restore(previousMode);
+                        }
+                        return true;
+                    }
+                };
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, context));
+                Assert.assertEquals(1, ownerRuntime.drain(1));
+                Assert.assertTrue(ownerTask.isDone());
+                Assert.assertNull(failure.get());
+                Assert.assertEquals(2, frameSequence.getFrameCount());
+                Assert.assertNull(frameSequence.getDispatchContext());
+
+                final int shard = frameSequence.getShard();
+                final long deadline = System.nanoTime() + 5_000_000_000L;
+                while (frameSequence.getReduceFinishedCounter().get() < 2 && System.nanoTime() < deadline) {
+                    dispatcher.consumeOrdered(
+                            0,
+                            engine.getMessageBus().getPageFrameReduceQueue(shard),
+                            engine.getMessageBus().getPageFrameReduceSubSeq(shard),
+                            null
+                    );
+                    dispatcherRuntime.drain(1);
+                }
+                Assert.assertEquals(2, frameSequence.getReduceFinishedCounter().get());
+                Assert.assertTrue(reducerController.getMountCount() > 0);
+                for (int i = 0, n = reducerController.getMountCount(); i < n; i++) {
+                    Assert.assertNull(reducerController.getMountedContext(i));
+                }
+                for (int i = 0; i < 2; i++) {
+                    frameSequence.collect(frameSequence.next(), false);
+                }
+                frameSequence.await();
+            } finally {
+                close(ownerRuntime);
+                close(dispatcherRuntime);
+                Misc.free(frameSequence);
+                engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                Misc.free(dispatcher);
+            }
+        });
+    }
+
     @Test
     public void testDispatchLimitedOwnerWakesWhenForeignFrameAheadFinishes() throws Exception {
         final WorkStealingStrategy noStealStrategy = new WorkStealingStrategy() {

@@ -409,8 +409,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
      * caller works through the frames it collected.
      */
     public void dispatchAhead(int dispatchLimit) {
+        if (!isActive()) {
+            return;
+        }
+        detachContextIfOwnerCannotPark();
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        if (!isActive() || (dispatcher != null && !dispatcher.tryAcquirePublication())) {
+        if (dispatcher != null && dispatcher.acquirePublication() != PageFrameReduceDispatcher.PUBLICATION_ACQUIRED) {
             return;
         }
         try {
