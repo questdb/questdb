@@ -4213,18 +4213,8 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             nextFrameReducer.compareAndSet(null, Thread.currentThread());
                         }
                         // The owner publishes the frames, which it may not do while it holds one, so only a worker holds
-                        // a frame, and one that leaves room for frame h + 2L in the table. An owner that takes such a frame
-                        // while the workers sleep goes on with it only once a worker holds another, so that one does.
-                        final boolean isHoldable = frame > 0 && frame + 2L * laneCount <= 64;
-                        if (isHoldable && Thread.currentThread() == owner) {
-                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-                            while (heldFrame.get() < 0) {
-                                if (System.nanoTime() > deadline) {
-                                    throw new AssertionError("no worker held a frame");
-                                }
-                                Os.pause();
-                            }
-                        } else if (isHoldable && heldFrame.compareAndSet(-1, frame)) {
+                        // a frame, and one that leaves room for frame h + 2L in the table.
+                        if (frame > 0 && frame + 2L * laneCount <= 64 && Thread.currentThread() != owner && heldFrame.compareAndSet(-1, frame)) {
                             holder.set(Thread.currentThread());
                             final long dispatchable = frame + 2L * laneCount;
                             final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -4246,8 +4236,13 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     groupBy.set(stream);
                     final int laneCount = stream.getAtom().getLaneCount();
                     Assert.assertEquals(workers + 1, laneCount);
-                    // The owner may reduce every frame of a run.
-                    for (int run = 0; run < 100 && heldState.get() == null; run++) {
+                    // The owner may reduce every frame of a run, as it does while the workers sleep, so the runs go on
+                    // until a worker holds a frame.
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (heldState.get() == null) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError("no worker held a frame");
+                        }
                         try {
                             Assert.assertEquals(expected, sortedLines(read(factory, context)));
                         } catch (CairoException e) {
@@ -4815,6 +4810,8 @@ public class StreamGroupByTest extends AbstractCairoTest {
 
         // Makes the next run hold a frame.
         void arm(int laneCount) {
+            // The owner that waits holds one of the frames 1 to L - 1, so a worker has another to take.
+            Assert.assertTrue("lanes: " + laneCount, laneCount >= 3);
             this.error = null;
             this.laneCount = laneCount;
             isReleased.set(false);
