@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.qwp;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -34,6 +35,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cutlass.qwp.server.egress.QwpBackwardReadAhead;
 import io.questdb.mp.CarrierIdentity;
@@ -53,6 +55,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -2044,11 +2047,12 @@ public class QwpBackwardReadAheadTest {
 
     @Test
     public void testWideFrameAdviceKeepsPerColumnRequestSize() throws Exception {
-        // Wide tables (> MAX_WINDOW_BYTES / MADV_WILLNEED_REQUEST_SIZE = 128 published ranges)
-        // scale the Linux MADV_WILLNEED byte cap with the range count so each column keeps a
-        // full 128 KiB request instead of splitting 16 MiB into tiny IOs. The synchronous touch
-        // path (!isWillNeedSupported) stays at MAX_WINDOW_BYTES so pauses between circuit-breaker
-        // checks stay bounded, and column tops do not inflate the range count.
+        // Wide tables scale the byte cap with the published range count on both paths:
+        // - Linux MADV_WILLNEED (> 128 ranges): snaps to power-of-two rows in [128 KiB, 256 KiB)
+        //   per range so each column keeps a full 128 KiB request without runt splits.
+        // - Non-Linux touchPages (> 64 ranges): keeps 256 KiB per range (up to
+        //   MAX_TOUCH_WINDOW_ROWS) so OS clustered paging stays large across wide schemas.
+        // Column tops publish no ranges and must not inflate the range count on either path.
         TestUtils.assertMemoryLeak(() -> {
             final long rows = 100_000;
             final int[] longCols = new int[1_001];
@@ -2070,18 +2074,35 @@ public class QwpBackwardReadAheadTest {
             linuxFf.assertWithinExtents("wide linux", frame);
             assertFixedFrameTiled(frame, linuxFf);
 
-            // Non-Linux touch path: stays at MAX_WINDOW_BYTES (2,095 rows/window, 48 windows).
+            // Non-Linux touch path: 1,001 columns -> 16,384 (128 KiB/col for batch 1), then
+            // doubles to 32,768 (256 KiB/col) -> 4 windows instead of 48 windows of 16.4 KiB.
             final RecordingFacade touchFf = new RecordingFacade(false);
             final LongList touchWindows = walkFixedWindows(frame, longCols, touchFf);
-            final long expectedTouchCap = QwpBackwardReadAhead.MAX_WINDOW_BYTES / (8L * longCols.length);
-            Assert.assertEquals(48, touchWindows.size());
-            for (int w = 0; w < 47; w++) {
-                Assert.assertEquals(expectedTouchCap, touchWindows.getQuick(w));
-            }
-            Assert.assertEquals(rows - 47 * expectedTouchCap, touchWindows.getQuick(47));
+            Assert.assertEquals(4, touchWindows.size());
+            Assert.assertEquals(16_384, touchWindows.getQuick(0));
+            Assert.assertEquals(32_768, touchWindows.getQuick(1));
+            Assert.assertEquals(32_768, touchWindows.getQuick(2));
+            Assert.assertEquals(rows - 16_384 - 2 * 32_768, touchWindows.getQuick(3));
+            Assert.assertEquals(4 * longCols.length, touchFf.requestCount());
             assertFixedFrameTiled(frame, touchFf);
 
-            // Continuous across the 128 -> 129 range threshold: both use 16,384-row windows.
+            // Non-Linux touch path on 301 LONGs, 200,000 rows: 16,384 then 32,768 (256 KiB/col),
+            // 7 windows instead of 30 windows of 54 KiB.
+            final int[] cols301 = new int[301];
+            cols301[0] = ColumnType.TIMESTAMP;
+            Arrays.fill(cols301, 1, cols301.length, ColumnType.LONG);
+            final AddressedFrame frame301 = fixedAddressedFrame(cols301, 200_000);
+            final RecordingFacade touch301Ff = new RecordingFacade(false);
+            final LongList touch301Windows = walkFixedWindows(frame301, cols301, touch301Ff);
+            Assert.assertEquals(7, touch301Windows.size());
+            Assert.assertEquals(16_384, touch301Windows.getQuick(0));
+            for (int w = 1; w < 6; w++) {
+                Assert.assertEquals(32_768, touch301Windows.getQuick(w));
+            }
+            Assert.assertEquals(200_000 - 16_384 - 5 * 32_768, touch301Windows.getQuick(6));
+            assertFixedFrameTiled(frame301, touch301Ff);
+
+            // Continuous across the 128 -> 129 range threshold on Linux: both use 16,384-row windows.
             for (int cols : new int[]{128, 129}) {
                 final int[] types = new int[cols];
                 Arrays.fill(types, ColumnType.LONG);
@@ -2094,6 +2115,19 @@ public class QwpBackwardReadAheadTest {
                 assertFixedFrameTiled(boundaryFrame, ff);
             }
 
+            // Continuous across the 64 -> 65 range threshold on non-Linux: both double to 32,768 rows.
+            for (int cols : new int[]{64, 65}) {
+                final int[] types = new int[cols];
+                Arrays.fill(types, ColumnType.LONG);
+                final AddressedFrame boundaryFrame = fixedAddressedFrame(types, rows);
+                final RecordingFacade ff = new RecordingFacade(false);
+                final LongList windows = walkFixedWindows(boundaryFrame, types, ff);
+                Assert.assertEquals("cols=" + cols, 4, windows.size());
+                Assert.assertEquals("cols=" + cols, 16_384, windows.getQuick(0));
+                Assert.assertEquals("cols=" + cols, 32_768, windows.getQuick(1));
+                assertFixedFrameTiled(boundaryFrame, ff);
+            }
+
             // Column tops (address == 0) publish no ranges and must not trigger wide-window scaling.
             final int[] sparseTypes = new int[240];
             Arrays.fill(sparseTypes, ColumnType.LONG);
@@ -2101,24 +2135,27 @@ public class QwpBackwardReadAheadTest {
             for (int ci = 0; ci < 40; ci++) {
                 sparseFrame.set(ci, (ci + 1L) << 30, 8L * 200_000, 0, 0);
             }
-            final RecordingFacade sparseFf = new RecordingFacade(true);
-            final LongList sparseWindows = walkFixedWindows(sparseFrame, sparseTypes, sparseFf);
             final long narrowCap = QwpBackwardReadAhead.MAX_WINDOW_BYTES / (40L * 8);
-            // 16,384 -> 32,768 -> 52,428 -> 52,428 -> 45,992 (same as 40 published columns)
-            Assert.assertEquals(narrowCap, sparseWindows.getQuick(2));
-            for (int ci = 0; ci < 40; ci++) {
-                sparseFf.assertTiles("col " + ci, sparseFrame.getPageAddress(ci), sparseFrame.getPageAddress(ci) + sparseFrame.getPageSize(ci));
+            for (boolean isWillNeed : new boolean[]{true, false}) {
+                final RecordingFacade sparseFf = new RecordingFacade(isWillNeed);
+                final LongList sparseWindows = walkFixedWindows(sparseFrame, sparseTypes, sparseFf);
+                // 16,384 -> 32,768 -> 52,428 -> 52,428 -> 45,992 (same as 40 published columns)
+                Assert.assertEquals("isWillNeed=" + isWillNeed, narrowCap, sparseWindows.getQuick(2));
+                for (int ci = 0; ci < 40; ci++) {
+                    sparseFf.assertTiles("col " + ci, sparseFrame.getPageAddress(ci), sparseFrame.getPageAddress(ci) + sparseFrame.getPageSize(ci));
+                }
             }
         });
     }
 
     @Test
     public void testWideFrameCapBoundsExtremeColumnCount() throws Exception {
-        // MAX_WIDE_WINDOW_BYTES bounds in-flight read-ahead on extreme column counts while
-        // keeping up to ~4,095 8-byte columns at full 128 KiB requests.
+        // MAX_WIDE_WINDOW_BYTES bounds in-flight read-ahead on extreme column counts on both
+        // paths while keeping up to ~4,095 8-byte columns at 128 KiB on Linux and up to ~2,048
+        // 8-byte columns at 256 KiB on non-Linux.
         TestUtils.assertMemoryLeak(() -> {
             final long rows = 100_000;
-            // 4,001 LONGs: 16,384 rows = 500.1 MiB <= MAX_WIDE_WINDOW_BYTES (512 MiB)
+            // 4,001 LONGs on Linux: 16,384 rows = 500.1 MiB <= MAX_WIDE_WINDOW_BYTES (512 MiB)
             final int[] fourK = new int[4_001];
             Arrays.fill(fourK, ColumnType.LONG);
             final AddressedFrame fourKFrame = fixedAddressedFrame(fourK, rows);
@@ -2129,7 +2166,18 @@ public class QwpBackwardReadAheadTest {
             Assert.assertEquals(QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, fourKWindows.getQuick(1));
             Assert.assertEquals(rows * 8L * fourK.length, fourKFf.requestedBytes());
 
-            // 8,001 LONGs: capped at MAX_WIDE_WINDOW_BYTES -> snaps to 8,192 rows (64 KiB/col)
+            // 4,001 LONGs on non-Linux: capped at MAX_WIDE_WINDOW_BYTES -> 16,773 rows/window
+            final RecordingFacade fourKTouchFf = new RecordingFacade(false);
+            final LongList fourKTouchWindows = walkFixedWindows(fourKFrame, fourK, fourKTouchFf);
+            final long expectedFourKTouchRows = QwpBackwardReadAhead.MAX_WIDE_WINDOW_BYTES / (8L * fourK.length);
+            Assert.assertEquals(QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, fourKTouchWindows.getQuick(0));
+            Assert.assertEquals(expectedFourKTouchRows, fourKTouchWindows.getQuick(1));
+            for (int w = 0, n = fourKTouchWindows.size(); w < n; w++) {
+                Assert.assertTrue(fourKTouchWindows.getQuick(w) * 8L * fourK.length <= QwpBackwardReadAhead.MAX_WIDE_WINDOW_BYTES);
+            }
+            Assert.assertEquals(rows * 8L * fourK.length, fourKTouchFf.requestedBytes());
+
+            // 8,001 LONGs on Linux: capped at MAX_WIDE_WINDOW_BYTES -> snaps to 8,192 rows (64 KiB/col)
             final int[] eightK = new int[8_001];
             Arrays.fill(eightK, ColumnType.LONG);
             final AddressedFrame eightKFrame = fixedAddressedFrame(eightK, rows);
@@ -2310,6 +2358,91 @@ public class QwpBackwardReadAheadTest {
                 }
                 Assert.assertEquals(31 * TRUST_STREAK, ff.residencyChecks);
             }
+        });
+    }
+
+    @Test
+    public void testWideTouchWindowsCheckCircuitBreakerEveryByteCap() throws Exception {
+        // Wide synchronous touch windows (> MAX_WINDOW_BYTES) check the circuit breaker every
+        // MAX_WINDOW_BYTES touched so timeouts and cancellations stop mid-window rather than
+        // stalling across all columns. Narrow windows (<= MAX_WINDOW_BYTES) and Linux MADV_WILLNEED
+        // windows pay zero mid-window checks.
+        TestUtils.assertMemoryLeak(() -> {
+            final long rows = 100_000;
+            final int[] wideCols = new int[1_001];
+            Arrays.fill(wideCols, ColumnType.LONG);
+            final AddressedFrame wideFrame = fixedAddressedFrame(wideCols, rows);
+
+            // Wide touch path: Window 1 (16,384 rows = 128 KiB/col) hits 16 MiB every 128 columns
+            // -> 7 checks across 1,001 columns; Window 2 (32,768 rows = 256 KiB/col) hits 16 MiB
+            // every 64 columns -> 15 checks.
+            final RecordingFacade ff = new RecordingFacade(false);
+            final QwpBackwardReadAhead readAhead = new QwpBackwardReadAhead(ff);
+            final CountingSqlExecutionCircuitBreaker countingBreaker =
+                    new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            readAhead.of(metadata(wideCols));
+            readAhead.ofFrame(wideFrame, rows);
+            readAhead.advise(rows - SLICE_ROWS, rows - QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, countingBreaker);
+            Assert.assertEquals(7, countingBreaker.getCheckCount());
+            readAhead.advise(rows - QwpBackwardReadAhead.INITIAL_WINDOW_ROWS - SLICE_ROWS, 0, countingBreaker);
+            Assert.assertEquals(7 + 15, countingBreaker.getCheckCount());
+
+            // Tripping on the 2nd check aborts mid-window after 256 columns (32 MiB) instead of
+            // touching all 1,001 columns (125 MiB), without advancing advisedLo.
+            final RecordingFacade abortFf = new RecordingFacade(false);
+            final QwpBackwardReadAhead abortReadAhead = new QwpBackwardReadAhead(abortFf);
+            final int[] checks = {0};
+            final SqlExecutionCircuitBreaker trippingBreaker =
+                    new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
+                        @Override
+                        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                            if (++checks[0] == 2) {
+                                throw CairoException.queryCancelled();
+                            }
+                        }
+                    };
+            abortReadAhead.of(metadata(wideCols));
+            abortReadAhead.ofFrame(wideFrame, rows);
+            try {
+                abortReadAhead.advise(rows - SLICE_ROWS, rows - QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, trippingBreaker);
+                Assert.fail("expected mid-window cancellation");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isCancellation());
+            }
+            Assert.assertEquals(2, checks[0]);
+            Assert.assertEquals(256, abortFf.requestCount());
+            Assert.assertEquals(2 * QwpBackwardReadAhead.MAX_WINDOW_BYTES, abortFf.requestedBytes());
+            // advisedLo was not advanced: retrying with a healthy breaker completes Window 1 cleanly
+            abortFf.clear();
+            abortReadAhead.advise(rows - SLICE_ROWS, rows - QwpBackwardReadAhead.INITIAL_WINDOW_ROWS, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            Assert.assertEquals(wideCols.length, abortFf.requestCount());
+
+            // Narrow touch windows (40 LONGs <= 16 MiB/window): zero mid-window checks.
+            final int[] narrowCols = new int[40];
+            Arrays.fill(narrowCols, ColumnType.LONG);
+            final AddressedFrame narrowFrame = fixedAddressedFrame(narrowCols, rows);
+            final RecordingFacade narrowFf = new RecordingFacade(false);
+            final QwpBackwardReadAhead narrowReadAhead = new QwpBackwardReadAhead(narrowFf);
+            final CountingSqlExecutionCircuitBreaker narrowBreaker =
+                    new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            narrowReadAhead.of(metadata(narrowCols));
+            narrowReadAhead.ofFrame(narrowFrame, rows);
+            for (long emitted = 0; emitted < rows; emitted += SLICE_ROWS) {
+                narrowReadAhead.advise(Math.max(0, rows - emitted - SLICE_ROWS), 0, narrowBreaker);
+            }
+            Assert.assertEquals(0, narrowBreaker.getCheckCount());
+
+            // Linux MADV_WILLNEED: asynchronous, zero mid-window checks even on 1,001 columns.
+            final RecordingFacade linuxFf = new RecordingFacade(true);
+            final QwpBackwardReadAhead linuxReadAhead = new QwpBackwardReadAhead(linuxFf);
+            final CountingSqlExecutionCircuitBreaker linuxBreaker =
+                    new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            linuxReadAhead.of(metadata(wideCols));
+            linuxReadAhead.ofFrame(wideFrame, rows);
+            for (long emitted = 0; emitted < rows; emitted += SLICE_ROWS) {
+                linuxReadAhead.advise(Math.max(0, rows - emitted - SLICE_ROWS), 0, linuxBreaker);
+            }
+            Assert.assertEquals(0, linuxBreaker.getCheckCount());
         });
     }
 

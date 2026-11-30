@@ -29,11 +29,13 @@ import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.CarrierLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -93,9 +95,13 @@ import org.jetbrains.annotations.TestOnly;
  * walk down finds them in page cache. A read waits for storage, and running further ahead
  * would gain nothing, so the stream reads a window only when the slice it appends reaches
  * below the rows it has read, and caps each window at {@link #MAX_TOUCH_WINDOW_ROWS} rows
- * as well as {@link #MAX_WINDOW_BYTES}: over narrow rows on slow storage, capping the rows
- * keeps pauses between batches short and lets the egress check the circuit breaker between
- * windows. While the first batch fills, no window reaches below the lowest row the batch
+ * as well as {@link #MAX_WINDOW_BYTES}, or up to {@link #MAX_WIDE_WINDOW_BYTES} over frames
+ * with more than {@code MAX_WINDOW_BYTES / (2 * MADV_WILLNEED_REQUEST_SIZE)} published ranges
+ * so each column file is still read in runs of at least 256 KiB: over narrow rows on slow
+ * storage, capping the rows keeps pauses between batches short, and over wide windows the
+ * stream checks the circuit breaker every {@link #MAX_WINDOW_BYTES} it reads so timeouts and
+ * cancellations still stop mid-window. While the first batch fills, no window reaches below
+ * the lowest row the batch
  * takes, but to hold a slice of rows, so the first batch waits for its own rows only; the
  * windows after it keep the size they planned and span batches, which reads in larger
  * requests. The reads between two batches stay within the rows of the batch and one window,
@@ -110,9 +116,10 @@ public class QwpBackwardReadAhead implements Mutable {
     // each window itself: four batches (512 KiB of an 8-byte column), keeping pauses between
     // batches and circuit-breaker checks bounded over narrow rows on slow storage.
     public static final long MAX_TOUCH_WINDOW_ROWS = 65_536;
-    // Largest advice window over wide frames (> 128 published ranges) where the OS reads
-    // advised pages asynchronously: keeps up to ~4,095 8-byte columns at full 128 KiB
-    // MADV_WILLNEED requests while bounding in-flight read-ahead on extreme schemas.
+    // Largest window over wide frames (> 128 published ranges with MADV_WILLNEED, > 64 when the
+    // stream reads windows itself): keeps up to ~4,095 8-byte columns at 128 KiB advice requests
+    // on Linux and up to ~2,048 8-byte columns at 256 KiB touch runs elsewhere, while bounding
+    // in-flight read-ahead on extreme schemas.
     public static final long MAX_WIDE_WINDOW_BYTES = 512L * 1024 * 1024;
     public static final long MAX_WINDOW_BYTES = 16L * 1024 * 1024;
     // A frame is small, and goes in one window, when no range it publishes, of values, aux
@@ -134,10 +141,11 @@ public class QwpBackwardReadAhead implements Mutable {
     private static final int MAX_TRUST_STREAK = 1 << 20;
     // The egress appends a frame in slices of at most this many rows; a window holds at least one.
     private static final long MIN_WINDOW_ROWS = 1_024;
-    // Per-range byte budget before snapping wide Linux windows down to a power-of-two row count:
-    // Long.highestOneBit(x) lies in (x/2, x], so using 2 * MADV_WILLNEED_REQUEST_SIZE keeps the
-    // average range in [128 KiB, 256 KiB) while keeping every power-of-two fixed-size column an
-    // exact multiple of MADV_WILLNEED_REQUEST_SIZE without runt tail splits.
+    // Per-range byte budget for wide frames: 256 KiB. On Linux, snapping wide advice windows down
+    // to a power-of-two row count via Long.highestOneBit(x) in (x/2, x] keeps the average range in
+    // [128 KiB, 256 KiB) and keeps every power-of-two fixed-size column an exact multiple of
+    // MADV_WILLNEED_REQUEST_SIZE without runt tail splits. Elsewhere, forward touchPages() uses
+    // the full 256 KiB per range so OS clustered paging stays large across wide schemas.
     private static final long WIDE_RANGE_BUDGET_BYTES = 2L * Files.MADV_WILLNEED_REQUEST_SIZE;
     private final IntList columnTypes = new IntList();
     private final FilesFacade ff;
@@ -162,13 +170,13 @@ public class QwpBackwardReadAhead implements Mutable {
     private boolean isSmallFrame;
     private boolean isTrusted;
     // true on Linux when the frame publishes more ranges than MAX_WINDOW_BYTES / 128 KiB
-    private boolean isWideWindow;
+    private boolean isWideAdviceWindow;
     private boolean isWillNeedSupported;
     // bytes a row of the frame takes in the columns whose size the type tells, see fixedRowBytes()
     private long fixedRowBytes;
     // advise the next window once the stream appends a row below this one
     private long marker;
-    // byte cap for windows of the current frame: MAX_WINDOW_BYTES, or wider on Linux wide frames
+    // byte cap for windows of the current frame: MAX_WINDOW_BYTES, or wider on wide frames
     private long maxWindowBytes;
     private long maxWindowRows;
     // rows of the frames the stream has navigated to
@@ -176,6 +184,8 @@ public class QwpBackwardReadAhead implements Mutable {
     // Sum of the bytes the stream loads itself. Storing it keeps the JIT from dropping loads
     // whose values nothing else reads; only tests read it back.
     private long touchSink;
+    // bytes touched in the current synchronous window since the last circuit-breaker check
+    private long touchedSinceCheck;
     // the carrier the stream trusts, see CARRIER; null from park() until resume() takes the carrier it resumes on
     private Object trustedCarrier;
     // the major faults of the trusted carrier when the stream started trusting, or resumed on it
@@ -207,6 +217,15 @@ public class QwpBackwardReadAhead implements Mutable {
      * of 0 lets it span batches. Advice ignores {@code batchLo}: it does not wait for storage.
      */
     public long advise(long lo, long batchLo) {
+        return advise(lo, batchLo, null);
+    }
+
+    /**
+     * As {@link #advise(long, long)}, and checks {@code circuitBreaker} every
+     * {@link #MAX_WINDOW_BYTES} touched while reading a wide synchronous window so timeouts,
+     * cancellations and dropped connections still stop mid-window.
+     */
+    public long advise(long lo, long batchLo, @Nullable SqlExecutionCircuitBreaker circuitBreaker) {
         // nothing left to read: no frame, a parquet, custom or empty frame, or every row is advised
         if (advisedLo == 0) {
             return 0;
@@ -249,7 +268,7 @@ public class QwpBackwardReadAhead implements Mutable {
                 ? rowLo
                 : Math.max(rowLo, Math.min(lo, advisedLo - MIN_WINDOW_ROWS));
         // adviseRows() sets windowLo, where the window starts
-        final long bytes = adviseWindow(rowLo, advisedLo, maxWindowLo);
+        final long bytes = adviseWindow(rowLo, advisedLo, maxWindowLo, circuitBreaker);
         if (windowLo > rowLo) {
             // the next windows double from the rows this one holds
             windowRows = advisedLo - windowLo;
@@ -323,10 +342,11 @@ public class QwpBackwardReadAhead implements Mutable {
         auxAdvisedLo = frameRows;
         marker = frameRows;
         fixedRowBytes = rowBytes;
-        isWideWindow = isWillNeedSupported && frameRangeCount * Files.MADV_WILLNEED_REQUEST_SIZE > MAX_WINDOW_BYTES;
-        maxWindowBytes = isWideWindow
-                ? Math.min(MAX_WIDE_WINDOW_BYTES, frameRangeCount * WIDE_RANGE_BUDGET_BYTES)
-                : MAX_WINDOW_BYTES;
+        isWideAdviceWindow = isWillNeedSupported && frameRangeCount * Files.MADV_WILLNEED_REQUEST_SIZE > MAX_WINDOW_BYTES;
+        final long rangeBudget = isWillNeedSupported
+                ? (isWideAdviceWindow ? frameRangeCount * WIDE_RANGE_BUDGET_BYTES : MAX_WINDOW_BYTES)
+                : Math.max(MAX_WINDOW_BYTES, frameRangeCount * WIDE_RANGE_BUDGET_BYTES);
+        maxWindowBytes = Math.min(MAX_WIDE_WINDOW_BYTES, rangeBudget);
         maxWindowRows = maxWindowRowsFor(1, rowBytes);
         windowRows = Math.min(INITIAL_WINDOW_ROWS, maxWindowRows);
         isSmallFrame = isWillNeedSupported && isSmall(frame);
@@ -387,7 +407,7 @@ public class QwpBackwardReadAhead implements Mutable {
 
     // Advises the aux entries of the frame's rows [rowLo, auxAdvisedLo) of every var-size column,
     // those of the rows from rowLo up that no window has asked for; returns the bytes advised.
-    private long adviseAux(long rowLo, boolean isChecking) {
+    private long adviseAux(long rowLo, boolean isChecking, @Nullable SqlExecutionCircuitBreaker circuitBreaker) {
         if (rowLo >= auxAdvisedLo) {
             return 0;
         }
@@ -402,7 +422,7 @@ public class QwpBackwardReadAhead implements Mutable {
                 final long auxLo = driver.getAuxVectorOffset(rowLo);
                 final long auxHi = auxAdvisedLo < frameRows ? Math.min(auxSize, driver.getAuxVectorOffset(auxAdvisedLo)) : auxSize;
                 if (auxHi > auxLo) {
-                    advised += adviseRange(auxAddress + auxLo, auxHi - auxLo, isChecking);
+                    advised += adviseRange(auxAddress + auxLo, auxHi - auxLo, isChecking, circuitBreaker);
                 }
             }
         }
@@ -411,11 +431,16 @@ public class QwpBackwardReadAhead implements Mutable {
     }
 
     // Advises [address, address + len); when checking, only if any of its pages is not in memory.
-    // Where the OS does not read advised pages, reads the range instead, and returns 0: the
-    // stream asked the OS for nothing.
-    private long adviseRange(long address, long len, boolean isChecking) {
+    // Where the OS does not read advised pages, reads the range instead, checking the circuit
+    // breaker every MAX_WINDOW_BYTES touched, and returns 0: the stream asked the OS for nothing.
+    private long adviseRange(long address, long len, boolean isChecking, @Nullable SqlExecutionCircuitBreaker circuitBreaker) {
         if (!isWillNeedSupported) {
+            if (circuitBreaker != null && touchedSinceCheck >= MAX_WINDOW_BYTES) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                touchedSinceCheck = 0;
+            }
             touchSink += ff.touchPages(address, len);
+            touchedSinceCheck += len;
             return 0;
         }
         if (isChecking) {
@@ -432,11 +457,17 @@ public class QwpBackwardReadAhead implements Mutable {
     // windowLo to where it starts: at rowLo, or at the lowest row up to maxWindowLo from which
     // the rows fit maxWindowBytes, or at maxWindowLo when none does. Returns the bytes advised.
     // When it checks, it skips the ranges that are in memory, and tells whether any was not.
-    private long adviseRows(long rowLo, long rowHi, long maxWindowLo, boolean isChecking) {
+    private long adviseRows(
+            long rowLo,
+            long rowHi,
+            long maxWindowLo,
+            boolean isChecking,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         hasMissingPages = false;
         // the aux entries go first: they tell where the data of the rows starts, which fitting
         // the window reads
-        long advised = adviseAux(rowLo, isChecking);
+        long advised = adviseAux(rowLo, isChecking, circuitBreaker);
         windowLo = maxWindowLo > rowLo ? fitWindow(rowLo, rowHi, maxWindowLo) : rowLo;
         // the bytes the rows take, for sizing the next windows
         long extent = 0;
@@ -464,7 +495,7 @@ public class QwpBackwardReadAhead implements Mutable {
                 final long dataLo = dataOffset(driver, auxAddress, auxSize, pageSize, windowLo);
                 final long dataHi = rowHi < frameRows ? dataOffset(driver, auxAddress, auxSize, pageSize, rowHi) : pageSize;
                 if (dataLo >= 0 && dataHi > dataLo) {
-                    advised += adviseRange(pageAddress + dataLo, dataHi - dataLo, isChecking);
+                    advised += adviseRange(pageAddress + dataLo, dataHi - dataLo, isChecking, circuitBreaker);
                     extent += dataHi - dataLo;
                 }
             } else if (pageAddress != 0 && pageSize > 0) {
@@ -473,7 +504,7 @@ public class QwpBackwardReadAhead implements Mutable {
                 final long lo = windowLo * size;
                 final long hi = Math.min(pageSize, rowHi * size);
                 if (hi > lo) {
-                    advised += adviseRange(pageAddress + lo, hi - lo, isChecking);
+                    advised += adviseRange(pageAddress + lo, hi - lo, isChecking, circuitBreaker);
                     extent += hi - lo;
                 }
             }
@@ -491,9 +522,9 @@ public class QwpBackwardReadAhead implements Mutable {
     private long adviseUnlessResident(long rowLo, long rowHi, long maxWindowLo) {
         if (uncheckedWindows > 0) {
             uncheckedWindows--;
-            return adviseRows(rowLo, rowHi, maxWindowLo, false);
+            return adviseRows(rowLo, rowHi, maxWindowLo, false, null);
         }
-        final long bytes = adviseRows(rowLo, rowHi, maxWindowLo, true);
+        final long bytes = adviseRows(rowLo, rowHi, maxWindowLo, true, null);
         if (hasMissingPages) {
             coldRun = Math.min(MAX_COLD_RUN, coldRun + 1);
             uncheckedWindows = (1 << coldRun) - 1;
@@ -504,7 +535,7 @@ public class QwpBackwardReadAhead implements Mutable {
     }
 
     // advises the window of the current frame that ends at rowHi and starts in [rowLo, maxWindowLo]
-    private long adviseWindow(long rowLo, long rowHi, long maxWindowLo) {
+    private long adviseWindow(long rowLo, long rowHi, long maxWindowLo, @Nullable SqlExecutionCircuitBreaker circuitBreaker) {
         // The first batch goes out as soon as its rows are in memory: the stream's first window,
         // the top rows of the frame that holds its top row, asks for them unchecked. The stream
         // checks every other window it does not trust, those of the first batch included: a
@@ -512,8 +543,12 @@ public class QwpBackwardReadAhead implements Mutable {
         // windows, and a batch over small frames reaches thousands of frames, whose checks and
         // trust cost far less than a request for each of their columns. A stream that reads its
         // windows itself checks none: a page in memory costs it a load.
-        if (!isWillNeedSupported || (rowHi == frameRows && frameStreamLo == 0)) {
-            return adviseRows(rowLo, rowHi, maxWindowLo, false);
+        if (!isWillNeedSupported) {
+            touchedSinceCheck = 0;
+            return adviseRows(rowLo, rowHi, maxWindowLo, false, circuitBreaker);
+        }
+        if (rowHi == frameRows && frameStreamLo == 0) {
+            return adviseRows(rowLo, rowHi, maxWindowLo, false, null);
         }
         final boolean isChecked = uncheckedWindows == 0;
         final long bytes = adviseUnlessResident(rowLo, rowHi, maxWindowLo);
@@ -528,8 +563,9 @@ public class QwpBackwardReadAhead implements Mutable {
         advisedLo = 0;
         auxAdvisedLo = 0;
         isSmallFrame = false;
-        isWideWindow = false;
+        isWideAdviceWindow = false;
         maxWindowBytes = 0;
+        touchedSinceCheck = 0;
     }
 
     private void clearStream() {
@@ -642,11 +678,11 @@ public class QwpBackwardReadAhead implements Mutable {
     // 2 * MADV_WILLNEED_REQUEST_SIZE) per range so power-of-two fixed-size columns stay exact
     // multiples of 128 KiB without runt tail splits.
     private long maxWindowRowsFor(long rows, long bytes) {
-        final long cap = isWideWindow ? maxWindowBytes - 1 : maxWindowBytes;
+        final long cap = isWideAdviceWindow ? maxWindowBytes - 1 : maxWindowBytes;
         final long scaledRows = rows <= Long.MAX_VALUE / cap
                 ? cap * rows / bytes
                 : (long) ((double) cap * rows / bytes);
-        return windowCap(isWideWindow ? Long.highestOneBit(scaledRows) : scaledRows);
+        return windowCap(isWideAdviceWindow ? Long.highestOneBit(scaledRows) : scaledRows);
     }
 
     // Reads the frame's rows [rowLo, rowHi) forward, a byte of each page of their values, aux

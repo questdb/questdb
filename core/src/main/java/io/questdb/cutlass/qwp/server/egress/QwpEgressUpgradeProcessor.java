@@ -2424,7 +2424,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         // tells the read-ahead the lowest row of the frame it can take; later
                         // batches let windows span batches, which reads in larger requests.
                         final long batchLo = isFirstBatch ? Math.max(0, lo + sliceRows - rowsToAdd) : 0;
-                        metrics.markReadAhead(state.getBackwardReadAhead().advise(lo, batchLo));
+                        metrics.markReadAhead(state.getBackwardReadAhead().advise(lo, batchLo, circuitBreaker));
                         batchBuffer.appendPageFrameBackward(frame, state.getStreamingPageFrameMemoryRecord(), lo, lo + sliceRows);
                     } else {
                         batchBuffer.appendPageFrame(frame, state.getStreamingPageFrameMemoryRecord(), lo, lo + sliceRows);
