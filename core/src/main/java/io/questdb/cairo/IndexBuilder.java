@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMAR;
@@ -55,7 +56,8 @@ public class IndexBuilder extends RebuildColumnBase {
     private final LongList coveringTops = new LongList();
     private final IntList coveringTypes = new IntList();
     private final MemoryMAR ddlMem;
-    private final PostingSupersededFileRemover supersededFileRemover = new PostingSupersededFileRemover();
+    private final PostingIndexUtils.RebuildSealTxn rebuildSealTxn = new PostingIndexUtils.RebuildSealTxn();
+    private final PostingIndexUtils.SealedFileRemover sealedFileRemover = new PostingIndexUtils.SealedFileRemover();
     private byte indexType = IndexType.BITMAP;
     private SymbolColumnIndexer indexer;
 
@@ -82,39 +84,48 @@ public class IndexBuilder extends RebuildColumnBase {
         Misc.free(indexer);
     }
 
-    private void createIndexFiles(FilesFacade ff, CharSequence columnName, int indexValueBlockCapacity, int plen, long columnNameTxn) {
+    private void createKeyFile(
+            FilesFacade ff,
+            CharSequence columnName,
+            int indexValueBlockCapacity,
+            int plen,
+            long columnNameTxn,
+            long startSealTxn
+    ) {
+        LPSZ lpsz = IndexFactory.keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn);
         try {
-            LPSZ lpsz = IndexFactory.keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn);
-            try {
-                LOG.info().$("writing ").$(path).$();
-                ddlMem.smallFile(ff, lpsz, MemoryTag.MMAP_TABLE_WRITER);
-                IndexFactory.initKeyMemory(indexType, ddlMem, indexValueBlockCapacity);
-            } catch (CairoException e) {
-                // looks like we could not create key file properly
-                // lets not leave half-baked file sitting around
-                LOG.error()
-                        .$("could not create index [name=").$(path)
-                        .$(", msg=").$safe(e.getFlyweightMessage())
-                        .$(", errno=").$(e.getErrno())
-                        .I$();
-                if (!ff.removeQuiet(lpsz)) {
-                    LOG.error()
-                            .$("could not remove '").$(path).$("'. Please remove MANUALLY.")
-                            .$("[errno=").$(ff.errno())
-                            .I$();
-                }
-                throw e;
-            } finally {
-                // this close() closes the underlying file, but ddlMem object remains reusable
-                ddlMem.close();
-            }
-            if (!ff.touch(IndexFactory.valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, 0L))) {
-                LOG.error().$("could not create index [name=").$(path).I$();
-                throw CairoException.critical(ff.errno()).put("could not create index [name=").put(path).put(']');
-            }
             LOG.info().$("writing ").$(path).$();
+            ddlMem.smallFile(ff, lpsz, MemoryTag.MMAP_TABLE_WRITER);
+            if (IndexType.isPosting(indexType)) {
+                PostingIndexWriter.initKeyMemory(ddlMem, startSealTxn);
+            } else {
+                IndexFactory.initKeyMemory(indexType, ddlMem, indexValueBlockCapacity);
+            }
+        } catch (CairoException e) {
+            // looks like we could not create key file properly
+            // lets not leave half-baked file sitting around
+            LOG.error()
+                    .$("could not create index [name=").$(path)
+                    .$(", msg=").$safe(e.getFlyweightMessage())
+                    .$(", errno=").$(e.getErrno())
+                    .I$();
+            if (!ff.removeQuiet(lpsz)) {
+                LOG.error()
+                        .$("could not remove '").$(path).$("'. Please remove MANUALLY.")
+                        .$("[errno=").$(ff.errno())
+                        .I$();
+            }
+            throw e;
         } finally {
+            // this close() closes the underlying file, but ddlMem object remains reusable
+            ddlMem.close();
             path.trimTo(plen);
+        }
+    }
+
+    private void createValueFile(FilesFacade ff, CharSequence columnName, long columnNameTxn, int plen, long sealTxn) {
+        if (!ff.touch(IndexFactory.valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, sealTxn))) {
+            throw CairoException.critical(ff.errno()).put("could not create index [name=").put(path).put(']');
         }
     }
 
@@ -131,17 +142,57 @@ public class IndexBuilder extends RebuildColumnBase {
         }
     }
 
-    private void removeIndexFiles(FilesFacade ff, CharSequence columnName, long columnNameTxn) {
-        final int plen = path.size();
+    private void removeSealedFiles(FilesFacade ff, CharSequence columnName, long columnNameTxn, int plen, long keepSealTxn) {
+        if (sealedFileRemover.removeExcept(ff, path, plen, columnName, columnNameTxn, keepSealTxn)) {
+            throw CairoException.critical(ff.errno()).put("could not remove posting index files [path=").put(path)
+                    .put(", column=").put(columnName).put(']');
+        }
+    }
+
+    private void replaceIndexFiles(
+            FilesFacade ff,
+            CharSequence columnName,
+            long columnNameTxn,
+            int indexValueBlockCapacity,
+            int plen,
+            boolean hasRows
+    ) {
         if (IndexType.isPosting(indexType)) {
-            // Enumerate every sealed .pv / .pc<N> for this column instance
-            // across all on-disk sealTxn generations.
-            PostingIndexUtils.removeAllSealedFiles(ff, path, plen, columnName, columnNameTxn);
-            removeFile(ff, IndexFactory.keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn));
+            final long startSealTxn = rebuildSealTxn.next(ff, path, plen, columnName, columnNameTxn);
+            if (hasRows || startSealTxn > 0) {
+                // Reserve a fresh value filename before unlinking the old key. If creating the key fails, the
+                // next REINDEX can still see this generation even when the old key was its only evidence.
+                createValueFile(ff, columnName, columnNameTxn, plen, startSealTxn);
+                syncRebuildFile(ff, path.$(), plen);
+                removeFile(ff, PostingIndexUtils.keyFileName(path.trimTo(plen), columnName, columnNameTxn));
+                createKeyFile(ff, columnName, indexValueBlockCapacity, plen, columnNameTxn, startSealTxn);
+                if (!hasRows) {
+                    // The empty key must retain the old counter after the sweep removes the reservation.
+                    syncRebuildFile(ff, PostingIndexUtils.keyFileName(path.trimTo(plen), columnName, columnNameTxn), plen);
+                }
+            } else {
+                removeFile(ff, PostingIndexUtils.keyFileName(path.trimTo(plen), columnName, columnNameTxn));
+            }
+            if (hasRows) {
+                // The covering descriptor has no sealTxn. The seal replaces it and its sweep removes the old generations.
+                TableUtils.removeExistingOrFail(ff, PostingIndexUtils.coverInfoFileName(path.trimTo(plen), columnName, columnNameTxn));
+            } else {
+                removeSealedFiles(ff, columnName, columnNameTxn, plen, -1);
+            }
         } else {
             removeFile(ff, IndexFactory.keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn));
-            // BITMAP keeps a single .v at columnNameTxn (no sealTxn axis).
-            removeFile(ff, IndexFactory.valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, columnNameTxn));
+            removeFile(ff, IndexFactory.valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, 0));
+            if (hasRows) {
+                createKeyFile(ff, columnName, indexValueBlockCapacity, plen, columnNameTxn, 0);
+                createValueFile(ff, columnName, columnNameTxn, plen, 0);
+            }
+        }
+    }
+
+    private void syncRebuildFile(FilesFacade ff, LPSZ file, int plen) {
+        if (CommitMode.isPowerLossDurable(configuration.getCommitMode())) {
+            TableUtils.fsyncFileDurable(ff, file);
+            TableUtils.fsyncDirDurable(ff, path.trimTo(plen).$());
         }
     }
 
@@ -173,50 +224,51 @@ public class IndexBuilder extends RebuildColumnBase {
 
             if (ff.exists(path.$())) {
                 long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, columnWriterIndex);
-                removeIndexFiles(ff, columnName, columnNameTxn);
-                TableUtils.dFile(path.trimTo(plen), columnName, columnNameTxn);
-
                 final long columnTop = columnVersionReader.getColumnTop(partitionTimestamp, columnWriterIndex);
-                if (columnTop > -1L) {
-                    if (partitionSize > columnTop) {
-                        LOG.info().$("indexing [path=").$(path).I$();
-                        createIndexFiles(ff, columnName, indexValueBlockCapacity, plen, columnNameTxn);
+                final boolean hasRows = columnTop >= 0 && partitionSize > columnTop;
+                replaceIndexFiles(ff, columnName, columnNameTxn, indexValueBlockCapacity, plen, hasRows);
 
-                        long columnDataFd = TableUtils.openRO(ff, TableUtils.dFile(path.trimTo(plen), columnName, columnNameTxn), LOG);
-                        try {
-                            indexer.configureWriter(path.trimTo(plen), columnName, columnNameTxn, columnTop, partitionTimestamp, partitionNameTxn);
-                            // REINDEX rebuilds an index for already-committed
-                            // data; tag the seal's chain entry with the current
-                            // _txn (no +1) so a subsequent recovery walk does
-                            // not mis-classify the rebuilt index as abandoned.
-                            // The currentTableTxn field is populated by
-                            // RebuildColumnBase before doReindex runs; if it
-                            // was not set the entry stays at txnAtSeal=-1 and
-                            // publishToChain's assert fires loudly rather than
-                            // silently using the buggy 0L fallback. Must come
-                            // AFTER configureWriter (its inner of(...) close()s
-                            // any prior writer state and the close path resets
-                            // pendingTxnAtSeal).
-                            if (IndexType.isPosting(this.indexType) && currentTableTxn >= 0) {
-                                indexer.getWriter().setNextTxnAtSeal(currentTableTxn);
-                            }
-                            // Configure covering BEFORE seal: if the index has
-                            // INCLUDE columns, the seal path emits the .pci and
-                            // .pc<N>.*.* sidecar files. Without this configure
-                            // call, removeIndexFiles wipes the sidecars and the
-                            // seal recreates only .pk + .pv, leaving covering
-                            // queries to silently fall back to the slower
-                            // column-file read path.
-                            configureCoveringIfNeeded(metadata, columnIndex, columnVersionReader, partitionTimestamp);
-                            indexer.index(ff, columnDataFd, columnTop, partitionSize);
-                            indexer.seal();
-                            if (IndexType.isPosting(this.indexType)) {
-                                supersededFileRemover.remove(ff, path, plen, columnName, columnNameTxn);
-                            }
-                        } finally {
-                            ff.close(columnDataFd);
-                            indexer.clear();
+                if (hasRows) {
+                    long columnDataFd = TableUtils.openRO(ff, TableUtils.dFile(path.trimTo(plen), columnName, columnNameTxn), LOG);
+                    try {
+                        indexer.configureWriter(path.trimTo(plen), columnName, columnNameTxn, columnTop, partitionTimestamp, partitionNameTxn);
+                        // REINDEX rebuilds an index for already-committed
+                        // data; tag the seal's chain entry with the current
+                        // _txn (no +1) so a subsequent recovery walk does
+                        // not mis-classify the rebuilt index as abandoned.
+                        // The currentTableTxn field is populated by
+                        // RebuildColumnBase before doReindex runs; if it
+                        // was not set the entry stays at txnAtSeal=-1 and
+                        // publishToChain's assert fires loudly rather than
+                        // silently using the buggy 0L fallback. Must come
+                        // AFTER configureWriter (its inner of(...) close()s
+                        // any prior writer state and the close path resets
+                        // pendingTxnAtSeal).
+                        if (IndexType.isPosting(this.indexType) && currentTableTxn >= 0) {
+                            indexer.getWriter().setNextTxnAtSeal(currentTableTxn);
                         }
+                        // Configure covering BEFORE seal: if the index has
+                        // INCLUDE columns, the seal path emits the .pci and
+                        // .pc<N>.*.* sidecar files. Without this configure
+                        // call, the rebuild drops the old sidecars and the
+                        // seal recreates only .pk + .pv, leaving covering
+                        // queries to silently fall back to the slower
+                        // column-file read path.
+                        configureCoveringIfNeeded(metadata, columnIndex, columnVersionReader, partitionTimestamp);
+                        indexer.index(ff, columnDataFd, columnTop, partitionSize);
+                        indexer.seal();
+                        if (IndexType.isPosting(this.indexType)) {
+                            final LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), columnName, columnNameTxn);
+                            final long liveSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile);
+                            if (liveSealTxn < 0) {
+                                throw CairoException.critical(0).put("could not read rebuilt posting index head [path=").put(path).put(']');
+                            }
+                            syncRebuildFile(ff, keyFile, plen);
+                            removeSealedFiles(ff, columnName, columnNameTxn, plen, liveSealTxn);
+                        }
+                    } finally {
+                        ff.close(columnDataFd);
+                        indexer.clear();
                     }
                 } else {
                     LOG.info().$("column is empty in partition [path=").$(path).I$();

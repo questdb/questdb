@@ -60,6 +60,7 @@ import org.junit.Test;
 import java.io.File;
 import java.util.Arrays;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
@@ -638,6 +639,137 @@ public class IndexBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReindexRetryAdvancesPostingSealTxnWithMissingValueFile() throws Exception {
+        final AtomicBoolean failKeyOpen = new AtomicBoolean();
+        final AtomicBoolean failKeyRead = new AtomicBoolean();
+        final AtomicBoolean failValueCreate = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "s.pk") && failKeyRead.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, "s.pk") && failKeyOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+
+            @Override
+            public boolean touch(LPSZ name) {
+                if (Utf8s.containsAscii(name, "s.pv.") && failValueCreate.compareAndSet(true, false)) {
+                    return false;
+                }
+                return super.touch(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 'a')");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            final String reindex = "REINDEX TABLE t COLUMN s LOCK EXCLUSIVE";
+            execute(reindex);
+
+            final File dir = partitionDir("t", "2024-01-01");
+            try (Path path = new Path().of(dir.getPath())) {
+                final LPSZ keyFile = PostingIndexUtils.keyFileName(path, "s", COLUMN_NAME_TXN_NONE);
+                final long oldSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile);
+                // Leave the key as the only record of the old generation, then fail to create its replacement.
+                Assert.assertTrue(new File(dir, "s.pv." + oldSealTxn).delete());
+                failKeyRead.set(true);
+                assertExceptionNoLeakCheck(reindex, -1, "could not read posting index key file");
+                failValueCreate.set(true);
+                assertExceptionNoLeakCheck(reindex, -1, "could not create index");
+                Assert.assertEquals(oldSealTxn, PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile));
+                failKeyOpen.set(true);
+                assertExceptionNoLeakCheck(reindex, -1, "could not open read-write");
+                execute(reindex);
+                final long newSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile);
+                Assert.assertTrue("old sealTxn=" + oldSealTxn + ", retry sealTxn=" + newSealTxn, newSealTxn > oldSealTxn);
+            }
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:01', 'a')");
+            drainWalQueue();
+            assertQuery("SELECT count() FROM t WHERE s = 'a'")
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testReindexKeepsOldIndexIfReservationCannotSync() throws Exception {
+        final AtomicBoolean failBarrier = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRWExisting(LPSZ name) {
+                if (Utf8s.containsAscii(name, "s.pv.") && failBarrier.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRWExisting(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 'a')");
+            engine.releaseAllWriters();
+            final String reindex = "REINDEX TABLE t COLUMN s LOCK EXCLUSIVE";
+            failBarrier.set(true);
+            assertExceptionNoLeakCheck(reindex, -1, "could not open");
+            Assert.assertFalse(failBarrier.get());
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+            execute(reindex);
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testReindexPreservesPostingGenerationWhenColumnHasNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('1970-01-01')");
+            execute("ALTER TABLE t ADD COLUMN s SYMBOL INDEX TYPE POSTING");
+            final long columnNameTxn;
+            try (TableReader reader = engine.getReader("t")) {
+                columnNameTxn = reader.getColumnVersionReader().getColumnNameTxn(0, reader.getMetadata().getColumnIndex("s"));
+            }
+            engine.releaseAllWriters();
+            final File dir = partitionDir("t", "1970-01-01");
+            try (Path path = new Path().of(dir.getPath())) {
+                final int plen = path.size();
+                final FilesFacade ff = configuration.getFilesFacade();
+                final LPSZ stale = PostingIndexUtils.valueFileName(path, "s", columnNameTxn, 99);
+                Assert.assertTrue(ff.touch(stale));
+                execute("REINDEX TABLE t COLUMN s LOCK EXCLUSIVE");
+                Assert.assertFalse(ff.exists(stale));
+                execute("INSERT INTO t VALUES ('1970-01-01T00:01', 'a')");
+                final LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), "s", columnNameTxn);
+                Assert.assertTrue(PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile) > 99);
+            }
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testReindexRefusesExhaustedPostingSealTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 'a')");
+            engine.releaseAllWriters();
+            final File dir = partitionDir("t", "2024-01-01");
+            Assert.assertTrue(new File(dir, "s.pv." + Long.MAX_VALUE).createNewFile());
+            assertExceptionNoLeakCheck("REINDEX TABLE t COLUMN s LOCK EXCLUSIVE", -1, "posting index sealTxn exhausted");
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+        });
+    }
+
+    @Test
     public void testReindexLeavesParquetPartitionIndexIntact() throws Exception {
         // A converted-to-parquet partition keeps its bitmap index local but has no
         // local .d to rebuild it from. The guard must skip it during REINDEX so the
@@ -715,7 +847,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
     public void testReindexRecreatesPostingCoveringSidecars() throws Exception {
         // Regression test for #20: REINDEX must recreate the .pci and
         // .pc<N>.*.* sidecar files for a POSTING+covering index. Without
-        // the fix, removeIndexFiles wipes the sidecars and seal recreates
+        // the fix, the rebuild drops the old sidecars and seal recreates
         // only .pk + .pv, leaving readers to silently fall back to the
         // slower column-file read path on every covering query.
         indexType = IndexType.POSTING;
@@ -748,7 +880,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
 
                 // After REINDEX: .pci must exist again (regenerated by the
                 // seal-with-covering path). Without the fix, it was wiped by
-                // removeIndexFiles and never recreated, leaving covering
+                // the rebuild and never recreated, leaving covering
                 // queries to silently degrade to the column-file fallback.
                 try (Path probe = new Path()) {
                     Assert.assertTrue(".pci must exist after REINDEX",
@@ -769,11 +901,20 @@ public class IndexBuilderTest extends AbstractCairoTest {
     public void testReindexRemovesStaleCoverFilesOfNameTxnZero() throws Exception {
         // s is the first column added to the empty table, so its column name txn is 0, and its .pc
         // files carry the token 0 that txn NONE also writes. An earlier version left a superseded seal
-        // of s, planted here by name. REINDEX removes every sealed file of s before it rebuilds the
-        // index, and the covered values read what the twin, with s in CREATE TABLE, reads.
+        // of s, planted here by name. REINDEX removes the superseded files, and the covered values
+        // match those of the twin with s in CREATE TABLE.
         indexType = IndexType.POSTING;
-        ff = TestFilesFacadeImpl.INSTANCE;
-        assertMemoryLeak(() -> {
+        final AtomicBoolean failCleanup = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "s.pc1.0.99") && failCleanup.compareAndSet(true, false)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE t_z (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("ALTER TABLE t_z ADD COLUMN s SYMBOL");
             execute("CREATE TABLE t_twin (ts TIMESTAMP, price DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -785,10 +926,13 @@ public class IndexBuilderTest extends AbstractCairoTest {
             }
             engine.releaseAllWriters();
             final File dir = partitionDir("t_z", "2024-01-01");
+            Assert.assertTrue(new File(dir, "s.pk.0").delete());
             for (String name : new String[]{"s.pc0.0.1.99", "s.pc1.0.99", "s.pv.0.99"}) {
                 Assert.assertTrue(name, new File(dir, name).createNewFile());
             }
 
+            failCleanup.set(true);
+            assertExceptionNoLeakCheck("REINDEX TABLE t_z LOCK EXCLUSIVE", -1, "could not remove posting index files");
             runReindexSql("REINDEX TABLE t_z LOCK EXCLUSIVE");
 
             final String[] names = partitionDir("t_z", "2024-01-01").list((_, name) -> name.startsWith("s.p"));
@@ -800,6 +944,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
                 Assert.assertFalse(name, name.endsWith(".99"));
                 if (name.startsWith("s.pv.0.")) {
                     final String seal = name.substring("s.pv.0.".length());
+                    Assert.assertTrue("REINDEX reused an old generation: " + name, Long.parseLong(seal) > 99);
                     expected.add("s.pc0.0." + seal);
                     expected.add("s.pc1.0." + seal);
                 } else if (name.startsWith("s.pc") && !name.startsWith("s.pci")) {

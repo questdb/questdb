@@ -31,9 +31,8 @@ import io.questdb.std.str.Path;
 /**
  * Deletes the sealed generations of one posting index that its live head superseded - the files a build started from.
  * On an index readers can open that is the purge job's, once no reader can still pin them. A build removes them
- * straight away where it owns the index outright: in a compaction staging directory nobody reads yet, in an index
- * ADD INDEX has not committed, and in one IndexBuilder rebuilds in place for REINDEX, UPDATE or ATTACH after removing
- * the files of the index it replaces. Not thread-safe.
+ * straight away in a compaction staging directory nobody reads yet or in an index ADD INDEX has not committed.
+ * Not thread-safe.
  */
 final class PostingSupersededFileRemover implements PostingIndexUtils.SealedFileVisitor {
     private CharSequence columnName;
