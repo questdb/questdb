@@ -603,8 +603,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             jsonSeq = (DirectUtf8Sequence) json;
         } else {
             if (jsonSink == null) {
-                @SuppressWarnings("resource")
-                final DirectUtf8Sink sink = new DirectUtf8Sink(
+                @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
                         json.size() + SimdJsonParser.SIMDJSON_PADDING,
                         false
                 );
