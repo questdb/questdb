@@ -278,7 +278,7 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
         @Override
         public boolean hasMatch(Record record) {
             // hasNext() and size() build the table before they read the master
-            if (!isMapBuilt) {
+            if (!isOpen || !isMapBuilt) {
                 return true;
             }
             final MapKey key = joinKeyMap.withKey();

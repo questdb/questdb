@@ -51,6 +51,7 @@ import io.questdb.griffin.model.JoinContext;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -80,6 +81,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
     private final RecordSink slaveKeySink;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Function filter;
+    private @Nullable ObjList<JoinKeyFilter> joinKeyFilters;
     private Map joinKeyMap;
     private Map matchIdsMap;
     private RecordChain slaveChain;
@@ -182,6 +184,14 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             close();
             throw th;
         }
+    }
+
+    public void addJoinKeyFilter(@NotNull JoinKeyFilter filter) {
+        assert isImpliedKey;
+        if (joinKeyFilters == null) {
+            joinKeyFilters = new ObjList<>(2);
+        }
+        joinKeyFilters.add(filter);
     }
 
     @Override
@@ -828,7 +838,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                         }
                     }
 
-                    if (isPreservingMaster && isCurrentMasterKeyNull && !hasAnySlaveMatchForCurrentMaster(masterOnlyPassed)) {
+                    if (isPreservingMaster && isCurrentMasterKeyNull && shouldEmitNullExtendedMaster(masterOnlyPassed)) {
                         record.hasSlave(false);
                         return true;
                     }
@@ -923,15 +933,39 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             isSlaveEmpty = joinKeyMap.size() == 0;
         }
 
-        private boolean hasAnySlaveMatchForCurrentMaster(boolean masterOnlyPassed) {
+        private void markSlaveMatched(Record matchedSlave) {
+            assert matchIdsMap != null;
+            MapKey keys = matchIdsMap.withKey();
+            keys.put(matchedSlave, RecordIdSink.RECORD_ID_SINK);
+            keys.createValue();
+        }
+
+        private boolean matchesJoinKeyFilters() {
+            assert joinKeyFilters != null;
+            for (int i = 0, n = joinKeyFilters.size(); i < n; i++) {
+                if (!joinKeyFilters.getQuick(i).hasMatch(record)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private boolean shouldEmitNullExtendedMaster(boolean masterOnlyPassed) {
             if (isSlaveEmpty) {
-                return false;
+                return true;
             }
             if (isMasterOnlyFilter) {
-                return masterOnlyPassed;
+                return !masterOnlyPassed;
             }
             if (isSlaveOnlyFilter) {
-                return slaveHasAnyFilterMatch;
+                return !slaveHasAnyFilterMatch;
+            }
+            if (joinKeyFilters != null) {
+                record.hasMaster(true);
+                record.hasSlave(false);
+                if (!matchesJoinKeyFilters()) {
+                    return false;
+                }
             }
             record.hasMaster(true);
             record.hasSlave(true);
@@ -941,18 +975,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 while (slaveChain.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     if (filter.getBool(record)) {
-                        return true;
+                        return false;
                     }
                 }
             }
-            return false;
-        }
-
-        private void markSlaveMatched(Record matchedSlave) {
-            assert matchIdsMap != null;
-            MapKey keys = matchIdsMap.withKey();
-            keys.put(matchedSlave, RecordIdSink.RECORD_ID_SINK);
-            keys.createValue();
+            return true;
         }
 
         private boolean shouldEmitUnmatchedSlave() {
@@ -976,6 +1003,13 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 record.hasMaster(false);
                 record.hasSlave(true);
                 return !masterHasAnyFilterMatch;
+            }
+            if (joinKeyFilters != null) {
+                record.hasMaster(false);
+                record.hasSlave(true);
+                if (!matchesJoinKeyFilters()) {
+                    return false;
+                }
             }
             masterCursor.toTop();
             record.hasMaster(true);

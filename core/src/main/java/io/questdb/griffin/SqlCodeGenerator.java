@@ -2085,9 +2085,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return renamed;
     }
 
-    // Connects a CROSS or nested loop LEFT join to the table of the INNER hash join that reads its rows,
-    // see JoinKeyFilter.
-    private static void setJoinKeyFilter(RecordCursorFactory keylessJoin, RecordCursorFactory hashJoin) {
+    // Connects a CROSS, nested loop LEFT, or implied-key outer join to the table of an INNER hash
+    // join that reads its rows, see JoinKeyFilter.
+    private static void setJoinKeyFilter(RecordCursorFactory targetJoin, RecordCursorFactory hashJoin) {
         final JoinKeyFilter filter;
         if (hashJoin instanceof HashJoinLightRecordCursorFactory lightJoin) {
             filter = lightJoin.getJoinKeyFilter();
@@ -2096,10 +2096,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } else {
             return;
         }
-        if (keylessJoin instanceof CrossJoinRecordCursorFactory crossJoin) {
+        if (targetJoin instanceof CrossJoinRecordCursorFactory crossJoin) {
             crossJoin.setJoinKeyFilter(filter);
-        } else if (keylessJoin instanceof NestedLoopLeftJoinRecordCursorFactory leftJoin) {
+        } else if (targetJoin instanceof NestedLoopLeftJoinRecordCursorFactory leftJoin) {
             leftJoin.setJoinKeyFilter(filter);
+        } else if (targetJoin instanceof HashOuterJoinFilteredLightRecordCursorFactory lightOuterJoin) {
+            lightOuterJoin.addJoinKeyFilter(filter);
+        } else if (targetJoin instanceof HashOuterJoinFilteredRecordCursorFactory fullFatOuterJoin) {
+            fullFatOuterJoin.addJoinKeyFilter(filter);
         }
     }
 
@@ -9434,6 +9438,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // the last CROSS or nested loop LEFT join built, and the column count of its master, see JoinKeyFilter
         RecordCursorFactory keylessJoin = null;
         int keylessJoinColumnSplit = 0;
+        // Correlated implied-key outer joins whose output columns survive unchanged in `master`, plus
+        // their column counts, so a later INNER hash join whose keys all lie within those columns can
+        // attach its JoinKeyFilter to skip per-row opposite-side scans for dropped NULL-extended rows.
+        // Valid only while impliedKeyJoinsMaster == master (fail-closed on any other join or wrapper).
+        ObjList<RecordCursorFactory> impliedKeyJoins = null;
+        IntList impliedKeyJoinColCounts = null;
+        RecordCursorFactory impliedKeyJoinsMaster = null;
         // the RIGHT and FULL joins with join keys built so far, and their join model indexes, see
         // OuterJoinNullCheck. Like keylessJoin, they are part of master: a branch that frees master and
         // goes on joining must reset both.
@@ -9691,6 +9702,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveToFree = null;
                                     slaveToFree = materialize(slaveToMaterialize, true);
                                 }
+                                final boolean advanceImpliedKeyJoinsOnCrossLeft = joinType == IQueryModel.JOIN_CROSS_LEFT
+                                        && impliedKeyJoins != null
+                                        && impliedKeyJoinsMaster == master
+                                        && !joinFilter.isRandom()
+                                        && !joinFilter.isNonDeterministic();
                                 master = switch (physicalCrossJoinType) {
                                     case IQueryModel.JOIN_CROSS_LEFT -> new NestedLoopLeftJoinRecordCursorFactory(
                                             joinMetadata,
@@ -9724,6 +9740,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 if (joinType == IQueryModel.JOIN_CROSS_LEFT) {
                                     keylessJoin = master;
                                     keylessJoinColumnSplit = masterMetadata.getColumnCount();
+                                    if (advanceImpliedKeyJoinsOnCrossLeft) {
+                                        impliedKeyJoinsMaster = master;
+                                    }
                                     if (slaveModel.isMovableAfterOuterJoins() && outerJoins != null) {
                                         setOuterJoinCheck((NestedLoopLeftJoinRecordCursorFactory) master, index, outerJoins, outerJoinIndexes);
                                     }
@@ -9779,6 +9798,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         master = null;
                                         master = materialize(masterToMaterialize, true);
                                     }
+                                    final boolean advanceImpliedKeyJoinsOnCross = impliedKeyJoins != null
+                                            && impliedKeyJoinsMaster == master;
                                     master = new CrossJoinRecordCursorFactory(
                                             createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata),
                                             master,
@@ -9787,6 +9808,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     );
                                     keylessJoin = master;
                                     keylessJoinColumnSplit = masterMetadata.getColumnCount();
+                                    if (advanceImpliedKeyJoinsOnCross) {
+                                        impliedKeyJoinsMaster = master;
+                                    }
                                 }
                                 masterAlias = null;
                                 break;
@@ -10704,6 +10728,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         // it needs no check of them.
                                         keylessJoin = null;
                                         keylessJoinColumnSplit = 0;
+                                        impliedKeyJoinsMaster = null;
+                                        if (impliedKeyJoins != null) {
+                                            impliedKeyJoins.clear();
+                                            impliedKeyJoinColCounts.clear();
+                                        }
                                         levelScan = null;
                                         if (outerJoins != null) {
                                             outerJoins.clear();
@@ -10744,11 +10773,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 // An INNER join right after a CROSS or nested loop LEFT join, whose keys all read
                                 // that join's master side, drops every row of a master row whose key it cannot
                                 // match. The CROSS or LEFT join then skips such a master row instead of joining it
-                                // with every row of its own slave. Read the keys now: the full-fat hash join
-                                // reuses listColumnFilterB.
+                                // with every row of its own slave. Likewise, an INNER join after a correlated
+                                // implied-key outer join whose keys all lie within that outer join's output columns
+                                // lets it skip per-row opposite-side scans for dropped NULL-extended rows. Read the
+                                // keys now: the full-fat hash join reuses listColumnFilterB.
                                 final RecordCursorFactory keyFilteredJoin = joinType == IQueryModel.JOIN_INNER
                                         && master == keylessJoin
                                         && areMasterKeysBelow(keylessJoinColumnSplit) ? keylessJoin : null;
+                                final boolean keepImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
+                                ObjList<RecordCursorFactory> matchedImpliedKeyJoins = null;
+                                if (joinType == IQueryModel.JOIN_INNER && keepImpliedKeyJoins) {
+                                    for (int k = 0, kn = impliedKeyJoins.size(); k < kn; k++) {
+                                        if (areMasterKeysBelow(impliedKeyJoinColCounts.getQuick(k))) {
+                                            if (matchedImpliedKeyJoins == null) {
+                                                matchedImpliedKeyJoins = new ObjList<>();
+                                            }
+                                            matchedImpliedKeyJoins.add(impliedKeyJoins.getQuick(k));
+                                        }
+                                    }
+                                }
+                                final int joinColumnCount = joinMetadata.getColumnCount();
                                 final Function hashJoinFilter = physicalJoinType == IQueryModel.JOIN_INNER ? null : joinFilter;
                                 master = createHashJoin(
                                         joinMetadata,
@@ -10784,6 +10828,35 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 }
                                 if (keyFilteredJoin != null) {
                                     setJoinKeyFilter(keyFilteredJoin, master);
+                                }
+                                if (matchedImpliedKeyJoins != null) {
+                                    for (int k = 0, kn = matchedImpliedKeyJoins.size(); k < kn; k++) {
+                                        setJoinKeyFilter(matchedImpliedKeyJoins.getQuick(k), master);
+                                    }
+                                }
+                                if (physicalImpliedKey
+                                        && !isMasterOnlyJoinFilter
+                                        && !isSlaveOnlyJoinFilter
+                                        && (master instanceof HashOuterJoinFilteredLightRecordCursorFactory
+                                        || master instanceof HashOuterJoinFilteredRecordCursorFactory)) {
+                                    if (physicalJoinType != IQueryModel.JOIN_LEFT_OUTER || !keepImpliedKeyJoins) {
+                                        if (impliedKeyJoins != null) {
+                                            impliedKeyJoins.clear();
+                                            impliedKeyJoinColCounts.clear();
+                                        }
+                                    }
+                                    if (impliedKeyJoins == null) {
+                                        impliedKeyJoins = new ObjList<>();
+                                        impliedKeyJoinColCounts = new IntList();
+                                    }
+                                    impliedKeyJoins.add(master);
+                                    impliedKeyJoinColCounts.add(joinColumnCount);
+                                    impliedKeyJoinsMaster = master;
+                                } else if (keepImpliedKeyJoins
+                                        && !downgradedThisJoin
+                                        && (physicalJoinType == IQueryModel.JOIN_INNER || physicalJoinType == IQueryModel.JOIN_LEFT_OUTER)
+                                        && (hashJoinFilter == null || (!hashJoinFilter.isRandom() && !hashJoinFilter.isNonDeterministic()))) {
+                                    impliedKeyJoinsMaster = master;
                                 }
                                 if (joinType == IQueryModel.JOIN_INNER
                                         && slaveModel.getPostJoinWhereClause() != null
@@ -10870,6 +10943,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         // closes only the remaining entries on failure.
                         ObjList<Function> postFilterPerWorkerFilters = null;
                         try {
+                            final boolean advanceImpliedKeyJoinsOnPostFilter = impliedKeyJoins != null
+                                    && impliedKeyJoinsMaster == master;
                             if (filter.isRuntimeConstant()) {
                                 // The whole post-join filter is a runtime constant (e.g. a scalar
                                 // boolean sub-query used directly, now(), or a bind variable). Gate the
@@ -10884,6 +10959,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr)),
                                         levelSharedPlaceMark
                                 );
+                                if (advanceImpliedKeyJoinsOnPostFilter) {
+                                    impliedKeyJoinsMaster = master;
+                                }
                             } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
                                 IntHashSet filterUsedColumnIndexes = new IntHashSet();
                                 collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
@@ -10915,6 +10993,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 postFilterPerWorkerFilters = null;
                             } else {
                                 master = new FilteredRecordCursorFactory(master, filter);
+                                if (advanceImpliedKeyJoinsOnPostFilter
+                                        && !filter.isRandom()
+                                        && !filter.isNonDeterministic()) {
+                                    impliedKeyJoinsMaster = master;
+                                }
                             }
                         } catch (Throwable th) {
                             Misc.freeObjList(postFilterPerWorkerFilters, th);

@@ -30,13 +30,16 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -987,6 +990,272 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             5\t3\t10
                             7\t4\t20
                             """);
+        });
+    }
+
+    @Test
+    public void testJoinKeyFilterCompositeKeyAndInterveningOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, tag INT)");
+            execute("INSERT INTO a VALUES (10, 1, 1), (0, null, 1), (0, null, 2), (8, null, 1)");
+            execute("CREATE TABLE b (x INT, k INT, u INT, tag INT)");
+            execute("INSERT INTO b VALUES (2, 1, 5, 1), (3, null, 100, 1), (4, null, 100, 2), (5, null, 9, 1)");
+            execute("CREATE TABLE c (k INT, tag INT)");
+            execute("INSERT INTO c VALUES (1, 1), (null, 1)");
+            execute("CREATE TABLE d (z INT)");
+            execute("INSERT INTO d VALUES (1), (2)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+
+                // Composite key on c: (null, 1) exists in c while (null, 2) does not.
+                // Per-row JoinKeyFilter probing must keep (0, null, 1) and drop (0, null, 2),
+                // while still rejecting (8, null, 1) which matches b=(2, 1, 5, 1) on a.x > b.u.
+                assertQuery("SELECT a.x ax, a.tag atag, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tatag\tbx
+                                0\t1\tnull
+                                10\t1\t2
+                                """);
+
+                // Symmetric RIGHT JOIN with composite key reading slave column b.tag.
+                assertQuery("SELECT a.x ax, b.x bx, b.tag btag FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tbtag
+                                null\t3\t1
+                                10\t2\t1
+                                """);
+
+                // Intervening deterministic post-join filter and RuntimeConstGate between b and c.
+                assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d) ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx
+                                0\tnull
+                                10\t2
+                                """);
+
+                // Intervening LEFT JOIN d between b and c.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u LEFT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+
+                // Intervening INNER JOIN d between b and c.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+
+                // Intervening RIGHT JOIN d (master-nulling) clears tracking and preserves exact results.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u RIGHT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND d.z = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testJoinKeyFilterPrunesNullExtensionAcrossDmlAndSpecialTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Factory reuse across DML toggling NULL presence in c (LEFT, RIGHT, FULL; Light & Full-fat)
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (10, 1), (0, null), (8, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 5), (3, null, 100), (4, null, 9)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (
+                        RecordCursorFactory leftFactory = compile("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat);
+                        RecordCursorFactory rightFactory = compile("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat);
+                        RecordCursorFactory fullFactory = compile("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat)
+                ) {
+                    // Phase 1: c has no NULL key -> JoinKeyFilter skips NULL-extension scans
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(fullFactory));
+
+                    // Phase 2: INSERT NULL into c -> same compiled factories must now emit true unmatched NULL rows
+                    // without spurious rows for a=(8, null) [matches b=(2, 1, 5)] or b=(4, null, 9) [matches a=(10, 1)]
+                    execute("INSERT INTO c VALUES (null)");
+                    TestUtils.assertEquals("ax\tbx\n0\tnull\n10\t2\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n10\t2\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(fullFactory));
+
+                    // Phase 3: Remove NULL from c -> same compiled factories prune again
+                    execute("TRUNCATE TABLE c");
+                    execute("INSERT INTO c VALUES (1)");
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(leftFactory));
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(fullFactory));
+                }
+            }
+
+            // 2. SYMBOL keys with distinct/mismatched symbol tables across a, b, c (VALUE_NOT_FOUND vs VALUE_IS_NULL)
+            execute("CREATE TABLE sa (x INT, w SYMBOL)");
+            execute("INSERT INTO sa VALUES (10, 'alpha'), (0, null), (8, null)");
+            execute("CREATE TABLE sb (x INT, k SYMBOL, u INT)");
+            execute("INSERT INTO sb VALUES (2, 'beta', 5), (3, 'alpha', 5), (4, null, 100), (5, null, 9)");
+            execute("CREATE TABLE sc (k SYMBOL)");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (
+                        RecordCursorFactory leftSym = compile("SELECT sa.x ax, sb.x bx FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
+                        RecordCursorFactory rightSym = compile("SELECT sa.x ax, sb.x bx FROM sa RIGHT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
+                        RecordCursorFactory fullSym = compile("SELECT sa.x ax, sb.x bx FROM sa FULL JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
+                        RecordCursorFactory countSym = compile("SELECT count() FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k", isFullFat)
+                ) {
+                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(leftSym));
+                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(rightSym));
+                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(fullSym));
+                    TestUtils.assertEquals("count\n1\n", fetchAllWithToTop(countSym));
+
+                    execute("INSERT INTO sc VALUES (null)");
+                    TestUtils.assertEquals("ax\tbx\n0\tnull\n10\t3\n", fetchAllWithToTop(leftSym));
+                    TestUtils.assertEquals("ax\tbx\nnull\t4\n10\t3\n", fetchAllWithToTop(rightSym));
+                    TestUtils.assertEquals("ax\tbx\nnull\t4\n0\tnull\n10\t3\n", fetchAllWithToTop(fullSym));
+                    TestUtils.assertEquals("count\n2\n", fetchAllWithToTop(countSym));
+
+                    execute("TRUNCATE TABLE sc");
+                    execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+                }
+            }
+
+            // 3. Non-nullable zero-sentinel SHORT (0::SHORT) and BOOLEAN (false) across DML
+            execute("CREATE TABLE sh_a (x INT, w SHORT)");
+            execute("INSERT INTO sh_a VALUES (10, 1::SHORT), (0, 0::SHORT), (8, 0::SHORT)");
+            execute("CREATE TABLE sh_b (x INT, k SHORT, u INT)");
+            execute("INSERT INTO sh_b VALUES (2, 1::SHORT, 5), (3, 0::SHORT, 100), (4, 0::SHORT, 9)");
+            execute("CREATE TABLE sh_c (k SHORT)");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (RecordCursorFactory f = compile("SELECT sh_a.x ax, sh_b.x bx FROM sh_a FULL JOIN sh_b ON sh_a.x > sh_b.u JOIN sh_c ON sh_a.w = sh_c.k AND sh_b.k = sh_c.k ORDER BY 1, 2", isFullFat)) {
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(f));
+                    execute("INSERT INTO sh_c VALUES (0::SHORT)");
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(f));
+                    execute("TRUNCATE TABLE sh_c");
+                    execute("INSERT INTO sh_c VALUES (1::SHORT)");
+                }
+            }
+
+            execute("CREATE TABLE bo_a (x INT, w BOOLEAN)");
+            execute("INSERT INTO bo_a VALUES (10, true), (0, false), (8, false)");
+            execute("CREATE TABLE bo_b (x INT, k BOOLEAN, u INT)");
+            execute("INSERT INTO bo_b VALUES (2, true, 5), (3, false, 100), (4, false, 9)");
+            execute("CREATE TABLE bo_c (k BOOLEAN)");
+            execute("INSERT INTO bo_c VALUES (true)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (RecordCursorFactory f = compile("SELECT bo_a.x ax, bo_b.x bx FROM bo_a FULL JOIN bo_b ON bo_a.x > bo_b.u JOIN bo_c ON bo_a.w = bo_c.k AND bo_b.k = bo_c.k ORDER BY 1, 2", isFullFat)) {
+                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(f));
+                    execute("INSERT INTO bo_c VALUES (false)");
+                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(f));
+                    execute("TRUNCATE TABLE bo_c");
+                    execute("INSERT INTO bo_c VALUES (true)");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJoinKeyFilterSkipsQuadraticScanOnMostlyNullKeys() throws Exception {
+        // With N = 2,000 and 50% NULL-sentinel keys failing the correlated ON predicate, an unpruned
+        // per-row opposite-side scan performs > 1,000 * 2,000 = 2,000,000 circuit-breaker checks.
+        // With JoinKeyFilter pruning from the downstream INNER hash join (whose table has no NULL key),
+        // execution stays O(N) (< 50,000 breaker checks) even when every NULL-key row has a distinct
+        // correlated column value.
+        final int n = 2_000;
+        final long maxLinearChecks = 50_000L;
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_left (x INT, w INT)");
+            execute("INSERT INTO a_left SELECT CASE WHEN x % 2 = 0 THEN (-x)::INT ELSE 100 END, CASE WHEN x % 2 = 0 THEN NULL ELSE x::INT END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_left (x INT, k INT, u INT)");
+            execute("INSERT INTO b_left SELECT x::INT, x::INT, 10 FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_no_null (k INT)");
+            execute("INSERT INTO c_no_null SELECT x::INT FROM long_sequence(" + n + ")");
+
+            execute("CREATE TABLE a_right (x INT, w INT)");
+            execute("INSERT INTO a_right SELECT 10, x::INT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_right (x INT, k INT, u INT)");
+            execute("INSERT INTO b_right SELECT x::INT, CASE WHEN x % 2 = 0 THEN NULL ELSE x::INT END, CASE WHEN x % 2 = 0 THEN (100 + x)::INT ELSE 0 END FROM long_sequence(" + n + ")");
+
+            execute("CREATE TABLE d_extra (k INT)");
+            execute("INSERT INTO d_extra VALUES (1)");
+
+            execute("CREATE TABLE a_short (x INT, w SHORT)");
+            execute("INSERT INTO a_short SELECT CASE WHEN x % 2 = 0 THEN (-x)::INT ELSE 100 END, CASE WHEN x % 2 = 0 THEN 0::SHORT ELSE x::SHORT END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_short (x INT, k SHORT, u INT)");
+            execute("INSERT INTO b_short SELECT x::INT, x::SHORT, 10 FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_short (k SHORT)");
+            execute("INSERT INTO c_short SELECT x::SHORT FROM long_sequence(" + n + ")");
+
+            final String[] queries = {
+                    // LEFT JOIN with unique a.x = -i on NULL-key rows
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    // RIGHT JOIN with unique b.u = 100 + i on NULL-key rows
+                    "SELECT a.x, b.k FROM a_right a RIGHT JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    // FULL JOIN with 50% NULL b.k
+                    "SELECT a.x, b.k FROM a_right a FULL JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    // LEFT JOIN with intervening deterministic WHERE filter and RuntimeConstGate before c
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d_extra)",
+                    // LEFT JOIN with intervening LEFT JOIN d before c
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u LEFT JOIN d_extra d ON d.k = a.x JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    // Non-nullable SHORT zero-sentinel (50% 0::SHORT, zero SQL NULLs)
+                    "SELECT a.x, b.k FROM a_short a LEFT JOIN b_short b ON a.x > b.u JOIN c_short c ON a.w = c.k AND b.k = c.k",
+            };
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String query : queries) {
+                    final long[] rowsAndChecks = countRowsAndBreakerChecks(query, isFullFat);
+                    Assert.assertEquals("row count mismatch for fullFat=" + isFullFat + " sql=" + query, n / 2, rowsAndChecks[0]);
+                    Assert.assertTrue(
+                            "expected linear O(N) circuit-breaker checks (< " + maxLinearChecks + "), got " + rowsAndChecks[1]
+                                    + " for fullFat=" + isFullFat + " sql=" + query,
+                            rowsAndChecks[1] < maxLinearChecks
+                    );
+                }
+
+                // Also verify SELECT count() (calculateSize / size path) stays linear
+                final String countQuery = "SELECT count() FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k";
+                final long[] countRes = countRowsAndBreakerChecks(countQuery, isFullFat);
+                Assert.assertEquals(1L, countRes[0]);
+                Assert.assertTrue(
+                        "expected linear O(N) breaker checks on count(), got " + countRes[1] + " (fullFat=" + isFullFat + ")",
+                        countRes[1] < maxLinearChecks
+                );
+            }
         });
     }
 
@@ -2079,6 +2348,23 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.setFullFatJoins(isFullFat);
             return select(compiler, sql, sqlExecutionContext);
+        }
+    }
+
+    private long[] countRowsAndBreakerChecks(String sql, boolean isFullFat) throws SqlException {
+        final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+        final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
+        ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+            long rows = 0;
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+            }
+            return new long[]{rows, counting.getCheckCount()};
+        } finally {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
         }
     }
 

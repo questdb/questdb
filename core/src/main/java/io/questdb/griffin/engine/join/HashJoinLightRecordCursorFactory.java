@@ -373,7 +373,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         public boolean hasMatch(Record record) {
             // hasNext() builds the table before it reads the master; a swapped cursor holds the master keys
-            if (!isMapBuilt || swapped) {
+            if (!isOpen || !isMapBuilt || swapped) {
                 return true;
             }
             final MapKey key = joinKeyMap.withKey();

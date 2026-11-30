@@ -27,18 +27,20 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.sql.Record;
 
 /**
- * The hash table of an INNER hash join, which a CROSS or nested loop LEFT join that the hash join
- * reads as its master consults to skip the master rows that the hash join drops anyway. SqlCodeGenerator
- * connects the two only when every key column of the hash join reads the master side of the join that
- * consults it, so the slave row that a skipped master row is joined with does not matter.
+ * The hash table of an INNER hash join, which an earlier CROSS, nested loop LEFT, or implied-key
+ * outer join consults to skip rows that the hash join drops anyway. For CROSS and nested loop LEFT
+ * joins, SqlCodeGenerator connects the two only when every key column of the hash join reads the
+ * master side of the join that consults it. For implied-key outer joins, SqlCodeGenerator connects
+ * the two when every key column lies within the outer join's output columns, and the cursor checks
+ * candidate NULL-extended rows (with both sides populated) before scanning the opposite side.
  */
 public interface JoinKeyFilter {
 
     /**
-     * Returns false when no row of the hash join's table has the key of the record, whose master side
-     * is positioned on the master row in question. Returns true while the table is not built yet.
+     * Returns false when no row of the hash join's table has the key of the record. Returns true
+     * while the table is not built yet, swapped, or closed.
      *
-     * @param record the record of the join that consults the filter; only its master columns are read
+     * @param record the record of the join that consults the filter
      * @return false when the hash join cannot match any row with the record's key
      */
     boolean hasMatch(Record record);
