@@ -497,11 +497,12 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
     @Test
     public void testMapErrorStatusSqlTimeoutException() {
         // A statement that timed out waiting for the table writer. SqlTimeoutException
-        // extends SqlException, but a time limit is not a parse error.
+        // extends SqlException, but a time limit is not a parse error. The server's
+        // writer limits raise it, so it stays a server limit even under a client timeout.
         io.questdb.griffin.SqlTimeoutException e = io.questdb.griffin.SqlTimeoutException.timeout(
                 "Timeout expired on waiting for the async command execution result");
         Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(e));
-        Assert.assertEquals(STATUS_QUERY_TIMEOUT, QwpEgressUpgradeProcessor.mapErrorStatus(e, true));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(e, true));
     }
 
     @Test

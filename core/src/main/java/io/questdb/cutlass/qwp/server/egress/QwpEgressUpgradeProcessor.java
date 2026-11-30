@@ -334,9 +334,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     public static byte mapErrorStatus(Throwable e, boolean hasQueryTimeout) {
         // A statement that ran out of time waiting for the table writer. It extends
-        // SqlException, but a time limit is not a parse error.
+        // SqlException, but a time limit is not a parse error. The server's writer
+        // limits raise it, never the client's timeout, so it stays a server limit
+        // whether or not the query carried a timeout.
         if (e instanceof SqlTimeoutException) {
-            return hasQueryTimeout ? QwpConstants.STATUS_QUERY_TIMEOUT : QwpConstants.STATUS_LIMIT_EXCEEDED;
+            return QwpConstants.STATUS_LIMIT_EXCEEDED;
         }
         // SqlException covers both syntax errors and semantic errors (e.g., table not found).
         // Its getMessage() already embeds the "[position] text" form.
@@ -976,43 +978,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * Waits for the writer operation of a non-SELECT statement. INSERT, INSERT AS
      * SELECT, CREATE TABLE AS SELECT, DROP, and an UPDATE or ALTER that finds the
      * writer free all complete inside {@code execute()}. Such a statement has taken
-     * effect, so this method returns at once whatever its timeout, as {@code /exec}
-     * does. A statement queued behind a busy writer waits at most what is left of a
-     * per-query timeout -- its circuit breaker holds the timeout -- and fails with a
-     * timeout once it runs out. Like {@code /exec} with {@code Statement-Timeout},
-     * that does not withdraw the operation: the writer may still apply it. Without
-     * a per-query timeout this is {@link OperationFuture#await()} with its
-     * server-side limits.
+     * effect, so this method returns at once, even past a per-query timeout, as
+     * {@code /exec} does. A statement queued behind a busy writer waits through
+     * {@link OperationFuture#await()}, bounded by the server-side writer limits
+     * ({@code cairo.writer.alter.busy.wait.timeout} and
+     * {@code cairo.writer.alter.max.wait.timeout}) whatever the client's timeout:
+     * that wait spins the worker without checking the circuit breaker, so a client
+     * must not be able to lengthen it.
      */
-    private static void awaitOperation(
-            OperationFuture fut,
-            SqlExecutionContextImpl sqlCtx,
-            QwpEgressProcessorState state
-    ) throws SqlException {
+    private static void awaitOperation(OperationFuture fut) throws SqlException {
         if (fut.getStatus() == OperationFuture.QUERY_COMPLETE) {
             // The statement has taken effect. Report it as done even past its
             // timeout, or a client that retries it would apply it twice.
             return;
         }
-        final long remainingMillis = state.hasQueryTimeout()
-                ? sqlCtx.getCircuitBreaker().getRemainingTimeoutMillis()
-                : Long.MAX_VALUE;
-        if (remainingMillis == Long.MAX_VALUE) {
-            // No per-query timeout, or a breaker without a deadline: the
-            // server-side writer limits apply.
-            fut.await();
-            return;
-        }
-        // await(timeout) treats a non-positive timeout as "use the default", so a
-        // spent budget must not reach it.
-        if (remainingMillis > 0 && fut.await(remainingMillis) == OperationFuture.QUERY_COMPLETE) {
-            return;
-        }
-        throw CairoException.nonCritical()
-                .put("timeout, statement did not complete in time and may still be applied [timeout=")
-                .put(sqlCtx.getCircuitBreaker().getTimeout())
-                .put("ms]")
-                .setInterruptionReason(SqlExecutionCircuitBreaker.STATE_TIMEOUT);
+        fut.await();
     }
 
     /**
@@ -1223,8 +1203,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@code EXEC_DONE}. The HTTP worker blocks until the operation future
      * completes -- same shape that {@code JsonQueryProcessor} uses, minus its
      * async-retry dance (egress doesn't have an HTTP-level retry hook so a
-     * bounded await is pointless). A per-query timeout bounds the wait (see
-     * {@link #awaitOperation}). Throws so the caller's catch maps it to a
+     * bounded await is pointless). The server-side writer limits bound the wait
+     * (see {@link #awaitOperation}). Throws so the caller's catch maps it to a
      * {@code QUERY_ERROR}.
      */
     /**
@@ -1258,7 +1238,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.INSERT_AS_SELECT: {
                 try (InsertOperation op = cq.popInsertOperation()) {
                     try (OperationFuture fut = op.execute(sqlCtx)) {
-                        awaitOperation(fut, sqlCtx, state);
+                        awaitOperation(fut);
                         rowsAffected = fut.getAffectedRowsCount();
                     }
                 }
@@ -1266,14 +1246,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
             case CompiledQuery.UPDATE: {
                 try (OperationFuture fut = cq.execute(sqlCtx, state.getEventSubSequence(), true)) {
-                    awaitOperation(fut, sqlCtx, state);
+                    awaitOperation(fut);
                     rowsAffected = fut.getAffectedRowsCount();
                 }
                 break;
             }
             case CompiledQuery.ALTER: {
                 try (OperationFuture fut = cq.execute(state.getEventSubSequence())) {
-                    awaitOperation(fut, sqlCtx, state);
+                    awaitOperation(fut);
                 }
                 break;
             }
@@ -1287,7 +1267,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
                 ) {
-                    awaitOperation(fut, sqlCtx, state);
+                    awaitOperation(fut);
                 }
                 break;
             }

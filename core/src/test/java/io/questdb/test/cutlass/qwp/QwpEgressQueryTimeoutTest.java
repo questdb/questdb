@@ -61,35 +61,6 @@ import java.util.concurrent.TimeUnit;
 public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest {
 
     @Test
-    public void testClientTimeoutBoundsStatementWaitingForBusyWriter() throws Exception {
-        // ALTER on a table whose writer someone else holds queues behind it. With a
-        // client timeout the server waits for the writer only that long, then ends
-        // the statement with STATUS_QUERY_TIMEOUT instead of its own writer limits.
-        TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startEgressServer()) {
-                serverMain.execute("CREATE TABLE busy (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-                CairoEngine engine = serverMain.getEngine();
-                try (
-                        QwpQueryClient client = connectClient();
-                        TableWriter ignored = engine.getWriter(engine.verifyTableName("busy"), "test")
-                ) {
-                    RecordingHandler handler = new RecordingHandler();
-                    long startNanos = System.nanoTime();
-                    client.execute("ALTER TABLE busy ADD COLUMN y INT", null, handler, false, 1_000);
-                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-
-                    Assert.assertEquals("expected a query timeout, got: " + handler.errorMessage,
-                            QwpConstants.STATUS_QUERY_TIMEOUT, handler.errorStatus);
-                    TestUtils.assertContains(handler.errorMessage, "may still be applied");
-                    Assert.assertTrue("the wait must last about the timeout, took " + elapsedMs + "ms",
-                            elapsedMs >= 900 && elapsedMs < 5_000);
-                    Assert.assertFalse(client.hasTerminalFailure());
-                }
-            }
-        });
-    }
-
-    @Test
     public void testClientTimeoutEndsQueryAndKeepsConnection() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain _ = startServerWithRetry(
@@ -234,25 +205,18 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
 
     @Test
     public void testStatementTimingOutOnBusyWriterReportsLimitExceeded() throws Exception {
-        // Without a client timeout, a statement that times out waiting for the
-        // table writer (SqlTimeoutException) reports STATUS_LIMIT_EXCEEDED -- a
-        // server-side limit -- rather than a parse error.
-        TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startEgressServer()) {
-                serverMain.execute("CREATE TABLE busy (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-                CairoEngine engine = serverMain.getEngine();
-                try (
-                        QwpQueryClient client = connectClient();
-                        TableWriter ignored = engine.getWriter(engine.verifyTableName("busy"), "test")
-                ) {
-                    RecordingHandler handler = new RecordingHandler();
-                    client.execute("ALTER TABLE busy ADD COLUMN y INT", null, handler, false, 0);
-                    Assert.assertEquals("expected a server limit, got: " + handler.errorMessage,
-                            QwpConstants.STATUS_LIMIT_EXCEEDED, handler.errorStatus);
-                    TestUtils.assertContains(handler.errorMessage, "Timeout expired on waiting for the async command");
-                }
-            }
-        });
+        // A statement that times out waiting for the table writer (SqlTimeoutException)
+        // reports STATUS_LIMIT_EXCEEDED -- a server-side limit -- rather than a parse
+        // error, with or without a client timeout.
+        assertBusyWriterWaitIgnoresClientTimeout(0);
+    }
+
+    @Test
+    public void testStatementWaitingForBusyWriterIgnoresClientTimeout() throws Exception {
+        // The wait for a busy writer spins a worker without checking the circuit
+        // breaker, so a long client timeout must not stretch it: the server's
+        // cairo.writer.alter.busy.wait.timeout (500ms) still ends it.
+        assertBusyWriterWaitIgnoresClientTimeout(10_000);
     }
 
     @Test
@@ -282,6 +246,33 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
                     TestUtils.assertContains(timedOut.errorMessage, "timeout, query aborted");
                     Assert.assertTrue("sleep(10) must end near the 1s client timeout, took " + elapsedMs + "ms",
                             elapsedMs >= 900 && elapsedMs < 4_000);
+                    Assert.assertFalse(client.hasTerminalFailure());
+                }
+            }
+        });
+    }
+
+    private static void assertBusyWriterWaitIgnoresClientTimeout(long clientTimeoutMs) throws Exception {
+        // ALTER on a table whose writer someone else holds queues behind it.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                serverMain.execute("CREATE TABLE busy (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                CairoEngine engine = serverMain.getEngine();
+                try (
+                        QwpQueryClient client = connectClient();
+                        TableWriter ignored = engine.getWriter(engine.verifyTableName("busy"), "test")
+                ) {
+                    RecordingHandler handler = new RecordingHandler();
+                    long startNanos = System.nanoTime();
+                    client.execute("ALTER TABLE busy ADD COLUMN y INT", null, handler, false, clientTimeoutMs);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+                    Assert.assertEquals("expected a server limit, got: " + handler.errorMessage,
+                            QwpConstants.STATUS_LIMIT_EXCEEDED, handler.errorStatus);
+                    TestUtils.assertContains(handler.errorMessage, "Timeout expired on waiting for the async command");
+                    TestUtils.assertContains(handler.errorMessage, "timeout=500ms]");
+                    Assert.assertTrue("the wait must last about the 500ms writer limit, took " + elapsedMs + "ms",
+                            elapsedMs >= 450 && elapsedMs < 5_000);
                     Assert.assertFalse(client.hasTerminalFailure());
                 }
             }
