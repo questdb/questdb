@@ -1461,7 +1461,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         materializeCanonicalTimestamps(args);
         if (isPolicyBinding) {
-            resolver.convertPolicyText(overload, args, positions, sqlExecutionContext);
+            resolver.convertPolicyText(overload, args, positions);
         } else {
             resolver.convertTemporalText(overload, args, positions);
         }
@@ -2452,7 +2452,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * Binds what follows as a part of an EXPIRE ROWS policy until {@link #exitPolicy}, which every read of a
      * materialized view applies, so that a row value the policy cannot convert reads as NULL rather than failing the
      * read. A call binds the policy variant of its overload, see {@link FunctionFactoryDescriptor#getPolicyVariant},
-     * and text a parameter of another type receives converts through a cast the bound tree records, see
+     * and text a parameter of another type receives converts through a conversion the bound tree records, which reads
+     * a value as the conversion outside a policy does and a value that conversion rejects as NULL, see
      * {@link FunctionResolver#convertPolicyText}. Returns whether it bound a policy before, which {@link #exitPolicy}
      * restores.
      */

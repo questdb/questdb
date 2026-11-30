@@ -47,6 +47,12 @@ import io.questdb.std.Transient;
  * of its TIMESTAMP operand, rounded up or down, see {@link RuntimeConstFunction.TimestampTextRuntimeConstFunction};
  * {@link #DATE_TEXT} and {@link #TIMESTAMP_TEXT} convert any other such text. The function of a conversion is neither
  * the text itself nor keeps its order, so its call declares no order facts.
+ * <p>
+ * Each conversion has a policy variant, see {@link FunctionFactory#getPolicyVariant}, which an EXPIRE ROWS policy
+ * records in its place, see {@link io.questdb.griffin.FunctionResolver#convertPolicyText}: it reads the text as the
+ * conversion does, and text the conversion rejects as NULL text. The variant of {@link #DATE_TEXT} and
+ * {@link #TIMESTAMP_TEXT} converts through {@link PolicyTextFunctionFactory}, whose parse is the one the text's getter
+ * runs, as the conversion's own is.
  */
 public final class TemporalTextFunctionFactory implements FunctionFactory {
     public static final FunctionFactoryDescriptor DATE_TEXT = descriptor("date_text(Sm)", false, false);
@@ -54,18 +60,20 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     public static final FunctionFactoryDescriptor TIMESTAMP_TEXT_CEIL = descriptor("timestamp_text_ceil(Sn)", true, true);
     public static final FunctionFactoryDescriptor TIMESTAMP_TEXT_FLOOR = descriptor("timestamp_text_floor(Sn)", true, false);
     private final boolean isCompared;
+    private final boolean isLenient;
     private final boolean isRoundedUp;
     private final String signature;
 
-    private TemporalTextFunctionFactory(String signature, boolean isCompared, boolean isRoundedUp) {
+    private TemporalTextFunctionFactory(String signature, boolean isCompared, boolean isRoundedUp, boolean isLenient) {
         this.signature = signature;
         this.isCompared = isCompared;
         this.isRoundedUp = isRoundedUp;
+        this.isLenient = isLenient;
     }
 
     /**
      * Builds the function of the conversion over the text: it reads the text as a value of {@code type} and fails at
-     * {@code position} for text that spells none.
+     * {@code position} for text that spells none, or, as a policy variant, reads such text as NULL text.
      */
     public static Function convert(FunctionFactoryDescriptor conversion, Function text, int type, int position) {
         return ((TemporalTextFunctionFactory) conversion.getFactory()).convert(text, type, position);
@@ -88,6 +96,11 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     public static BoundExpression textOf(BoundExpression expression) {
         return expression instanceof FunctionExpression call && call.getOverload().getFactory() instanceof TemporalTextFunctionFactory
                 ? call.argumentAt(0) : null;
+    }
+
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new TemporalTextFunctionFactory(signature, isCompared, isRoundedUp, true);
     }
 
     @Override
@@ -121,14 +134,16 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
 
     private static FunctionFactoryDescriptor descriptor(String signature, boolean isCompared, boolean isRoundedUp) {
         try {
-            return new FunctionFactoryDescriptor(new TemporalTextFunctionFactory(signature, isCompared, isRoundedUp));
+            return new FunctionFactoryDescriptor(new TemporalTextFunctionFactory(signature, isCompared, isRoundedUp, false));
         } catch (SqlException e) {
             throw new ExceptionInInitializerError(e);
         }
     }
 
     private Function convert(Function text, int type, int position) {
-        return isCompared ? RuntimeConstFunction.wrapTimestampText(text, type, position, isRoundedUp)
-                : RuntimeConstFunction.wrapTemporalText(text, type, position);
+        if (isCompared) {
+            return RuntimeConstFunction.wrapTimestampText(text, type, position, isRoundedUp, isLenient);
+        }
+        return isLenient ? PolicyTextFunctionFactory.convert(text, type) : RuntimeConstFunction.wrapTemporalText(text, type, position);
     }
 }

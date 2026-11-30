@@ -85,10 +85,14 @@ public abstract class SymbolFunction implements Function, SymbolTable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * The first character of the symbol; 0 for NULL and for an empty symbol, as for empty text, see
+     * {@link io.questdb.griffin.SqlUtil#implicitCastStrAsChar}.
+     */
     @Override
     public char getChar(Record rec) {
-        CharSequence value = getSymbol(rec);
-        return value == null ? 0 : value.charAt(0);
+        final CharSequence value = getSymbol(rec);
+        return value == null || value.isEmpty() ? 0 : value.charAt(0);
     }
 
     @Override

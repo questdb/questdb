@@ -35,6 +35,8 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 
 /**
  * Wraps a runtime-constant subtree of a fixed-width scalar type, evaluates it once per cursor in
@@ -176,12 +178,13 @@ public interface RuntimeConstFunction extends UnaryFunction {
      * Wraps runtime-constant text that a comparison reads as a TIMESTAMP of {@code operandType}, the type of the
      * compared operand, see {@link TimestampTextRuntimeConstFunction}.
      *
-     * @param position the position of the text, where a conversion error points
-     * @param isCeil   whether {@link TimestampTextRuntimeConstFunction#getTimestamp} serves the first operand value not
-     *                 before the text, as a bound the operand must reach does, rather than the last one not after it
+     * @param position  the position of the text, where a conversion error points
+     * @param isCeil    whether {@link TimestampTextRuntimeConstFunction#getTimestamp} serves the first operand value not
+     *                  before the text, as a bound the operand must reach does, rather than the last one not after it
+     * @param isLenient whether text that spells no timestamp reads as NULL text rather than failing
      */
-    static TimestampTextRuntimeConstFunction wrapTimestampText(Function arg, int operandType, int position, boolean isCeil) {
-        return new TimestampTextRuntimeConstFunction(arg, operandType, position, isCeil);
+    static TimestampTextRuntimeConstFunction wrapTimestampText(Function arg, int operandType, int position, boolean isCeil, boolean isLenient) {
+        return new TimestampTextRuntimeConstFunction(arg, operandType, position, isCeil, isLenient);
     }
 
     // Correctness hinges on this gate: only a composite foldable-type function is ever wrapped, and the
@@ -624,24 +627,26 @@ public interface RuntimeConstFunction extends UnaryFunction {
      * finer than the operand's, then to the operand's precision, rounded up ({@link #getCeil()}) or down
      * ({@link #getFloor()}). A value of the operand's type therefore never fails for lying outside another
      * precision's range. Text that spells no timestamp fails with {@code inconvertible value} at the text's position,
-     * naming the operand's type.
+     * naming the operand's type, or, for a lenient function, reads as NULL text.
      */
     final class TimestampTextRuntimeConstFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
         private final TimestampDriver driver;
         private final boolean isCeil;
+        private final boolean isLenient;
         private final int position;
         private long ceil;
         private long floor;
         private long value;
         private int valueType;
 
-        TimestampTextRuntimeConstFunction(Function arg, int operandType, int position, boolean isCeil) {
+        TimestampTextRuntimeConstFunction(Function arg, int operandType, int position, boolean isCeil, boolean isLenient) {
             super(operandType);
             this.arg = arg;
             this.driver = ColumnType.getTimestampDriver(operandType);
             this.position = position;
             this.isCeil = isCeil;
+            this.isLenient = isLenient;
         }
 
         @Override
@@ -684,9 +689,17 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             final CharSequence text = arg.getStrA(null);
             valueType = IntervalUtils.timestampTextType(driver, text);
-            value = IntervalUtils.parseTimestampText(driver, valueType, text, arg.getType(), position);
+            value = isLenient ? parseLenient(text) : IntervalUtils.parseTimestampText(driver, valueType, text, arg.getType(), position);
             ceil = driver.ceilFrom(value, valueType);
             floor = driver.floorFrom(value, valueType);
+        }
+
+        private long parseLenient(CharSequence text) {
+            try {
+                return IntervalUtils.parseTimestampText(valueType, text);
+            } catch (NumericException e) {
+                return Numbers.LONG_NULL;
+            }
         }
     }
 

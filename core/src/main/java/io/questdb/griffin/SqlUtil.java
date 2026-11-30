@@ -121,22 +121,6 @@ public class SqlUtil {
         model.setArtificialStar(true);
     }
 
-    public static long castPGDates(CharSequence value, int fromColumnType, TimestampDriver driver) {
-        try {
-            return driver.fromDate(parsePGDate(value));
-        } catch (NumericException | ImplicitCastException ignore) {
-            throw ImplicitCastException.inconvertibleValue(value, fromColumnType, driver.getTimestampType());
-        }
-    }
-
-    public static long castPGDates(Utf8Sequence value, int fromColumnType, TimestampDriver driver) {
-        try {
-            return driver.fromDate(parsePGDate(value));
-        } catch (NumericException | ImplicitCastException ignore) {
-            throw ImplicitCastException.inconvertibleValue(value, fromColumnType, driver.getTimestampType());
-        }
-    }
-
     public static void checkArrayDimensionsKnown(int type, int position) throws SqlException {
         if (ColumnType.isArrayWithWeakDims(type)) {
             throw SqlException.position(position).put("array bind variable argument is not supported");
@@ -1492,29 +1476,19 @@ public class SqlUtil {
     }
 
     public static byte implicitCastStrAsByte(CharSequence value) {
-        if (value != null) {
-            try {
-                int res = Numbers.parseInt(value);
-                if (res >= Byte.MIN_VALUE && res <= Byte.MAX_VALUE) {
-                    return (byte) res;
-                }
-            } catch (NumericException ignore) {
-            }
+        try {
+            return parseStrAsByte(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.BYTE);
         }
-        return 0;
     }
 
     public static char implicitCastStrAsChar(CharSequence value) {
-        if (value == null || value.isEmpty()) {
-            return 0;
+        try {
+            return parseStrAsChar(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.CHAR);
         }
-
-        if (value.length() == 1) {
-            return value.charAt(0);
-        }
-
-        throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.CHAR);
     }
 
     @SuppressWarnings("unused")
@@ -1523,25 +1497,19 @@ public class SqlUtil {
     }
 
     public static double implicitCastStrAsDouble(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseDouble(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.DOUBLE);
-            }
+        try {
+            return parseStrAsDouble(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.DOUBLE);
         }
-        return Double.NaN;
     }
 
     public static float implicitCastStrAsFloat(CharSequence value) {
-        if (value != null) {
-            try {
-                return FastFloatParser.parseFloat(value, 0, value.length(), true);
-            } catch (NumericException ignored) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.FLOAT);
-            }
+        try {
+            return parseStrAsFloat(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.FLOAT);
         }
-        return Float.NaN;
     }
 
     public static int implicitCastStrAsIPv4(CharSequence value) {
@@ -1567,25 +1535,19 @@ public class SqlUtil {
     }
 
     public static int implicitCastStrAsInt(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseInt(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.INT);
-            }
+        try {
+            return parseStrAsInt(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.INT);
         }
-        return Numbers.INT_NULL;
     }
 
     public static long implicitCastStrAsLong(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.LONG);
-            }
+        try {
+            return parseStrAsLong(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.LONG);
         }
-        return Numbers.LONG_NULL;
     }
 
     public static Long256Constant implicitCastStrAsLong256(CharSequence value) {
@@ -1622,8 +1584,8 @@ public class SqlUtil {
 
     public static short implicitCastStrAsShort(@Nullable CharSequence value) {
         try {
-            return value != null ? Numbers.parseShort(value) : 0;
-        } catch (NumericException ignore) {
+            return parseStrAsShort(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.SHORT);
         }
     }
@@ -1680,30 +1642,19 @@ public class SqlUtil {
     }
 
     public static byte implicitCastVarcharAsByte(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                int res = Numbers.parseInt(value);
-                if (res >= Byte.MIN_VALUE && res <= Byte.MAX_VALUE) {
-                    return (byte) res;
-                }
-            } catch (NumericException ignore) {
-            }
+        try {
+            return parseVarcharAsByte(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.BYTE);
         }
-        return 0;
     }
 
     public static char implicitCastVarcharAsChar(Utf8Sequence value) {
-        if (value == null || value.size() == 0) {
-            return 0;
+        try {
+            return parseVarcharAsChar(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.CHAR);
         }
-
-        int encodedResult = Utf8s.utf8CharDecode(value);
-        short consumedBytes = Numbers.decodeLowShort(encodedResult);
-        if (consumedBytes == value.size()) {
-            return (char) Numbers.decodeHighShort(encodedResult);
-        }
-        throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.CHAR);
     }
 
     public static long implicitCastVarcharAsDate(Utf8Sequence value) {
@@ -1711,14 +1662,11 @@ public class SqlUtil {
     }
 
     public static double implicitCastVarcharAsDouble(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseDouble(value.asAsciiCharSequence());
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.DOUBLE);
-            }
+        try {
+            return parseVarcharAsDouble(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.DOUBLE);
         }
-        return Double.NaN;
     }
 
     public static ArrayView implicitCastVarcharAsDoubleArray(Utf8Sequence value, DoubleArrayParser parser, int expectedType) {
@@ -1732,43 +1680,33 @@ public class SqlUtil {
     }
 
     public static float implicitCastVarcharAsFloat(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                CharSequence ascii = value.asAsciiCharSequence();
-                return FastFloatParser.parseFloat(ascii, 0, ascii.length(), true);
-            } catch (NumericException ignored) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.FLOAT);
-            }
+        try {
+            return parseVarcharAsFloat(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.FLOAT);
         }
-        return Float.NaN;
     }
 
     public static int implicitCastVarcharAsInt(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseInt(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.INT);
-            }
+        try {
+            return parseVarcharAsInt(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.INT);
         }
-        return Numbers.INT_NULL;
     }
 
     public static long implicitCastVarcharAsLong(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.LONG);
-            }
+        try {
+            return parseVarcharAsLong(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.LONG);
         }
-        return Numbers.LONG_NULL;
     }
 
     public static short implicitCastVarcharAsShort(@Nullable Utf8Sequence value) {
         try {
-            return value != null ? Numbers.parseShort(value) : 0;
-        } catch (NumericException ignore) {
+            return parseVarcharAsShort(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.SHORT);
         }
     }
@@ -1961,6 +1899,23 @@ public class SqlUtil {
     }
 
     /**
+     * Reads text in a PostgreSQL date form, see {@link #IMPLICIT_CAST_FORMATS}, as a timestamp of the driver's type.
+     *
+     * @throws NumericException the flyweight, for text in no such form and for a date outside the range of the
+     *                          driver's type
+     */
+    public static long parsePGDate(CharSequence value, TimestampDriver driver) throws NumericException {
+        return driver.fromDateChecked(parsePGDate(value));
+    }
+
+    /**
+     * {@link #parsePGDate(CharSequence, TimestampDriver)} for VARCHAR text.
+     */
+    public static long parsePGDate(Utf8Sequence value, TimestampDriver driver) throws NumericException {
+        return driver.fromDateChecked(parsePGDate(value));
+    }
+
+    /**
      * Parses the content of a PARQUET(...) clause and returns the packed config int.
      * Syntax: PARQUET( (encoding [, compression[(level)]] [, BLOOM_FILTER]) | BLOOM_FILTER )
      * The opening PARQUET keyword must have been consumed already; this method consumes from '(' through ')'.
@@ -2078,6 +2033,136 @@ public class SqlUtil {
             return 0;
         }
         return TableUtils.packParquetConfig(encoding, packedCompression, packedLevel, bloomFilter);
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsByte} does: an INT within the range of a BYTE, 0 for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no such number
+     */
+    public static byte parseStrAsByte(@Nullable CharSequence value) throws NumericException {
+        return value != null ? checkByte(Numbers.parseInt(value)) : 0;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsChar} does: its only character, 0 for null or empty text.
+     *
+     * @throws NumericException the flyweight, for text of more than one character
+     */
+    public static char parseStrAsChar(@Nullable CharSequence value) throws NumericException {
+        if (value == null || value.isEmpty()) {
+            return 0;
+        }
+        if (value.length() == 1) {
+            return value.charAt(0);
+        }
+        throw NumericException.instance();
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsDouble} does, NaN for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no number
+     */
+    public static double parseStrAsDouble(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseDouble(value) : Double.NaN;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsFloat} does, NaN for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no number
+     */
+    public static float parseStrAsFloat(@Nullable CharSequence value) throws NumericException {
+        return value != null ? FastFloatParser.parseFloat(value, 0, value.length(), true) : Float.NaN;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsInt} does, NULL for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no INT
+     */
+    public static int parseStrAsInt(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseInt(value) : Numbers.INT_NULL;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsLong} does, NULL for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no LONG
+     */
+    public static long parseStrAsLong(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseLong(value) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsShort} does, 0 for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no SHORT
+     */
+    public static short parseStrAsShort(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseShort(value) : 0;
+    }
+
+    /**
+     * {@link #parseStrAsByte} for VARCHAR text, as {@link #implicitCastVarcharAsByte} reads it.
+     */
+    public static byte parseVarcharAsByte(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? checkByte(Numbers.parseInt(value)) : 0;
+    }
+
+    /**
+     * {@link #parseStrAsChar} for VARCHAR text, as {@link #implicitCastVarcharAsChar} reads it: text of one
+     * character, decoded from UTF-8.
+     */
+    public static char parseVarcharAsChar(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null || value.size() == 0) {
+            return 0;
+        }
+        final int encodedResult = Utf8s.utf8CharDecode(value);
+        if (Numbers.decodeLowShort(encodedResult) == value.size()) {
+            return (char) Numbers.decodeHighShort(encodedResult);
+        }
+        throw NumericException.instance();
+    }
+
+    /**
+     * {@link #parseStrAsDouble} for VARCHAR text, as {@link #implicitCastVarcharAsDouble} reads it.
+     */
+    public static double parseVarcharAsDouble(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseDouble(value.asAsciiCharSequence()) : Double.NaN;
+    }
+
+    /**
+     * {@link #parseStrAsFloat} for VARCHAR text, as {@link #implicitCastVarcharAsFloat} reads it.
+     */
+    public static float parseVarcharAsFloat(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null) {
+            return Float.NaN;
+        }
+        final CharSequence ascii = value.asAsciiCharSequence();
+        return FastFloatParser.parseFloat(ascii, 0, ascii.length(), true);
+    }
+
+    /**
+     * {@link #parseStrAsInt} for VARCHAR text, as {@link #implicitCastVarcharAsInt} reads it.
+     */
+    public static int parseVarcharAsInt(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseInt(value) : Numbers.INT_NULL;
+    }
+
+    /**
+     * {@link #parseStrAsLong} for VARCHAR text, as {@link #implicitCastVarcharAsLong} reads it.
+     */
+    public static long parseVarcharAsLong(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseLong(value) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * {@link #parseStrAsShort} for VARCHAR text, as {@link #implicitCastVarcharAsShort} reads it.
+     */
+    public static short parseVarcharAsShort(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseShort(value) : 0;
     }
 
     public static boolean printPivotValue(Record record, RecordMetadata metadata, StringSink sink, int position) throws SqlException {
@@ -2421,6 +2506,13 @@ public class SqlUtil {
             depMap.put(tableName, columns);
         }
         columns.add(columnName);
+    }
+
+    private static byte checkByte(int value) throws NumericException {
+        if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+            return (byte) value;
+        }
+        throw NumericException.instance();
     }
 
     /**

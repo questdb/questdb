@@ -63,7 +63,7 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     /**
      * The factory whose functions read a symbol that spells no timestamp as NULL, which an EXPIRE ROWS policy binds,
-     * see {@link FunctionFactory#getPolicyVariant}. It reads a symbol as the explicit cast to the operand's type does.
+     * see {@link FunctionFactory#getPolicyVariant}. It reads any other symbol as this factory's functions do.
      */
     @Override
     public FunctionFactory getPolicyVariant() {
@@ -117,16 +117,16 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The timestamp the symbol spells at the driver's precision. A lenient function reads it as the explicit cast
-     * does, NULL for a symbol that spells no timestamp, and a failed parse throws only the flyweight
-     * {@link NumericException}.
+     * The timestamp the symbol spells at the driver's precision, see {@link TimestampDriver#implicitCast}. A lenient
+     * function reads a symbol the implicit cast rejects as NULL through the same parse, which throws only the
+     * flyweight {@link NumericException}.
      */
     private static long symbolTimestamp(TimestampDriver driver, CharSequence value, boolean isLenient) {
         if (!isLenient) {
             return driver.implicitCast(value, ColumnType.SYMBOL);
         }
         try {
-            return driver.parseFloorLiteral(value);
+            return driver.parseImplicitCast(value);
         } catch (NumericException e) {
             return Numbers.LONG_NULL;
         }

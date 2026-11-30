@@ -95,9 +95,9 @@ public interface FunctionFactory {
      * The factory of the calls an EXPIRE ROWS policy states: the binder selects it in place of this factory while it
      * binds a policy, and records it as the overload of the call. Every read of a materialized view applies its policy,
      * so a factory whose function parses the text of an argument itself returns one whose function reads text that
-     * spells no value as NULL text, without throwing; any other factory returns itself. A policy converts the text a
-     * parameter of another type receives through a cast the bound tree records instead, see
-     * {@link FunctionResolver#convertPolicyText}.
+     * spells no value as NULL text, without throwing, and reads any other text as this factory's function does; any
+     * other factory returns itself. A policy converts the text a parameter of another type receives through a
+     * conversion the bound tree records instead, see {@link FunctionResolver#convertPolicyText}.
      */
     default FunctionFactory getPolicyVariant() throws SqlException {
         return this;

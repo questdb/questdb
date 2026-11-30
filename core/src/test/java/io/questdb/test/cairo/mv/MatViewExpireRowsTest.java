@@ -26,6 +26,7 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryCleanupJob;
@@ -976,8 +977,18 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 final String expected = "ts\tsym\ts\n2024-01-03T10:00:00." + fraction + "Z\tnot a timestamp\tnot a timestamp\n";
                 assertQuery("SELECT * FROM v_sym").timestamp("ts").noLeakCheck().returns(expected);
                 assertQuery("SELECT * FROM v_str").timestamp("ts").noLeakCheck().returns(expected);
-                // the plan shows the cast that converts the text of the policy
-                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s::timestamp_ns");
+                // the plan shows the policy as a query states it, the conversion of its text being transparent, and
+                // the bound tree records the conversion
+                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s\n");
+                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsLogicalPlan("""
+                        Project
+                          columns: [ts, sym, s]
+                          Filter
+                            predicate: ts != policy_text(s, TIMESTAMP_NS)
+                            Scan
+                              table: v_str
+                              columns: [ts, sym, s]
+                        """);
                 assertQuery("SELECT ts FROM base").timestamp("ts").expectSize().noLeakCheck().returns(
                         "ts\n2024-01-01T08:00:00." + fraction + "Z\n2024-01-03T10:00:00." + fraction + "Z\n");
                 // outside a policy the same predicates still fail on the value
@@ -994,49 +1005,127 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testInconvertibleTextInPolicyReadsAsNullForEveryColumnType() throws Exception {
-        // A value that does not convert reads exactly as NULL does, whatever the policy converts it to: the view
-        // keeps or hides its row as it keeps or hides the row of a NULL value, and the rows of values that convert
-        // read as a query over them reads them. The reference query evaluates the policy over the two rows whose
-        // values convert or are NULL, and gives the row of the value that does not convert the verdict of the NULL row.
-        // The DATE column compares with timestamp text, which a policy reads as the explicit cast does.
+        // A policy converts each value as the same predicate converts it in a query, by the same parse, and reads only
+        // a value the query fails on as NULL: the view keeps or hides the row of such a value as it keeps or hides the
+        // row of NULL text. Row 0 holds NULL text; the other rows hold text a query reads in forms other than a
+        // timestamp literal, numbers at and beyond the bounds of each type, text of one and of more characters, and
+        // text a query rejects. The verdict of each row comes from the predicate evaluated in a query over that row.
         assertMemoryLeak(() -> {
-            final String columns = "ts TIMESTAMP, k INT, b BYTE, sh SHORT, i INT, l LONG, f FLOAT, v DOUBLE, d DATE, "
-                    + "s STRING, vc VARCHAR, sym SYMBOL, ds STRING, dvc VARCHAR, dsym SYMBOL";
-            final String values = "1, 1, 1, 1, 1.0, 1.0, '1970-01-01T00:00:00.001Z'";
-            final String date = "'1970-01-01T00:00:00.001Z'";
-            execute("CREATE TABLE base (" + columns + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE TABLE converts (" + columns + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String rows = "INSERT INTO $t VALUES " +
-                    "('2024-01-01T00:00:00.000000Z', 1, " + values + ", '1', '1', '1', " + date + ", " + date + ", " + date + "), " +
-                    "('2024-01-02T00:00:00.000000Z', 2, " + values + ", NULL, NULL, NULL, NULL, NULL, NULL)";
-            execute(rows.replace("$t", "converts"));
-            execute(rows.replace("$t", "base"));
-            execute("INSERT INTO base VALUES ('2024-01-03T00:00:00.000000Z', 3, " + values + ", 'abc', 'abc', 'abc', 'abc', 'abc', 'abc')");
+            final String[] texts = {
+                    "2024-01-01T00:00:00.000000Z",
+                    "1704067200000000000",
+                    "1704067200000000",
+                    "1704067200000",
+                    "2024-01-01 Z",
+                    "2024-01-01 EST",
+                    "2024-01-01 +01:00",
+                    "2024-01-01 03:00:00.123+0100",
+                    "3000-01-01T00:00:00Z",
+                    "3000-01-01 00:00:00+00",
+                    "2024-01-01 03:00:00 UTC",
+                    "127",
+                    "128",
+                    "-128",
+                    "-129",
+                    "32767",
+                    "32768",
+                    "2147483647",
+                    "2147483648",
+                    "-2147483647",
+                    "-2147483648",
+                    "9223372036854775807",
+                    "9223372036854775808",
+                    "1_000",
+                    "1.5",
+                    "1.25",
+                    "1.255",
+                    "-0.0",
+                    "1e39",
+                    "123456789012345678901234567890",
+                    "",
+                    "a",
+                    "d",
+                    "ab",
+                    "\u00e9",
+                    "\ud83d\ude00",
+                    "not a value"
+            };
+            execute("""
+                    CREATE TABLE base (
+                        ts TIMESTAMP, k INT, b BYTE, sh SHORT, ch CHAR, i INT, l LONG, f FLOAT, v DOUBLE, d DATE, t TIMESTAMP,
+                        tn TIMESTAMP_NS, s STRING, vc VARCHAR, sym SYMBOL
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            final StringSink insert = new StringSink();
+            insert.put("INSERT INTO base VALUES ");
+            for (int k = 0; k <= texts.length; k++) {
+                final String text = k == 0 ? "NULL" : '\'' + texts[k - 1] + '\'';
+                insert.put(k == 0 ? "" : ", ").put("(").put(k).put("::timestamp, ").put(k)
+                        .put(", 127, 32767, 'a', 2147483647, 9223372036854775807, 1.5, 1.5, '2024-01-01T00:00:00.000Z', ")
+                        .put("'2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', ")
+                        .put(text).put(", ").put(text).put(", ").put(text).put(')');
+            }
+            execute(insert);
             drainWalAndMatViewQueues();
             final ObjList<String> policies = new ObjList<>();
-            // CHAR is left out: it compares with text as text and converts nothing
-            for (String column : new String[]{"b", "sh", "i", "l", "f", "v", "d"}) {
+            for (String column : new String[]{"b", "sh", "ch", "i", "l", "f", "v", "d", "t", "tn"}) {
                 for (String text : new String[]{"s", "vc", "sym"}) {
-                    if (text.equals("sym") && (column.equals("f") || column.equals("v"))) {
-                        // FLOAT and DOUBLE have no comparison with SYMBOL
-                        continue;
-                    }
                     for (String operator : new String[]{"=", "<", "!="}) {
-                        policies.add(column + ' ' + operator + ' ' + (column.equals("d") ? 'd' + text : text));
+                        policies.add(column + ' ' + operator + ' ' + text);
                     }
                 }
             }
-            for (int i = 0, n = policies.size(); i < n; i++) {
-                execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policies.getQuick(i));
+            for (String text : new String[]{"s", "vc"}) {
+                policies.add("dateadd(" + text + ", 1, t) > t");
+                policies.add(text + "::decimal(10, 2) > 1");
+                policies.add(text + "::decimal(30, 2) < 2");
+                policies.add(text + "::decimal(60, 2) != 1");
             }
-            drainWalAndMatViewQueues();
             for (int i = 0, n = policies.size(); i < n; i++) {
                 final String policy = policies.getQuick(i);
-                assertSqlCursors(
-                        "SELECT * FROM (SELECT k FROM converts WHERE NOT (" + policy + ") UNION ALL SELECT 3 k FROM converts WHERE k = 2 AND NOT (" + policy + ")) ORDER BY k",
-                        "SELECT k FROM mv" + i + " ORDER BY k"
-                );
+                try {
+                    execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policy);
+                } catch (SqlException e) {
+                    // a policy refuses only a predicate that a query refuses as well
+                    TestUtils.assertContains(e.getFlyweightMessage(), "there is no matching operator");
+                    assertExceptionNoLeakCheck("SELECT k FROM base WHERE " + policy, -1, "there is no matching operator");
+                    policies.setQuick(i, null);
+                }
             }
+            drainWalAndMatViewQueues();
+            final StringSink expected = new StringSink();
+            int rejected = 0;
+            for (int i = 0, n = policies.size(); i < n; i++) {
+                final String policy = policies.getQuick(i);
+                if (policy == null) {
+                    continue;
+                }
+                final boolean isNullKept = isKeptByQuery(policy, 0);
+                expected.clear();
+                expected.put("k\n");
+                for (int k = 0; k <= texts.length; k++) {
+                    boolean isKept;
+                    try {
+                        isKept = isKeptByQuery(policy, k);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        isKept = isNullKept;
+                        rejected++;
+                    }
+                    if (isKept) {
+                        expected.put(k).put('\n');
+                    }
+                }
+                assertQuery("SELECT k FROM mv" + i + " ORDER BY k").noLeakCheck().returns(expected);
+                // the plan shows the filter of a read as a query states it, the conversion being transparent
+                assertEquals(policy, filterOf("EXPLAIN SELECT * FROM base WHERE NOT (" + policy + ")"), filterOf("EXPLAIN SELECT * FROM mv" + i));
+            }
+            assertTrue(rejected > 0);
+            // an empty symbol reads as the CHAR 0, as empty text and NULL do, rather than failing the query
+            assertQuery("SELECT k, ch < sym lt, sym < ch gt FROM base WHERE sym = '' OR sym IS NULL ORDER BY k").noLeakCheck().returns("""
+                    k\tlt\tgt
+                    0\tfalse\tfalse
+                    31\tfalse\tfalse
+                    """);
         });
     }
 
@@ -1141,42 +1230,54 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     @Test
     public void testInconvertibleTextInPolicyIsSweptAsReadsHideIt() throws Exception {
         // The cleanup sweep reads the view through its policy, as every read does, so it deletes exactly the rows a
-        // read hides. A value that does not convert reads as NULL in both: "ts = s" keeps its row, so the sweep
-        // compacts its partition around it, and "ts != s" hides it, as it hides a NULL value's row, so the sweep
-        // deletes it. Neither sweep fails on the value.
+        // read hides. A value that does not convert reads as NULL in both: "=" keeps its row, so the sweep compacts
+        // its partition around it, and "!=" hides it, as it hides a NULL value's row, so the sweep deletes it. A value
+        // a query reads in another form than a timestamp literal converts as the query converts it: E holds the epoch
+        // number of its timestamp, in nanoseconds as text compares, and in the column's microseconds as a symbol
+        // compares, and F a PostgreSQL date form, so "=" expires both and "!=" never deletes them. G spells a timestamp
+        // beyond TIMESTAMP_NS, which text compares at and a symbol compared with a TIMESTAMP does not, but which
+        // equals the timestamp of G in neither. Neither sweep fails on a value.
         assertMemoryLeak(() -> {
-            for (String[] policy : new String[][]{
-                    {"ts = s", "B\nD\n", "name\tnumRows\n2024-01-01\t1\n2024-01-03\t1\n"},
-                    {"ts != s", "A\nC\n", "name\tnumRows\n2024-01-01\t1\n2024-01-02\t1\n2024-01-03\t1\n"}
-            }) {
-                execute("CREATE TABLE base (k SYMBOL, ts TIMESTAMP, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                execute("""
-                        INSERT INTO base VALUES
-                        ('A', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
-                        ('B', '2024-01-01T01:00:00.000000Z', 'not a timestamp'),
-                        ('C', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
-                        ('D', '2024-01-03T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
-                        """);
-                drainWalAndMatViewQueues();
-                execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policy[0]);
-                drainWalAndMatViewQueues();
-                final String expected = "k\n" + policy[1];
-                assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
-                final LogCapture capture = new LogCapture();
-                capture.start();
-                try {
-                    assertTrue(policy[0], sweepExpiredRows("mv"));
-                    capture.drain();
-                    capture.assertNotLogged("row-expiry partition cleanup failed");
-                } finally {
-                    capture.stop();
+            for (String text : new String[]{"s", "vc", "sym"}) {
+                for (String[] policy : new String[][]{
+                        {"ts = " + text, "B\nG\nD\n", "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n"},
+                        {"ts != " + text, "A\nE\nF\nC\n", "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"}
+                }) {
+                    execute("CREATE TABLE base (k SYMBOL, ts TIMESTAMP, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("""
+                            INSERT INTO base VALUES
+                            ('A', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                            ('B', '2024-01-01T01:00:00.000000Z', 'not a timestamp', 'not a timestamp', 'not a timestamp'),
+                            ('E', '2024-01-01T02:00:00.000000Z', '1704074400000000000', '1704074400000000000', '1704074400000000'),
+                            ('F', '2024-01-01T05:00:00.000000Z', '2024-01-01 EST', '2024-01-01 EST', '2024-01-01 EST'),
+                            ('G', '2024-01-01T06:00:00.000000Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z'),
+                            ('C', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                            ('D', '2024-01-03T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                            """);
+                    drainWalAndMatViewQueues();
+                    execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policy[0]);
+                    drainWalAndMatViewQueues();
+                    final String expected = "k\n" + policy[1];
+                    assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
+                    // a query over the rows whose values convert reads them as the policy does
+                    assertQuery("SELECT k FROM base WHERE k NOT IN ('B', 'G') AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
+                            .returns(expected.replace("B\n", "").replace("G\n", ""));
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        assertTrue(policy[0], sweepExpiredRows("mv"));
+                        capture.drain();
+                        capture.assertNotLogged("row-expiry partition cleanup failed");
+                    } finally {
+                        capture.stop();
+                    }
+                    // every non-active partition holds only the rows a read shows; the sweep leaves the active one alone
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv')").noRandomAccess().expectSize().noLeakCheck().returns(policy[2]);
+                    assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
+                    execute("DROP MATERIALIZED VIEW mv");
+                    execute("DROP TABLE base");
+                    drainWalAndMatViewQueues();
                 }
-                // every non-active partition holds only the rows a read shows; the sweep leaves the active one alone
-                assertQuery("SELECT name, numRows FROM table_partitions('mv')").noRandomAccess().expectSize().noLeakCheck().returns(policy[2]);
-                assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
-                execute("DROP MATERIALIZED VIEW mv");
-                execute("DROP TABLE base");
-                drainWalAndMatViewQueues();
             }
         });
     }
@@ -1349,10 +1450,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testInconvertibleTextInPolicyReadsAsNullInOtherConversions() throws Exception {
-        // Numeric text, a cast the policy states, a function over text and runtime-constant text convert as the
-        // explicit cast does: text that does not convert reads as NULL. A cast that reads such text as NULL in any
-        // query, as to TIMESTAMP, keeps doing so, and one that fails outside a policy, as to DECIMAL, reads it as NULL
-        // in the policy. Row 1 holds values that convert, row 2 NULL, row 3 values that do not convert.
+        // Numeric text, a cast the policy states, a function over text and runtime-constant text convert as a query
+        // converts them, and text a query fails on reads as NULL. A cast that reads such text as NULL in any query, as
+        // to TIMESTAMP, keeps doing so, and one that fails outside a policy, as to DECIMAL, reads it as NULL in the
+        // policy. Runtime-constant text converts by the rule of its place, as in a query: a comparison with a
+        // TIMESTAMP reads '2026' as the year, and a function's TIMESTAMP parameter as an epoch number. Row 1 holds
+        // values that convert, row 2 NULL, row 3 values that do not convert.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, k INT, v DOUBLE, i INT, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
@@ -1381,6 +1484,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     // runtime-constant text that spells no timestamp reads as NULL too, and no row expires
                     {"ts < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"i < to_str(now(), 'yyyy')", ""},
+                    {"ts < to_str(now(), 'yyyy')", ""},
+                    {"dateadd('d', 1, to_str(now(), 'yyyy')) > ts", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
                     {"ts IN to_str(now(), 'yyyy')", "1\n2\n3\n"},
                     {"ts IN (to_str(now(), 'dd/MM/yyyy'), '2024-01-01T00:00:00.000000Z')", "2\n3\n"},
@@ -1405,6 +1510,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 }
             }
             assertQuery("SELECT k FROM base WHERE sym::timestamp < '2025-01-01'").noLeakCheck().returns("k\n1\n");
+            assertQuery("SELECT k FROM base WHERE ts < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n2\n3\n");
+            assertQuery("SELECT k FROM base WHERE dateadd('d', 1, to_str(now(), 'yyyy')) > ts").noLeakCheck().returns("k\n");
             final String inText = "SELECT k FROM base WHERE ts IN to_str(now(), 'dd/MM/yyyy')";
             assertExceptionNoLeakCheck(inText, inText.indexOf("to_str"), "Invalid date");
             final String inList = "SELECT k FROM base WHERE ts IN (to_str(now(), 'dd/MM/yyyy'), '2024-01-01T00:00:00.000000Z')";
@@ -4524,6 +4631,34 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     // Everything a CREATE pass decides about a view, with the view's own name masked so two views compare
     // equal: the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored
     // SQL and the rows.
+
+    /**
+     * The filter line of a plan.
+     */
+    private static String filterOf(String explain) throws SqlException {
+        printSql(explain);
+        final String plan = sink.toString();
+        final int start = plan.indexOf("filter: ");
+        assertTrue(plan, start >= 0);
+        return plan.substring(start, plan.indexOf('\n', start));
+    }
+
+    /**
+     * Whether a query keeps row {@code k} of {@code base}, as a view whose policy is the predicate keeps it. The
+     * query evaluates the predicate in its projection, so over that row alone.
+     */
+    private static boolean isKeptByQuery(String predicate, int k) throws SqlException {
+        try (
+                RecordCursorFactory factory = select("SELECT NOT (" + predicate + ") FROM base WHERE k = " + k);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            assertTrue(cursor.hasNext());
+            final boolean isKept = cursor.getRecord().getBool(0);
+            assertFalse(cursor.hasNext());
+            return isKept;
+        }
+    }
+
     private static String describeMatView(String viewName) throws Exception {
         final StringBuilder description = new StringBuilder();
         for (String sql : new String[]{
