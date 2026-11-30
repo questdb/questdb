@@ -58,6 +58,7 @@ public class QwpSenderBatchedSendE2ETest extends AbstractQwpWebSocketTest {
                     sender.flush();
                 }
                 Assert.assertTrue(sender.drain(DRAIN_TIMEOUT_MS));
+                Assert.assertEquals("a resent frame means the sender reconnected", rows, sender.getTotalFramesSent());
             }
             drainWalQueue();
             final long bigRows = rows / bigEvery;
@@ -99,11 +100,14 @@ public class QwpSenderBatchedSendE2ETest extends AbstractQwpWebSocketTest {
                     sender.flush();
                 }
                 Assert.assertTrue("every frame must be acked", sender.drain(DRAIN_TIMEOUT_MS));
-                Assert.assertEquals(rows, sender.getTotalFramesSent());
+                Assert.assertEquals("a resent frame means the sender reconnected", rows, sender.getTotalFramesSent());
             }
             drainWalQueue();
-            assertQuery("SELECT count() n, count_distinct(id) ids, count_distinct(sym) syms, min(id) lo, max(id) hi,"
-                    + " sum(CASE WHEN sym = concat('s', id) THEN 1 ELSE 0 END) matched FROM " + table)
+            assertQuery("""
+                    SELECT count() n, count_distinct(id) ids, count_distinct(sym) syms, min(id) lo, max(id) hi,
+                           sum(CASE WHEN sym = concat('s', id) THEN 1 ELSE 0 END) matched
+                    FROM %s
+                    """.formatted(table))
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()

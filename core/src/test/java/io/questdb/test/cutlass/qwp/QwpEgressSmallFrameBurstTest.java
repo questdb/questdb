@@ -40,6 +40,7 @@ import org.junit.Test;
  */
 public class QwpEgressSmallFrameBurstTest extends AbstractBootstrapTest {
 
+    @Override
     @Before
     public void setUp() {
         super.setUp();

@@ -158,12 +158,16 @@ public class QwpWebSocketSenderTlsE2ETest extends AbstractQwpBootstrapTest {
                         sender.flush();
                     }
                     Assert.assertTrue("every frame must be acked", sender.drain(120_000));
+                    Assert.assertEquals("a resent frame means the sender reconnected", rows, sender.getTotalFramesSent());
                 }
 
                 serverMain.awaitTable("tls_per_row");
                 TestUtils.assertEventually(() -> serverMain.assertSql(
-                        "SELECT count() n, count_distinct(id) ids, count_distinct(sym) syms,"
-                                + " sum(CASE WHEN sym = concat('s', id) THEN 1 ELSE 0 END) matched FROM tls_per_row",
+                        """
+                                SELECT count() n, count_distinct(id) ids, count_distinct(sym) syms,
+                                       sum(CASE WHEN sym = concat('s', id) THEN 1 ELSE 0 END) matched
+                                FROM tls_per_row
+                                """,
                         "n\tids\tsyms\tmatched\n" + rows + "\t" + rows + "\t" + rows + "\t" + rows + "\n"
                 ));
             }
