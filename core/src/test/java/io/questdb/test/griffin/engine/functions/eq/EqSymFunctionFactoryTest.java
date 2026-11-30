@@ -27,6 +27,9 @@ package io.questdb.test.griffin.engine.functions.eq;
 import com.sun.management.ThreadMXBean;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.eq.EqSymFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
@@ -67,6 +70,79 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                             count
                             288
                             """);
+        });
+    }
+
+    @Test
+    public void testLeftViewLastsAsLongAsItsReader() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String walMode : new String[]{"BYPASS WAL", "WAL"}) {
+                for (String cacheFlag : new String[]{"CACHE", "NOCACHE"}) {
+                    execute("CREATE TABLE x (ts TIMESTAMP, a SYMBOL " + cacheFlag + ", b SYMBOL " + cacheFlag + ") TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                    execute("""
+                            INSERT INTO x VALUES
+                            ('2024-01-01T00:00:00.000000Z', 'k1', 'k1'),
+                            ('2024-01-01T00:00:01.000000Z', 'k2', 'k3'),
+                            ('2024-01-01T00:00:02.000000Z', 'k3', 'k3'),
+                            ('2024-01-01T00:00:03.000000Z', NULL, NULL),
+                            ('2024-01-01T00:00:04.000000Z', NULL, 'k1')
+                            """);
+                    drainWalQueue();
+                    try (RecordCursorFactory factory = select("SELECT a, b FROM x WHERE a = b")) {
+                        // QueryProgress wraps the filter factory
+                        final EqSymFunctionFactory.Func filter = (EqSymFunctionFactory.Func) factory.getBaseFactory().getFilter();
+                        assertRows(factory, """
+                                a\tb
+                                k1\tk1
+                                k3\tk3
+                                \t
+                                """);
+                        final SymbolTable view = filter.getLeftView();
+                        Assert.assertNotNull(view);
+
+                        // the reader reloads in place and the view reads the values it gains
+                        execute("""
+                                INSERT INTO x VALUES
+                                ('2024-01-01T00:00:05.000000Z', 'k4', 'k4'),
+                                ('2024-01-01T00:00:06.000000Z', 'k5', 'k1')
+                                """);
+                        drainWalQueue();
+                        assertRows(factory, """
+                                a\tb
+                                k1\tk1
+                                k3\tk3
+                                \t
+                                k4\tk4
+                                """);
+                        Assert.assertSame(view, filter.getLeftView());
+
+                        // Non-WAL TRUNCATE closes the idle readers, so the next run reads a new reader through a new view.
+                        // WAL TRUNCATE rebuilds the dictionary under the same reader, which the kept view reads.
+                        execute("TRUNCATE TABLE x");
+                        execute("""
+                                INSERT INTO x VALUES
+                                ('2024-01-02T00:00:00.000000Z', 'k9', 'k9'),
+                                ('2024-01-02T00:00:01.000000Z', 'k1', 'k2')
+                                """);
+                        drainWalQueue();
+                        assertRows(factory, """
+                                a\tb
+                                k9\tk9
+                                """);
+                        Assert.assertEquals("WAL".equals(walMode), view == filter.getLeftView());
+
+                        // a new reader gets a new view
+                        final SymbolTable viewBeforeRelease = filter.getLeftView();
+                        engine.releaseAllReaders();
+                        assertRows(factory, """
+                                a\tb
+                                k9\tk9
+                                """);
+                        Assert.assertNotSame(viewBeforeRelease, filter.getLeftView());
+                    }
+                    execute("DROP TABLE x");
+                }
+            }
         });
     }
 
@@ -288,6 +364,12 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                 Assert.assertTrue(cursor.hasNext());
                 Assert.assertEquals(2, cursor.getRecord().getLong(0));
             }
+        }
+    }
+
+    private static void assertRows(RecordCursorFactory factory, String expected) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, sink);
         }
     }
 }

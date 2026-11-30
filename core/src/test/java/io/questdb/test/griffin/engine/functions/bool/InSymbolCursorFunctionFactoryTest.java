@@ -67,7 +67,6 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(0, cloneRhs.openCount);
                     Assert.assertEquals(1, cloneRhs.initCount);
                     Assert.assertNotSame(valueSet(donor), valueSet(clone));
-                    Assert.assertNotSame(spareValueSet(donor), spareValueSet(clone));
                     Assert.assertSame(key(valueSet(donor), "old"), key(valueSet(clone), "old"));
                     donorRhs.values.clear();
                     donorRhs.values.add("new");
@@ -106,7 +105,7 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                         Assert.assertEquals("failure " + failure, e.getMessage());
                     }
                     Assert.assertEquals(failure <= 2 ? 1 : 2, rhs.closeCount);
-                    Assert.assertEquals(0, spareValueSet(function).size());
+                    Assert.assertFalse(matches(function, "old"));
                     rhs.failure = 0;
                     rhs.values.clear();
                     rhs.values.add("retry");
@@ -114,14 +113,14 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     Assert.assertTrue(matches(function, "retry"));
                     Assert.assertFalse(matches(function, "old"));
                     Assert.assertFalse(matches(function, "partial"));
-                    Assert.assertEquals(0, spareValueSet(function).size());
+                    Assert.assertEquals(1, valueSet(function).size());
                 }
             }
         });
     }
 
     @Test
-    public void testCursorReusesImmutableValues() throws Exception {
+    public void testCursorCopiesEachDistinctValueOncePerRun() throws Exception {
         assertMemoryLeak(() -> {
             for (int type : new int[]{ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR}) {
                 TestCursorFactory rhs = new TestCursorFactory(type);
@@ -134,49 +133,37 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                 rhs.values.add("alpha");
                 try (Function function = newInFunction(rhs)) {
                     function.init(null, sqlExecutionContext);
-                    CharSequenceHashSet first = new CharSequenceHashSet(valueSet(function));
-                    int copies = rhs.flyweight.copyCount;
-                    if (type != ColumnType.VARCHAR) {
-                        Assert.assertEquals(5, copies);
-                    }
-                    rhs.flyweight.isCopyForbidden = true;
+                    // NULL and the repeated "alpha" take no copy
+                    final int expectedCopiesPerRun = type == ColumnType.VARCHAR ? 0 : 5;
+                    Assert.assertEquals(expectedCopiesPerRun, rhs.flyweight.copyCount);
                     rhs.values.setQuick(2, "BB");
                     rhs.values.setQuick(5, "alpha");
                     for (int i = 0; i < 3; i++) {
                         function.init(null, sqlExecutionContext);
+                        Assert.assertEquals(expectedCopiesPerRun * (i + 2), rhs.flyweight.copyCount);
                         Assert.assertEquals(6, valueSet(function).size());
                         Assert.assertTrue(matches(function, null));
-                        for (int j = 1; j < first.size(); j++) {
-                            CharSequence value = first.get(j);
-                            Assert.assertTrue(value instanceof String);
-                            Assert.assertSame(value, key(valueSet(function), value));
+                        for (String value : new String[]{"", "alpha", "é🌍", "Aa", "BB"}) {
+                            Assert.assertTrue(key(valueSet(function), value) instanceof String);
                             Assert.assertTrue(matches(function, value));
                         }
-                        Assert.assertEquals(copies, rhs.flyweight.copyCount);
-                        Assert.assertEquals(0, spareValueSet(function).size());
+                        Assert.assertFalse(matches(function, "aa"));
+                        Assert.assertFalse(matches(function, "é"));
                     }
-                    rhs.flyweight.isCopyForbidden = false;
                     rhs.values.clear();
                     rhs.values.add("alpha");
                     rhs.values.add("new");
                     function.init(null, sqlExecutionContext);
-                    Assert.assertSame(key(first, "alpha"), key(valueSet(function), "alpha"));
                     Assert.assertEquals(2, valueSet(function).size());
+                    Assert.assertTrue(matches(function, "alpha"));
+                    Assert.assertTrue(matches(function, "new"));
                     Assert.assertFalse(matches(function, null));
                     Assert.assertFalse(matches(function, "BB"));
-                    Assert.assertTrue(matches(function, "new"));
-                    if (type != ColumnType.VARCHAR) {
-                        Assert.assertEquals(copies + 1, rhs.flyweight.copyCount);
-                    }
                     rhs.values.clear();
                     function.init(null, sqlExecutionContext);
                     Assert.assertEquals(0, valueSet(function).size());
                     Assert.assertFalse(matches(function, "alpha"));
-                    rhs.values.add("alpha");
-                    function.init(null, sqlExecutionContext);
-                    Assert.assertTrue(matches(function, "alpha"));
-                    Assert.assertFalse(matches(function, "new"));
-                    Assert.assertNotSame(key(first, "alpha"), key(valueSet(function), "alpha"));
+                    Assert.assertFalse(matches(function, null));
                 }
             }
         });
@@ -188,20 +175,14 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
             TestCursorFactory rhs = new TestCursorFactory(ColumnType.SYMBOL);
             String longValue = "x".repeat(65_536);
             try (Function function = newInFunction(rhs)) {
-                CharSequence retained = null;
                 for (int position = 0; position < 16; position++) {
                     rhs.values.clear();
                     for (int i = 0; i < 16; i++) {
                         rhs.values.add(i == position ? longValue : "s" + i);
                     }
                     function.init(null, sqlExecutionContext);
-                    CharSequence current = key(valueSet(function), longValue);
-                    if (retained != null) {
-                        Assert.assertSame(retained, current);
-                    }
-                    retained = current;
+                    Assert.assertEquals(longValue, key(valueSet(function), longValue));
                     Assert.assertEquals(16, valueSet(function).size());
-                    Assert.assertEquals(0, spareValueSet(function).size());
                     for (int i = 0; i < 16; i++) {
                         Assert.assertTrue(matches(function, rhs.values.getQuick(i)));
                     }
@@ -211,7 +192,6 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                 function.init(null, sqlExecutionContext);
                 Assert.assertEquals(1, valueSet(function).size());
                 Assert.assertEquals("small", valueSet(function).get(0));
-                Assert.assertEquals(0, spareValueSet(function).size());
                 Assert.assertFalse(matches(function, longValue));
             }
         });
@@ -612,17 +592,12 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         return new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext);
     }
 
-    private static CharSequenceHashSet spareValueSet(Function function) {
-        return ((InSymbolCursorFunctionFactory.StrInCursorFunc) function).getSpareValueSet();
-    }
-
     private static CharSequenceHashSet valueSet(Function function) {
         return ((InSymbolCursorFunctionFactory.StrInCursorFunc) function).getValueSet();
     }
 
     private static class CopyCountingSequence implements CharSequence {
         private int copyCount;
-        private boolean isCopyForbidden;
         private String value = "";
 
         @Override
@@ -642,7 +617,6 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
 
         @Override
         public String toString() {
-            Assert.assertFalse("must reuse the previous immutable value", isCopyForbidden);
             copyCount++;
             return new String(value.toCharArray());
         }

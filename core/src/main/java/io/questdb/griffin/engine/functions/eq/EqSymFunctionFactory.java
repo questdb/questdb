@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -40,6 +41,8 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class EqSymFunctionFactory implements FunctionFactory {
 
@@ -129,12 +132,22 @@ public class EqSymFunctionFactory implements FunctionFactory {
             return negated != (rightKey == matchingRightKey);
         }
 
+        /**
+         * Returns the view that this function reads left values through.
+         */
+        @TestOnly
+        public @Nullable SymbolTable getLeftView() {
+            return leftView;
+        }
+
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             this.leftTable = ((SymbolFunction) left).getStaticSymbolTable();
-            leftView = Misc.freeIfCloseable(leftView);
-            leftView = ((SymbolFunction) left).newSymbolTable();
+            if (!SymbolMapReaderImpl.isViewOfSameReader(leftView, leftTable)) {
+                leftView = Misc.freeIfCloseable(leftView);
+                leftView = ((SymbolFunction) left).newSymbolTable();
+            }
             this.rightTable = ((SymbolFunction) right).getStaticSymbolTable();
             lookupCache.restoreInitialCapacity();
         }

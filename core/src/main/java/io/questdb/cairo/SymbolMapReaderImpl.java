@@ -120,6 +120,17 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         return symbolTable instanceof SymbolTableView view ? view.getReader() : null;
     }
 
+    /**
+     * Returns true when {@code view} came from {@link #newSymbolTableView()} of the reader that
+     * {@code symbolTable} reads, which is either that reader or another of its views. A view reads its
+     * reader's current state on every call, so a caller can keep it across executions for as long as
+     * its symbol table stays on the same reader, and create a new one only when the reader changes.
+     */
+    public static boolean isViewOfSameReader(@Nullable SymbolTable view, @Nullable SymbolTable symbolTable) {
+        final SymbolMapReaderImpl reader = getViewedReader(view);
+        return reader != null && (reader == symbolTable || reader == getViewedReader(symbolTable));
+    }
+
     @Override
     public void close() {
         Misc.free(indexReader);
@@ -441,7 +452,8 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         private final CachedHashView csviewA = new CachedHashView();
         private final CachedHashView csviewB = new CachedHashView();
         private final DirectString csviewInternal = new DirectString();
-        private final DirectString csviewOnce = new DirectString();
+        // Created on first use: most views never resolve a value through valueOfOnce().
+        private DirectString csviewOnce;
         private RowCursor rowCursor;
 
         @Override
@@ -497,7 +509,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
         @Override
         public CharSequence valueOfOnce(int key) {
-            return SymbolMapReaderImpl.this.valueOf(key, csviewOnce);
+            DirectString view = csviewOnce;
+            if (view == null) {
+                csviewOnce = view = new DirectString();
+            }
+            return SymbolMapReaderImpl.this.valueOf(key, view);
         }
 
         private CharSequence bindValueOf(int key, CachedHashView view) {

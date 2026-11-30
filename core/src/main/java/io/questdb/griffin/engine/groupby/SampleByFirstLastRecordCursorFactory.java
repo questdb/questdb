@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.idx.IndexFrame;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
@@ -417,7 +418,8 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             indexFrameRows.setMemoryTracker(null);
             Misc.free(frameMemoryPool);
             Misc.free(frameAddressCache);
-            Misc.freeObjListIfCloseable(symbolTables);
+            // symbolTables keeps its views, which hold no resources: of() reuses each one while its
+            // column stays on the same reader.
             frameMemory = null;
             frameCursor = Misc.free(frameCursor);
             memoryTracker = null;
@@ -799,13 +801,17 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             this.memoryTracker = sqlExecutionContext.getMemoryTracker();
             indexFrameRows.close();
             indexFrameRows.setMemoryTracker(memoryTracker);
-            Misc.freeObjListIfCloseable(symbolTables);
             final RecordMetadata outMetadata = SampleByFirstLastRecordCursorFactory.this.getMetadata();
             for (int i = 0, n = queryToFrameColumnMapping.length; i < n; i++) {
-                symbolTables.extendAndSet(
-                        i,
-                        ColumnType.isSymbol(outMetadata.getColumnType(i)) ? frameCursor.newSymbolTable(queryToFrameColumnMapping[i]) : null
-                );
+                final int frameColumnIndex = queryToFrameColumnMapping[i];
+                if (ColumnType.isSymbol(outMetadata.getColumnType(i))
+                        && !SymbolMapReaderImpl.isViewOfSameReader(symbolTables.getQuiet(i), frameCursor.getSymbolTable(frameColumnIndex))) {
+                    final SymbolTable symbolTable = frameCursor.newSymbolTable(frameColumnIndex);
+                    // Only table page frames reach this factory, and their symbol tables are reader views,
+                    // so close() can keep them without freeing anything.
+                    assert SymbolMapReaderImpl.getViewedReader(symbolTable) != null;
+                    symbolTables.extendAndSet(i, symbolTable);
+                }
             }
             frameAddressCache.of(metadata, frameCursor);
             toTop();

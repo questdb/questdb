@@ -110,10 +110,9 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         private final Record.CharSequenceFunction func;
         private final StringSink sink = new StringSink();
         private final Function valueArg;
+        private final CharSequenceHashSet valueSet = new CharSequenceHashSet();
         private boolean isStateInherited = false;
         private boolean isStateShared = false;
-        private CharSequenceHashSet spareValueSet = new CharSequenceHashSet();
-        private CharSequenceHashSet valueSet = new CharSequenceHashSet();
 
         public StrInCursorFunc(Function valueArg, Function cursorArg, Record.CharSequenceFunction func) {
             this.valueArg = valueArg;
@@ -137,11 +136,6 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
 
         @TestOnly
-        public CharSequenceHashSet getSpareValueSet() {
-            return spareValueSet;
-        }
-
-        @TestOnly
         public CharSequenceHashSet getValueSet() {
             return valueSet;
         }
@@ -156,35 +150,26 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             }
 
             isStateShared = false;
-            final CharSequenceHashSet previous = valueSet;
-            valueSet = spareValueSet;
-            spareValueSet = previous;
-            try {
-                RecordCursorFactory factory = cursorArg.getRecordCursorFactory();
-                try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                    final Record record = cursor.getRecord();
-                    final boolean hasPrevious = previous.size() > 0;
-                    sink.clear();
-                    while (cursor.hasNext()) {
-                        CharSequence value = func.get(record, 0, sink);
-                        if (value == null) {
-                            valueSet.addNull();
-                        } else {
-                            int toIndex = valueSet.keyIndex(value);
-                            if (toIndex > -1) {
-                                if (hasPrevious) {
-                                    int fromIndex = previous.keyIndex(value);
-                                    if (fromIndex < 0) {
-                                        value = previous.keyAt(fromIndex);
-                                    }
-                                }
-                                valueSet.addAt(toIndex, value);
-                            }
+            // Each run copies its values afresh. Carrying the previous run's Strings over would take a
+            // second set, sized for the largest subquery result and kept for the life of the cached factory.
+            valueSet.clear();
+
+            RecordCursorFactory factory = cursorArg.getRecordCursorFactory();
+            try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                final Record record = cursor.getRecord();
+                sink.clear();
+                while (cursor.hasNext()) {
+                    CharSequence value = func.get(record, 0, sink);
+                    if (value == null) {
+                        valueSet.addNull();
+                    } else {
+                        int toIndex = valueSet.keyIndex(value);
+                        if (toIndex > -1) {
+                            // addAt() stores an immutable copy of the flyweight
+                            valueSet.addAt(toIndex, value);
                         }
                     }
                 }
-            } finally {
-                previous.clear();
             }
         }
 
