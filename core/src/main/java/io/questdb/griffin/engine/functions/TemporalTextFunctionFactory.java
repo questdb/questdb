@@ -60,8 +60,8 @@ import java.util.Locale;
  * <p>
  * Text that a comparison compares with a TIMESTAMP or DATE operand converts at the operand's type and reads as the
  * comparison declares, see {@link TemporalReading}: it parses by the rule a text literal in the comparison parses by, at
- * the precision it spells, which may be finer than the operand's, see {@link ComparedInstant#ofText}, so a bare number
- * reads as a year, as the literal does, never as an epoch number. A {@link TemporalReading#CEIL} conversion reads the
+ * the precision it spells, which may be finer than the operand's, see {@link ComparedInstant#ofText}. A
+ * {@link TemporalReading#CEIL} conversion reads the
  * first operand value not before it, any other the last one not after it, and an {@link TemporalReading#EXACT} or
  * {@link TemporalReading#SYMMETRIC} conversion reads the first one as its ceiling, see
  * {@link Function#getTimestampCeil}. A value of the operand's type therefore never fails
