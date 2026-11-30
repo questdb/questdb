@@ -192,23 +192,35 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testAddRefreshRangeDroppedOnSuspendedWriterAcquire() throws Exception {
+    public void testAddRefreshRangeLostOnSuspendedWriterAcquireInvalidatesView() throws Exception {
         assertMemoryLeak(() -> {
             final MatViewFixture fixture = createAutoPriceViewFixture();
             final TableToken viewToken = fixture.viewToken();
             final MatViewState state = fixture.state();
 
-            // The view is suspended between the range task's suspended-view gate and its writer acquire. The task
-            // cannot persist the range and drops it, as a restart would, without invalidating the view.
+            // The view's WAL refuses the range task's writer as suspended. The task cannot persist the range, which
+            // only it carries, so the view's backlog is lost and the view gets an invalidation, which goes through at
+            // once, since the view's WAL takes writes again.
             execute("UPDATE base_price SET price = 9.9 WHERE sym = 'jpyusd'");
             drainWalQueue();
             walSuspendedRefusalToken.set(viewToken);
             drainWalAndMatViewQueues();
 
             Assert.assertNull("the range task must consume the one-shot refusal", walSuspendedRefusalToken.get());
-            Assert.assertFalse(state.isInvalid());
+            Assert.assertTrue(state.isInvalid());
+            Assert.assertEquals(MatViewBacklog.LOST_UPDATE_FAILED, state.getBacklogLostReason());
             Assert.assertEquals(0, state.getRefreshIntervals().size());
-            assertPriceViewValid();
+            assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'price_1h'")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("view_status\tinvalidation_reason\ninvalid\t" + MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON + "\n");
+            assertExceptionNoLeakCheck(
+                    "REFRESH MATERIALIZED VIEW price_1h RESUME",
+                    "REFRESH MATERIALIZED VIEW ".length(),
+                    "materialized view backlog is lost [reason=backlog update failed]; RESUME cannot catch up on base"
+                            + " changes made while the view was invalid. Run REFRESH MATERIALIZED VIEW price_1h RESUME SKIP"
+                            + " BACKLOG, then REFRESH ... RANGE over the gap"
+            );
             assertJpyPrice("103.21");
         });
     }

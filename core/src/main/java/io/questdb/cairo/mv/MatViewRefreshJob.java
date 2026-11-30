@@ -92,6 +92,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // The invalidation reason of a view whose base table name now resolves to another table than the one its refresh
     // position and cached intervals belong to.
     public static final String BASE_TABLE_CHANGED_REASON = "base table changed";
+    // The invalidation reason of a view that lost the range of a base table UPDATE or ATTACH PARTITION because its WAL
+    // was suspended with writes denied, see loseRangeOfSuspendedView().
+    public static final String RANGE_LOST_WHILE_SUSPENDED_REASON = "base table UPDATE or ATTACH PARTITION while view WAL was suspended";
     // How a refresh ends when its SQL fails to compile, fails at runtime or keeps losing its compiled plan to schema
     // changes: an incremental, period or FULL refresh invalidates the view, while a user's REFRESH ... RANGE leaves it
     // valid and records the error for materialized_views().last_refresh_error. A missing, replaced or non-WAL base
@@ -831,8 +834,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // which case the throw lands in the refresh path's outer catch. The refresh job must treat it as a skip
     // (leave the view valid, do not re-enqueue) rather than a refresh failure -- invalidating a suspended
     // view is wrong (resume recovers it) and re-enqueueing would busy-loop the worker until resume. For the task
-    // that adds a base table range to an invalid view's backlog, the refusal is the gate itself, and it loses the
-    // backlog instead of skipping, unless the range reached the cache.
+    // that adds a base table range to a view's cache, the refusal is the gate itself, and it loses the range, see
+    // loseRangeOfSuspendedView(), unless the range reached the cache.
     private static boolean isTableSuspendedError(Throwable th) {
         return th instanceof CairoException ce && ce.isTableSuspended();
     }
@@ -1005,9 +1008,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * carries the range, unless the task's scan brought the cache up to the operation and merged the range into it, as
      * when the view state event fails. A failure loses an invalid view's backlog.
      * <p>
-     * A view whose WAL is suspended with cairo.wal.apply.suspended.write.denied on takes no write: a valid view drops
-     * the range, as when a restart loses the task; an invalid view loses its backlog, unless the range reached its
-     * cache as above.
+     * A view whose WAL is suspended with cairo.wal.apply.suspended.write.denied on takes no write, so the range is lost,
+     * unless it reached the view's cache as above. An invalid view loses its backlog. A valid view that has completed a
+     * refresh loses its backlog too, and goes invalid, see {@link #loseRangeOfSuspendedView}: its next refresh would move
+     * past the operation without recomputing the range.
      * <p>
      * A view that follows another base table by the time the task holds the latch, after ALTER MATERIALIZED VIEW ...
      * WITH BASE and REFRESH ... RESUME, drops the range, which belongs to the table it no longer follows.
@@ -1024,16 +1028,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         // Read again under the latch, see below.
         MatViewDefinition viewDefinition = viewState.getViewDefinition();
-        if (!viewState.isInvalid() && isViewWriteSuspended(viewToken)) {
-            // A valid view's cache persists through the view's WAL, which takes no write while suspended. The range
-            // goes, as it does when a restart loses the task. An invalid view goes on to the latch, where the view's
-            // WAL refuses the writer and the refusal loses its backlog.
-            LOG.info().$("dropping base table range, materialized view is suspended [view=").$(viewToken)
-                    .$(", from=").$ts(viewDefinition.getBaseTableTimestampDriver(), refreshTask.rangeFrom)
-                    .$(", to=").$ts(viewDefinition.getBaseTableTimestampDriver(), refreshTask.rangeTo)
-                    .I$();
-            return;
-        }
+        // A view whose WAL is suspended with writes denied goes on to the latch too, where the view's WAL refuses the
+        // writer, and the refusal loses the range, see loseRangeOfSuspendedView().
         runBeforeRefreshLockSeamForTesting();
         if (!viewState.tryLock()) {
             // The task goes back on the queue as a deferral. The deferral ends this dispatch pass, so the worker
@@ -1083,19 +1079,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable th) {
             if (isTableSuspendedError(th)) {
-                // The view's WAL refused the writer or the view state event: the view was invalid at the
-                // isViewWriteSuspended gate, which lets it through, or it was suspended after the gate.
+                // The view's WAL refused the writer or the view state event: the view's WAL is suspended with writes
+                // denied.
                 LOG.info().$("dropping base table range, materialized view is suspended [view=").$(viewToken)
                         .$(", from=").$ts(viewDefinition.getBaseTableTimestampDriver(), refreshTask.rangeFrom)
                         .$(", to=").$ts(viewDefinition.getBaseTableTimestampDriver(), refreshTask.rangeTo)
                         .I$();
-                if (isBacklog && rangeOutcome != RANGE_MERGED) {
-                    // Only this task carries the range, since the base table's WAL scan skips UPDATE and ATTACH, so an
-                    // invalid view's backlog stays tracked only when the range is in its cache, merged after a scan
-                    // that read the base table's WAL up to the operation. The latch has kept the backlog tracked since
-                    // the re-check: nothing in the task loses it and then throws.
-                    assert viewState.hasTrackedBacklog();
-                    MatViewBacklog.markLost(engine, null, viewState, MatViewBacklog.LOST_UPDATE_FAILED);
+                if (rangeOutcome != RANGE_MERGED) {
+                    loseRangeOfSuspendedView(viewState, refreshTask, isBacklog);
                 }
                 return;
             }
@@ -3483,6 +3474,41 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
         return true;
+    }
+
+    // Runs under the view latch, when the view's WAL, suspended with writes denied, refused the task that adds the range
+    // of a base table UPDATE or ATTACH PARTITION to the view's cache, and the range did not reach the cache. Only that
+    // task carries the range, since the base table's WAL scan skips UPDATE and ATTACH, so the view's next refresh would
+    // move past the operation without recomputing the range.
+    // - An invalid view loses its backlog, and keeps its invalidation reason. The latch has kept the backlog tracked
+    //   since the task's re-check: nothing in the task loses it and then throws.
+    // - A valid view that has completed a refresh loses its backlog too, in memory, and gets a pending invalidation
+    //   unless one is pending already. The invalidation waits on the view, as any invalidation of a write-denied
+    //   view does, until RESUME WAL redelivers it, and it then persists the lost backlog: RESUME refuses with the cause
+    //   until SKIP BACKLOG is given, and REFRESH ... RANGE or FULL recomputes the range. A FULL refresh whose base
+    //   snapshot includes the operation consumes the invalidation and clears the marker. A restart before RESUME WAL
+    //   loses both, as it loses any pending invalidation.
+    // - A valid view that never completed a refresh drops the range: its first build recomputes the whole base.
+    private void loseRangeOfSuspendedView(MatViewState viewState, MatViewRefreshTask refreshTask, boolean isBacklog) {
+        if (isBacklog) {
+            assert viewState.hasTrackedBacklog();
+            MatViewBacklog.markLost(engine, null, viewState, MatViewBacklog.LOST_UPDATE_FAILED);
+            return;
+        }
+        if (viewState.getLastRefreshBaseTxn() == -1) {
+            return;
+        }
+        MatViewBacklog.markLost(engine, null, viewState, MatViewBacklog.LOST_UPDATE_FAILED);
+        if (!viewState.hasPendingInvalidationReason()) {
+            // The view's release of the latch wakes the invalidation, and the invalidation keeps it pending while the
+            // view's WAL takes no write.
+            viewState.markAsPendingInvalidationAndGetMarker(
+                    RANGE_LOST_WHILE_SUSPENDED_REASON,
+                    refreshTask.baseTableToken,
+                    refreshTask.baseTableTxn,
+                    false
+            );
+        }
     }
 
     // Appends the query column and the view column whose value the copier could not convert to the error, as

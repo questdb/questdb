@@ -389,9 +389,11 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testAttachRangeDroppedWhenViewSuspended() throws Exception {
-        // The view's WAL is suspended and takes no write, so the range task cannot persist the range and drops it,
-        // as a restart would.
+    public void testAttachRangeLostWhenViewSuspendedInvalidatesView() throws Exception {
+        // The view's WAL is suspended and takes no write, so the range task cannot persist the range, which only the
+        // task carries, and the view's next refresh would move past the ATTACH without the attached day. The view gets
+        // an invalidation instead, which RESUME WAL writes: the view shows invalid until RESUME SKIP BACKLOG and a
+        // REFRESH ... RANGE over the attached day.
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
         assertMemoryLeak(() -> {
             createBaseWithAttachableDay();
@@ -409,7 +411,19 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
                     ts\tsym\tprice
                     2024-01-02T00:00:00.000000Z\tc\t3.0
                     """);
-            assertViewStatus("price_1h", "valid", "");
+            assertViewStatus("price_1h", "invalid", MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON);
+
+            execute("REFRESH MATERIALIZED VIEW price_1h RESUME SKIP BACKLOG");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01' TO '2024-01-02'");
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-01T10:00:00.000000Z\tb\t2.0
+                    2024-01-02T00:00:00.000000Z\tc\t3.0
+                    """);
+            assertSqlCursors(VIEW_SQL + " ORDER BY ts, sym", "price_1h ORDER BY ts, sym");
         });
     }
 

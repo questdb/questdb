@@ -2325,10 +2325,10 @@ public class MatViewBacklogTest extends AbstractCairoTest {
     @Test
     public void testRangeTaskMeetsViewSuspendedBeforeLatch() throws Exception {
         // With writes to a suspended WAL denied, the view's WAL is suspended after an ATTACH range task's checks and
-        // before its latch, and the view's WAL refuses the task's writer. A valid view drops the range, as when a
-        // restart loses the task, and stays valid. An invalid view's backlog lacks the range, which only the task
-        // carries, so the backlog is lost: RESUME after RESUME WAL refuses instead of returning the view valid without
-        // the attached day.
+        // before its latch, and the view's WAL refuses the task's writer. The view's backlog lacks the range, which only
+        // the task carries, so the backlog is lost. A valid view also gets an invalidation, which waits on the view
+        // until RESUME WAL. Either way, RESUME after RESUME WAL refuses instead of returning the view valid without the
+        // attached day.
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
         assertMemoryLeak(() -> {
             for (boolean isInvalid : new boolean[]{false, true}) {
@@ -2338,25 +2338,20 @@ public class MatViewBacklogTest extends AbstractCairoTest {
                 }
                 final long viewSeqTxn = viewSeqTxn();
                 runRangeTaskChangingViewBeforeLock(() -> executeInSeam("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL"));
+                drainWalAndMatViewQueues();
                 Assert.assertEquals(viewSeqTxn, viewSeqTxn());
                 assertCache(-1);
                 Assert.assertEquals(isInvalid, viewState().isInvalid());
-                if (isInvalid) {
-                    Assert.assertEquals(MatViewBacklog.LOST_UPDATE_FAILED, viewState().getBacklogLostReason());
-                    execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
-                    drainWalAndMatViewQueues();
-                    assertFailedRangeTaskLostThenRecovered("test invalidation", """
-                            ts\tsym\tprice
-                            2024-01-01T00:00:00.000000Z\ta\t1.0
-                            2024-01-02T00:00:00.000000Z\tc\t3.0
-                            2024-01-02T01:00:00.000000Z\tc\t5.0
-                            """);
-                } else {
-                    Assert.assertNull(viewState().getBacklogLostReason());
-                    execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
-                    drainWalAndMatViewQueues();
-                    assertViewStatus("valid", "");
-                }
+                Assert.assertEquals(MatViewBacklog.LOST_UPDATE_FAILED, viewState().getBacklogLostReason());
+                Assert.assertEquals(isInvalid ? null : MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON, viewState().getPendingInvalidationReason());
+                execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+                drainWalAndMatViewQueues();
+                assertFailedRangeTaskLostThenRecovered(isInvalid ? "test invalidation" : MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON, """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tc\t3.0
+                        2024-01-02T01:00:00.000000Z\tc\t5.0
+                        """);
                 execute("DROP MATERIALIZED VIEW price_1h");
                 execute("DROP TABLE base");
                 drainWalAndMatViewQueues();
@@ -2549,6 +2544,135 @@ public class MatViewBacklogTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRangeTaskOfSuspendedNeverRefreshedViewDropsRange() throws Exception {
+        // With writes to a suspended WAL denied, the ATTACH range task of a view that never completed a refresh meets
+        // the view's WAL suspended. The view drops the range without an invalidation, since its first build recomputes
+        // the whole base, and the first build after RESUME WAL brings the attached day.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            createAttachableBase();
+            createView("MANUAL DEFERRED");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(-1, viewState().getLastRefreshBaseTxn());
+            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+            final long viewSeqTxn = viewSeqTxn();
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+            Assert.assertFalse(viewState().isLocked());
+            Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+            Assert.assertFalse(viewState().hasPendingInvalidationReason());
+            Assert.assertNull(viewState().getBacklogLostReason());
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tc\t3.0
+                    """);
+            assertSqlCursors(VIEW_SQL, "price_1h");
+        });
+    }
+
+    @Test
+    public void testRangeTaskOfSuspendedValidViewInvalidatesItOnResumeWal() throws Exception {
+        // With writes to a suspended WAL denied, a valid view's ATTACH or UPDATE range task meets the view's WAL
+        // suspended by ALTER ... SUSPEND WAL or listed in cairo.wal.apply.suspended.tables. The view's WAL refuses the
+        // task's writer, and the range, which only the task carries, is lost. The view keeps its rows and stays valid
+        // while its WAL takes no write, with an invalidation pending and its backlog lost, so no refresh moves past the
+        // operation without recomputing the range. RESUME WAL writes the invalidation: RESUME then refuses with the
+        // cause, and RESUME SKIP BACKLOG followed by REFRESH ... RANGE recovers the view.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            for (String refreshType : new String[]{"MANUAL", "IMMEDIATE"}) {
+                for (boolean isAttach : new boolean[]{true, false}) {
+                    for (boolean isConfigured : new boolean[]{false, true}) {
+                        final String round = refreshType + ", attach=" + isAttach + ", configured=" + isConfigured;
+                        createAttachableBaseWithView(refreshType);
+                        if (isConfigured) {
+                            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, viewToken().getDirName());
+                        } else {
+                            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+                        }
+                        final long viewSeqTxn = viewSeqTxn();
+                        execute(isAttach ? "ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'" : "UPDATE base SET price = 30.0 WHERE sym = 'c'");
+                        drainWalAndMatViewQueues();
+                        Assert.assertFalse(round, viewState().isLocked());
+                        Assert.assertFalse(round, viewState().isInvalid());
+                        Assert.assertEquals(round, MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON, viewState().getPendingInvalidationReason());
+                        Assert.assertEquals(round, MatViewBacklog.LOST_UPDATE_FAILED, viewState().getBacklogLostReason());
+                        Assert.assertEquals(round, viewSeqTxn, viewSeqTxn());
+                        assertViewStatus("valid", "");
+                        assertViewRows(ATTACHABLE_VIEW_ROWS);
+
+                        // an insert while suspended refreshes nothing, and keeps the invalidation pending
+                        insert("c", 4.0, "2024-01-02T02:10:00.000000Z");
+                        drainWalAndMatViewQueues();
+                        if ("MANUAL".equals(refreshType)) {
+                            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+                            drainWalAndMatViewQueues();
+                        }
+                        Assert.assertEquals(round, viewSeqTxn, viewSeqTxn());
+                        Assert.assertFalse(round, viewState().isInvalid());
+                        assertViewRows(ATTACHABLE_VIEW_ROWS);
+
+                        if (isConfigured) {
+                            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+                        }
+                        execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+                        drainWalAndMatViewQueues();
+                        assertViewStatus("invalid", MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON);
+                        // the view's rows are those before the suspension
+                        assertViewRows(ATTACHABLE_VIEW_ROWS);
+                        assertFailedRangeTaskLostThenRecovered(
+                                MatViewRefreshJob.RANGE_LOST_WHILE_SUSPENDED_REASON,
+                                "ts\tsym\tprice\n"
+                                        + (isAttach ? "2024-01-01T00:00:00.000000Z\ta\t1.0\n" : "")
+                                        + "2024-01-02T00:00:00.000000Z\tc\t" + (isAttach ? "3.0" : "30.0") + "\n"
+                                        + "2024-01-02T01:00:00.000000Z\tc\t5.0\n"
+                                        + "2024-01-02T02:00:00.000000Z\tc\t4.0\n"
+                        );
+                        execute("DROP MATERIALIZED VIEW price_1h");
+                        execute("DROP TABLE base");
+                        drainWalAndMatViewQueues();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRangeTaskOfSuspendedValidViewKeepsPendingInvalidation() throws Exception {
+        // With writes to a suspended WAL denied, a valid view with an invalidation pending loses the range of an ATTACH
+        // that its suspended WAL refuses: the view's backlog is lost, and the pending invalidation keeps its reason.
+        // RESUME WAL writes it, with the lost backlog, and RESUME refuses with the cause.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            createAttachableBaseWithView();
+            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+            final MatViewState state = viewState();
+            final long viewSeqTxn = viewSeqTxn();
+            runRangeTaskChangingViewBeforeLock(() -> state.markAsPendingInvalidation("pending invalidation"));
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+            Assert.assertFalse(viewState().isInvalid());
+            Assert.assertEquals("pending invalidation", viewState().getPendingInvalidationReason());
+            Assert.assertEquals(MatViewBacklog.LOST_UPDATE_FAILED, viewState().getBacklogLostReason());
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("invalid", "pending invalidation");
+            assertFailedRangeTaskLostThenRecovered("pending invalidation", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tc\t3.0
+                    2024-01-02T01:00:00.000000Z\tc\t5.0
+                    """);
+        });
+    }
+
+    @Test
     public void testRangeTaskOfSuspendedViewDefersWhileLatchBusy() throws Exception {
         // An invalid view's ATTACH range task that finds the view latch taken while the view's WAL is suspended goes
         // back on the queue, as for any view, and loses the backlog under the latch once the holder lets go.
@@ -2683,6 +2807,40 @@ public class MatViewBacklogTest extends AbstractCairoTest {
                 execute("DROP TABLE base");
                 drainWalAndMatViewQueues();
             }
+        });
+    }
+
+    @Test
+    public void testRangeTaskOfValidViewSuspendedWhileHoldingLatchKeepsMergedRange() throws Exception {
+        // With writes to a suspended WAL denied, a valid view's WAL is suspended while the view's ATTACH range task holds
+        // the latch and the view's WAL writer. The task merges the range into the view's cache, and only the view state
+        // event is refused: the cache keeps the range in memory, the view stays valid, and its first refresh after
+        // RESUME WAL brings the attached day.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            createAttachableBaseWithView();
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+            final long viewSeqTxn = viewSeqTxn();
+            runRangeTaskSuspendingWhileHolding();
+            drainWalAndMatViewQueues();
+            Assert.assertFalse(viewState().isInvalid());
+            Assert.assertFalse(viewState().hasPendingInvalidationReason());
+            Assert.assertNull(viewState().getBacklogLostReason());
+            assertCache(3, "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z");
+            Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tc\t3.0
+                    """);
+            assertSqlCursors(VIEW_SQL, "price_1h");
         });
     }
 

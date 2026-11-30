@@ -63,8 +63,10 @@ import org.jetbrains.annotations.Nullable;
  * </ul>
  * A cache update that fails for any other reason loses the backlog too, {@link #LOST_UPDATE_FAILED}, and leaves the
  * view's invalidation reason as it is. So do a failed task that adds an UPDATE or ATTACH range to a valid view, which
- * the failure invalidates, and a task whose UPDATE or ATTACH range the suspended WAL of an invalid view refuses, unless
- * the range reached the view's cache after a scan that read the base table's WAL.
+ * the failure invalidates, and a task whose UPDATE or ATTACH range the WAL of a view, suspended with writes denied,
+ * refuses, unless the range reached the view's cache after a scan that read the base table's WAL. Such a refusal also
+ * invalidates a valid view once RESUME WAL lets the invalidation write, see
+ * {@link MatViewRefreshJob#RANGE_LOST_WHILE_SUSPENDED_REASON}.
  * The marker, the cause of the loss, is part of every view state event, and REFRESH ... RESUME refuses a lost backlog
  * with its cause until SKIP BACKLOG is given. RESUME SKIP BACKLOG and REFRESH ... FULL clear it.
  */
