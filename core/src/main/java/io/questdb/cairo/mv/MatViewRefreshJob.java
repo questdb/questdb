@@ -147,6 +147,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private final MatViewStateStore stateStore;
     private final TimeZoneIntervalIterator timeZoneIterator = new TimeZoneIntervalIterator();
     private final WalTxnRangeLoader txnRangeLoader;
+    // Scratch list for the timestamps of the rows that the view's unapplied WAL transactions write, used by the
+    // partition clip's gap check, see mergeGapsWithoutViewRows().
+    private final LongList unappliedViewRowIntervals = new LongList();
     // Parses a view's SQL for its bare select-list names, see publishBareNameSwitchAboveRefreshPosition(). Allocated on
     // first use.
     private SqlExecutionContextImpl bareNameParseContext;
@@ -1571,10 +1574,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final boolean isFirstBuild = incrementalRefresh && lastRefreshTxn == -1;
 
         // The partition clip below keeps a separate REPLACE_RANGE commit for a base partition gap only where a
-        // replace range across the gap would delete view rows, which it reads from the view's applied data. That
-        // data must include every view transaction that this refresh's commits follow. Take the view's last sequenced txn before the
-        // refresh writes into the view's WAL: the cached intervals update below may commit a view state event,
-        // which holds no rows. A view with REFRESH LIMIT keeps every gap: a user backfill into its frozen zone
+        // replace range across the gap would delete view rows, which it reads from the view's applied data and from
+        // the WAL events of the view transactions the data lacks. Together they must cover every view transaction
+        // that this refresh's commits follow. Take the view's last sequenced txn before the refresh writes into the
+        // view's WAL: the cached intervals update below may commit a view state event, which holds no rows. A view with REFRESH LIMIT keeps every gap: a user backfill into its frozen zone
         // can commit between the check and the refresh's commits, where the check cannot see it. So does a view
         // whose designated timestamp type differs from the base's, since the gaps are in base table units. CREATE
         // no longer accepts such a view, but older ones keep refreshing.
@@ -3566,11 +3569,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * is empty when the two buckets meet inside the gap, and the split then writes no extra commit either. Gaps
      * between separate working intervals stay, since the intersection with the working intervals keeps them out.
      * <p>
-     * The check reads the view's applied data, so it holds only when the view's reader has applied every view
-     * transaction up to {@code viewSeqTxn}, the view's last txn before the refresh wrote into the view's WAL;
-     * otherwise, or when the view cannot be read, every gap keeps its commit. Rows that an unapplied view
-     * transaction writes, such as an earlier refresh's commit the WAL apply has not reached, would be invisible
-     * to the check, and a replace range across their gap would delete them once applied after it.
+     * The check reads the view's applied data, which lacks the rows of the view transactions up to {@code viewSeqTxn},
+     * the view's last txn before the refresh wrote into the view's WAL, that the view's reader has not applied, such
+     * as an earlier refresh's commit the WAL apply has not reached. A replace range across their gap would delete
+     * them once applied after them. So the check also reads the timestamp range of the rows that each of these
+     * transactions writes from its WAL event, and keeps the commit of a gap that such a range overlaps. A commit
+     * whose rows span gaps, such as a wide refresh's, keeps all of them, while the narrow commits that a refresh
+     * splits at gaps keep none. When a transaction's rows cannot be told, or the view or its WAL events cannot be
+     * read, every gap keeps its commit.
      *
      * @param bucketIterator the refresh's interval iterator, set up over the clip's range, which gives the bucket
      *                       floors
@@ -3585,8 +3591,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final int workingSize = workingIntervals.size();
         TableReader viewReader = null;
         boolean isMergeAllowed = true;
+        unappliedViewRowIntervals.clear();
         try {
             int w = 0;
+            // the first unapplied row interval that may reach the gap, see below
+            int u = 0;
             // partitionIntervals holds the ranges merged so far in [0, out), compacted in place
             int out = 2;
             for (int p = 2; p < partitionSize; p += 2) {
@@ -3602,12 +3611,39 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     try {
                         if (viewReader == null) {
                             viewReader = engine.getReader(viewToken);
-                            isMergeAllowed = viewReader.getSeqTxn() >= viewSeqTxn;
+                            final long appliedSeqTxn = viewReader.getSeqTxn();
+                            if (appliedSeqTxn < viewSeqTxn) {
+                                // the rows of the view transactions the reader lacks, sorted and disjoint
+                                isMergeAllowed = txnRangeLoader.loadRowIntervals(
+                                        engine,
+                                        Path.PATH.get(),
+                                        viewToken,
+                                        unappliedViewRowIntervals,
+                                        appliedSeqTxn,
+                                        viewSeqTxn
+                                );
+                                if (!isMergeAllowed) {
+                                    LOG.info().$("materialized view WAL holds an unapplied transaction of a type this refresh cannot read rows of, refresh commits each base partition gap separately [view=").$(viewToken)
+                                            .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                                            .$(", viewSeqTxn=").$(viewSeqTxn)
+                                            .I$();
+                                }
+                            }
                         }
-                        // The partition after the gap starts at or before maxTs, which the iterator's setup covers.
-                        isMerged = isMergeAllowed && !hasViewRows(viewReader, gapLo, bucketIterator.bucketFloor(gapHi + 1) - 1);
+                        if (isMergeAllowed) {
+                            // The partition after the gap starts at or before maxTs, which the iterator's setup covers.
+                            final long checkHi = bucketIterator.bucketFloor(gapHi + 1) - 1;
+                            // The gaps come in ascending order, so an unapplied row interval that ends before this
+                            // gap ends before every later one too.
+                            while (u < unappliedViewRowIntervals.size() && unappliedViewRowIntervals.getQuick(u + 1) < gapLo) {
+                                u += 2;
+                            }
+                            final boolean hasUnappliedRows = u < unappliedViewRowIntervals.size()
+                                    && unappliedViewRowIntervals.getQuick(u) <= checkHi;
+                            isMerged = !hasUnappliedRows && !hasViewRows(viewReader, gapLo, checkHi);
+                        }
                     } catch (CairoException e) {
-                        LOG.info().$("could not read materialized view rows, refresh commits each base partition gap separately [view=").$(viewToken)
+                        LOG.info().$("could not read materialized view rows or WAL events, refresh commits each base partition gap separately [view=").$(viewToken)
                                 .$(", msg=").$safe(e.getFlyweightMessage())
                                 .$(", errno=").$(e.getErrno())
                                 .I$();

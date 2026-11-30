@@ -27,6 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.TelemetryJob;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
@@ -45,9 +46,12 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -78,6 +82,8 @@ import static io.questdb.cairo.wal.WalUtils.*;
  */
 @RunWith(Parameterized.class)
 public class MatViewPartitionClipTest extends AbstractCairoTest {
+    // A WAL event type of a downstream distribution, see WalTxnType.
+    private static final byte DOWNSTREAM_TXN_TYPE = 64;
     private static final Log LOG = LogFactory.getLog(MatViewPartitionClipTest.class);
     // The rows of the view of createDstGapView() over the rows of insertDstGapRows() and a row x=100 at
     // 2023-03-26T13:00Z: the row before the transition counts in the bucket before the gap, the other two in the
@@ -92,6 +98,13 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     // and its key is 01:30Z. The rows before the transition, local 01:30-02:00 CET, belong to the bucket of
     // 2023-03-25, keyed 2023-03-25T01:30Z.
     private static final String DST_GAP_VIEW_SQL = dstGapViewSql("base", "Europe/Berlin", "1d", "02:30");
+    // The rows of a DAY base with the gaps 2024-01-02 and 2024-01-04.
+    private static final String GAPPY_BASE_ROWS = """
+            INSERT INTO base VALUES
+            ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+            ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+            ('e', 5.0, '2024-01-05T00:10:00.000000Z')
+            """;
     // The rows of the period view of createPeriodTimerView().
     private static final String PERIOD_VIEW_ROWS = """
             ts\tsym\tprice
@@ -99,6 +112,8 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             2024-01-01T05:00:00.000000Z\tb\t2.0
             """;
     private static final String PERIOD_VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
+    // A user RANGE across all the days of the base of GAPPY_BASE_ROWS.
+    private static final String RANGE_ACROSS_GAPS = "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'";
     // The rows of the period view of createPeriodTimerView() once it recomputed the base UPDATE of
     // createPeriodTimerViewWithUpdatedDay(), which multiplies the prices of 2024-01-01 by 10.
     private static final String UPDATED_PERIOD_VIEW_ROWS = """
@@ -1435,28 +1450,94 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnappliedViewRowsKeepGapCommits() throws Exception {
+    public void testSuspendedViewWalWithoutRowsInGapsCostsNoGapCommits() throws Exception {
+        // Performance property. An IMMEDIATE view whose WAL apply is suspended keeps refreshing into its WAL. A row
+        // added to 2024-01-05 leaves a refresh commit there that the view has not applied, and an out-of-order commit
+        // across all the base's days then refreshes incrementally in as many view WAL transactions as the same refresh
+        // of the view while its WAL applied everything.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+            createBase("DAY", null);
+            createView("1h", "DAY");
+            execute(GAPPY_BASE_ROWS);
+            drainWalAndMatViewQueues();
+            final String o3Rows = """
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:20:00.000000Z'),
+                    ('c', 30.0, '2024-01-03T00:20:00.000000Z'),
+                    ('e', 50.0, '2024-01-05T00:20:00.000000Z')
+                    """;
+            long viewTxns = walTxnCount("price_1h");
+            execute(o3Rows);
+            drainWalAndMatViewQueues();
+            final long appliedViewRefreshTxns = walTxnCount("price_1h") - viewTxns;
+
+            final long appliedSeqTxn = walTxnCount("price_1h");
+            Assert.assertEquals(appliedSeqTxn, appliedViewSeqTxn());
+            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+            execute("INSERT INTO base VALUES ('e', 51.0, '2024-01-05T00:30:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+
+            viewTxns = walTxnCount("price_1h");
+            execute(o3Rows.replace(":20:", ":40:").replace("0.0,", "1.0,"));
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(appliedViewRefreshTxns, walTxnCount("price_1h") - viewTxns);
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    2024-01-03T00:00:00.000000Z\tc\t31.0
+                    2024-01-05T00:00:00.000000Z\te\t51.0
+                    """);
+            assertViewValid();
+        });
+    }
+
+    @Test
+    public void testUnappliedViewRowAtEndOfGapKeepsItsCommit() throws Exception {
+        // An unapplied view row at the last instant before the bucket that holds the first row after the gap
+        // 2024-01-04, the last instant a replace range across the gap would reach further than the split, keeps the
+        // commit of that gap: the row survives the RANGE. The gap 2024-01-02 joins the days around it.
+        assertMemoryLeak(() -> {
+            final long appliedSeqTxn = createBaseWithGapsAndRefreshedManualView();
+            final long rowTs = ts("2024-01-05T00:00:00") - 1;
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+                final TableWriter.Row row = walWriter.newRow(rowTs);
+                row.putSym(1, "y");
+                row.putDouble(2, 9.0);
+                row.append();
+                walWriter.commitWithParams(rowTs, rowTs + 1, WAL_DEDUP_MODE_REPLACE_RANGE);
+            }
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+            final long viewTxns = walTxnCount("price_1h");
+            execute(RANGE_ACROSS_GAPS);
+            drainMatViewQueue(engine);
+            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            drainWalQueue();
+            assertQuery("SELECT ts = " + rowTs + "::" + tsType() + " AS at_end, sym, price FROM price_1h WHERE sym = 'y'")
+                    .noLeakCheck()
+                    .returns("""
+                            at_end\tsym\tprice
+                            true\ty\t9.0
+                            """);
+            assertViewValid();
+        });
+    }
+
+    @Test
+    public void testUnappliedViewRowsKeepOnlyTheirGapCommits() throws Exception {
         // A view transaction that the WAL apply has not reached writes a row into 2024-01-02, a gap of the base that
         // never held rows, as an earlier refresh's commit can while the apply lags behind: it replaces the row's
         // bucket, as a refresh commit does. A user RANGE that runs before the apply cannot see the row in the view's
-        // applied data, so it keeps a commit for every gap, and the row survives the RANGE's commits, which apply
-        // after it. Once the row is applied, a RANGE keeps the commit of its gap only.
+        // applied data, but reads its timestamp from the transaction's WAL event, so it keeps the commit of that gap,
+        // and the row survives the RANGE's commits, which apply after it. The gap 2024-01-04, where no transaction
+        // writes rows, joins the days around it, as it does once the row is applied.
         assertMemoryLeak(() -> {
-            // A fixed clock past the base's newest row keeps the view's refresh timestamps, and so its status,
-            // deterministic.
-            currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
-            createBase("DAY", null);
-            createManualView();
-            execute("""
-                    INSERT INTO base VALUES
-                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
-                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
-                    ('e', 5.0, '2024-01-05T00:10:00.000000Z')
-                    """);
-            drainWalQueue();
-            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
-            drainWalAndMatViewQueues();
-
+            final long appliedSeqTxn = createBaseWithGapsAndRefreshedManualView();
             try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
                 final TableWriter.Row row = walWriter.newRow(ts("2024-01-02T00:00:00"));
                 row.putSym(1, "z");
@@ -1464,12 +1545,12 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 row.append();
                 walWriter.commitWithParams(ts("2024-01-02T00:00:00"), ts("2024-01-02T01:00:00"), WAL_DEDUP_MODE_REPLACE_RANGE);
             }
-            final String range = "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'";
+            assertViewWalAppliedUpTo(appliedSeqTxn);
             long viewTxns = walTxnCount("price_1h");
-            execute(range);
+            execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
-            // a commit for each of the base's three days
-            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+            // 2024-01-02 keeps its commit, 2024-01-04 joins the days around it
+            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
             drainWalQueue();
             final String expectedRows = """
                     ts\tsym\tprice
@@ -1481,11 +1562,117 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertViewRows(expectedRows);
 
             viewTxns = walTxnCount("price_1h");
-            execute(range);
+            execute(RANGE_ACROSS_GAPS);
             drainWalAndMatViewQueues();
-            // 2024-01-02 keeps its commit, 2024-01-04 joins the days around it
             Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
             assertViewRows(expectedRows);
+            assertViewValid();
+        });
+    }
+
+    @Test
+    public void testUnappliedViewTxnOfUnknownTypeKeepsGapCommits() throws Exception {
+        // An unapplied view transaction of a type that a downstream distribution defines may write rows this code
+        // cannot read, so a user RANGE keeps a commit for every gap.
+        assertMemoryLeak(() -> {
+            final long appliedSeqTxn = createBaseWithGapsAndRefreshedManualView();
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+                walWriter.appendCustomEvent(DOWNSTREAM_TXN_TYPE, mem -> mem.putLong(1));
+            }
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+            final long viewTxns = walTxnCount("price_1h");
+            execute(RANGE_ACROSS_GAPS);
+            drainMatViewQueue(engine);
+            // a commit for each of the base's three days
+            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+        });
+    }
+
+    @Test
+    public void testUnappliedViewTxnsWithoutRowsInGapsCostNoGapCommits() throws Exception {
+        // Performance property. The view's WAL lags behind with transactions that write no row into the base's gaps
+        // 2024-01-02 and 2024-01-04: the view state event that records the range of a base UPDATE of 2024-01-05, the
+        // transactions of the refresh of that range, a replace range commit over 2024-01-02 without rows, and a SET
+        // TTL. A user RANGE across all days writes one view WAL transaction, as it does once the WAL applies. A RANGE
+        // that runs before the WAL applies that RANGE's commit, whose rows span both gaps, keeps a commit for each
+        // day.
+        assertMemoryLeak(() -> {
+            final long appliedSeqTxn = createBaseWithGapsAndRefreshedManualView();
+            execute("UPDATE base SET price = 50.0 WHERE sym = 'e'");
+            // applies the base's UPDATE, and nothing of the view's
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainMatViewQueue(engine);
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+                walWriter.commitWithParams(ts("2024-01-02T00:00:00"), ts("2024-01-03T00:00:00"), WAL_DEDUP_MODE_REPLACE_RANGE);
+            }
+            execute("ALTER MATERIALIZED VIEW price_1h SET TTL 30 DAYS");
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+
+            long viewTxns = walTxnCount("price_1h");
+            execute(RANGE_ACROSS_GAPS);
+            drainMatViewQueue(engine);
+            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+
+            viewTxns = walTxnCount("price_1h");
+            execute(RANGE_ACROSS_GAPS);
+            drainMatViewQueue(engine);
+            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+
+            drainWalQueue();
+            Assert.assertEquals(walTxnCount("price_1h"), appliedViewSeqTxn());
+            viewTxns = walTxnCount("price_1h");
+            execute(RANGE_ACROSS_GAPS);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-05T00:00:00.000000Z\te\t50.0
+                    """);
+            assertViewValid();
+        });
+    }
+
+    @Test
+    public void testUnreadableUnappliedViewTxnKeepsGapCommits() throws Exception {
+        // The WAL event of an unapplied view transaction cannot be read, so a user RANGE keeps a commit for every gap,
+        // and the view holds what its SQL computes once its WAL applies.
+        final AtomicBoolean isEventReadFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isEventReadFailing.get() && Utf8s.containsAscii(name, "price_1h") && Utf8s.endsWithAscii(name, EVENT_FILE_NAME)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final long appliedSeqTxn = createBaseWithGapsAndRefreshedManualView();
+            execute("INSERT INTO base VALUES ('e', 50.0, '2024-01-05T00:20:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainMatViewQueue(engine);
+            assertViewWalAppliedUpTo(appliedSeqTxn);
+
+            final long viewTxns = walTxnCount("price_1h");
+            isEventReadFailing.set(true);
+            try {
+                execute(RANGE_ACROSS_GAPS);
+                drainMatViewQueue(engine);
+            } finally {
+                isEventReadFailing.set(false);
+            }
+            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+            drainWalQueue();
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-05T00:00:00.000000Z\te\t50.0
+                    """);
             assertViewValid();
         });
     }
@@ -1977,11 +2164,25 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 .returns("view_status\tinvalidation_reason\nvalid\t\n");
     }
 
+    // Asserts that the view's table has applied its WAL up to the given seqTxn and no further, while the view's WAL
+    // holds later transactions.
+    private void assertViewWalAppliedUpTo(long seqTxn) throws Exception {
+        Assert.assertEquals(seqTxn, appliedViewSeqTxn());
+        Assert.assertTrue(walTxnCount("price_1h") > seqTxn);
+    }
+
     private static void appendRow(StringBuilder rows, int price, String ts) {
         if (!rows.isEmpty()) {
             rows.append(", ");
         }
         rows.append("('a', ").append(price).append(".0, '").append(ts).append("')");
+    }
+
+    // The view's seqTxn that its table has applied.
+    private static long appliedViewSeqTxn() {
+        try (TableReader viewReader = engine.getReader(engine.verifyTableName("price_1h"))) {
+            return viewReader.getSeqTxn();
+        }
     }
 
     private void createBase(String partitionBy, String ttlClause) throws Exception {
@@ -1999,6 +2200,23 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     private static void drainParentAndChild() {
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    // A DAY base that holds 2024-01-01, 2024-01-03 and 2024-01-05 and never held rows in the gaps 2024-01-02 and
+    // 2024-01-04, and the MANUAL view price_1h over it, refreshed and applied, at a fixed clock past the base's newest
+    // row, which keeps the view's refresh timestamps, and so its status, deterministic.
+    // Returns the view's seqTxn, which its table has applied.
+    private long createBaseWithGapsAndRefreshedManualView() throws Exception {
+        currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+        createBase("DAY", null);
+        createManualView();
+        execute(GAPPY_BASE_ROWS);
+        drainWalQueue();
+        execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+        drainWalAndMatViewQueues();
+        final long viewSeqTxn = walTxnCount("price_1h");
+        Assert.assertEquals(viewSeqTxn, appliedViewSeqTxn());
+        return viewSeqTxn;
     }
 
     private void createDstGapBase(String base) throws Exception {

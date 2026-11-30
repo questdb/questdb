@@ -100,22 +100,56 @@ public class WalTxnRangeLoader implements QuietCloseable {
             long txnLo,
             long txnHi
     ) {
+        load(engine, tempPath, tableToken, intervals, txnLo, txnHi, false);
+    }
+
+    /**
+     * Loads the intervals that hold the rows of the table's transactions in {@code (txnLo, txnHi]} into
+     * {@code intervals}, which the caller passes empty. Unlike {@link #load}, a data transaction gives the interval of
+     * the timestamps of its rows, not its replace range: the rows a replace range deletes do not count, and neither
+     * does a data transaction without rows. Other transactions add no rows and give nothing, and a TRUNCATE drops no
+     * interval.
+     *
+     * @return false when a transaction has a type of a downstream distribution, which may write rows that this code
+     * cannot read; {@code intervals} is incomplete then
+     */
+    public boolean loadRowIntervals(
+            @NotNull CairoEngine engine,
+            @NotNull Path tempPath,
+            @NotNull TableToken tableToken,
+            @NotNull LongList intervals,
+            long txnLo,
+            long txnHi
+    ) {
+        return load(engine, tempPath, tableToken, intervals, txnLo, txnHi, true);
+    }
+
+    private boolean load(
+            CairoEngine engine,
+            Path tempPath,
+            TableToken tableToken,
+            LongList intervals,
+            long txnLo,
+            long txnHi,
+            boolean isRowIntervals
+    ) {
         try (TransactionLogCursor transactionLogCursor = engine.getTableSequencerAPI().getCursor(tableToken, txnLo)) {
             // We need to load replace range timestamps from WAL-E files, even when we can read min/max timestamps
             // from the transaction log when it's in V2 format.
             tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken);
             int rootLen = tempPath.size();
-            loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi);
+            return loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi, isRowIntervals);
         }
     }
 
-    private void loadTransactionDetailsFromWalE(
+    private boolean loadTransactionDetailsFromWalE(
             Path tempPath,
             int rootLen,
             TransactionLogCursor transactionLogCursor,
             LongList intervals,
             long txnLo,
-            long txnHi
+            long txnHi,
+            boolean isRowIntervals
     ) {
         txnDetails.clear();
 
@@ -167,14 +201,22 @@ public class WalTxnRangeLoader implements QuietCloseable {
                             lastSegmentTxn = segmentTxn;
                         }
 
-                        if (!WalTxnType.isDataType(walEventCursor.getType())) {
+                        final byte txnType = walEventCursor.getType();
+                        if (!WalTxnType.isDataType(txnType)) {
+                            if (isRowIntervals) {
+                                // The OSS types other than data write no rows. A downstream type may.
+                                if (WalTxnType.isDownstreamType(txnType)) {
+                                    return false;
+                                }
+                                continue;
+                            }
                             // Skip non-inserts for interval computation. A TRUNCATE cuts: the base no longer
                             // holds the rows of the transactions before it, and recomputing their intervals
                             // would delete the view's rows there, so the scan drops them. DROP / DETACH
                             // PARTITION get no cut: the partition clip keeps a refresh out of the removed
                             // range while it stays removed. ATTACH PARTITION and UPDATE reach the view's cache
                             // through the range tasks of the WAL apply job instead.
-                            if (walEventCursor.getType() == WalTxnType.TRUNCATE) {
+                            if (txnType == WalTxnType.TRUNCATE) {
                                 hasTruncate = true;
                                 lastTruncateTxnIndex = Math.max(lastTruncateTxnIndex, txnIndex);
                             }
@@ -184,12 +226,13 @@ public class WalTxnRangeLoader implements QuietCloseable {
                         final WalEventCursor.DataInfo dataInfo = walEventCursor.getDataInfo();
                         long minTimestamp1 = dataInfo.getMinTimestamp();
                         long maxTimestamp1 = dataInfo.getMaxTimestamp();
-                        if (dataInfo.getDedupMode() == WAL_DEDUP_MODE_REPLACE_RANGE) {
+                        if (!isRowIntervals && dataInfo.getDedupMode() == WAL_DEDUP_MODE_REPLACE_RANGE) {
                             minTimestamp1 = dataInfo.getReplaceRangeTsLow();
                             // Replace range high is exclusive, so we subtract 1 to make it maximum inclusive.
                             maxTimestamp1 = dataInfo.getReplaceRangeTsHi() - 1;
                         } else if (dataInfo.getEndRowID() == dataInfo.getStartRowID()) {
-                            // No rows, e.g. a REBASE WAL seed: nothing to refresh.
+                            // No rows, e.g. a REBASE WAL seed: nothing to refresh. Rows only: a replace range
+                            // commit that only deletes rows, too.
                             continue;
                         }
                         txnIntervals.add(minTimestamp1, maxTimestamp1);
@@ -217,5 +260,6 @@ public class WalTxnRangeLoader implements QuietCloseable {
                 txnIntervals.clear();
             }
         }
+        return true;
     }
 }

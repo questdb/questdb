@@ -34,6 +34,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -92,6 +94,9 @@ import java.util.concurrent.TimeUnit;
  *     <li>{@code symbols}: the keys per hour bucket, 0 for none; with keys, each populated base hour holds one row per
  *     key, and the view one row per key and hour.</li>
  *     <li>{@code commitMode}: {@code nosync}, the default, or {@code adaptive}.</li>
+ *     <li>{@code viewWal}: {@code applied}, the view's WAL applied everything when the RANGE starts; {@code lagging},
+ *     it holds one transaction that the WAL apply has not reached, as after a refresh's commit on a busy view, here an
+ *     empty replace range commit inside the first bucket, which writes no row and deletes none.</li>
  * </ul>
  * The view WAL transactions that one RANGE writes go to stdout once per trial. Run it with
  * {@code java -cp benchmarks/target/benchmarks.jar org.questdb.MatViewPartitionClipBenchmark}, narrowing the
@@ -127,12 +132,15 @@ public class MatViewPartitionClipBenchmark {
     public int symbols;
     @Param({"DAY", "default"})
     public String view;
+    @Param({"applied", "lagging"})
+    public String viewWal;
     private String bumpSql;
     private SqlCompiler compiler;
     private SqlExecutionContext context;
     private Path dbRoot;
     private CairoEngine engine;
     private MatViewRefreshJob refreshJob;
+    private boolean isViewWalLagging;
     private long viewTxnBefore;
     private TableToken viewToken;
     private ApplyWal2TableJob walApplyJob;
@@ -157,6 +165,7 @@ public class MatViewPartitionClipBenchmark {
             engine.execute(bumpSql, context);
             drainWal();
         }
+        lagViewWal();
         viewTxnBefore = engine.getTableSequencerAPI().lastTxn(viewToken);
         switch (stage) {
             case "refresh" -> engine.execute(RANGE_SQL, context);
@@ -228,6 +237,11 @@ public class MatViewPartitionClipBenchmark {
             case "default" -> "";
             default -> throw new IllegalArgumentException("unknown view: " + view);
         };
+        isViewWalLagging = switch (viewWal) {
+            case "applied" -> false;
+            case "lagging" -> true;
+            default -> throw new IllegalArgumentException("unknown viewWal: " + viewWal);
+        };
         final String keyColumn = symbols > 0 ? "sym, " : "";
         engine.execute("CREATE TABLE base (ts TIMESTAMP, " + (symbols > 0 ? "sym SYMBOL, " : "") + "v DOUBLE) TIMESTAMP(ts) PARTITION BY " + base + " WAL", context);
         // A MANUAL view refreshes only when the benchmark asks, so that the base inserts of the changed rows queue no
@@ -297,6 +311,7 @@ public class MatViewPartitionClipBenchmark {
             engine.execute(bumpSql, context);
             drainWal();
         }
+        lagViewWal();
         final long txnBefore = engine.getTableSequencerAPI().lastTxn(viewToken);
         engine.execute(RANGE_SQL, context);
         runRefreshJob();
@@ -354,6 +369,16 @@ public class MatViewPartitionClipBenchmark {
         if (new CheckWalTransactionsJob(engine).run()) {
             //noinspection StatementWithEmptyBody
             while (walApplyJob.run()) ;
+        }
+    }
+
+    // With a lagging view WAL, commits a view transaction that the WAL apply has not reached when the RANGE starts.
+    private void lagViewWal() {
+        if (isViewWalLagging) {
+            try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                // the first bucket's only row is at its start, so this replace range holds none
+                walWriter.commitWithParams(START_MICROS + 1, START_MICROS + 2, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+            }
         }
     }
 

@@ -14208,6 +14208,83 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalTxnRangeLoaderLoadsRowIntervals() throws Exception {
+        // The row scan gives the timestamps of the rows each data transaction writes: a plain commit's rows, a replace
+        // range commit's rows instead of its replace range, nothing for a replace range commit without rows or a
+        // TRUNCATE, which cuts nothing, and nothing for a column change. A transaction of a downstream type, whose rows
+        // the scan cannot tell, fails the scan.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken baseToken = engine.verifyTableName("base");
+            execute("INSERT INTO base VALUES ('a', 1.0, '2024-09-10T12:00:00.000000Z')");
+            try (WalWriter walWriter = engine.getWalWriter(baseToken)) {
+                for (String ts : new String[]{"2024-09-11T01:00:00.000000Z", "2024-09-11T02:00:00.000000Z"}) {
+                    final TableWriter.Row row = walWriter.newRow(parseFloorPartialTimestamp(ts));
+                    row.putSym(0, "b");
+                    row.putDouble(1, 2.0);
+                    row.append();
+                }
+                walWriter.commitWithParams(
+                        parseFloorPartialTimestamp("2024-09-11T00:00:00.000000Z"),
+                        parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+                walWriter.commitWithParams(
+                        parseFloorPartialTimestamp("2024-09-13T00:00:00.000000Z"),
+                        parseFloorPartialTimestamp("2024-09-14T00:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+            }
+            execute("TRUNCATE TABLE base");
+            execute("INSERT INTO base VALUES ('c', 3.0, '2024-09-15T00:00:00.000000Z')");
+            execute("ALTER TABLE base ADD COLUMN extra INT");
+            final long lastTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
+            Assert.assertEquals(6, lastTxn);
+
+            try (
+                    WalTxnRangeLoader loader = new WalTxnRangeLoader(engine.getConfiguration());
+                    Path path = new Path()
+            ) {
+                final LongList intervals = new LongList();
+                Assert.assertTrue(loader.loadRowIntervals(engine, path, baseToken, intervals, 0, lastTxn));
+                final LongList expected = new LongList();
+                expected.add(parseFloorPartialTimestamp("2024-09-10T12:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-10T12:00:00.000000Z"));
+                expected.add(parseFloorPartialTimestamp("2024-09-11T01:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-11T02:00:00.000000Z"));
+                expected.add(parseFloorPartialTimestamp("2024-09-15T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-15T00:00:00.000000Z"));
+                TestUtils.assertEquals(expected, intervals);
+                Assert.assertFalse(loader.hasTruncate());
+
+                // the scan of the replace range commits alone
+                intervals.clear();
+                Assert.assertTrue(loader.loadRowIntervals(engine, path, baseToken, intervals, 1, 3));
+                expected.clear();
+                expected.add(parseFloorPartialTimestamp("2024-09-11T01:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-11T02:00:00.000000Z"));
+                TestUtils.assertEquals(expected, intervals);
+
+                try (WalWriter walWriter = engine.getWalWriter(baseToken)) {
+                    walWriter.appendCustomEvent((byte) 64, mem -> mem.putLong(1));
+                }
+                intervals.clear();
+                Assert.assertFalse(loader.loadRowIntervals(engine, path, baseToken, intervals, 0, lastTxn + 1));
+
+                // the scan that load() runs for a refresh gives the replace ranges, and cuts at the TRUNCATE
+                intervals.clear();
+                loader.load(engine, path, baseToken, intervals, 0, lastTxn);
+                Assert.assertTrue(loader.hasTruncate());
+                expected.clear();
+                expected.add(parseFloorPartialTimestamp("2024-09-15T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-15T00:00:00.000000Z"));
+                TestUtils.assertEquals(expected, intervals);
+                intervals.clear();
+                loader.load(engine, path, baseToken, intervals, 1, 3);
+                expected.clear();
+                expected.add(parseFloorPartialTimestamp("2024-09-11T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z") - 1);
+                expected.add(parseFloorPartialTimestamp("2024-09-13T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-09-14T00:00:00.000000Z") - 1);
+                TestUtils.assertEquals(expected, intervals);
+            }
+        });
+    }
+
+    @Test
     public void testWalTxnRangeLoaderReleasesLargeScanBuffer() throws Exception {
         // The scan buffers three longs per data transaction. A scan over a long backlog must not keep that buffer
         // once it is done, while a scan of up to 1,024 transactions fits the retained buffer and grows nothing.
