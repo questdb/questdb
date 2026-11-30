@@ -47,18 +47,21 @@ import org.jetbrains.annotations.Nullable;
  * date, or a date and a time to any fraction of a second, in UTC or at a zone offset, or an ISO week. A bare number
  * of four digits spells the year, and NULL text reads as NULL. The text reads at the precision a TIMESTAMP literal is
  * typed at, whatever the operand's: in nanoseconds when it spells a fraction finer than microseconds that the
- * nanosecond range holds, otherwise in microseconds, see {@link #getAdaptiveTimestampType}. Text compared with a
- * TIMESTAMP spells an instant only so. Text compared with a DATE that spells no timestamp literal spells, in
- * milliseconds, the instant DATE text has always spelled, see {@link TimestampDriver#parseImplicitCast(CharSequence)}:
- * an epoch number of milliseconds, or a PostgreSQL date with a zone name. A comparison reads the instant at its
- * operand's precision as {@link io.questdb.griffin.TemporalReading} says, from the last operand value not after it,
- * {@link #getFloor}, and the first not before it, {@link #getCeil}; a TIMESTAMP_NS operand cannot hold an instant
- * outside its range, see {@link TimestampDriver#ceilFrom}. Reading text allocates nothing: text that spells no instant
- * throws the flyweight {@link NumericException}.
+ * nanosecond range holds, otherwise in microseconds, see {@link #getAdaptiveTimestampType}. Text that spells no
+ * timestamp literal spells the instant the implicit conversion to the operand's type has always read it as, see
+ * {@link TimestampDriver#parseImplicitCast(CharSequence)}: an epoch number in the operand's unit, milliseconds for a
+ * DATE, microseconds for a TIMESTAMP and nanoseconds for a TIMESTAMP_NS, or a PostgreSQL date with a zone name. So a
+ * comparison reads every text its operand's implicit conversion reads, and reads a year, an ISO week and a fraction
+ * finer than the operand as the literal does. A comparison reads the instant at its operand's precision as
+ * {@link io.questdb.griffin.TemporalReading} says, from the last operand value not after it, {@link #getFloor}, and the
+ * first not before it, {@link #getCeil}; a TIMESTAMP_NS operand cannot hold an instant outside its range, see
+ * {@link TimestampDriver#ceilFrom}. Reading text allocates nothing: text that spells no instant throws the flyweight
+ * {@link NumericException}.
  */
 public final class ComparedInstant {
     private static final int FIRST_NANO_YEAR = 1677;
     private static final int LAST_NANO_YEAR = 2262;
+    private boolean isLiteral;
     private int type;
     private long value;
 
@@ -124,11 +127,21 @@ public final class ComparedInstant {
     }
 
     /**
+     * Whether text spelled the instant as a timestamp literal does, which spells the same instant at every precision.
+     * Text that spells it only in a form of the operand's implicit conversion, such as an epoch number in the operand's
+     * unit, does not, see {@link #ofText}, and neither does a value or NULL.
+     */
+    public boolean isLiteral() {
+        return isLiteral;
+    }
+
+    /**
      * The instant a TIMESTAMP or DATE value of {@code type} holds.
      */
     public ComparedInstant of(long value, int type) {
         this.type = type;
         this.value = value;
+        this.isLiteral = false;
         return this;
     }
 
@@ -152,20 +165,17 @@ public final class ComparedInstant {
         try {
             if (isNanoText(text, year)) {
                 try {
-                    return of(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
+                    return ofLiteral(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
                 } catch (NumericException e) {
                     if (!isEdgeNanoYear(year)) {
                         throw e;
                     }
                 }
             }
-            return of(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
-        } catch (NumericException e) {
-            if (driver.getTimestampType() != ColumnType.DATE) {
-                throw e;
-            }
+            return ofLiteral(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
+        } catch (NumericException ignore) {
         }
-        return of(driver.parseImplicitCast(text), ColumnType.DATE);
+        return of(driver.parseImplicitCast(text), driver.getTimestampType());
     }
 
     /**
@@ -183,20 +193,23 @@ public final class ComparedInstant {
         try {
             if (isNanoText(ascii, year)) {
                 try {
-                    return of(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
+                    return ofLiteral(NanosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_NANO);
                 } catch (NumericException e) {
                     if (!isEdgeNanoYear(year)) {
                         throw e;
                     }
                 }
             }
-            return of(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
-        } catch (NumericException e) {
-            if (driver.getTimestampType() != ColumnType.DATE) {
-                throw e;
-            }
+            return ofLiteral(MicrosTimestampDriver.INSTANCE.parseFloorLiteral(text), ColumnType.TIMESTAMP_MICRO);
+        } catch (NumericException ignore) {
         }
-        return of(driver.parseImplicitCast(text), ColumnType.DATE);
+        return of(driver.parseImplicitCast(text), driver.getTimestampType());
+    }
+
+    private ComparedInstant ofLiteral(long value, int type) {
+        of(value, type);
+        isLiteral = true;
+        return this;
     }
 
     /**

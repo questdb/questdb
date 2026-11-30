@@ -280,8 +280,12 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 assertElementIntervals(in.argumentAt(1), ColumnType.TIMESTAMP_MICRO, 1_705_276_800_000_000L, 1_705_280_399_999_999L);
                 // a timestamp is a point, which the list compares as a value
                 Assert.assertNull(((ConstantExpression) in.argumentAt(2)).getIntervalSearch());
-                // folded text over a TIMESTAMP key reads a number as epoch microseconds
-                assertElementIntervals(in.argumentAt(3), ColumnType.TIMESTAMP_MICRO, 1_704_844_800_000_000L, 1_704_844_800_000_000L);
+                // folded text over a TIMESTAMP key reads a number as epoch microseconds, as a comparison with a TIMESTAMP
+                // reads it: a point, which the list compares as a value
+                final ConstantExpression folded = (ConstantExpression) in.argumentAt(3);
+                Assert.assertNull(folded.getIntervalSearch());
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, folded.getDataType());
+                Assert.assertEquals(1_704_844_800_000_000L, folded.getLongValue());
 
                 // a string literal over a TIMESTAMP key reads a number as no interval, and fails at the element
                 arguments.setQuick(3, constant("'1704844800000000'", 31));

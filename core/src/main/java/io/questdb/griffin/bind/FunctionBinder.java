@@ -88,6 +88,7 @@ import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -125,6 +126,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private final ObjList<CanonicalTimestampConstant> canonicalTimestamps = new ObjList<>();
     // the comparison constant a canonicalization reads, see readTemporalConstant()
     private final ComparedInstant comparedInstant = new ComparedInstant();
+    // the indexes of the comparison's text constants that spell no timestamp literal, see readTemporalConstant()
+    private final BitSet implicitFormTexts = new BitSet();
     private final SqlCompilerImpl compiler;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final BindContext ctx;
@@ -1217,6 +1220,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private Function canonicalizeTemporalComparison(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
                                                     IntList positions, int position) throws SqlException {
         canonicalTimestampCount = 0;
+        implicitFormTexts.clear();
         final int count = args == null ? 0 : args.size();
         if (SqlKeywords.isInKeyword(operator) && (count > 2 || count == 2 && !isCaseText(args.getQuick(1).getType()))) {
             return canonicalizeTemporalIn(args, positions);
@@ -1810,12 +1814,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Whether text compared with values of the driver's type spells an instant, see {@link ComparedInstant#ofText}.
+     * Whether text spells a timestamp literal, see {@link ComparedInstant#isLiteral}, which an IN list element reads as
+     * an instant; the list reads other text, an epoch number included, as intervals, see {@link IntervalSearch}.
      */
-    private boolean isInstantText(TimestampDriver driver, CharSequence text) {
+    private boolean isLiteralText(TimestampDriver driver, CharSequence text) {
         try {
-            comparedInstant.ofText(driver, text);
-            return true;
+            return comparedInstant.ofText(driver, text).isLiteral();
         } catch (NumericException e) {
             return false;
         }
@@ -2041,17 +2045,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return false;
     }
 
-    private void replaceExactTemporalConstant(ObjList<Function> args, int index, int operandType, TimestampDriver driver) throws NumericException {
-        final ComparedInstant constant = readTemporalConstant(args, index, driver);
-        if (constant.getValue() != Numbers.LONG_NULL && driver.isExactFrom(constant.getValue(), constant.getType())) {
-            replaceTemporalConstant(args, index, constant.getCeil(driver), operandType, true);
-        }
-    }
-
     /**
      * Replaces a comparison constant by its value at {@code type}, the operand's precision or the finer one a single
-     * BETWEEN bound keeps. An exact text literal keeps its text, which normalization attaches to the converted constant;
-     * a rounded one loses it, because the text no longer spells the value.
+     * BETWEEN bound keeps. An exact text literal keeps its text, which normalization attaches to the converted constant,
+     * and which consumers read at their own precision; a rounded one loses it, because the text no longer spells the
+     * value, and so does text that spells no timestamp literal, such as an epoch number, which spells its instant only
+     * in the operand's unit, see {@link #readTemporalConstant}.
      */
     private void replaceTemporalConstant(ObjList<Function> args, int index, long value, int type, boolean isExact) {
         final Function replacement = type == ColumnType.DATE ? DateConstant.newInstance(value)
@@ -2059,7 +2058,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         Misc.free(args.getQuick(index));
         args.setQuick(index, replacement);
         final BoundExpression argument = arguments.getQuick(index);
-        if (!isExact || literalText(argument) == null) {
+        if (!isExact || literalText(argument) == null || implicitFormTexts.get(index)) {
             arguments.setQuick(index, constant(replacement, argument.getPosition()).markLiteral()
                     .withAdministrativeFact(RequirementFact.firstAdministrative(argument)));
         }
@@ -2230,7 +2229,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * Reads the comparison constant at {@code index}, a TIMESTAMP or DATE constant or constant text, see
      * {@link #isInConstant}, as the instant it spells for a comparison with values of the driver's type: text by the rule
      * a comparison reads text by, see {@link ComparedInstant#ofText}, NULL text as NULL, and any other constant as its
-     * value at its own type.
+     * value at its own type. It records text that spells no timestamp literal, see {@link ComparedInstant#isLiteral}.
      *
      * @throws NumericException when the text spells no instant
      */
@@ -2239,7 +2238,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final int type = constant.getType();
         final CharSequence text = literalText(arguments.getQuick(index));
         if (text != null) {
-            return comparedInstant.ofText(driver, text);
+            if (!comparedInstant.ofText(driver, text).isLiteral()) {
+                implicitFormTexts.set(index);
+            }
+            return comparedInstant;
         }
         return isCaseText(type) ? comparedInstant.ofNull(driver)
                 : comparedInstant.of(type == ColumnType.DATE ? constant.getDate(null) : constant.getTimestamp(null), type);
@@ -2476,12 +2478,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     /**
      * Raises, where the call binds, the error of TIMESTAMP text that converts neither to a timestamp nor, where
      * the call reads intervals, to an interval: a SYMBOL constant that the equality with a TIMESTAMP receives as a
-     * SYMBOL and reads by the implicit cast, see {@link io.questdb.griffin.engine.functions.eq.EqSymTimestampFunctionFactory},
-     * and a text element of an IN list over a TIMESTAMP or DATE key, first to last; a comparison reads any other
-     * constant text where it canonicalizes it, see {@link #readComparedConstant}. It parses a text element that spells intervals once and
-     * attaches the intervals to it, see {@link #attachIntervalSearch}, so the factory and interval extraction read
-     * them. {@link #createFunction} parses the text of a single-interval IN once, and {@link IntervalSearch#parse}
-     * raises its error.
+     * SYMBOL and reads by the rule a comparison reads text by, see
+     * {@link io.questdb.griffin.engine.functions.eq.EqSymTimestampFunctionFactory}, and a text element of an IN list over
+     * a TIMESTAMP or DATE key, first to last; a comparison reads any other constant text where it canonicalizes it, see
+     * {@link #readComparedConstant}. It parses a text element that spells intervals once and attaches the intervals to
+     * it, see {@link #attachIntervalSearch}, so the factory and interval extraction read them. {@link #createFunction}
+     * parses the text of a single-interval IN once, and {@link IntervalSearch#parse} raises its error.
      */
     private void validateTimestampText(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
                                        SqlExecutionContext executionContext) throws SqlException {
@@ -2493,9 +2495,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 if (symbol.getType() == ColumnType.SYMBOL && symbol.isConstant() && ColumnType.tagOf(timestampType) == ColumnType.TIMESTAMP
                         && overload.getFactory().getComparedTimestampIndex(i) < 0) {
                     final CharSequence text = literalText(arguments.getQuick(i));
+                    final TimestampDriver driver = ComparedInstant.getDriver(timestampType);
                     try {
-                        ColumnType.getTimestampDriver(timestampType).implicitCast(text, ColumnType.SYMBOL);
-                    } catch (ImplicitCastException e) {
+                        comparedInstant.ofText(driver, text).getCeil(driver);
+                    } catch (NumericException | ImplicitCastException e) {
                         throw timestampTextError(operator, i, text, arguments.getQuick(i).getPosition());
                     }
                 }
@@ -2515,7 +2518,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;
-            if (text != null && !isInstantText(driver, text)) {
+            if (text != null && !isLiteralText(driver, text)) {
                 final boolean isStringLiteral = ((ConstantExpression) argument).isStringLiteral();
                 final IntervalSearch search = IntervalSearch.parseElement(keyType, executionContext.getCairoEngine().getConfiguration(),
                         text, isStringLiteral);
