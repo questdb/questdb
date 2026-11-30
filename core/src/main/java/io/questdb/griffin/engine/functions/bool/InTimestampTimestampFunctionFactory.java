@@ -478,6 +478,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
      */
     private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction {
         private final CairoConfiguration configuration;
+        private final ComparedInstant instant = new ComparedInstant();
         private final LongList intervals = new LongList();
         private final int keyType;
         private final Function left;
@@ -496,7 +497,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             intervals.clear();
             try {
                 // we are ignoring exception contents here, so we do not need the exact position
-                IntervalSearch.parseIntervals(keyType, configuration, right.getStrA(rec), false, 0, intervals, sink);
+                IntervalSearch.parseIntervals(keyType, configuration, right.getStrA(rec), 0, instant, intervals, sink);
             } catch (SqlException e) {
                 return negated;
             }
@@ -633,6 +634,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
     private static class InTimestampRuntimeConstIntervalFunction extends NegatableBooleanFunction
             implements BinaryFunction {
+        private final ComparedInstant instant = new ComparedInstant();
         private final Function intervalFunc;
         private final int intervalFuncPos;
         private final LongList intervals = new LongList();
@@ -683,14 +685,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 case ColumnType.VARCHAR:
                     final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
                     try {
-                        IntervalSearch.parseIntervals(keyType, configuration, intervalFunc.getStrA(null), false, intervalFuncPos, intervals, sink);
+                        IntervalSearch.parseIntervals(keyType, configuration, intervalFunc.getStrA(null), intervalFuncPos, instant, intervals, sink);
                     } catch (SqlException e) {
                         if (!isLenient) {
                             throw e;
                         }
                         // text that spells no interval searches what NULL text does
                         intervals.clear();
-                        IntervalSearch.parseIntervals(keyType, configuration, null, false, intervalFuncPos, intervals, sink);
+                        IntervalSearch.parseIntervals(keyType, configuration, null, intervalFuncPos, instant, intervals, sink);
                     }
                     break;
                 default:
@@ -802,7 +804,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
          * @throws SqlException at {@code position} when the text spells neither
          */
         boolean read(int keyType, CairoConfiguration configuration, @Nullable CharSequence text, int position, LongList out) throws SqlException {
-            if (IntervalSearch.parseElement(keyType, configuration, text, false, position, instant, out, sink)) {
+            if (IntervalSearch.parseElement(keyType, configuration, text, position, instant, out, sink)) {
                 IntervalSearch.addInstant(keyType, instant, out);
                 return false;
             }

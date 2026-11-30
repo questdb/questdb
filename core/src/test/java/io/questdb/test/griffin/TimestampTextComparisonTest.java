@@ -430,16 +430,52 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInEpochLiteral() throws Exception {
+    public void testInEpochAndZoneLiteralsReadAsComparisons() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            for (String table : TABLES) {
-                assertError(table, "ts IN '1583077401000000'", 6, "Invalid date: 1583077401000000");
-                assertError(table, "ts IN ('1583077401000000')", 7, "Invalid date: 1583077401000000");
-                assertError(table, "ts NOT IN '1583077401000000'", 10, "Invalid date: 1583077401000000");
-                assertError(table, "t2 IN '1583077401000000'", 6, "Invalid date: 1583077401000000");
-                assertError(table, "t2 IN ('1583077401000000')", 7, "Invalid date: 1583077401000000");
-                assertError(table, "ts IN ('1583077401000000', '2024')", 7, "Invalid date");
+            execute("CREATE TABLE xd (d DATE, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO xd VALUES ('2024-01-10', '2024-01-10', 1), ('2024-01-11', '2024-01-11', 2), (NULL, '2024-01-12', 3)");
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode = SqlJitMode.JIT_MODE_DISABLED; mode >= SqlJitMode.JIT_MODE_ENABLED; mode--) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String table : TABLES) {
+                        // the instant of v = 1, 2024-01-10, as an epoch number in the unit of the table's timestamps, and the
+                        // instant of v = 2 as a PostgreSQL date with a zone name
+                        final String epoch = table.equals("x") ? "1704844800000000" : "1704844800000000000";
+                        final String zone = "2024-01-31 23:00:00UTC";
+                        for (String key : new String[]{"ts", "t2"}) {
+                            // the IN, the comparisons it reads its text as, and the rows
+                            final String[][] cases = {
+                                    {"? IN '" + epoch + "'", "? = '" + epoch + "'", "v\n1\n"},
+                                    {"? IN ('" + epoch + "')", "? = '" + epoch + "'", "v\n1\n"},
+                                    {"? NOT IN '" + epoch + "'", "? != '" + epoch + "'", "v\n2\n3\n4\n5\n"},
+                                    {"? IN ('" + epoch + "', '2024-03')", "? = '" + epoch + "' OR ? = '2024-03-01'", "v\n1\n4\n"},
+                                    {"? IN '" + zone + "'", "? = '" + zone + "'", "v\n2\n"},
+                                    {"? IN ('" + zone + "', '" + epoch + "')", "? = '" + zone + "' OR ? = '" + epoch + "'", "v\n1\n2\n"},
+                                    {"? NOT IN ('" + zone + "', '" + epoch + "')", "? != '" + zone + "' AND ? != '" + epoch + "'", "v\n3\n4\n5\n"}
+                            };
+                            for (String[] c : cases) {
+                                final String sql = "SELECT v FROM " + table + " WHERE " + c[0].replace("?", key);
+                                assertQuery(sql).noLeakCheck().returns(c[2]);
+                                assertSqlCursors("SELECT v FROM " + table + " WHERE " + c[1].replace("?", key), sql);
+                            }
+                        }
+                    }
+                    // over a DATE, an epoch number reads in milliseconds and a zone date reads as the DATE it spells
+                    final String[][] dates = {
+                            {"d IN '2024-01-11 UTC'", "d = '2024-01-11 UTC'", "v\n2\n"},
+                            {"d IN ('2024-01-11 UTC', '1704844800000')", "d = '2024-01-11 UTC' OR d = '1704844800000'", "v\n1\n2\n"},
+                            {"d NOT IN ('2024-01-11 UTC')", "d != '2024-01-11 UTC'", "v\n1\n3\n"}
+                    };
+                    for (String[] c : dates) {
+                        final String sql = "SELECT v FROM xd WHERE " + c[0];
+                        assertQuery(sql).noLeakCheck().returns(c[2]);
+                        assertSqlCursors("SELECT v FROM xd WHERE " + c[1], sql);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
             }
         });
     }

@@ -1106,11 +1106,9 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
 
     /**
      * {@link #assertModelBinds(String, int[], long[], long, long, boolean)} for {@code text} that spells the instant
-     * {@code c}. The IN predicates run only for text that spells the timestamp literal of {@code c}: an IN list reads
-     * other text as intervals, see {@link io.questdb.griffin.model.IntervalSearch}.
+     * {@code c}, which an IN reads as a comparison does, alone after IN too.
      */
     private void assertModelBinds(String set, int[] ids, long[] values, long c, String text, long other, boolean isFormatted) throws Exception {
-        final boolean isLiteral = c == Numbers.LONG_NULL || text.equals(nanos(c).substring(1, 31));
         final String[] predicates = {
                 "c = $1", "c != $1", "c < $1", "c <= $1", "c > $1", "c >= $1", "$1 < c", "NOT c < $1",
                 "c BETWEEN $1 AND $2", "c BETWEEN $2 AND $1", "c NOT BETWEEN $1 AND $2", "c IN ($1, $2)", "c NOT IN ($2, $1)", "c IN $1"
@@ -1150,9 +1148,6 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 bindVariableService.setVarchar(1, new Utf8String(otherText));
             }
             for (int i = 0; i < predicates.length; i++) {
-                if (!isLiteral && predicates[i].contains(" IN ")) {
-                    continue;
-                }
                 final String predicate = isFormatted
                         ? predicates[i].replace("$1", "to_str($1" + format).replace("$2", "to_str($2" + format)
                         : predicates[i];

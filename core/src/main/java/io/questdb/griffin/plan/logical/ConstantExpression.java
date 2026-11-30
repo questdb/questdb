@@ -247,8 +247,7 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
-     * A string literal spelled in SQL as itself rather than folded from an expression, which interval text over a
-     * TIMESTAMP key reads by the epoch rule of {@link IntervalSearch#isEpochAllowed}.
+     * A string literal spelled in SQL as itself rather than folded from an expression.
      */
     public boolean isStringLiteral() {
         return isQuotedLiteral() && getDataType() == ColumnType.STRING;

@@ -1353,10 +1353,13 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
                 memberIntervals.clear();
                 if (!IntervalSearch.parseElement(keyType, sqlExecutionContext.getCairoEngine().getConfiguration(), text.getText(),
-                        text.isStringLiteral(), text.getPosition(), comparedInstant, memberIntervals, memberSink)) {
+                        text.getPosition(), comparedInstant, memberIntervals, memberSink)) {
                     attachIntervalSearch(args, i, IntervalSearch.ofElement(keyType, memberIntervals));
                     isMatchable |= memberIntervals.size() > 0;
                     continue;
+                }
+                if (!comparedInstant.isLiteral()) {
+                    implicitFormTexts.set(i);
                 }
                 instant = comparedInstant;
             } else if (isTemporalType(type)) {
@@ -1600,7 +1603,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     }
                 } else {
                     intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
-                            args.getQuick(1).getStrA(null), text.isStringLiteral(), positions.getQuick(1));
+                            args.getQuick(1).getStrA(null), positions.getQuick(1));
                 }
                 if (intervalSearch == null) {
                     folded = BooleanConstant.FALSE;

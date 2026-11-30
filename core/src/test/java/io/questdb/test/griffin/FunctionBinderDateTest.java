@@ -354,15 +354,17 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, folded.getDataType());
                 Assert.assertEquals(1_704_844_800_000_000L, folded.getLongValue());
 
-                // a string literal over a TIMESTAMP key reads a number as no interval, and fails at the element
+                // so does a string literal, and the point it spells keeps no text, which a consumer would read at another
+                // precision
                 arguments.setQuick(3, constant("'1704844800000000'", 31));
-                try {
-                    binder.bind(call("in", arguments), input, null, sqlExecutionContext);
-                    Assert.fail();
-                } catch (SqlException e) {
-                    Assert.assertEquals(31, e.getPosition());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
-                }
+                final FunctionExpression literal = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                final ConstantExpression epochLiteral = (ConstantExpression) literal.argumentAt(3);
+                Assert.assertNull(epochLiteral.getIntervalSearch());
+                Assert.assertNull(epochLiteral.getTimestampText());
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, epochLiteral.getDataType());
+                Assert.assertEquals(1_704_844_800_000_000L, epochLiteral.getLongValue());
+                // a timestamp literal keeps its text
+                Assert.assertEquals("2024-03-01", ((ConstantExpression) literal.argumentAt(2)).getTimestampText().toString());
 
                 // text over a DATE key reads a number as epoch milliseconds, as a comparison with a DATE reads it: a point,
                 // which the list compares as a value

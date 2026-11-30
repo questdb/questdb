@@ -805,40 +805,18 @@ public final class IntervalUtils {
             StringSink sink,
             long nowTimestamp
     ) throws SqlException {
-        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, true, timestampDriver.getTimestampType());
+        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, timestampDriver.getTimestampType());
     }
 
     /**
-     * Parses a TICK interval expression as {@link #parseTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int, LongList, StringSink)}
-     * does, deciding whether the text may spell an epoch number and in which unit. A number reads as an epoch only when
-     * it is the whole text and neither a date nor an interval, so the inner range of a quoted token never does. With
-     * {@code isEpochAllowed} false the text, read in place, never does either, which is how interval extraction reads
-     * a string literal; text that a day filter, a bracket expansion or a date list rebuilds reads as an epoch either
-     * way, as it does there. Every epoch the text spells reads in the unit of {@code epochType}.
+     * Parses a TICK interval expression with a custom "now" as
+     * {@link #parseTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int, LongList, StringSink, long)}
+     * does, reading every epoch number the text spells in the unit of {@code epochType}. A number reads as an epoch only
+     * when it is the whole text, as written or as a day filter, a bracket expansion or a date list rebuilds it, and
+     * neither a date nor an interval, so the inner range of a quoted token never does.
      *
-     * @param isEpochAllowed whether the text, read in place, may spell an epoch number
-     * @param epochType      the type whose unit an epoch number spells: the driver's timestamp type, or DATE for
-     *                       milliseconds
-     */
-    public static void parseTickExpr(
-            TimestampDriver timestampDriver,
-            CairoConfiguration configuration,
-            CharSequence seq,
-            int lo,
-            int lim,
-            int position,
-            LongList out,
-            StringSink sink,
-            boolean isEpochAllowed,
-            int epochType
-    ) throws SqlException {
-        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, timestampDriver.getTicks(), isEpochAllowed, epochType);
-    }
-
-    /**
-     * Parses a TICK interval expression with a custom "now", deciding whether the text may spell an epoch number and in
-     * which unit, see
-     * {@link #parseTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int, LongList, StringSink, boolean, int)}.
+     * @param epochType the type whose unit an epoch number spells: the driver's timestamp type, or DATE for
+     *                  milliseconds
      */
     public static void parseTickExpr(
             TimestampDriver timestampDriver,
@@ -850,13 +828,12 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             long nowTimestamp,
-            boolean isEpochAllowed,
             int epochType
     ) throws SqlException {
         assert configuration.getSqlIntervalMaxIntervalsAfterMerge() > configuration.getSqlIntervalIncrementalMergeThreshold()
                 : "sqlIntervalMaxIntervalsAfterMerge must be greater than sqlIntervalIncrementalMergeThreshold";
         if (hasSubPrecisionDigits(timestampDriver, seq, lo, lim)) {
-            parseSubPrecisionTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, isEpochAllowed, epochType);
+            parseSubPrecisionTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, epochType);
             return;
         }
         // Skip leading whitespace
@@ -904,7 +881,6 @@ public final class IntervalUtils {
             effectiveSeqLo = 0;
             effectiveSeqLim = sink.length();
         }
-        final int effectiveEpochType = isEpochAllowed || effectiveSeq != seq ? epochType : ColumnType.UNDEFINED;
 
         // Check if this is a date list (starts with '[')
         // A date list looks like: [date1,date2,...] or [date1,date2,...]T09:30;1h
@@ -1136,18 +1112,18 @@ public final class IntervalUtils {
                 // Parse without duration - use dateLim which excludes the duration suffix
                 if (tzMarkerPos >= 0) {
                     // Reconstruct without timezone and without duration
-                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, tzMarkerPos, position, out, IntervalOperation.INTERSECT, effectiveEpochType);
+                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, tzMarkerPos, position, out, IntervalOperation.INTERSECT, epochType);
                 } else {
-                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, dateLim, position, out, IntervalOperation.INTERSECT, effectiveEpochType);
+                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, dateLim, position, out, IntervalOperation.INTERSECT, epochType);
                 }
             } else if (tzMarkerPos >= 0 && semicolonPos >= 0) {
                 // Parse from reconstructed tzSink
                 parseIntervalSuffix(timestampDriver, tzSink, 0, effectiveLim, position, out, IntervalOperation.INTERSECT, epochType);
             } else if (tzMarkerPos >= 0) {
                 // No semicolon, just truncate at timezone marker
-                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveLim, position, out, IntervalOperation.INTERSECT, effectiveEpochType);
+                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveLim, position, out, IntervalOperation.INTERSECT, epochType);
             } else {
-                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveSeqLim, position, out, IntervalOperation.INTERSECT, effectiveEpochType);
+                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveSeqLim, position, out, IntervalOperation.INTERSECT, epochType);
             }
             applyLastEncodedInterval(timestampDriver, out);
             // Day filter applies BEFORE timezone conversion (based on local time)
@@ -4583,8 +4559,7 @@ public final class IntervalUtils {
         applyLastEncodedInterval(timestampDriver, out);
     }
 
-    // epochType: the type whose unit a whole text that spells a number reads in, as an epoch, or UNDEFINED when the
-    // text reads no epoch
+    // epochType: the type whose unit a whole text that spells a number reads in, as an epoch
     private static void parseIntervalSuffix(
             TimestampDriver timestampDriver,
             CharSequence seq,
@@ -4626,7 +4601,7 @@ public final class IntervalUtils {
                     encodeInterval(timestamp, timestamp, operation, out);
                     break;
                 } catch (NumericException e) {
-                    if (epochType != ColumnType.UNDEFINED && lo == 0 && lim == seq.length()) {
+                    if (lo == 0 && lim == seq.length()) {
                         try {
                             final long timestamp = timestampDriver.ceilFrom(Numbers.parseLong(seq, lo, lim), epochType);
                             encodeInterval(timestamp, timestamp, operation, out);
@@ -4868,13 +4843,12 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             long nowTimestamp,
-            boolean isEpochAllowed,
             int epochType
     ) throws SqlException {
         final int outSize = out.size();
         final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
         parseTickExpr(nanos, configuration, seq, lo, lim, position, out, sink,
-                nanos.from(nowTimestamp, timestampDriver.getTimestampType()), isEpochAllowed, epochType);
+                nanos.from(nowTimestamp, timestampDriver.getTimestampType()), epochType);
         int write = outSize;
         for (int read = outSize, n = out.size(); read < n; read += 2) {
             final long ceil = timestampDriver.ceilFrom(out.getQuick(read), ColumnType.TIMESTAMP_NANO);

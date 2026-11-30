@@ -139,16 +139,55 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     {"'2024-01-10'::TIMESTAMP", "t", "IN ('2024-01-[09..10]', '2023')"},
                     {"'2024-01-10'::TIMESTAMP", "t", "IN ('2024-01-10T00:00:00.0000001', '2023')"},
                     {"'2024-01-10'::TIMESTAMP_NS", "n", "IN ('2024-01-10T00:00:00.000000000', '2023')"},
-                    {"'2024-01-10'::TIMESTAMP_NS", "n", "NOT IN '2024-01-10;1s'"}
+                    {"'2024-01-10'::TIMESTAMP_NS", "n", "NOT IN '2024-01-10;1s'"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN '1704844800000000'"},
+                    {"'2024-01-10'::TIMESTAMP_NS", "n", "IN ('1704844800000000000', '2023')"},
+                    {"'2024-01-10'::TIMESTAMP", "t", "IN '2024-01-10 UTC'"}
             };
-            final String[] expected = {"true", "true", "true", "true", "false", "true", "true", "false", "true", "false", "true", "false"};
+            final String[] expected = {"true", "true", "true", "true", "false", "true", "true", "false", "true", "false", "true", "false", "true", "true", "true"};
             for (int i = 0; i < cases.length; i++) {
                 assertQuery("SELECT " + cases[i][0] + " " + cases[i][2] + " AS v").noLeakCheck().expectSize().returns("v\n" + expected[i] + "\n");
                 assertSqlCursors("SELECT " + cases[i][1] + " " + cases[i][2] + " AS v FROM x", "SELECT " + cases[i][0] + " " + cases[i][2] + " AS v");
             }
-            // a string literal over a TIMESTAMP spells no epoch, for a constant key as for a column
-            assertQuery("SELECT '2024-01-10'::TIMESTAMP IN '1704844800000000'").noLeakCheck().fails(34, "Invalid date: 1704844800000000");
-            assertQuery("SELECT t IN '1704844800000000' FROM x").noLeakCheck().fails(12, "Invalid date: 1704844800000000");
+        });
+    }
+
+    @Test
+    public void testEpochAndZoneTextVaryingByRowReadsAsComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            // the text of each row: an epoch number in the unit of each key, and a PostgreSQL date with a zone name; the
+            // first row's text spells its instant, the second row's an instant a step later, the third row's is NULL
+            execute("CREATE TABLE r (id INT, t TIMESTAMP, n TIMESTAMP_NS, d DATE, et STRING, en VARCHAR, ed SYMBOL, z STRING)");
+            execute("""
+                    INSERT INTO r VALUES
+                        (1, '2024-01-10', '2024-01-10', '2024-01-10', '1704844800000000', '1704844800000000000', '1704844800000', '2024-01-10 UTC'),
+                        (2, '2024-01-10', '2024-01-10', '2024-01-10', '1704844800000001', '1704844800000000001', '1704844800001', '2024-01-11 UTC'),
+                        (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                    """);
+            final String[][] keys = {{"t", "et"}, {"n", "en"}, {"d", "ed"}, {"t", "z"}, {"n", "z"}, {"d", "z"}};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] key : keys) {
+                        // the IN, the comparison it reads the text as, and the ids: NULL text matches a NULL key, as
+                        // NULL equals NULL
+                        final String[][] cases = {
+                                {"? IN #", "? = #", "id\n1\n3\n"},
+                                {"? IN (#, '1999')", "? = # OR ? = '1999'", "id\n1\n3\n"},
+                                {"? NOT IN #", "? != #", "id\n2\n"},
+                                {"? NOT IN (#, '1999')", "? != # AND ? != '1999'", "id\n2\n"}
+                        };
+                        for (String[] c : cases) {
+                            final String sql = "SELECT id FROM r WHERE " + c[0].replace("?", key[0]).replace("#", key[1]) + " ORDER BY id";
+                            assertQuery(sql).noLeakCheck().returns(c[2]);
+                            assertSqlCursors("SELECT id FROM r WHERE " + c[1].replace("?", key[0]).replace("#", key[1]) + " ORDER BY id", sql);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
         });
     }
 
@@ -715,7 +754,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             };
             final String[] listIds = {"", "1,2", "1,4", "3", "1,2,3,4"};
             // the text a parameter binds: an instant, NULL, intervals, a month, which in a list is the instant it starts at, a
-            // day filter, an epoch number in the column's unit, and, over a DATE, a PostgreSQL date with a zone name
+            // day filter, an epoch number in the column's unit, and a PostgreSQL date with a zone name
             final String[] parameterTypes = {"STRING", "VARCHAR", "NULL", "INTERVAL", "MONTH", "DAY_FILTER", "EPOCH", "ZONE"};
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
@@ -724,9 +763,6 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     for (String column : new String[]{"d", "t", "n", "ts"}) {
                         for (int i = 0; i < lists.length; i++) {
                             for (String parameterType : parameterTypes) {
-                                if (parameterType.equals("ZONE") && !column.equals("d")) {
-                                    continue;
-                                }
                                 // the parameter, the literal it stands for, and the id it keeps
                                 bindVariableService.clear();
                                 final String literal;
@@ -758,14 +794,14 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         parameterId = "5";
                                     }
                                     case "EPOCH" -> {
-                                        // 2024-04-02T10:00:00Z; a string literal over a TIMESTAMP spells no epoch, folded text does
+                                        // 2024-04-02T10:00:00Z
                                         final String epoch = switch (column) {
                                             case "d" -> "1712052000000";
                                             case "n" -> "1712052000000000000";
                                             default -> "1712052000000000";
                                         };
                                         bindVariableService.setStr(0, epoch);
-                                        literal = "'" + epoch + "'::VARCHAR";
+                                        literal = "'" + epoch + "'";
                                         parameterId = "5";
                                     }
                                     case "ZONE" -> {
