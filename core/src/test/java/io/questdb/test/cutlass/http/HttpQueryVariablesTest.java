@@ -24,14 +24,19 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.processors.ExportQueryProcessor;
 import io.questdb.cutlass.http.processors.JsonQueryProcessorState;
 import io.questdb.cutlass.http.processors.SqlValidationProcessorState;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.log.LogFactory;
+import io.questdb.network.PlainSocketFactory;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
@@ -40,6 +45,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -737,6 +743,37 @@ public class HttpQueryVariablesTest extends AbstractTest {
                     null
             );
         }));
+    }
+
+    @Test
+    public void testRequestEndClearsVariables() throws Exception {
+        // The log lines of a statement show the variables its connection's context carries. /exec,
+        // /exp and SQL validation set them for each request, but a QWP egress query does not, on the
+        // same connection or on a later one that takes the context from the pool. So the end of each
+        // request clears them, and so does the return of the context to the pool.
+        TestUtils.assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration cairoConfiguration = new DefaultTestCairoConfiguration(root);
+            try (
+                    CairoEngine engine = new CairoEngine(cairoConfiguration);
+                    HttpConnectionContext context = new HttpConnectionContext(
+                            new DefaultHttpServerConfiguration(cairoConfiguration),
+                            PlainSocketFactory.INSTANCE
+                    )
+            ) {
+                final SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, 1);
+                sqlExecutionContext.setRequestVariables("@a := 1");
+                TestUtils.assertEquals("@a := 1", sqlExecutionContext.getRequestVariables());
+                // the request ends, and the connection reads the next one
+                context.reset();
+                Assert.assertNull(context.getOrCreateSqlExecutionContext(engine, 1).getRequestVariables());
+
+                sqlExecutionContext.setRequestVariables("@b := 2");
+                TestUtils.assertEquals("@b := 2", sqlExecutionContext.getRequestVariables());
+                // the connection ends, and its context goes back to the pool for the next one
+                context.clear();
+                Assert.assertNull(context.getOrCreateSqlExecutionContext(engine, 1).getRequestVariables());
+            }
+        });
     }
 
     @Test

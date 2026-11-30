@@ -811,19 +811,6 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.queryFutureUpdateListener = listener != null ? listener : QueryFutureUpdateListener.EMPTY;
     }
 
-    /**
-     * Sets the variables the client declared outside the text of the statement it sent, and that
-     * text, or {@code null} for both without variables, see {@link #getQueryVariables()}. Empty
-     * variables declare none as well, with or without the text. The parser reads them only
-     * where it parses that text, not in the other SQL a compile of it parses, such as a stored
-     * definition. The caller sets them around the compiles of the text and clears them after, so
-     * they never reach another statement on the connection.
-     */
-    public void setQueryVariables(@Nullable CharSequence queryVariables, @Nullable CharSequence sqlText) {
-        this.queryVariables = queryVariables;
-        this.queryVariablesSqlText = sqlText;
-    }
-
     @Override
     public void setParallelFilterEnabled(boolean parallelFilterEnabled) {
         this.parallelFilterEnabled = parallelFilterEnabled;
@@ -862,6 +849,19 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setParallelWindowJoinEnabled(boolean parallelWindowJoinEnabled) {
         this.parallelWindowJoinEnabled = parallelWindowJoinEnabled;
+    }
+
+    /**
+     * Sets the variables the client declared outside the text of the statement it sent, and that
+     * text, or {@code null} for both without variables, see {@link #getQueryVariables()}. Empty
+     * variables declare none as well, with or without the text. The parser reads them only
+     * where it parses that text, not in the other SQL a compile of it parses, such as a stored
+     * definition. The caller sets them around the compiles of the text and clears them after, so
+     * they never reach another statement on the connection.
+     */
+    public void setQueryVariables(@Nullable CharSequence queryVariables, @Nullable CharSequence sqlText) {
+        this.queryVariables = queryVariables;
+        this.queryVariablesSqlText = sqlText;
     }
 
     @Override
