@@ -46,7 +46,7 @@ public class SymbolConstant extends SymbolFunction implements ConstantFunction {
         this(value, index, true);
     }
 
-    private SymbolConstant(CharSequence value, int index, boolean isSqlLiteral) {
+    protected SymbolConstant(CharSequence value, int index, boolean isSqlLiteral) {
         if (value == null) {
             this.value = null;
             this.utf8Value = null;

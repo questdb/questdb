@@ -30,11 +30,13 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastDateToTimestampFunctionFactory;
@@ -63,6 +65,14 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
         return "between(NNN)";
     }
 
+    /**
+     * Both bounds read as bounds BETWEEN takes in either order.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return TemporalReading.SYMMETRIC;
+    }
+
     @Override
     public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
         final Function fromFn = args.getQuick(1);
@@ -71,14 +81,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                 || fromFn.getTimestamp(null) != Numbers.LONG_NULL && toFn.getTimestamp(null) != Numbers.LONG_NULL;
     }
 
-    /**
-     * A finer lower bound reads as the first operand value not before it, a finer upper bound as the last one not after
-     * it.
-     */
-    @Override
-    public boolean isTimestampRoundedUp(int index) {
-        return index == 1;
-    }
 
     @Override
     public Function newInstance(
@@ -127,13 +129,18 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                     driver.betweenHi(fromTimestamp, fromType, toTimestamp, toType)
             );
         }
-        if (fromFn instanceof TimestampTextRuntimeConstFunction || toFn instanceof TimestampTextRuntimeConstFunction) {
-            return new TextBoundFunction(arg, fromFn, toFn, driver, fromType, toType);
+        if (isFixed(fromFn) || isFixed(toFn)) {
+            return new FixedBoundFunction(arg, fromFn, toFn, driver, fromType, toType);
         }
         if (fromType == argType && toType == argType) {
             return new VarBetweenFunction(arg, fromFn, toFn, driver, fromType, toType);
         }
         return new ConvertFunction(arg, fromFn, toFn, driver, fromType, toType);
+    }
+
+    // a bound the function reads once per cursor
+    private static boolean isFixed(Function bound) {
+        return bound.isConstant() || bound.isRuntimeConstant();
     }
 
     private static class ConstFunc extends BooleanFunction implements UnaryFunction {
@@ -195,17 +202,23 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Compares with text bounds at the argument's precision: each bound rounds inward, the text ones as
-     * {@link TimestampTextRuntimeConstFunction} converts them.
+     * Compares with bounds of which at least one is constant or runtime constant, which it reads once per cursor at
+     * the argument's precision, each rounded inward from its ceiling to its value, see
+     * {@link Function#getTimestampCeil}: runtime-constant text reads as a bound BETWEEN takes in either order. It reads
+     * the other bound on every row.
      */
-    private static class TextBoundFunction extends VarBetweenFunction {
-        private final TimestampTextRuntimeConstFunction fromText;
-        private final TimestampTextRuntimeConstFunction toText;
+    private static class FixedBoundFunction extends VarBetweenFunction {
+        private final boolean isFromFixed;
+        private final boolean isToFixed;
+        private long fromCeil;
+        private long fromFloor;
+        private long toCeil;
+        private long toFloor;
 
-        public TextBoundFunction(Function left, Function from, Function to, TimestampDriver driver, int fromType, int toType) {
+        public FixedBoundFunction(Function left, Function from, Function to, TimestampDriver driver, int fromType, int toType) {
             super(left, from, to, driver, fromType, toType);
-            this.fromText = from instanceof TimestampTextRuntimeConstFunction text ? text : null;
-            this.toText = to instanceof TimestampTextRuntimeConstFunction text ? text : null;
+            this.isFromFixed = isFixed(from);
+            this.isToFixed = isFixed(to);
         }
 
         @Override
@@ -214,17 +227,39 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             if (value == Numbers.LONG_NULL) {
                 return false;
             }
-            final long fromCeil = fromText != null ? fromText.getCeil() : driver.ceilFrom(from.getTimestamp(rec), fromType);
-            if (fromCeil == Numbers.LONG_NULL) {
+            long lo = fromCeil;
+            long hi = fromFloor;
+            if (!isFromFixed) {
+                final long fromTs = from.getTimestamp(rec);
+                lo = driver.ceilFrom(fromTs, fromType);
+                hi = driver.floorFrom(fromTs, fromType);
+            }
+            long toLo = toCeil;
+            long toHi = toFloor;
+            if (!isToFixed) {
+                final long toTs = to.getTimestamp(rec);
+                toLo = driver.ceilFrom(toTs, toType);
+                toHi = driver.floorFrom(toTs, toType);
+            }
+            if (lo == Numbers.LONG_NULL || toLo == Numbers.LONG_NULL) {
                 return false;
             }
-            final long toCeil = toText != null ? toText.getCeil() : driver.ceilFrom(to.getTimestamp(rec), toType);
-            if (toCeil == Numbers.LONG_NULL) {
-                return false;
+            return Math.min(lo, toLo) <= value && value <= Math.max(hi, toHi);
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            super.init(symbolTableSource, executionContext);
+            if (isFromFixed) {
+                final long fromTs = from.getTimestamp(null);
+                fromCeil = driver.ceilFrom(from.getTimestampCeil(fromTs), fromType);
+                fromFloor = driver.floorFrom(fromTs, fromType);
             }
-            final long fromFloor = fromText != null ? fromText.getFloor() : driver.floorFrom(from.getTimestamp(rec), fromType);
-            final long toFloor = toText != null ? toText.getFloor() : driver.floorFrom(to.getTimestamp(rec), toType);
-            return Math.min(fromCeil, toCeil) <= value && value <= Math.max(fromFloor, toFloor);
+            if (isToFixed) {
+                final long toTs = to.getTimestamp(null);
+                toCeil = driver.ceilFrom(to.getTimestampCeil(toTs), toType);
+                toFloor = driver.floorFrom(toTs, toType);
+            }
         }
     }
 

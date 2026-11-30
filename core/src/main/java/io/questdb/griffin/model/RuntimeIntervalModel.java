@@ -33,7 +33,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.RuntimeConstFunction.TimestampTextRuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -58,6 +57,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private final int partitionBy;
     private final StringSink sink = new StringSink();
     private final TimestampDriver timestampDriver;
+    // the first and the last value not before and not after the dynamic bound read last, see readDynamicBound()
+    private long dynamicCeil;
+    private long dynamicFloor;
     private SqlExecutionContext intervalPlanContext;
     private long intervalPlanGeneration;
     // This used to assemble the result
@@ -298,13 +300,13 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     final int functionType = dynamicFunction.getType();
 
                     if (operation != IntervalOperation.INTERSECT_INTERVALS && operation != IntervalOperation.SUBTRACT_INTERVALS) {
-                        final int valueType = getTimestampType(dynamicFunction, functionType);
-                        final long dynamicValue = getTimestamp(dynamicFunction, functionType, valueType, sqlExecutionContext, positionIndex);
+                        readDynamicBound(dynamicFunction, functionType, sqlExecutionContext, positionIndex);
                         if (functionType == ColumnType.CURSOR) {
                             positionIndex++;
                         }
-                        final long ceil = timestampDriver.ceilFrom(dynamicValue, valueType);
-                        final long floor = timestampDriver.floorFrom(dynamicValue, valueType);
+                        final long dynamicValue = dynamicFloor;
+                        final long ceil = dynamicCeil;
+                        final long floor = dynamicFloor;
                         long dynamicValue2 = 0;
                         if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
                             // Both ends of BETWEEN are dynamic and different values. Take the next dynamic point.
@@ -313,13 +315,13 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             dynamicIndex++;
                             dynamicFunction.init(null, sqlExecutionContext);
                             final int functionType2 = dynamicFunction.getType();
-                            final int valueType2 = getTimestampType(dynamicFunction, functionType2);
-                            dynamicValue2 = getTimestamp(dynamicFunction, functionType2, valueType2, sqlExecutionContext, positionIndex);
+                            readDynamicBound(dynamicFunction, functionType2, sqlExecutionContext, positionIndex);
                             if (functionType2 == ColumnType.CURSOR) {
                                 positionIndex++;
                             }
-                            lo = timestampDriver.betweenLo(dynamicValue, valueType, dynamicValue2, valueType2);
-                            hi = timestampDriver.betweenHi(dynamicValue, valueType, dynamicValue2, valueType2);
+                            dynamicValue2 = dynamicFloor;
+                            lo = Math.min(ceil, dynamicCeil);
+                            hi = Math.max(floor, dynamicFloor);
                         } else if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
                             // The static end of BETWEEN sits in lo and hi, rounded up and down; the dynamic
                             // end may lie on either side of it.
@@ -455,40 +457,28 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                 : 0;
     }
 
-    private long getTimestamp(
-            Function dynamicFunction,
-            int functionType,
-            int valueType,
-            SqlExecutionContext sqlExecutionContext,
-            int positionIndex
-    ) throws SqlException {
-        if (dynamicFunction instanceof TimestampTextRuntimeConstFunction text) {
-            return text.getValue();
-        } else if (functionType == ColumnType.CURSOR) {
+    /**
+     * Reads a dynamic bound at the precision of the intervals into {@link #dynamicCeil} and {@link #dynamicFloor}, the
+     * first and the last value of that precision not before and not after the instant the bound spells: a sub-query's
+     * timestamp, or a function's from its ceiling to its value, see {@link Function#getTimestampCeil}, as text a
+     * comparison reads at the precision of the designated timestamp spells them.
+     */
+    private void readDynamicBound(Function dynamicFunction, int functionType, SqlExecutionContext sqlExecutionContext, int positionIndex)
+            throws SqlException {
+        if (functionType == ColumnType.CURSOR) {
             // special case for ts = (<subquery>) and similar cases
             final RecordCursorFactory factory = dynamicFunction.getRecordCursorFactory();
             assert factory != null;
-            return ScalarSubQueryUtils.readTimestamp(
-                    factory,
-                    sqlExecutionContext,
-                    getFunctionPosition(positionIndex)
-            );
+            final int valueType = ColumnType.getTimestampType(factory.getMetadata().getColumnType(0));
+            final long value = ScalarSubQueryUtils.readTimestamp(factory, sqlExecutionContext, getFunctionPosition(positionIndex));
+            dynamicCeil = timestampDriver.ceilFrom(value, valueType);
+            dynamicFloor = timestampDriver.floorFrom(value, valueType);
+            return;
         }
-        return dynamicFunction.getTimestamp(null);
-    }
-
-    /**
-     * The timestamp type of a dynamic bound's value: a sub-query's column type, the precision text spells, or the
-     * function's own timestamp type.
-     */
-    private int getTimestampType(Function dynamicFunction, int functionType) {
-        if (dynamicFunction instanceof TimestampTextRuntimeConstFunction text) {
-            return text.getValueType();
-        }
-        if (functionType == ColumnType.CURSOR) {
-            return ColumnType.getTimestampType(dynamicFunction.getRecordCursorFactory().getMetadata().getColumnType(0));
-        }
-        return ColumnType.getTimestampType(functionType);
+        final int valueType = ColumnType.getTimestampType(functionType);
+        final long value = dynamicFunction.getTimestamp(null);
+        dynamicCeil = timestampDriver.ceilFrom(dynamicFunction.getTimestampCeil(value), valueType);
+        dynamicFloor = timestampDriver.floorFrom(value, valueType);
     }
 
     /**

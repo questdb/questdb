@@ -47,7 +47,6 @@ import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 
 /**
  * The timestamp intervals a scan predicate implies, computed from the bound plan without instantiating any function.
@@ -59,11 +58,8 @@ public final class IntervalAnalysis {
     private final IntervalExtractor extractor;
     private BoundExpression residual;
 
-    /**
-     * Parses interval text with the given temporaries, which no caller reads across an analysis.
-     */
-    public IntervalAnalysis(CairoConfiguration configuration, StringSink intervalText, LongList parsedIntervals) {
-        extractor = new IntervalExtractor(configuration, intervalText, parsedIntervals);
+    public IntervalAnalysis(CairoConfiguration configuration) {
+        extractor = new IntervalExtractor(configuration);
     }
 
     /**

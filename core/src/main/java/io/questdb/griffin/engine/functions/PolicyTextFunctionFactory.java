@@ -44,9 +44,10 @@ import io.questdb.std.Transient;
 
 /**
  * The conversion of the text an EXPIRE ROWS policy passes to a parameter of another type, which
- * {@link io.questdb.griffin.FunctionResolver#convertPolicyText} performs and the bound tree records as a call of
- * {@link #POLICY_TEXT} over the text and the type the parameter receives it as. The cache does not register the
- * factory, so SQL cannot call it.
+ * {@link io.questdb.griffin.FunctionResolver#convertPolicyText} performs and the bound tree records as a call of the
+ * descriptor {@link #of} gives over the text and the type the parameter receives it as. Each descriptor declares the
+ * type of the text it converts: STRING, VARCHAR or SYMBOL. The cache does not register the factory, so SQL cannot call
+ * it.
  * <p>
  * Outside a policy the parameter reads the text through the getter of the text function, such as
  * {@link StrFunction#getTimestamp}, which fails on text that spells no value. A conversion runs the parse that getter
@@ -57,7 +58,9 @@ import io.questdb.std.Transient;
  * plans, as the getter is.
  */
 public final class PolicyTextFunctionFactory implements FunctionFactory {
-    public static final FunctionFactoryDescriptor POLICY_TEXT = descriptor("policy_text(Sv)");
+    private static final FunctionFactoryDescriptor STRING_TEXT = descriptor("policy_text(Sv)");
+    private static final FunctionFactoryDescriptor SYMBOL_TEXT = descriptor("policy_text(Kv)");
+    private static final FunctionFactoryDescriptor VARCHAR_TEXT = descriptor("policy_text(Øv)");
     private final String signature;
 
     private PolicyTextFunctionFactory(String signature) {
@@ -90,6 +93,18 @@ public final class PolicyTextFunctionFactory implements FunctionFactory {
                     default -> throw new AssertionError("text does not convert to " + ColumnType.nameOf(type));
                 };
             }
+        };
+    }
+
+    /**
+     * The conversion of text of {@code textType}, STRING, VARCHAR or SYMBOL.
+     */
+    public static FunctionFactoryDescriptor of(int textType) {
+        return switch (ColumnType.tagOf(textType)) {
+            case ColumnType.STRING -> STRING_TEXT;
+            case ColumnType.VARCHAR -> VARCHAR_TEXT;
+            case ColumnType.SYMBOL -> SYMBOL_TEXT;
+            default -> throw new AssertionError("text expected: " + ColumnType.nameOf(textType));
         };
     }
 

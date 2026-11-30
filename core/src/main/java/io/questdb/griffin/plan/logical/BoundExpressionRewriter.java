@@ -547,8 +547,8 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * Records on the call the conversion of each runtime-constant text argument its overload's TIMESTAMP or DATE
-     * parameter receives, see {@link FunctionResolver#convertTemporalText}: the call of the conversion over the text,
-     * with the flags of the text, which the function of the conversion reports as its own.
+     * parameter receives, see {@link FunctionResolver#conversionOf}: the call of the conversion over the text, see
+     * {@link FunctionExpression#ofConversion}.
      */
     private FunctionExpression convertTemporalText(FunctionExpression call) {
         final FunctionFactoryDescriptor overload = call.getOverload();
@@ -559,12 +559,12 @@ public final class BoundExpressionRewriter implements Mutable {
             final int compared = factory.getComparedTimestampIndex(i);
             assert compared < n : "comparison declares an operand it does not have";
             final int comparedType = compared >= 0 ? arguments.getQuick(compared).getDataType() : ColumnType.UNDEFINED;
-            final int type = FunctionResolver.receivedArgumentType(overload, i, argument.getDataType(),
+            final FunctionFactoryDescriptor conversion = FunctionResolver.conversionOf(overload, i, argument.getDataType(),
                     (argument.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0, comparedType);
-            if (type != argument.getDataType()) {
+            if (conversion != null) {
                 final int position = call.getArgumentPosition(i);
-                arguments.setQuick(i, functions.next().ofConversion(TemporalTextFunctionFactory.of(type, comparedType, factory.isTimestampRoundedUp(i)),
-                        argument, types.next().of(type, position), position));
+                final int type = TemporalTextFunctionFactory.typeOf(conversion, comparedType);
+                arguments.setQuick(i, functions.next().ofConversion(conversion, argument, types.next().of(type, position), position));
             }
         }
         return call;

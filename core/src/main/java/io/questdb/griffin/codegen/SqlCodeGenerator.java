@@ -223,7 +223,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw new IllegalStateException("query is not bound");
         }
         if (generationFrames.size() == generationDepth) {
-            generationFrames.add(new GenerationFrame(configuration, tmpSink, tmpLongs, tmpIndexes, tmpValues, tmpMasterKeys));
+            generationFrames.add(new GenerationFrame(configuration, tmpIndexes, tmpValues, tmpMasterKeys));
         }
         final GenerationFrame frame = generationFrames.getQuick(generationDepth++);
         usedFrameCount = Math.max(usedFrameCount, generationDepth);

@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.ModeBooleanGroupByFunctionFactory;
@@ -97,20 +98,33 @@ public class FunctionFactoryDescriptorTest {
                 + "EqSymTimestampFunctionFactory =(KN), InTimestampTimestampFunctionFactory in(NV)]", variants.toString());
         // of the conversions the binder records, those of runtime-constant temporal text have a variant, and the
         // conversion a policy records for other text is a variant of its own
-        for (FunctionFactoryDescriptor conversion : new FunctionFactoryDescriptor[]{
-                TemporalTextFunctionFactory.DATE_TEXT,
-                TemporalTextFunctionFactory.TIMESTAMP_TEXT,
-                TemporalTextFunctionFactory.TIMESTAMP_TEXT_CEIL,
-                TemporalTextFunctionFactory.TIMESTAMP_TEXT_FLOOR
-        }) {
-            final FunctionFactoryDescriptor variant = conversion.getPolicyVariant();
-            Assert.assertNotSame(conversion, variant);
-            Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
-            Assert.assertSame(variant, variant.getPolicyVariant());
-            Assert.assertTrue(variant.isRelocatableScalar());
+        final TreeSet<String> signatures = new TreeSet<>();
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR}) {
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+                for (int i = -1; i < TemporalReading.values().length; i++) {
+                    final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(textType, type, i < 0 ? null : TemporalReading.values()[i]);
+                    signatures.add(conversion.getFactory().getSignature());
+                    Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+                    Assert.assertEquals(ColumnType.tagOf(type), FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(1)));
+                    final FunctionFactoryDescriptor variant = conversion.getPolicyVariant();
+                    Assert.assertNotSame(conversion, variant);
+                    Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
+                    Assert.assertSame(variant, variant.getPolicyVariant());
+                    Assert.assertTrue(variant.isRelocatableScalar());
+                }
+            }
         }
-        Assert.assertSame(PolicyTextFunctionFactory.POLICY_TEXT, PolicyTextFunctionFactory.POLICY_TEXT.getPolicyVariant());
-        Assert.assertTrue(PolicyTextFunctionFactory.POLICY_TEXT.isRelocatableScalar());
+        Assert.assertEquals("[date_text(Sm), date_text(Øm), date_text_ceil(Sm), date_text_ceil(Øm), date_text_exact(Sm), "
+                + "date_text_exact(Øm), date_text_floor(Sm), date_text_floor(Øm), date_text_symmetric(Sm), date_text_symmetric(Øm), "
+                + "timestamp_text(Sn), timestamp_text(Øn), timestamp_text_ceil(Sn), timestamp_text_ceil(Øn), timestamp_text_exact(Sn), "
+                + "timestamp_text_exact(Øn), timestamp_text_floor(Sn), timestamp_text_floor(Øn), timestamp_text_symmetric(Sn), "
+                + "timestamp_text_symmetric(Øn)]", signatures.toString());
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
+            final FunctionFactoryDescriptor conversion = PolicyTextFunctionFactory.of(textType);
+            Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+            Assert.assertSame(conversion, conversion.getPolicyVariant());
+            Assert.assertTrue(conversion.isRelocatableScalar());
+        }
     }
 
     @Test

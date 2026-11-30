@@ -202,6 +202,14 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     long getDate(Record rec);
 
     /**
+     * The first DATE value not before the instant the function spells, given {@code date}, the value {@link #getDate}
+     * read, see {@link #getTimestampCeil}.
+     */
+    default long getDateCeil(long date) {
+        return date;
+    }
+
+    /**
      * Sets the raw value of sink (the scale is caller saved).
      *
      * @param rec  the record to read from
@@ -333,6 +341,19 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     CharSequence getSymbolB(Record rec);
 
     long getTimestamp(Record rec);
+
+    /**
+     * The first value of the function's TIMESTAMP type that is not before the instant the function spells, given
+     * {@code timestamp}, the value {@link #getTimestamp} read. Every function spells a value of its type, which this
+     * returns, but the conversion of runtime-constant text that a comparison reads
+     * {@link io.questdb.griffin.TemporalReading#EXACT exactly} or as a
+     * {@link io.questdb.griffin.TemporalReading#SYMMETRIC symmetric} bound: its text may spell an instant between two
+     * values of the type, which {@link #getTimestamp} reads as the last value not after it, and this as the first value
+     * not before it. Such a comparison reads both, and a function evaluates its value once.
+     */
+    default long getTimestampCeil(long timestamp) {
+        return timestamp;
+    }
 
     int getType();
 

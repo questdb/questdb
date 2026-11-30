@@ -35,6 +35,7 @@ import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -50,8 +51,7 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The negation of a comparison compares the same operands and rounds the same way: {@code NOT (ts < x)} is
-     * {@code ts >= x}, and both read a finer {@code x} rounded up.
+     * The negation of a comparison compares the same operands.
      */
     @Override
     public int getComparedTimestampIndex(int index) {
@@ -83,6 +83,15 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     /**
+     * The negation reads its arguments as the delegate does: {@code NOT (ts < x)} is {@code ts >= x}, and both read a
+     * finer {@code x} rounded up.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return delegate.getTemporalReading(index);
+    }
+
+    /**
      * Every comparison result a delegate defers is a {@link NegatableBooleanFunction}.
      */
     @Override
@@ -110,10 +119,6 @@ public class NegatingFunctionFactory implements FunctionFactory {
         throw SqlException.$(position, "negating operation is not supported for result of function ").put(delegate.getSignature());
     }
 
-    @Override
-    public boolean isTimestampRoundedUp(int index) {
-        return delegate.isTimestampRoundedUp(index);
-    }
 
     @Override
     public boolean supportImplicitCastCharToStr() {

@@ -64,7 +64,6 @@ import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 
 /**
  * Decides how every scan of a query level, and of each sub-query it reads, reads its table, once
@@ -131,9 +130,7 @@ final class AccessPathPlanning {
             ObjList<BoundExpression> conjuncts,
             ObjList<BoundExpression> excludedConjuncts,
             IntList capturedTypes,
-            IntList tableColumnIndexes,
-            StringSink intervalText,
-            LongList parsedIntervals
+            IntList tableColumnIndexes
     ) {
         this.configuration = configuration;
         this.context = context;
@@ -141,7 +138,7 @@ final class AccessPathPlanning {
         this.conjuncts = conjuncts;
         this.capturedTypes = capturedTypes;
         this.tableColumnIndexes = tableColumnIndexes;
-        this.intervals = new IntervalAnalysis(configuration, intervalText, parsedIntervals);
+        this.intervals = new IntervalAnalysis(configuration);
         this.keys = new SymbolKeyExtractor(conjuncts, excludedConjuncts);
     }
 

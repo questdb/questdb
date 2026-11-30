@@ -47,11 +47,11 @@ public interface FunctionFactory {
     }
 
     /**
-     * The argument a comparison of TIMESTAMP values compares argument {@code index} with, or -1 when the call compares
-     * that argument with no TIMESTAMP operand, as any call other than a comparison or BETWEEN. Text, and a value finer
-     * than the operand, reaches the comparison at the operand's precision, rounded as {@link #isTimestampRoundedUp} says:
-     * {@link FunctionResolver#convertTemporalText} converts runtime-constant text so, and the binder converts constants
-     * so.
+     * The argument a comparison of TIMESTAMP or DATE values compares argument {@code index} with, or -1 when the call
+     * compares that argument with no such operand, as any call other than a comparison or BETWEEN. Text, and a value
+     * finer than the operand, reaches the comparison at the operand's precision, read as {@link #getTemporalReading}
+     * says: {@link FunctionResolver#convertTemporalText} converts runtime-constant text so, and the binder converts
+     * constants so.
      */
     default int getComparedTimestampIndex(int index) {
         return -1;
@@ -161,6 +161,15 @@ public interface FunctionFactory {
      * @see Function#isConstant()
      */
     String getSignature();
+
+    /**
+     * How a comparison reads argument {@code index} when it spells an instant finer than the operand the call compares
+     * it with, see {@link #getComparedTimestampIndex}; it reads only an argument the call compares. An argument reads as
+     * itself, as {@code =} and {@code !=} read it, unless the comparison declares otherwise.
+     */
+    default TemporalReading getTemporalReading(int index) {
+        return TemporalReading.EXACT;
+    }
 
     /**
      * How the value of the call depends on the precision of its TIMESTAMP argument, so a filter over a set column
@@ -315,16 +324,6 @@ public interface FunctionFactory {
      *
      * @return true if the first argument of the function names a table
      */
-    /**
-     * Whether a comparison reads argument {@code index}, when it is text or finer than the TIMESTAMP operand it compares
-     * the argument with, see {@link #getComparedTimestampIndex}, as the first operand value not before it rather than
-     * the last one not after it: true for the inclusive lower bound of {@code >=} and BETWEEN and the exclusive upper
-     * bound of {@code <}.
-     */
-    default boolean isTimestampRoundedUp(int index) {
-        return false;
-    }
-
     default boolean isTableNameFunction() {
         return false;
     }

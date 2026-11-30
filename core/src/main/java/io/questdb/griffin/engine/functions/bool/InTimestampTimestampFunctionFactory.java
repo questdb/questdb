@@ -81,34 +81,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Parses into {@code out}, which it clears first, the intervals a constant text element of a TIMESTAMP IN list
-     * spells when it is not a timestamp; false when the text spells no interval free of date variables.
-     *
-     * @param isEpochAllowed whether a bare number reads as an epoch, see
-     *                       {@link io.questdb.griffin.IntervalExtractor#isEpochAllowed}
-     */
-    public static boolean parseIntervalElement(
-            TimestampDriver driver,
-            CairoConfiguration configuration,
-            CharSequence text,
-            LongList out,
-            StringSink sink,
-            boolean isEpochAllowed
-    ) {
-        out.clear();
-        if (DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
-            return false;
-        }
-        try {
-            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), 0, out, sink, isEpochAllowed);
-            return true;
-        } catch (SqlException e) {
-            out.clear();
-            return false;
-        }
-    }
-
-    /**
      * The factory whose functions read text that spells no timestamp as NULL text, which an EXPIRE ROWS policy binds,
      * see {@link FunctionFactory#getPolicyVariant}.
      */
@@ -227,7 +199,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 return new InTimestampRuntimeConstIntervalFunction(
                         args.getQuick(0),
                         args.getQuick(1),
-                        timestampType,
+                        args.getQuick(0).getType(),
                         argPositions.getQuick(1),
                         isLenient
                 );
@@ -237,7 +209,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         if (intervalSearch) {
-            return new EqTimestampStrFunction(args.get(0), args.get(1), timestampType, configuration);
+            return new EqTimestampStrFunction(args.get(0), args.get(1), args.get(0).getType(), configuration);
         }
 
         // have to copy, args is mutable
@@ -403,8 +375,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
     /**
      * Parses the elements of a constant list into its sorted values. When an element is text that spells intervals
-     * rather than a timestamp, the list holds instead the union of the element intervals, each value spelling the
-     * interval of itself, and the method returns true.
+     * rather than a timestamp, which carries the intervals the binder parsed, see {@link IntervalTextConstant}, the list
+     * holds instead the union of the element intervals, each value spelling the interval of itself, and the method
+     * returns true.
      */
     private static boolean parseElements(
             int timestampType,
@@ -419,6 +392,13 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         StringSink sink = null;
         for (int i = 1, n = args.size(); i < n; i++) {
             final Function func = args.getQuick(i);
+            if (func instanceof IntervalTextConstant text) {
+                if (intervals == null) {
+                    intervals = new LongList();
+                }
+                intervals.add(text.getIntervalSearch().getIntervals());
+                continue;
+            }
             switch (ColumnType.tagOf(func.getType())) {
                 case ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.LONG, ColumnType.INT, ColumnType.STRING,
                      ColumnType.SYMBOL, ColumnType.NULL, ColumnType.VARCHAR -> {
@@ -430,13 +410,16 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             try {
                 addElement(res, func, null, driver, argPositions.getQuick(i), false);
             } catch (ImplicitCastException e) {
+                // the element of a call the legacy planner builds carries no intervals, see IntervalTextConstant
                 final CharSequence text = func.getStrA(null);
                 if (intervals == null) {
                     intervals = new LongList();
+                }
+                if (parsed == null) {
                     parsed = new LongList();
                     sink = new StringSink();
                 }
-                if (text == null || !parseIntervalElement(driver, configuration, text, parsed, sink, true)) {
+                if (text == null || !parseLegacyIntervalElement(driver, configuration, text, parsed, sink)) {
                     throw SqlException.invalidDate(text, argPositions.getQuick(i));
                 }
                 intervals.add(parsed);
@@ -453,6 +436,22 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         res.clear();
         res.add(intervals);
         return true;
+    }
+
+    // Parses into out, which it clears first, the intervals a text element of a list the legacy planner builds spells;
+    // false when the text spells no interval free of date variables.
+    private static boolean parseLegacyIntervalElement(TimestampDriver driver, CairoConfiguration configuration, CharSequence text, LongList out, StringSink sink) {
+        out.clear();
+        if (DateExpressionEvaluator.containsDateVariable(text, 0, text.length())) {
+            return false;
+        }
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, text, 0, text.length(), 0, out, sink, true);
+            return true;
+        } catch (SqlException e) {
+            out.clear();
+            return false;
+        }
     }
 
     private static class EqTimestampCompiledTickExprFunction extends NegatableBooleanFunction implements UnaryFunction {
@@ -557,15 +556,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction {
         private final CairoConfiguration configuration;
         private final LongList intervals = new LongList();
+        private final int keyType;
         private final Function left;
         private final Function right;
         private final StringSink sink = new StringSink();
-        private final TimestampDriver timestampDriver;
 
-        public EqTimestampStrFunction(Function left, Function right, int timestampType, CairoConfiguration configuration) {
+        public EqTimestampStrFunction(Function left, Function right, int keyType, CairoConfiguration configuration) {
             this.left = left;
             this.right = right;
-            this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
+            this.keyType = keyType;
             this.configuration = configuration;
         }
 
@@ -582,7 +581,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             intervals.clear();
             try {
                 // we are ignoring exception contents here, so we do not need the exact position
-                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, timestampAsString, intervals, 0, sink);
+                IntervalSearch.parseIntervals(keyType, configuration, timestampAsString, false, 0, intervals, sink);
             } catch (SqlException e) {
                 return negated;
             }
@@ -700,19 +699,19 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
     private static class InTimestampRuntimeConstIntervalFunction extends NegatableBooleanFunction
             implements BinaryFunction {
-        private final TimestampDriver driver;
         private final Function intervalFunc;
         private final int intervalFuncPos;
         private final LongList intervals = new LongList();
         private final boolean isLenient;
+        private final int keyType;
         private final Function left;
         private final StringSink sink = new StringSink();
 
-        public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int timestampType, int intervalFuncPos, boolean isLenient) {
+        public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int keyType, int intervalFuncPos, boolean isLenient) {
             this.left = left;
             this.intervalFunc = intervalFunc;
             this.intervalFuncPos = intervalFuncPos;
-            this.driver = ColumnType.getTimestampDriver(timestampType);
+            this.keyType = keyType;
             this.isLenient = isLenient;
         }
 
@@ -750,14 +749,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 case ColumnType.VARCHAR:
                     final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
                     try {
-                        IntervalUtils.parseTickExprAndIntersect(driver, configuration, intervalFunc.getStrA(null), intervals, intervalFuncPos, sink);
+                        IntervalSearch.parseIntervals(keyType, configuration, intervalFunc.getStrA(null), false, intervalFuncPos, intervals, sink);
                     } catch (SqlException e) {
                         if (!isLenient) {
                             throw e;
                         }
                         // text that spells no interval searches what NULL text does
                         intervals.clear();
-                        IntervalUtils.parseTickExprAndIntersect(driver, configuration, null, intervals, intervalFuncPos, sink);
+                        IntervalSearch.parseIntervals(keyType, configuration, null, false, intervalFuncPos, intervals, sink);
                     }
                     break;
                 default:

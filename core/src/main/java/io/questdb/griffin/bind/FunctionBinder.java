@@ -39,7 +39,6 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
-import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -50,19 +49,20 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.StaticTypeFunction;
 import io.questdb.griffin.SubsampleValidator;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.TypeConstant;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
-import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.IntervalStrConstant;
+import io.questdb.griffin.engine.functions.constants.IntervalSymbolConstant;
 import io.questdb.griffin.engine.functions.constants.IntervalVarcharConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
@@ -101,7 +101,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -128,6 +127,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private final BindContext ctx;
     private final Decimal128 decimal128 = new Decimal128();
     private final Decimal256 decimal256 = new Decimal256();
+    // the arguments of the call over two distinct values, see distinctValueComparison()
+    private final IntList distinctPositions = new IntList(2);
+    private final ObjList<Function> distinctValues = new ObjList<>(2);
     private final IntList expressionLeafMarks = new IntList();
     private final ObjList<BoundExpression> expressionStack = new ObjList<>();
     /**
@@ -147,8 +149,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return TreeWalk.CONTINUE;
     };
     private final ObjList<Function> functionStack = new ObjList<>();
-    private final StringSink intervalSink = new StringSink();
-    private final LongList parsedIntervals;
     private final IntList positionStack = new IntList();
     private final FunctionResolver resolver;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
@@ -175,7 +175,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         this.callFunctions = temporaries.functions;
         this.callPositions = temporaries.functionPositions;
         this.callArguments = temporaries.expressions;
-        this.parsedIntervals = temporaries.longs;
     }
 
     /**
@@ -588,7 +587,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 || arguments.getQuick(isBetween ? 0 : 1 - index).getDataType() == ColumnType.DATE) {
             return SqlException.invalidDate(text, position);
         }
-        final boolean isLiteral = arguments.getQuick(index) instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant);
+        final boolean isLiteral = arguments.getQuick(index) instanceof ConstantExpression constant && constant.isStringLiteral();
         if (isBetween) {
             return isLiteral ? SqlException.invalidDate(position) : SqlException.invalidDate(text, position);
         }
@@ -789,14 +788,18 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Records the intervals of an interval IN on its bound text, for the JIT, and hands them to the factory through the
+     * Records the intervals of the text at {@code index} of an interval IN, or of an IN list element that spells
+     * intervals, on its bound text, for the JIT and interval extraction, and hands them to the factory through the
      * text's constant, which the generator adopts or builds again from the bound text.
      */
-    private void attachIntervalSearch(ObjList<Function> args, IntervalSearch search) {
-        ((ConstantExpression) arguments.getQuick(1)).withIntervalSearch(search);
-        final Function text = args.getQuick(1);
-        args.setQuick(1, ColumnType.tagOf(text.getType()) == ColumnType.STRING ? new IntervalStrConstant(text.getStrA(null), search)
-                : new IntervalVarcharConstant(text.getVarcharA(null), search));
+    private void attachIntervalSearch(ObjList<Function> args, int index, IntervalSearch search) {
+        ((ConstantExpression) arguments.getQuick(index)).withIntervalSearch(search);
+        final Function text = args.getQuick(index);
+        args.setQuick(index, switch (ColumnType.tagOf(text.getType())) {
+            case ColumnType.STRING -> new IntervalStrConstant(text.getStrA(null), search);
+            case ColumnType.VARCHAR -> new IntervalVarcharConstant(text.getVarcharA(null), search);
+            default -> new IntervalSymbolConstant(text.getSymbol(null), search);
+        });
         Misc.free(text);
     }
 
@@ -1054,28 +1057,30 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return canonicalTimestamps.getQuick(canonicalTimestampCount++).of(value, timestampType);
     }
 
-    private Function canonicalizeTemporalBetween(ObjList<Function> args) throws SqlException {
-        final Function operand = args.getQuick(0);
-        if (!isTemporalOperand(operand)) {
-            return null;
-        }
-        final int operandType = operand.getType();
+    /**
+     * Rounds the two symmetric bounds of the operand inward to its precision when both are constants, folding the call
+     * to false when no value lies between them, see {@link TemporalReading#SYMMETRIC}; a single constant bound reaches
+     * the operand's precision only when it is exact there, so the call compares it with the other, runtime, bound at its
+     * finer precision.
+     */
+    private Function canonicalizeTemporalBounds(ObjList<Function> args, int operandIndex, int loIndex, int hiIndex) throws SqlException {
+        final int operandType = args.getQuick(operandIndex).getType();
         final TimestampDriver driver = temporalDriver(operandType);
-        final int loType = temporalConstantType(args, 1, driver);
-        final int hiType = temporalConstantType(args, 2, driver);
+        final int loType = temporalConstantType(args, loIndex, driver);
+        final int hiType = temporalConstantType(args, hiIndex, driver);
         if (loType != ColumnType.UNDEFINED) {
-            validateTemporalConstant(args, 1, driver);
+            validateTemporalConstant(args, loIndex, driver);
         }
         if (hiType != ColumnType.UNDEFINED) {
-            validateTemporalConstant(args, 2, driver);
+            validateTemporalConstant(args, hiIndex, driver);
         }
         try {
             if (loType != ColumnType.UNDEFINED && hiType != ColumnType.UNDEFINED) {
-                if (isOperandTyped(args, 1, operandType) && isOperandTyped(args, 2, operandType)) {
+                if (isOperandTyped(args, loIndex, operandType) && isOperandTyped(args, hiIndex, operandType)) {
                     return null;
                 }
-                final long lo = temporalConstantValue(args, 1, loType);
-                final long hi = temporalConstantValue(args, 2, hiType);
+                final long lo = temporalConstantValue(args, loIndex, loType);
+                final long hi = temporalConstantValue(args, hiIndex, hiType);
                 if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                     return null;
                 }
@@ -1084,12 +1089,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 if (low > high) {
                     return BooleanConstant.FALSE;
                 }
-                replaceTemporalConstant(args, 1, low, operandType, false);
-                replaceTemporalConstant(args, 2, high, operandType, false);
-            } else if (loType != ColumnType.UNDEFINED && !isOperandTyped(args, 1, operandType)) {
-                replaceExactTemporalConstant(args, 1, loType, operandType, driver);
-            } else if (hiType != ColumnType.UNDEFINED && !isOperandTyped(args, 2, operandType)) {
-                replaceExactTemporalConstant(args, 2, hiType, operandType, driver);
+                replaceTemporalConstant(args, loIndex, low, operandType, false);
+                replaceTemporalConstant(args, hiIndex, high, operandType, false);
+            } else if (loType != ColumnType.UNDEFINED && !isOperandTyped(args, loIndex, operandType)) {
+                replaceExactTemporalConstant(args, loIndex, loType, operandType, driver);
+            } else if (hiType != ColumnType.UNDEFINED && !isOperandTyped(args, hiIndex, operandType)) {
+                replaceExactTemporalConstant(args, hiIndex, hiType, operandType, driver);
             }
         } catch (NumericException | ImplicitCastException e) {
             return null;
@@ -1097,12 +1102,54 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         return null;
     }
 
-    private Function canonicalizeTemporalBinary(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args) throws SqlException {
-        final int operandIndex = isTemporalOperand(args.getQuick(0)) ? 0 : isTemporalOperand(args.getQuick(1)) ? 1 : -1;
-        if (operandIndex < 0) {
-            return null;
+    /**
+     * Rewrites a comparison of a TIMESTAMP or DATE operand with constants of another precision into the
+     * same comparison at the operand's precision, so every consumer compares column-precision values. Each
+     * constant the call compares with an operand reads as the call declares, see
+     * {@link FunctionFactory#getTemporalReading}: a {@link TemporalReading#FLOOR} constant rounds down and a
+     * {@link TemporalReading#CEIL} one up, an {@link TemporalReading#EXACT} constant the operand cannot hold makes the
+     * call what it is over two distinct values, false for {@code =} and true for {@code !=}, and two
+     * {@link TemporalReading#SYMMETRIC} bounds round inward together, see {@link #canonicalizeTemporalBounds}. An IN
+     * element the operand cannot hold drops out. A constant outside the range of the operand's precision fails at its
+     * position, see {@link #validateTemporalConstant}. Returns the boolean the comparison folds to, or null.
+     */
+    private Function canonicalizeTemporalComparison(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
+                                                    IntList positions, int position) throws SqlException {
+        canonicalTimestampCount = 0;
+        final int count = args == null ? 0 : args.size();
+        if (SqlKeywords.isInKeyword(operator) && (count > 2 || count == 2 && !isCaseText(args.getQuick(1).getType()))) {
+            return canonicalizeTemporalIn(args, positions);
         }
-        final int index = 1 - operandIndex;
+        final FunctionFactory factory = overload.getFactory();
+        int bound = -1;
+        for (int i = 0; i < count; i++) {
+            final int operandIndex = factory.getComparedTimestampIndex(i);
+            if (operandIndex < 0 || !isTemporalOperand(args.getQuick(operandIndex))) {
+                continue;
+            }
+            final TemporalReading reading = factory.getTemporalReading(i);
+            final Function folded;
+            if (reading != TemporalReading.SYMMETRIC) {
+                folded = canonicalizeTemporalConstant(overload, args, operandIndex, i, reading, position);
+            } else if (bound < 0) {
+                bound = i;
+                continue;
+            } else {
+                folded = canonicalizeTemporalBounds(args, operandIndex, bound, i);
+            }
+            if (folded != null) {
+                return folded;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Brings the constant at {@code index}, which the call compares with the operand at {@code operandIndex}, to the
+     * operand's precision as {@code reading} says, see {@link #canonicalizeTemporalComparison}.
+     */
+    private Function canonicalizeTemporalConstant(FunctionFactoryDescriptor overload, ObjList<Function> args, int operandIndex, int index,
+                                                  TemporalReading reading, int position) throws SqlException {
         final int operandType = args.getQuick(operandIndex).getType();
         final TimestampDriver driver = temporalDriver(operandType);
         final int type = temporalConstantType(args, index, driver);
@@ -1118,41 +1165,19 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final long ceil = driver.ceilFrom(value, type);
             final long floor = driver.floorFrom(value, type);
             final boolean isExact = ceil == floor;
-            if (Chars.equals(operator, '=') || FunctionResolver.isNotEqualsOperator(operator)) {
-                if (!isExact) {
-                    return Chars.equals(operator, '=') ? BooleanConstant.FALSE : BooleanConstant.TRUE;
+            switch (reading) {
+                case CEIL -> replaceTemporalConstant(args, index, ceil, operandType, isExact);
+                case FLOOR -> replaceTemporalConstant(args, index, floor, operandType, isExact);
+                default -> {
+                    assert reading == TemporalReading.EXACT : "a symmetric bound reads with its pair";
+                    if (!isExact) {
+                        return distinctValueComparison(overload, operandIndex, operandType, position);
+                    }
+                    replaceTemporalConstant(args, index, ceil, operandType, true);
                 }
-                replaceTemporalConstant(args, index, ceil, operandType, true);
-            } else {
-                assert overload.getFactory().getComparedTimestampIndex(index) == operandIndex : "comparison declares no compared operand";
-                replaceTemporalConstant(args, index, overload.getFactory().isTimestampRoundedUp(index) ? ceil : floor, operandType, isExact);
             }
         } catch (NumericException | ImplicitCastException e) {
             return null;
-        }
-        return null;
-    }
-
-    /**
-     * Rewrites a comparison of a TIMESTAMP or DATE operand with constants of another precision into the
-     * same comparison at the operand's precision, so every consumer compares column-precision values.
-     * The rounding is exact: a lower bound rounds up and an upper bound down (TimestampDriver.ceilFrom and
-     * floorFrom), an equality with a value the operand cannot hold is false and its negation true, and an
-     * IN element it cannot hold drops out. A constant outside the range of the operand's precision fails at its
-     * position, see {@link #validateTemporalConstant}. Returns the boolean the comparison folds to, or null.
-     */
-    private Function canonicalizeTemporalComparison(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
-                                                    IntList positions) throws SqlException {
-        canonicalTimestampCount = 0;
-        final int count = args == null ? 0 : args.size();
-        if (count == 2 && FunctionResolver.isTemporalComparisonOperator(operator)) {
-            return canonicalizeTemporalBinary(overload, operator, args);
-        }
-        if (count == 3 && SqlKeywords.isBetweenKeyword(operator)) {
-            return canonicalizeTemporalBetween(args);
-        }
-        if (SqlKeywords.isInKeyword(operator) && (count > 2 || count == 2 && !isCaseText(args.getQuick(1).getType()))) {
-            return canonicalizeTemporalIn(args, positions);
         }
         return null;
     }
@@ -1354,13 +1379,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final int staticType;
         try {
             validateTimestampText(overload, name, args, sqlExecutionContext);
-            Function folded = canonicalizeTemporalComparison(overload, name, args, positions);
+            Function folded = canonicalizeTemporalComparison(overload, name, args, positions, position);
             IntervalSearch intervalSearch = null;
             if (folded == null && isIntervalSearch(overload, args)) {
                 assert arguments.getQuick(1) instanceof ConstantExpression : "constant text bound to a non-constant";
-                final int keyType = args.getQuick(0).getType();
-                intervalSearch = IntervalSearch.parse(ColumnType.getTimestampType(keyType), sqlExecutionContext.getCairoEngine().getConfiguration(),
-                        args.getQuick(1).getStrA(null), IntervalExtractor.isEpochAllowed(keyType, arguments.getQuick(1)), positions.getQuick(1));
+                intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                        args.getQuick(1).getStrA(null), ((ConstantExpression) arguments.getQuick(1)).isStringLiteral(), positions.getQuick(1));
                 if (intervalSearch == null) {
                     folded = BooleanConstant.FALSE;
                 }
@@ -1396,7 +1420,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
             }
             if (intervalSearch != null) {
-                attachIntervalSearch(args, intervalSearch);
+                attachIntervalSearch(args, 1, intervalSearch);
             }
             if (count == 2 && scope.keySubqueryColumnIds.size() > 0 && SqlKeywords.isInKeyword(name)) {
                 validateKeySubquery();
@@ -1532,6 +1556,34 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             call.setAdministrativeFact(RequirementFact.administrative(name, resolver.getRequirementPosition(position), false));
         }
         return call;
+    }
+
+    /**
+     * The value of the call over two distinct values of the operand's type, the one at {@code operandIndex} and another
+     * at every other argument: an {@link TemporalReading#EXACT} argument that spells no value of the operand's type
+     * compares with every operand value as a distinct value does, see {@link #canonicalizeTemporalConstant}.
+     */
+    private Function distinctValueComparison(FunctionFactoryDescriptor overload, int operandIndex, int operandType, int position) throws SqlException {
+        distinctValues.clear();
+        distinctPositions.clear();
+        for (int i = 0, n = overload.getSigArgCount(); i < n; i++) {
+            final long value = i == operandIndex ? 0 : 1;
+            distinctValues.add(operandType == ColumnType.DATE ? DateConstant.newInstance(value) : TimestampConstant.newInstance(value, operandType));
+            distinctPositions.add(position);
+        }
+        final Function comparison;
+        try {
+            comparison = overload.getFactory().newInstance(position, distinctValues, distinctPositions,
+                    sqlExecutionContext.getCairoEngine().getConfiguration(), sqlExecutionContext);
+        } finally {
+            distinctValues.clear();
+            distinctPositions.clear();
+        }
+        try {
+            return BooleanConstant.of(comparison.getBool(null));
+        } finally {
+            Misc.free(comparison);
+        }
     }
 
     /**
@@ -2111,7 +2163,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     private void typeQuotedCharAsText(ObjList<Function> args, int index) {
         if (arguments.getQuick(index) instanceof ConstantExpression constant && constant.getDataType() == ColumnType.CHAR
-                && IntervalExtractor.isQuotedLiteral(constant)) {
+                && constant.isQuotedLiteral()) {
             final Function text = StrConstant.fromValue(String.valueOf(args.getQuick(index).getChar(null)));
             Misc.free(args.getQuick(index));
             args.setQuick(index, text);
@@ -2291,9 +2343,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Raises, where the call binds, the error of TIMESTAMP text that converts neither to a timestamp nor, where
-     * the call reads intervals, to an interval: a SYMBOL constant compared with a TIMESTAMP, and a text element of a
-     * TIMESTAMP IN list, last to first. {@link #createFunction} parses the text of a single-interval IN once, and
-     * {@link IntervalSearch#parse} raises its error.
+     * the call reads intervals, to an interval: a SYMBOL constant compared with a TIMESTAMP, and a text element of an
+     * IN list over a TIMESTAMP or DATE key, last to first. It parses a text element that spells intervals once and
+     * attaches the intervals to it, see {@link #attachIntervalSearch}, so the factory and interval extraction read
+     * them. {@link #createFunction} parses the text of a single-interval IN once, and {@link IntervalSearch#parse}
+     * raises its error.
      */
     private void validateTimestampText(FunctionFactoryDescriptor overload, CharSequence operator, ObjList<Function> args,
                                        SqlExecutionContext executionContext) throws SqlException {
@@ -2313,23 +2367,29 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             }
             return;
         }
+        final int keyType = count < 2 ? ColumnType.UNDEFINED : args.getQuick(0).getType();
         if (!overload.getFactory().isIntervalSearch() || count < 2
-                || ColumnType.tagOf(args.getQuick(0).getType()) != ColumnType.TIMESTAMP) {
+                || ColumnType.tagOf(keyType) != ColumnType.TIMESTAMP && keyType != ColumnType.DATE) {
             return;
         }
         if (count == 2 && ColumnType.isVarcharOrString(args.getQuick(1).getType())) {
             return;
         }
-        final TimestampDriver driver = ColumnType.getTimestampDriver(args.getQuick(0).getType());
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(keyType));
         for (int i = count - 1; i > 0; i--) {
             final Function element = args.getQuick(i);
             final BoundExpression argument = arguments.getQuick(i);
             final CharSequence text = element.isConstant() && isCaseText(element.getType()) ? literalText(argument) : null;
-            if (text != null && !IntervalUtils.isTimestampText(driver, text)
-                    && !InTimestampTimestampFunctionFactory.parseIntervalElement(driver, executionContext.getCairoEngine().getConfiguration(),
-                    text, parsedIntervals, intervalSink, IntervalExtractor.isEpochAllowed(args.getQuick(0).getType(), argument))) {
-                throw argument instanceof ConstantExpression constant && IntervalExtractor.isStringLiteral(constant)
-                        ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
+            if (text != null && !IntervalUtils.isTimestampText(driver, text)) {
+                final boolean isStringLiteral = ((ConstantExpression) argument).isStringLiteral();
+                final IntervalSearch search = IntervalSearch.parseElement(keyType, executionContext.getCairoEngine().getConfiguration(),
+                        text, isStringLiteral);
+                if (search == null) {
+                    // a DATE key, which interval extraction never reads, reports the text as every DATE comparison does
+                    throw isStringLiteral && keyType != ColumnType.DATE
+                            ? SqlException.invalidDate(argument.getPosition()) : SqlException.invalidDate(text, argument.getPosition());
+                }
+                attachIntervalSearch(args, i, search);
             }
         }
     }
