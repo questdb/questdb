@@ -37,6 +37,8 @@ import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.std.Os;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -116,6 +118,21 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
     }
 
     @Test
+    public void testClientTimeoutOnCreditResumeReportsQueryTimeout() throws Exception {
+        // The timeout trips when the client's CREDIT resumes the stream after the
+        // first batch. handleCredit still knows that the query carried a timeout.
+        assertTimeoutAfterFirstBatch(1024, true, QwpConstants.STATUS_QUERY_TIMEOUT);
+    }
+
+    @Test
+    public void testClientTimeoutOnResumeSendReportsQueryTimeout() throws Exception {
+        // Without credit the timeout trips when resumeSend continues the stream,
+        // once the client reads again. resumeSend still knows that the query
+        // carried a timeout.
+        assertTimeoutAfterFirstBatch(0, true, QwpConstants.STATUS_QUERY_TIMEOUT);
+    }
+
+    @Test
     public void testFacadeReportsServerTimeoutAsTimeout() throws Exception {
         // Through the QuestDB facade the server's STATUS_QUERY_TIMEOUT surfaces as a
         // QueryException whose isTimeout() holds, and the pooled handle runs the
@@ -174,6 +191,20 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
                 }
             }
         });
+    }
+
+    @Test
+    public void testServerQueryTimeoutOnCreditResumeReportsLimitExceeded() throws Exception {
+        // A query sent without a timeout runs under query.timeout. Its timeout on
+        // the CREDIT resume keeps the status older clients know.
+        assertTimeoutAfterFirstBatch(1024, false, QwpConstants.STATUS_LIMIT_EXCEEDED);
+    }
+
+    @Test
+    public void testServerQueryTimeoutOnResumeSendReportsLimitExceeded() throws Exception {
+        // A query sent without a timeout runs under query.timeout. Its timeout in
+        // resumeSend keeps the status older clients know.
+        assertTimeoutAfterFirstBatch(0, false, QwpConstants.STATUS_LIMIT_EXCEEDED);
     }
 
     @Test
@@ -293,8 +324,81 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
         return handler;
     }
 
+    /**
+     * Streams 10M rows to a handler that holds the first batch for a second, past
+     * the query's 500ms timeout, and asserts that the timeout ends the query with
+     * {@code expectedStatus} after that batch and that the client runs the next
+     * query on the same connection.
+     * <p>
+     * While the handler holds the batch, the client neither reads another frame
+     * nor sends CREDIT. So the server, parked on credit or on a full socket, next
+     * checks the timeout when the stream resumes: in {@code handleCredit} when
+     * {@code initialCredit} is positive, in {@code resumeSend} when it is 0
+     * (unbounded). The forced send fragmentation parks the send of the first
+     * batch, so the request handler returns before the timeout can trip in it.
+     * With {@code hasClientTimeout} the query carries a 500ms timeout under a 60s
+     * {@code query.timeout}; without it the query carries none and
+     * {@code query.timeout} is 500ms.
+     */
+    private static void assertTimeoutAfterFirstBatch(long initialCredit, boolean hasClientTimeout, byte expectedStatus) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain _ = startServerWithRetry(
+                    PropertyKey.QUERY_TIMEOUT.getEnvVarName(), hasClientTimeout ? "60s" : "500ms",
+                    PropertyKey.DEBUG_HTTP_FORCE_SEND_FRAGMENTATION_CHUNK_SIZE.getEnvVarName(), "4096"
+            )) {
+                try (QwpQueryClient client = connectClient(initialCredit)) {
+                    RecordingHandler handler = new RecordingHandler();
+                    handler.holdFirstBatchMs = 1_000;
+                    client.execute("SELECT x FROM long_sequence(10_000_000)", null, handler, false,
+                            hasClientTimeout ? 500 : 0);
+
+                    Assert.assertEquals("unexpected status of: " + handler.errorMessage,
+                            expectedStatus, handler.errorStatus);
+                    // The server's own message, with the timeout it applied: the
+                    // client's 500ms rather than the 60s query.timeout, or
+                    // query.timeout=500ms.
+                    TestUtils.assertContains(handler.errorMessage, "timeout, query aborted");
+                    TestUtils.assertContains(handler.errorMessage, "timeout=500ms]");
+                    Assert.assertFalse("the stream must not complete", handler.isEnded);
+                    Assert.assertEquals("the connection must not have been replaced", 0, handler.failoverResetCount);
+                    // The first batch arrived, so the timeout tripped on a resume.
+                    Assert.assertEquals(1, handler.firstValue);
+                    if (initialCredit > 0) {
+                        // The CREDIT resume checks the timeout before it sends a batch.
+                        Assert.assertEquals(1, handler.batchCount);
+                        Assert.assertEquals(QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH, handler.rowCount);
+                    } else {
+                        Assert.assertTrue("rows before the timeout: " + handler.rowCount,
+                                handler.rowCount >= QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH
+                                        && handler.rowCount < 10_000_000);
+                    }
+
+                    // The connection stays open and runs the next query.
+                    Assert.assertFalse(client.hasTerminalFailure());
+                    RecordingHandler next = new RecordingHandler();
+                    client.execute("SELECT x FROM long_sequence(3)", next);
+                    Assert.assertTrue("the next query must complete: " + next.errorMessage, next.isEnded);
+                    Assert.assertEquals(0, next.errorStatus);
+                    Assert.assertEquals(3, next.rowCount);
+                    Assert.assertEquals(1, next.firstValue);
+                    Assert.assertEquals("the connection must not have been replaced", 0, next.failoverResetCount);
+                }
+            }
+        });
+    }
+
     private static QwpQueryClient connectClient() {
-        QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";");
+        return connectClient(0);
+    }
+
+    /**
+     * Connects a client whose queries start with {@code initialCredit} bytes of
+     * credit; 0 streams them unbounded.
+     */
+    private static QwpQueryClient connectClient(long initialCredit) {
+        QwpQueryClient client = QwpQueryClient.fromConfig(
+                "ws::addr=127.0.0.1:" + HTTP_PORT + ";initial_credit=" + initialCredit + ";"
+        );
         try {
             client.connect();
         } catch (Throwable th) {
@@ -305,10 +409,12 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
     }
 
     private static final class RecordingHandler implements QwpColumnBatchHandler {
+        int batchCount;
         String errorMessage;
         byte errorStatus;
         int failoverResetCount;
         long firstValue = Long.MIN_VALUE;
+        long holdFirstBatchMs;
         boolean isEnded;
         boolean isExecDone;
         long rowCount;
@@ -320,6 +426,10 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
                 firstValue = batch.getLongValue(0, 0);
             }
             rowCount += batch.getRowCount();
+            batchCount++;
+            if (batchCount == 1) {
+                Os.sleep(holdFirstBatchMs);
+            }
         }
 
         @Override
