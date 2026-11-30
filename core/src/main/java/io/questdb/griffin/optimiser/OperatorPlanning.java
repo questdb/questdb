@@ -481,18 +481,16 @@ final class OperatorPlanning implements Mutable {
     /**
      * The first input a rewind of the plan reads again, see {@link PlanToFactoryRules#isRewoundInput}, that computes
      * its rows again, see {@link #isCopyNeeded}, as {@link PhysicalProperties#rewindRecomputes} finds them; null when
-     * there is none.
+     * the plan computes them again itself, as a stream GROUP BY does.
      */
     private static @Nullable LogicalPlan recomputedInput(LogicalPlan plan) {
-        for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
-            if (PlanToFactoryRules.isRewoundInput(plan, i)) {
-                final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
-                if (isCopyNeeded(input, false)) {
-                    return input;
-                }
+        LogicalPlan recomputed = null;
+        for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n && recomputed == null; i++) {
+            if (PlanToFactoryRules.isRewoundInput(plan, i) && isCopyNeeded(PlanToFactoryRules.accessedInput(plan, i), false)) {
+                recomputed = PlanToFactoryRules.accessedInput(plan, i);
             }
         }
-        return null;
+        return recomputed;
     }
 
     /**
