@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
@@ -49,6 +50,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -1219,6 +1221,71 @@ public class WriterPoolTest extends AbstractCairoTest {
             try (TableReader reader = newOffPoolReader(configuration, "z")) {
                 Assert.assertEquals(appends.get(), reader.size());
             }
+        }, configuration);
+    }
+
+    @Test
+    public void testFailedWriterOpenReportsOpeningThread() throws Exception {
+        // A failed open of the writer reaches the pool listener as EV_CREATE_EX with the thread that
+        // opened it, as a successful open reaches it as EV_CREATE. Each failure takes its own catch
+        // in the pool: null makes the lock file fail to open, which throws a CairoException.
+        final ObjList<Throwable> failures = new ObjList<>();
+        failures.add(null);
+        failures.add(new CairoError("injected CairoError"));
+        failures.add(new Error("injected Error"));
+        final AtomicBoolean isFailurePending = new AtomicBoolean();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final TestFilesFacade ff = new TestFilesFacade() {
+            @Override
+            public long openRWNoCache(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, zTableToken.getDirName() + ".lock") && isFailurePending.compareAndSet(true, false)) {
+                    final Throwable th = failure.get();
+                    if (th instanceof Error e) {
+                        throw e;
+                    }
+                    return -1;
+                }
+                return super.openRWNoCache(name, opts);
+            }
+
+            @Override
+            public boolean wasCalled() {
+                return !isFailurePending.get();
+            }
+        };
+        final DefaultCairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+        };
+        assertWithPool(pool -> {
+            final long testThread = Thread.currentThread().threadId();
+            final LongList createExThreads = new LongList();
+            pool.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_CREATE_EX) {
+                    createExThreads.add(thread);
+                }
+            });
+            for (int i = 0, n = failures.size(); i < n; i++) {
+                failure.set(failures.getQuick(i));
+                isFailurePending.set(true);
+                Throwable thrown = null;
+                try (TableWriter ignored = pool.get(zTableToken, "testing")) {
+                    Assert.assertNotNull(ignored);
+                } catch (Throwable th) {
+                    thrown = th;
+                }
+                if (failure.get() == null) {
+                    Assert.assertTrue("expected CairoException, got: " + thrown, thrown instanceof CairoException);
+                } else {
+                    Assert.assertSame(failure.get(), thrown);
+                }
+                Assert.assertTrue(ff.wasCalled());
+                Assert.assertEquals(i + 1, createExThreads.size());
+                Assert.assertEquals("thread of EV_CREATE_EX after " + failure.get(), testThread, createExThreads.getQuick(i));
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
         }, configuration);
     }
 

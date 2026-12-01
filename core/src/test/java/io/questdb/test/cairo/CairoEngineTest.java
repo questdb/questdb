@@ -807,43 +807,43 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // Runs the code and asserts that the thread takes no writer of the named table and that nothing
-    // starts a table repair
+    // Runs the code and asserts that the thread requests no writer of the named table and that
+    // nothing starts a table repair
     private static void assertNoRepair(
             CairoEngine engine,
             long threadId,
             String tableName,
             TestUtils.LeakProneCode code
     ) throws Exception {
-        final AtomicBoolean hasTakenWriter = new AtomicBoolean();
+        final AtomicBoolean hasRequestedWriter = new AtomicBoolean();
         engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
             if (thread == threadId
                     && factoryType == PoolListener.SRC_WRITER
-                    && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
+                    && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE || event == PoolListener.EV_CREATE_EX)
                     && tableToken != null
                     && tableToken.getTableName().equals(tableName)) {
-                hasTakenWriter.set(true);
+                hasRequestedWriter.set(true);
             }
         });
         final LogCapture capture = new LogCapture();
         capture.start();
         try {
             code.run();
+            Assert.assertFalse("the thread requested the writer of " + tableName, hasRequestedWriter.get());
+            // the pool reports a busy writer with no event, so only the log shows a repair that
+            // found the writer busy
             capture.drain();
             capture.assertNotLogged("starting table repair [table=");
-            // the writer pool reports a failed open to the listener without the opening thread, so
-            // only this log line shows a repair that could not open the writer
             capture.assertNotLogged("table repair failed [table=");
         } finally {
             capture.stop();
             engine.setPoolListener(null);
         }
-        Assert.assertFalse("the thread took the writer of " + tableName, hasTakenWriter.get());
     }
 
     // A thread opens the non-WAL table and pauses after its last verifyTableToken(), while the test
     // thread renames the table away and unlocks its pools. The resumed open finds no table
-    // directory: it fails as a missing table, takes no writer and starts no repair.
+    // directory: it fails as a missing table, requests no writer and starts no repair.
     private static void assertOpenDoesNotRepairTableRenamedAway(TableOpen open) throws Exception {
         final File dbRoot = temp.newFolder("renamed_away_" + open.name().toLowerCase());
         final DefaultTestCairoConfiguration testConfig = new DefaultTestCairoConfiguration(dbRoot.getAbsolutePath());
@@ -994,7 +994,7 @@ public class CairoEngineTest extends AbstractCairoTest {
 
     // The open finds no directory of the non-WAL table, which is back by the time the open handles
     // the failure, as when RENAME moves the table away and back. The open fails as a missing table,
-    // takes no writer and starts no repair, so a later INSERT gets the writer.
+    // requests no writer and starts no repair, so a later INSERT gets the writer.
     private void assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen open) throws Exception {
         execute("CREATE TABLE t (a INT)");
         execute("INSERT INTO t VALUES (1)");
