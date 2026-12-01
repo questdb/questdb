@@ -214,6 +214,23 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         installExternalColumnViews(ptr, columnOffset, viewsAddress, viewCount);
     }
 
+    /**
+     * Frees the aux entries of {@code slotCount} decoded chunks from {@code startSlot}, keeping the
+     * data and page buffers that their {@code VARCHAR_SLICE} entries point into. An owner that copied
+     * the entries out and keeps the chunks alive only for the bytes they point into calls it.
+     */
+    public void releaseAux(int startSlot, int slotCount) {
+        releaseAux(ptr, startSlot, slotCount);
+    }
+
+    /**
+     * Frees every buffer of {@code slotCount} decoded chunks from {@code startSlot}. Their views
+     * read as empty afterwards.
+     */
+    public void releaseChunks(int startSlot, int slotCount) {
+        releaseChunks(ptr, startSlot, slotCount);
+    }
+
     @Override
     public void reopen() {
         if (ptr == 0) {
@@ -239,6 +256,23 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
             final long base = chunksPtr + (startSlot + s) * CHUNK_STRUCT_SIZE;
             total += Unsafe.getLong(base + CHUNK_DATA_SIZE_OFFSET)
                     + Unsafe.getLong(base + CHUNK_AUX_SIZE_OFFSET)
+                    + Unsafe.getLong(base + CHUNK_PAGE_BUFFERS_SIZE_OFFSET)
+                    + Unsafe.getLong(base + CHUNK_TOP_ROWS_COUNT_OFFSET) * TOP_ROWS_RUN_SIZE;
+        }
+        return total;
+    }
+
+    /**
+     * {@link #sumChunkBytes} without the aux entries: the bytes a decoded {@code VARCHAR_SLICE} chunk
+     * keeps once {@link #releaseAux} frees its entries.
+     */
+    public long sumChunkBytesWithoutAux(int startSlot, int slotCount) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        long total = 0;
+        for (int s = 0; s < slotCount; s++) {
+            final long base = chunksPtr + (startSlot + s) * CHUNK_STRUCT_SIZE;
+            total += Unsafe.getLong(base + CHUNK_DATA_SIZE_OFFSET)
                     + Unsafe.getLong(base + CHUNK_PAGE_BUFFERS_SIZE_OFFSET)
                     + Unsafe.getLong(base + CHUNK_TOP_ROWS_COUNT_OFFSET) * TOP_ROWS_RUN_SIZE;
         }
@@ -273,6 +307,10 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
             long viewsAddress,
             int viewCount
     );
+
+    private static native void releaseAux(long impl, int startSlot, int slotCount);
+
+    private static native void releaseChunks(long impl, int startSlot, int slotCount);
 
     static {
         Os.init();

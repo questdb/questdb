@@ -166,6 +166,31 @@ impl ColumnChunkBuffers {
         Ok(())
     }
 
+    /// Frees every buffer of the chunk, including the capacity `reset` keeps for the next
+    /// decode. An owner that keeps the chunk struct but no longer needs its bytes calls it.
+    pub fn release_all(&mut self) {
+        self.reset();
+        let allocator = self.data_vec.allocator().clone();
+        self.data_vec = AcVec::new_in(allocator.clone());
+        self.aux_vec = AcVec::new_in(allocator.clone());
+        self.top_rows = AcVec::new_in(allocator);
+        self.page_buffers = Vec::new();
+        self.refresh_top_rows_ptr();
+    }
+
+    /// Frees the aux entries and keeps everything they point into: `data_vec`, which a
+    /// spilled VarcharSlice chunk points into, and the page buffers. An owner that copied the
+    /// entries out and keeps the chunk alive only for those bytes calls it.
+    pub fn release_aux(&mut self) {
+        if cfg!(debug_assertions) {
+            self.aux_vec.fill(RELEASED_POISON_BYTE);
+        }
+        let empty = AcVec::new_in(self.aux_vec.allocator().clone());
+        drop(std::mem::replace(&mut self.aux_vec, empty));
+        self.aux_size = 0;
+        self.aux_ptr = ptr::null_mut();
+    }
+
     // Releases the whole per-query tracker charge held for `page_buffers`. Used
     // by `reset` and `Drop`, both of which empty (or hand off to the reuse pool)
     // the retained payload.
@@ -3564,6 +3589,80 @@ mod tests {
     const INT_NULL: [u8; 4] = i32::MIN.to_le_bytes();
     const LONG_NULL: [u8; 8] = i64::MIN.to_le_bytes();
     const UUID_NULL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128];
+
+    #[test]
+    fn release_aux_frees_the_entries_and_keeps_what_they_point_into() {
+        let tas = TestAllocatorState::new();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        // A spilled VarcharSlice chunk points into data_vec, the other encodings into
+        // the page buffers; the aux entries are what a decode copies out.
+        bufs.data_vec.extend_from_slice(&[7u8; 40]).unwrap();
+        bufs.aux_vec.extend_from_slice(&[1u8; 64]).unwrap();
+        bufs.page_buffers.push(vec![9u8; 100]);
+        bufs.refresh_ptrs().unwrap();
+        let data_ptr = bufs.data_ptr;
+        let page_ptr = bufs.page_buffers[0].as_ptr();
+        let aux_capacity = bufs.aux_vec.capacity();
+        let used = tas.rss_mem_used();
+
+        bufs.release_aux();
+
+        assert!(bufs.aux_ptr.is_null());
+        assert_eq!(bufs.aux_size, 0);
+        assert_eq!(bufs.aux_vec.capacity(), 0);
+        assert_eq!(tas.rss_mem_used(), used - aux_capacity);
+        assert_eq!((bufs.data_ptr, bufs.data_size), (data_ptr, 40));
+        assert!(bufs.data_vec.iter().all(|&b| b == 7));
+        assert_eq!(bufs.page_buffers_size, 100);
+        assert_eq!(bufs.page_buffers[0].as_ptr(), page_ptr);
+        assert!(bufs.page_buffers[0].iter().all(|&b| b == 9));
+
+        // A later reset still frees the rest.
+        bufs.reset();
+        assert_eq!((bufs.data_size, bufs.page_buffers_size), (0, 0));
+    }
+
+    #[test]
+    fn release_aux_refuses_a_range_past_the_columns() {
+        let tas = TestAllocatorState::new();
+        let mut buffers = RowGroupBuffers::new(tas.allocator());
+        buffers.ensure_n_columns(2).unwrap();
+        buffers.release_aux(0, 2).unwrap();
+        buffers.release_aux(2, 0).unwrap();
+        assert!(buffers.release_aux(1, 2).is_err());
+        assert!(buffers.release_aux(usize::MAX, 2).is_err());
+        buffers.release_chunks(0, 2).unwrap();
+        buffers.release_chunks(2, 0).unwrap();
+        assert!(buffers.release_chunks(1, 2).is_err());
+        assert!(buffers.release_chunks(usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn release_all_frees_every_buffer() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        bufs.data_vec.extend_from_slice(&[7u8; 40]).unwrap();
+        bufs.aux_vec.extend_from_slice(&[1u8; 64]).unwrap();
+        bufs.add_top_rows(0, 3).unwrap();
+        bufs.reserve_page_buffer(100).unwrap();
+        bufs.page_buffers.push(vec![9u8; 100]);
+        bufs.refresh_ptrs().unwrap();
+        assert!(tas.rss_mem_used() > 0);
+        assert!(tas.tracker_used() > 0);
+
+        bufs.release_all();
+
+        assert!(bufs.data_ptr.is_null() && bufs.aux_ptr.is_null());
+        assert_eq!(
+            (bufs.data_size, bufs.aux_size, bufs.page_buffers_size),
+            (0, 0, 0)
+        );
+        assert_eq!((bufs.data_vec.capacity(), bufs.aux_vec.capacity()), (0, 0));
+        assert_eq!(bufs.page_buffers.capacity(), 0);
+        assert_eq!(bufs.top_rows_count, 0);
+        assert_eq!(tas.rss_mem_used(), 0);
+        assert_eq!(tas.tracker_used(), 0);
+    }
 
     #[test]
     fn page_buffers_size_tracks_retained_page_bytes() {

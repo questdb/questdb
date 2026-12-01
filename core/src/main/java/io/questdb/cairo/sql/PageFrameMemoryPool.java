@@ -303,6 +303,33 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
+     * The decoded bytes that the distinct Parquet base leases of the cached frame buffers hold,
+     * measured from their buffers, and the bytes the cache counts for them, other than the lease
+     * of the prepared window, which holds its whole decoded base while the window reads it.
+     * Returns {@code {held, counted}}.
+     */
+    @TestOnly
+    public long[] getRetainedBaseLeaseBytes() {
+        final PartitionFrameWindowContext.ParquetBaseLease prepared = partitionFrameWindowContext != null
+                ? partitionFrameWindowContext.baseLease()
+                : null;
+        final ObjList<PartitionFrameWindowContext.ParquetBaseLease> leases = new ObjList<>();
+        long held = 0;
+        long counted = 0;
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
+                if (lease != prepared && leases.indexOf(lease) < 0) {
+                    leases.add(lease);
+                    held += lease.heldBytes();
+                    counted += lease.isCacheAccounted() ? lease.bytes() : 0;
+                }
+            }
+        }
+        return new long[]{held, counted};
+    }
+
+    /**
      * The distinct Parquet base leases the cached frame buffers retain, not counting the
      * prepared window's own reference.
      */

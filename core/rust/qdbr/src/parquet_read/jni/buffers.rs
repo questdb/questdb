@@ -70,6 +70,48 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_releaseAux(
+    mut env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+    start_slot: i32,
+    slot_count: i32,
+) {
+    if buffers.is_null() || start_slot < 0 || slot_count < 0 {
+        CairoException::new("invalid aux release arguments").throw::<()>(&mut env);
+        return;
+    }
+    // SAFETY: `buffers` is a live RowGroupBuffers pointer created by `create`;
+    // Java serialises mutation of one instance.
+    let buffers = unsafe { &mut *buffers };
+    if let Err(error) = buffers.release_aux(start_slot as usize, slot_count as usize) {
+        CairoException::new(error.to_string()).throw::<()>(&mut env);
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_releaseChunks(
+    mut env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+    start_slot: i32,
+    slot_count: i32,
+) {
+    if buffers.is_null() || start_slot < 0 || slot_count < 0 {
+        CairoException::new("invalid chunk release arguments").throw::<()>(&mut env);
+        return;
+    }
+    // SAFETY: `buffers` is a live RowGroupBuffers pointer created by `create`;
+    // Java serialises mutation of one instance.
+    let buffers = unsafe { &mut *buffers };
+    if let Err(error) = buffers.release_chunks(start_slot as usize, slot_count as usize) {
+        CairoException::new(error.to_string()).throw::<()>(&mut env);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_columnChunkBuffersSize(
     _env: JNIEnv,
     _class: JClass,

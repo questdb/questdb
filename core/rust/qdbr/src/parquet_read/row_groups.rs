@@ -115,6 +115,42 @@ impl RowGroupBuffers {
         Ok(())
     }
 
+    /// Frees the aux entries of `count` decoded chunks from `start`, keeping the data and page
+    /// buffers their VarcharSlice entries point into. See [`ColumnChunkBuffers::release_aux`].
+    pub fn release_aux(&mut self, start: usize, count: usize) -> ParquetResult<()> {
+        for chunk in self.chunk_range(start, count)? {
+            chunk.release_aux();
+        }
+        Ok(())
+    }
+
+    /// Frees every buffer of `count` decoded chunks from `start`. See
+    /// [`ColumnChunkBuffers::release_all`].
+    pub fn release_chunks(&mut self, start: usize, count: usize) -> ParquetResult<()> {
+        for chunk in self.chunk_range(start, count)? {
+            chunk.release_all();
+        }
+        Ok(())
+    }
+
+    fn chunk_range(
+        &mut self,
+        start: usize,
+        count: usize,
+    ) -> ParquetResult<&mut [ColumnChunkBuffers]> {
+        let columns = self.column_bufs.len();
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= columns)
+            .ok_or_else(|| {
+                fmt_err!(
+                    InvalidLayout,
+                    "chunk range is out of bounds [start={start}, count={count}, columns={columns}]"
+                )
+            })?;
+        Ok(&mut self.column_bufs[start..end])
+    }
+
     /// Deep-copies the first `col_count` decoded column buffers into a fresh,
     /// self-owned `RowGroupBuffers`. The streaming parquet export uses this to detach
     /// the encoder's pending partition from decode buffers that a decode resource
