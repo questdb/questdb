@@ -68,6 +68,7 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     private final double preTouchThreshold;
     // counts the rows above the scan on the thread that filters a frame, see setFanOut()
     private AsyncFilterFanOut fanOut;
+    private boolean isFiltersInitialized;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
@@ -107,13 +108,25 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         Misc.clearObjList(perWorkerSelectivityStats);
         memoryTracker = null;
         lateMatSkipColumnIndexes = null;
-        if (fanOut != null) {
-            fanOut.clear();
+        Throwable failure = null;
+        if (isFiltersInitialized) {
+            isFiltersInitialized = false;
+            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, filter);
+            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, perWorkerFilters);
         }
+        if (fanOut != null) {
+            try {
+                fanOut.clear();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
+        isFiltersInitialized = false;
         Throwable cleanupFailure = Misc.freeObjListBestEffort(null, perWorkerFilters);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, fanOut);
         CairoException.rethrowCleanupFailure(cleanupFailure);
@@ -184,18 +197,28 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
-        filter.init(symbolTableSource, executionContext);
-        if (perWorkerFilters != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                Function.init(perWorkerFilters, symbolTableSource, executionContext, filter);
-            } finally {
-                executionContext.setCloneSymbolTables(current);
+        isFiltersInitialized = true;
+        try {
+            filter.init(symbolTableSource, executionContext);
+            if (perWorkerFilters != null) {
+                final boolean current = executionContext.getCloneSymbolTables();
+                executionContext.setCloneSymbolTables(true);
+                try {
+                    Function.init(perWorkerFilters, symbolTableSource, executionContext, filter);
+                } finally {
+                    executionContext.setCloneSymbolTables(current);
+                }
             }
-        }
-        if (fanOut != null) {
-            fanOut.init(symbolTableSource, executionContext);
+            if (fanOut != null) {
+                fanOut.init(symbolTableSource, executionContext);
+            }
+        } catch (Throwable th) {
+            try {
+                clear();
+            } catch (Throwable cleanupTh) {
+                Misc.foldCleanupFailure(th, cleanupTh);
+            }
+            throw th;
         }
     }
 

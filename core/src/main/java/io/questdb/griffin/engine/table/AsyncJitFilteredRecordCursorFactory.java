@@ -753,6 +753,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         final MemoryCARW bindVarMemory;
         final CompiledCountOnlyFilter compiledCountOnlyFilter;
         final CompiledFilter compiledFilter;
+        private boolean isBindVarsInitialized;
 
         public AsyncJitFilterAtom(
                 CairoConfiguration configuration,
@@ -774,8 +775,30 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         }
 
         @Override
+        public void clear() {
+            Throwable failure = null;
+            try {
+                super.clear();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            if (isBindVarsInitialized) {
+                isBindVarsInitialized = false;
+                failure = AsyncFilterUtils.cursorClosedBestEffort(failure, bindVarFunctions);
+            }
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        @Override
+        public void close() {
+            isBindVarsInitialized = false;
+            super.close();
+        }
+
+        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
+            isBindVarsInitialized = true;
             try {
                 Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
                 AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
@@ -783,9 +806,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                 try {
                     clear();
                 } catch (Throwable cleanupTh) {
-                    if (cleanupTh != th) {
-                        th.addSuppressed(cleanupTh);
-                    }
+                    Misc.foldCleanupFailure(th, cleanupTh);
                 }
                 throw th;
             }
