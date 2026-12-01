@@ -1134,7 +1134,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+                // Selected-rows decodes copy values to spill instead of keeping a full row-group lease.
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, false);
                 decodedFrameBuffers.decodeRowFiltered(
                         partitionFrameWindowContext, decodeColumns, rowGroupLo, rowGroupHi,
                         recordAtRows.getAddress() + 8L * sliceLo, sliceHi - sliceLo
@@ -1157,7 +1158,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, true);
                 decodedFrameBuffers.decode(partitionFrameWindowContext, decodeColumns, decodeLo, decodeHi, frameRowLo);
             } else {
                 decodedFrameBuffers.decode(activeDecoder, decodeColumns, rowGroupIndex, decodeLo, decodeHi, frameRowLo);
@@ -2282,7 +2283,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             final PartitionFrameDecoder decoder = context.decoder();
             final long resource = decoder.decodeSubframe(rowGroupBuffers, rowLo, rowHi);
             retainDecodeResource(decoder, resource);
-            final long retainedBytes = decoder.getLastRetainedHeapBytes() + retainBaseLease(context);
+            retainBaseLease(context, columns);
+            final long retainedBytes = decoder.getLastRetainedHeapBytes();
             if (frameRowLo == 0) {
                 sourceRowRefsAddress = decoder.sourceRowRefsAddress(resource);
                 sourceRowRefsRowCount = rowHi - rowLo;
@@ -2428,7 +2430,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     filteredRows.getAddress(), filteredRows.size(), fillWithNulls
             );
             retainDecodeResource(decoder, resource);
-            final long retainedBytes = decoder.getLastRetainedHeapBytes() + retainBaseLease(context);
+            retainBaseLease(context, columns);
+            final long retainedBytes = decoder.getLastRetainedHeapBytes();
             final int extraSlots = (int) (columns.size() / 2);
             final long extra = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(columnOffset, extraSlots) + retainedBytes : 0;
             if (extraSlots > 0) {
@@ -2487,7 +2490,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                         localRowsAddr, localRowCount, true
                 );
                 retainDecodeResource(decoder, resource);
-                final long retainedBytes = decoder.getLastRetainedHeapBytes() + retainBaseLease(context);
+                retainBaseLease(context, columns);
+                final long retainedBytes = decoder.getLastRetainedHeapBytes();
                 slotCount = (int) (columns.size() / 2);
                 decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) + retainedBytes : 0;
             } else {
@@ -2583,7 +2587,13 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             decodeResources.clear();
             resourceReleaser = null;
             for (int i = 0, n = baseLeases.size(); i < n; i++) {
-                baseLeases.getQuick(i).release();
+                final PartitionFrameWindowContext.ParquetBaseLease lease = baseLeases.getQuick(i);
+                if (lease.releaseFromCache() && lease.isCacheAccounted()) {
+                    lease.setCacheAccounted(false);
+                    cachedBytes -= lease.bytes();
+                    assert cachedBytes >= 0 : "cachedBytes underflow: " + cachedBytes;
+                }
+                lease.release();
             }
             baseLeases.clear();
         }
@@ -2689,21 +2699,33 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             }
         }
 
-        // Retains the prepared window's Parquet base lease, which the just-retained decode resource
-        // may point into, once per buffer. Returns the lease bytes to count when newly retained.
-        private long retainBaseLease(PartitionFrameWindowContext context) {
+        // Retains the prepared window's Parquet base lease once per buffer when the decoded columns
+        // include VARCHAR_SLICE, and counts each distinct lease once in cachedBytes.
+        private void retainBaseLease(PartitionFrameWindowContext context, DirectIntList columns) {
             final PartitionFrameWindowContext.ParquetBaseLease lease = context.baseLease();
-            if (lease == null) {
-                return 0;
+            if (lease == null || !hasSliceColumn(columns)) {
+                return;
             }
             for (int i = 0, n = baseLeases.size(); i < n; i++) {
                 if (baseLeases.getQuick(i) == lease) {
-                    return 0;
+                    return;
                 }
             }
             lease.retain();
             baseLeases.add(lease);
-            return lease.bytes();
+            if (lease.retainInCache() && isAccountingEnabled()) {
+                lease.setCacheAccounted(true);
+                cachedBytes += lease.bytes();
+            }
+        }
+
+        private static boolean hasSliceColumn(DirectIntList columns) {
+            for (long i = 1, n = columns.size(); i < n; i += 2) {
+                if (ColumnType.tagOf(columns.get(i)) == ColumnType.VARCHAR_SLICE) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Takes ownership of the lease the just-completed decode acquired, if any. All leases in one
@@ -2878,7 +2900,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 final long extra;
                 try {
                     if (isPartitionFrameDecodeActive()) {
-                        partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, currentDecodedFrameBuffers.rowGroupBuffers);
+                        partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, currentDecodedFrameBuffers.rowGroupBuffers, true);
                         extra = currentDecodedFrameBuffers.decodeRemainingColumns(
                                 partitionFrameWindowContext,
                                 filterColumnIndexes,

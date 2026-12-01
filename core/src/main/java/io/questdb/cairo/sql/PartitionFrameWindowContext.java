@@ -52,6 +52,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     private final BaseViewLease baseViewLease;
     private final PartitionFrameDecoder decoder;
     private final ProjectionPlan projectionPlan;
+    private boolean preparedBaseStable = true;
     private long preparedPlanRevision = -1;
     private long preparedTrackerAddress;
     private int preparedWindow = -1;
@@ -89,18 +90,19 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     }
 
     private void invalidatePreparedKey() {
+        preparedBaseStable = true;
         preparedPlanRevision = -1;
         preparedTrackerAddress = 0;
         preparedWindow = -1;
     }
 
     /**
-     * The Parquet base lease of the prepared window if it lends a VARCHAR column as slices,
-     * which a decode resource built from the window may point into, or {@code null}.
+     * The Parquet base lease of the prepared window if it lends a VARCHAR column as slices
+     * and the window allows decoded frames to borrow from it, or {@code null}.
      */
     @Nullable
     ParquetBaseLease baseLease() {
-        return baseViewLease.hasSliceColumn() ? baseViewLease.lease : null;
+        return preparedBaseStable ? baseViewLease.lease : null;
     }
 
     boolean bind(long state) {
@@ -125,16 +127,23 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         return preparedWindow >= 0;
     }
 
-    void prepareWindow(PageFrameAddressCache addressCache, int frameIndex, RowGroupBuffers targetBuffers) {
+    void prepareWindow(
+            PageFrameAddressCache addressCache,
+            int frameIndex,
+            RowGroupBuffers targetBuffers,
+            boolean allowBaseLease
+    ) {
         final long frameState = addressCache.getPartitionFrameState(frameIndex);
         if (frameState == 0 || frameState != state) {
             throw new IllegalStateException("partition frame window context is not bound to the frame state");
         }
         final int window = addressCache.getParquetRowGroup(frameIndex);
+        final boolean baseStable = allowBaseLease || addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE;
         final long trackerAddress = targetBuffers.memoryTrackerAddr();
         if (preparedWindow == window
                 && preparedPlanRevision == projectionPlan.revision()
-                && preparedTrackerAddress == trackerAddress) {
+                && preparedTrackerAddress == trackerAddress
+                && preparedBaseStable == baseStable) {
             return;
         }
 
@@ -148,18 +157,21 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     frameState,
                     window
             );
-            // Slices may point into either base: a native base stays mapped for the query,
-            // and the decoded frame buffers retain a Parquet base's lease with each resource
-            // built from a window that lends VARCHAR slices. The decode copies other columns.
+            // Slices may point into either base when baseStable is true: a native base stays
+            // mapped for the query, and the decoded frame buffers retain a Parquet base's lease
+            // with each resource built from a window that lends VARCHAR slices. Unstable windows
+            // (selected-rows decodes) copy slices into the decode resource instead, and non-slice
+            // columns are always copied by the decoder.
             decoder.prepareWindow(
                     window,
                     projectionPlan.pairs(),
                     projectionPlan.primaryColumnCount(),
                     baseViewLease.viewAddress(),
                     baseViewLease.viewCount(),
-                    true,
+                    baseStable,
                     trackerAddress
             );
+            preparedBaseStable = baseStable;
             preparedPlanRevision = projectionPlan.revision();
             preparedTrackerAddress = trackerAddress;
             preparedWindow = window;
@@ -196,33 +208,49 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
     private static final class BaseViewLease implements QuietCloseable {
         private static final int BASE_VIEW_LONGS = 7;
+        // Live leases retained by cached frame buffers, reusable when a window is prepared again.
+        private final ObjList<ParquetBaseLease> activeLeases = new ObjList<>();
         private final CairoConfiguration configuration;
         // Released leases, kept for reuse while the window context is open.
         private final ObjList<ParquetBaseLease> freeLeases = new ObjList<>();
         // Debug-only: released leases overwrite their decoded buffers.
         private final boolean isFreedBufferPoisonEnabled;
-        private final DirectIntList parquetColumns;
+        // Window-scoped buffers for non-VARCHAR_SLICE columns (the decoder copies them, so they
+        // never outlive the open window and are never retained in ParquetBaseLease).
+        private final RowGroupBuffers nonSliceBuffers;
+        private final DirectIntList nonSliceColumns;
+        private final DirectIntList sliceColumns;
         private final DirectLongList views;
         private boolean isClosed;
-        // The prepared window's Parquet base, or null for a native or empty base.
+        // The prepared window's Parquet base slice lease, or null for a native/empty/slice-free base.
         private ParquetBaseLease lease;
+        private ParquetPartitionDecoder nonSliceReleaser;
+        private long nonSliceResource;
         private ParquetPartitionDecoder parquetDecoder;
 
         private BaseViewLease(CairoConfiguration configuration) {
             this.configuration = configuration;
             this.isFreedBufferPoisonEnabled = configuration.isDebugFreedBufferPoisonEnabled();
-            DirectIntList parquetColumns = null;
+            DirectIntList nonSliceColumns = null;
+            DirectIntList sliceColumns = null;
             DirectLongList views = null;
+            RowGroupBuffers nonSliceBuffers = null;
             try {
-                parquetColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                nonSliceColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                sliceColumns = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 views = new DirectLongList(64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                nonSliceBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
             } catch (Throwable th) {
-                Misc.free(parquetColumns);
+                Misc.free(nonSliceColumns);
+                Misc.free(sliceColumns);
                 Misc.free(views);
+                Misc.free(nonSliceBuffers);
                 throw th;
             }
-            this.parquetColumns = parquetColumns;
+            this.nonSliceColumns = nonSliceColumns;
+            this.sliceColumns = sliceColumns;
             this.views = views;
+            this.nonSliceBuffers = nonSliceBuffers;
         }
 
         // The pool releases every decoded frame buffer, and so every retained lease,
@@ -232,8 +260,12 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         public void close() {
             clear();
             isClosed = true;
+            assert activeLeases.size() == 0 : "parquet base leases leaked: " + activeLeases.size();
+            Misc.freeObjListAndClear(activeLeases);
             Misc.freeObjListAndClear(freeLeases);
-            Misc.free(parquetColumns);
+            Misc.free(nonSliceBuffers);
+            Misc.free(nonSliceColumns);
+            Misc.free(sliceColumns);
             parquetDecoder = Misc.free(parquetDecoder);
             Misc.free(views);
         }
@@ -249,6 +281,28 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
             acquired.refCount = 1;
             return acquired;
+        }
+
+        private void addColumnView(
+                RowGroupBuffers buffers,
+                int slot,
+                int columnId,
+                int type,
+                int timestampWriterIndex
+        ) {
+            final long dataSize = buffers.getChunkDataSize(slot);
+            final long auxSize = buffers.getChunkAuxSize(slot);
+            if (dataSize != 0 || auxSize != 0 || columnId == timestampWriterIndex) {
+                addView(
+                        columnId,
+                        type,
+                        buffers.getChunkDataPtr(slot),
+                        dataSize,
+                        buffers.getChunkAuxPtr(slot),
+                        auxSize,
+                        0
+                );
+            }
         }
 
         private void addView(
@@ -275,8 +329,26 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 lease = null;
                 released.release();
             }
-            parquetColumns.clear();
+            if (nonSliceResource != 0 && nonSliceReleaser != null) {
+                nonSliceReleaser.releaseDecodeResource(nonSliceResource);
+            }
+            nonSliceResource = 0;
+            nonSliceReleaser = null;
+            nonSliceBuffers.close();
+            nonSliceColumns.clear();
+            sliceColumns.clear();
             views.clear();
+        }
+
+        @Nullable
+        private ParquetBaseLease findActiveLease(long state, int window, long trackerAddress, DirectIntList columns) {
+            for (int i = 0, n = activeLeases.size(); i < n; i++) {
+                final ParquetBaseLease candidate = activeLeases.getQuick(i);
+                if (candidate.matches(state, window, trackerAddress, columns)) {
+                    return candidate;
+                }
+            }
+            return null;
         }
 
         private static int findParquetColumn(ParquetDecoder decoder, int columnId) {
@@ -286,16 +358,6 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 }
             }
             return -1;
-        }
-
-        // prepareParquet stores VARCHAR as VARCHAR_SLICE, the only type whose rows point into the base.
-        private boolean hasSliceColumn() {
-            for (long i = 1, n = parquetColumns.size(); i < n; i += 2) {
-                if (parquetColumns.get(i) == ColumnType.VARCHAR_SLICE) {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private void prepare(
@@ -382,58 +444,106 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 final int columnId = requiredColumns.get(i);
                 final int parquetColumn = findParquetColumn(parquetDecoder, columnId);
                 if (parquetColumn >= 0) {
-                    // Lend VARCHAR as slices, so base rows reach the output without a copy.
+                    // Lend VARCHAR as slices, so base rows reach the output without a copy;
+                    // other columns are copied by the decoder and live only for the open window.
                     final int type = requiredColumns.get(i + 1);
-                    parquetColumns.add(parquetColumn);
-                    parquetColumns.add(ColumnType.tagOf(type) == ColumnType.VARCHAR ? ColumnType.VARCHAR_SLICE : type);
+                    if (ColumnType.tagOf(type) == ColumnType.VARCHAR) {
+                        sliceColumns.add(parquetColumn);
+                        sliceColumns.add(ColumnType.VARCHAR_SLICE);
+                    } else {
+                        nonSliceColumns.add(parquetColumn);
+                        nonSliceColumns.add(type);
+                    }
                 }
             }
 
-            final int count = (int) (parquetColumns.size() / 2);
-            if (count == 0) {
+            final int sliceCount = (int) (sliceColumns.size() / 2);
+            final int nonSliceCount = (int) (nonSliceColumns.size() / 2);
+            if (sliceCount == 0 && nonSliceCount == 0) {
                 return;
             }
-            lease = acquireLease();
-            final RowGroupBuffers parquetBuffers = lease.buffers;
-            parquetBuffers.copyMemoryTrackerFrom(targetBuffers);
-            try {
-                parquetBuffers.reopen();
-                lease.releaser = parquetDecoder;
-                parquetDecoder.decodeRowGroup(
-                        parquetBuffers,
-                        parquetColumns,
-                        window,
-                        0,
-                        Math.toIntExact(baseRows)
-                );
-                lease.resource = parquetDecoder.takeDecodeResource();
-            } catch (Throwable th) {
-                lease.resource = parquetDecoder.takeDecodeResource();
-                clear();
-                throw th;
-            }
-            lease.bytes = parquetBuffers.sumChunkBytes(0, count);
-            lease.slotCount = count;
-            for (int slot = 0; slot < count; slot++) {
-                final int columnId = parquetDecoder.getColumnId(parquetColumns.get(2L * slot));
-                final int type = parquetColumns.get(2L * slot + 1);
-                final long dataSize = parquetBuffers.getChunkDataSize(slot);
-                final long auxSize = parquetBuffers.getChunkAuxSize(slot);
-                if (dataSize != 0 || auxSize != 0 || columnId == addressCache.getColumnMapping().getTimestampWriterIndex()) {
-                    addView(
-                            columnId,
-                            type,
-                            parquetBuffers.getChunkDataPtr(slot),
-                            dataSize,
-                            parquetBuffers.getChunkAuxPtr(slot),
-                            auxSize,
-                            0
-                    );
+
+            final long trackerAddress = targetBuffers.memoryTrackerAddr();
+            if (sliceCount > 0) {
+                lease = findActiveLease(state, window, trackerAddress, sliceColumns);
+                if (lease != null) {
+                    lease.retain();
+                } else {
+                    lease = acquireLease();
+                    lease.initKey(state, window, trackerAddress, sliceColumns);
+                    final RowGroupBuffers sliceBuffers = lease.buffers;
+                    sliceBuffers.copyMemoryTrackerFrom(targetBuffers);
+                    try {
+                        sliceBuffers.reopen();
+                        lease.releaser = parquetDecoder;
+                        parquetDecoder.decodeRowGroup(
+                                sliceBuffers,
+                                sliceColumns,
+                                window,
+                                0,
+                                Math.toIntExact(baseRows)
+                        );
+                        lease.resource = parquetDecoder.takeDecodeResource();
+                    } catch (Throwable th) {
+                        lease.resource = parquetDecoder.takeDecodeResource();
+                        clear();
+                        throw th;
+                    }
+                    lease.bytes = sliceBuffers.sumChunkBytes(0, sliceCount);
+                    lease.slotCount = sliceCount;
+                    activeLeases.add(lease);
                 }
+            }
+
+            if (nonSliceCount > 0) {
+                nonSliceBuffers.copyMemoryTrackerFrom(targetBuffers);
+                try {
+                    nonSliceBuffers.reopen();
+                    nonSliceReleaser = parquetDecoder;
+                    parquetDecoder.decodeRowGroup(
+                            nonSliceBuffers,
+                            nonSliceColumns,
+                            window,
+                            0,
+                            Math.toIntExact(baseRows)
+                    );
+                    nonSliceResource = parquetDecoder.takeDecodeResource();
+                } catch (Throwable th) {
+                    nonSliceResource = parquetDecoder.takeDecodeResource();
+                    clear();
+                    throw th;
+                }
+            }
+
+            // Merge slice and non-slice slots in strictly increasing columnId order (required by Rust's BaseViewSet).
+            final int timestampWriterIndex = addressCache.getColumnMapping().getTimestampWriterIndex();
+            int sliceSlot = 0;
+            int nonSliceSlot = 0;
+            while (sliceSlot < sliceCount && nonSliceSlot < nonSliceCount) {
+                final int sliceColumnId = parquetDecoder.getColumnId(sliceColumns.get(2L * sliceSlot));
+                final int nonSliceColumnId = parquetDecoder.getColumnId(nonSliceColumns.get(2L * nonSliceSlot));
+                if (sliceColumnId < nonSliceColumnId) {
+                    addColumnView(lease.buffers, sliceSlot, sliceColumnId, sliceColumns.get(2L * sliceSlot + 1), timestampWriterIndex);
+                    sliceSlot++;
+                } else {
+                    addColumnView(nonSliceBuffers, nonSliceSlot, nonSliceColumnId, nonSliceColumns.get(2L * nonSliceSlot + 1), timestampWriterIndex);
+                    nonSliceSlot++;
+                }
+            }
+            while (sliceSlot < sliceCount) {
+                final int sliceColumnId = parquetDecoder.getColumnId(sliceColumns.get(2L * sliceSlot));
+                addColumnView(lease.buffers, sliceSlot, sliceColumnId, sliceColumns.get(2L * sliceSlot + 1), timestampWriterIndex);
+                sliceSlot++;
+            }
+            while (nonSliceSlot < nonSliceCount) {
+                final int nonSliceColumnId = parquetDecoder.getColumnId(nonSliceColumns.get(2L * nonSliceSlot));
+                addColumnView(nonSliceBuffers, nonSliceSlot, nonSliceColumnId, nonSliceColumns.get(2L * nonSliceSlot + 1), timestampWriterIndex);
+                nonSliceSlot++;
             }
         }
 
         private void recycle(ParquetBaseLease released) {
+            activeLeases.remove(released);
             if (isClosed) {
                 released.close();
             } else {
@@ -451,23 +561,28 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     }
 
     /**
-     * The decoded Parquet base of one window and the chunk resource its slices point
-     * into. The window holds one reference; each decoded frame buffer that retains a
-     * decode resource built from a window that lends VARCHAR slices holds another.
-     * The last release frees the buffers and the chunk resource, and returns the lease
-     * for reuse.
+     * The decoded VARCHAR_SLICE Parquet base of one window and the chunk resource its slices point
+     * into. The window holds one reference; each decoded frame buffer that retains a decode resource
+     * built from a stable window that lends VARCHAR slices holds another. The last release frees
+     * the buffers and the chunk resource, and returns the lease for reuse.
      */
     static final class ParquetBaseLease implements QuietCloseable {
         private static final byte FREED_BUFFER_POISON = (byte) 0xA5;
         private final RowGroupBuffers buffers;
         private final BaseViewLease owner;
-        // Decoded bytes the lease keeps alive, counted by every buffer that retains it.
+        private final IntList sliceColumns = new IntList(8);
+        // Decoded bytes the lease keeps alive, counted once per distinct lease in the pool cache.
         private long bytes;
+        private boolean cacheAccounted;
+        private int cacheRefCount;
         private int refCount;
         private ParquetPartitionDecoder releaser;
         private long resource;
         // Decoded column slots in buffers, 0 until a decode completes.
         private int slotCount;
+        private long state;
+        private long trackerAddress;
+        private int window = -1;
 
         private ParquetBaseLease(BaseViewLease owner) {
             this.owner = owner;
@@ -483,6 +598,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             return bytes;
         }
 
+        boolean isCacheAccounted() {
+            return cacheAccounted;
+        }
+
         void release() {
             assert refCount > 0 : "parquet base lease released more often than retained";
             if (--refCount == 0) {
@@ -491,12 +610,26 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
         }
 
+        boolean releaseFromCache() {
+            assert cacheRefCount > 0 : "parquet base lease released from cache more often than retained";
+            return --cacheRefCount == 0;
+        }
+
         void retain() {
             assert refCount > 0 : "parquet base lease retained after its last release";
             refCount++;
         }
 
+        boolean retainInCache() {
+            return cacheRefCount++ == 0;
+        }
+
+        void setCacheAccounted(boolean cacheAccounted) {
+            this.cacheAccounted = cacheAccounted;
+        }
+
         private void freeContents() {
+            assert cacheRefCount == 0 && !cacheAccounted : "parquet base lease freed while still accounted in cache";
             if (owner.isFreedBufferPoisonEnabled) {
                 poisonBuffers();
             }
@@ -508,6 +641,36 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             releaser = null;
             bytes = 0;
             slotCount = 0;
+            state = 0;
+            trackerAddress = 0;
+            window = -1;
+            sliceColumns.clear();
+        }
+
+        private void initKey(long state, int window, long trackerAddress, DirectIntList columns) {
+            this.state = state;
+            this.window = window;
+            this.trackerAddress = trackerAddress;
+            this.sliceColumns.clear();
+            for (long i = 0, n = columns.size(); i < n; i++) {
+                this.sliceColumns.add(columns.get(i));
+            }
+        }
+
+        private boolean matches(long state, int window, long trackerAddress, DirectIntList columns) {
+            if (this.window != window || this.state != state || this.trackerAddress != trackerAddress) {
+                return false;
+            }
+            final int n = sliceColumns.size();
+            if (n != columns.size()) {
+                return false;
+            }
+            for (int i = 0; i < n; i++) {
+                if (sliceColumns.getQuick(i) != columns.get(i)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static void poison(long address, long size) {
