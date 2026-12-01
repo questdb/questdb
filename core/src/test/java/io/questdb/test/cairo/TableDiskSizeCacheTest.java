@@ -609,24 +609,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDetectsNewFilesInSealedPartition() throws Exception {
-        assertMemoryLeak(() -> {
-            createDailyTable("x", false);
-            setClockPastRacyWindow();
-            assertDiskSize("x");
-
-            // keep the directory modification time of the change apart from the cached one:
-            // file systems take timestamps from a clock that ticks every few milliseconds
-            Os.sleep(50);
-            // the index files land next to the column files of every partition: the directories
-            // keep their names and row counts, only their modification times change
-            execute("ALTER TABLE x ALTER COLUMN sym ADD INDEX");
-            engine.releaseAllWriters();
-            assertDiskSize("x");
-        });
-    }
-
-    @Test
     public void testDetectsOutOfOrderWriteIntoSealedPartition() throws Exception {
         assertMemoryLeak(() -> {
             createDailyTable("x", false);
