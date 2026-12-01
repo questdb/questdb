@@ -26,9 +26,9 @@ package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.ColumnFilter;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Record;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -43,8 +43,9 @@ import io.questdb.std.str.Utf8s;
  * types, the right-side key copier converts the value for the comparison:
  * <ul>
  *     <li>it writes a STRING column compared with a VARCHAR column as VARCHAR;</li>
- *     <li>it writes a TIMESTAMP or TIMESTAMP_NS column in a mixed-precision pair or group as an
- *     exact signed 128-bit nanosecond key (LONG128);</li>
+ *     <li>it writes a TIMESTAMP_NS column in a mixed-precision pair or group as an 8-byte canonical
+ *     microsecond key (TIMESTAMP), which on any matched row holds NULL or an exact in-range
+ *     microsecond value;</li>
  *     <li>it writes a SYMBOL column compared with the same column of the same table as its symbol
  *     key, while {@link SymbolWrapOverJoinRecord} reads a SYMBOL key column as the symbol string.</li>
  *     <li>it writes a SYMBOL column compared with a SYMBOL column as VARCHAR when the pair shares a
@@ -65,8 +66,7 @@ final class ConvertedKeyJoinRecord extends SymbolWrapOverJoinRecord {
     static final byte STRING_AS_VARCHAR = 1;
     static final byte SYMBOL_AS_KEY = 2;
     static final byte SYMBOL_AS_VARCHAR = 3;
-    static final byte TIMESTAMP_MICRO_AS_EXACT_NANOS = 4;
-    static final byte TIMESTAMP_NANO_AS_EXACT_NANOS = 5;
+    static final byte TIMESTAMP_NANO_AS_MICRO = 4;
     private final byte[] conversions;
     // index of the first exposed key column in this record
     private final int keySplit;
@@ -96,15 +96,9 @@ final class ConvertedKeyJoinRecord extends SymbolWrapOverJoinRecord {
     @Override
     public long getLong(int col) {
         final int key = col - keySplit;
-        if (key >= 0 && slave != nullRecord) {
-            final byte conversion = conversions[key];
-            if (conversion == TIMESTAMP_MICRO_AS_EXACT_NANOS) {
-                final int slaveCol = col - split;
-                return RecordSinkFactory.decodeMicrosFromExactNanos(slave.getLong128Lo(slaveCol), slave.getLong128Hi(slaveCol));
-            }
-            if (conversion == TIMESTAMP_NANO_AS_EXACT_NANOS) {
-                return slave.getLong128Lo(col - split);
-            }
+        if (key >= 0 && conversions[key] == TIMESTAMP_NANO_AS_MICRO && slave != nullRecord) {
+            final long micros = slave.getLong(col - split);
+            return micros == Numbers.LONG_NULL ? Numbers.LONG_NULL : micros * 1000L;
         }
         return super.getLong(col);
     }
@@ -170,15 +164,9 @@ final class ConvertedKeyJoinRecord extends SymbolWrapOverJoinRecord {
     @Override
     public long getTimestamp(int col) {
         final int key = col - keySplit;
-        if (key >= 0 && slave != nullRecord) {
-            final byte conversion = conversions[key];
-            if (conversion == TIMESTAMP_MICRO_AS_EXACT_NANOS) {
-                final int slaveCol = col - split;
-                return RecordSinkFactory.decodeMicrosFromExactNanos(slave.getLong128Lo(slaveCol), slave.getLong128Hi(slaveCol));
-            }
-            if (conversion == TIMESTAMP_NANO_AS_EXACT_NANOS) {
-                return slave.getLong128Lo(col - split);
-            }
+        if (key >= 0 && conversions[key] == TIMESTAMP_NANO_AS_MICRO && slave != nullRecord) {
+            final long micros = slave.getTimestamp(col - split);
+            return micros == Numbers.LONG_NULL ? Numbers.LONG_NULL : micros * 1000L;
         }
         return super.getTimestamp(col);
     }
@@ -199,8 +187,8 @@ final class ConvertedKeyJoinRecord extends SymbolWrapOverJoinRecord {
         if (columnType == ColumnType.SYMBOL && storedType == ColumnType.VARCHAR) {
             return SYMBOL_AS_VARCHAR;
         }
-        if (ColumnType.isTimestamp(columnType) && storedType == ColumnType.LONG128) {
-            return ColumnType.isTimestampNano(columnType) ? TIMESTAMP_NANO_AS_EXACT_NANOS : TIMESTAMP_MICRO_AS_EXACT_NANOS;
+        if (ColumnType.isTimestampNano(columnType) && ColumnType.isTimestampMicro(storedType)) {
+            return TIMESTAMP_NANO_AS_MICRO;
         }
         // SymbolWrapOverJoinRecord reads a SYMBOL key column stored as STRING
         assert columnType == ColumnType.SYMBOL && storedType == ColumnType.STRING

@@ -3107,10 +3107,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     // Record copiers encode a key column once, whatever key positions it occupies. Key positions that
     // share a slave or master column, directly or through other positions, form a group, and every
-    // position of a group takes the widest key type of the group: strings widen to VARCHAR, or to
-    // STRING when no position compares VARCHAR, and mixed timestamps widen to LONG128 (exact signed
-    // 128-bit nanoseconds). The widest type compares the exact same values as the key type of each
-    // pair, including NULL and out-of-range TIMESTAMP values, so the group keeps the rows of its pairs.
+    // position of a group takes the unified key type of the group: strings widen to VARCHAR, or to
+    // STRING when no position compares VARCHAR, and mixed timestamps encode as canonical 8-byte
+    // microsecond keys (TIMESTAMP) with disjoint sentinels for out-of-range TIMESTAMP and
+    // sub-microsecond TIMESTAMP_NS values. The unified type compares the exact same values as the
+    // key type of each pair, including NULL and out-of-range TIMESTAMP values, so the group keeps
+    // the rows of its pairs.
     private static void unifyRepeatedKeyColumnTypes(
             ArrayColumnTypes keyTypes,
             ListColumnFilter slaveKeyColumns,
@@ -3160,6 +3162,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isTimestampGroup = true;
             boolean hasVarchar = false;
             boolean hasDifferentTypes = false;
+            boolean hasTimestampMicro = false;
+            boolean hasTimestampNano = false;
             final int rootType = keyTypes.getColumnType(root);
             for (int k = root; k < n; k++) {
                 if (findKeyGroup(groups, k) == root) {
@@ -3170,13 +3174,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     isTimestampGroup &= isTimestamp(slaveColumnType) && isTimestamp(masterColumnType);
                     hasVarchar |= isVarchar(type);
                     hasDifferentTypes |= type != rootType;
+                    hasTimestampMicro |= isTimestampMicro(slaveColumnType) || isTimestampMicro(masterColumnType);
+                    hasTimestampNano |= isTimestampNano(slaveColumnType) || isTimestampNano(masterColumnType);
                 }
             }
-            if (!hasDifferentTypes || !(isStringGroup || isTimestampGroup)) {
+            final boolean isMixedTimestampGroup = isTimestampGroup && hasTimestampMicro && hasTimestampNano;
+            if (!(isStringGroup && hasDifferentTypes) && !isMixedTimestampGroup) {
                 // validateRepeatedKeyColumnTypes() rejects a group it cannot widen
                 continue;
             }
-            final int groupType = isStringGroup ? (hasVarchar ? VARCHAR : STRING) : ColumnType.LONG128;
+            final int groupType = isStringGroup ? (hasVarchar ? VARCHAR : STRING) : TIMESTAMP;
             for (int k = root; k < n; k++) {
                 if (findKeyGroup(groups, k) != root) {
                     continue;
@@ -8566,7 +8573,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteSymbolAsStringA.set(columnIndexA);
                         asOfWriteSymbolAsStringB.set(columnIndexB);
                     } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                        asOfJoinKeyTypes.add(ColumnType.LONG128);
+                        asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
                         asOfWriteTimestampAsNanosA.set(columnIndexA);
                         asOfWriteTimestampAsNanosB.set(columnIndexB);
                     } else {
@@ -11999,7 +12006,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             asOfWriteSymbolAsStringA.set(columnIndexA);
                             asOfWriteSymbolAsStringB.set(columnIndexB);
                         } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                            asOfJoinKeyTypes.add(ColumnType.LONG128);
+                            asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
                             asOfWriteTimestampAsNanosA.set(columnIndexA);
                             asOfWriteTimestampAsNanosB.set(columnIndexB);
                         } else {
@@ -18974,8 +18981,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } else if (columnTypeA != columnTypeB &&
                     isTimestamp(columnTypeA) && isTimestamp(columnTypeB)
             ) {
-                keyTypes.add(ColumnType.LONG128);
-                // Mark both columns for exact 128-bit nanosecond encoding
+                keyTypes.add(ColumnType.TIMESTAMP);
+                // Mark both columns for canonical 8-byte microsecond encoding with disjoint sentinels
                 writeTimestampAsNanosA.set(columnIndexA);
                 writeTimestampAsNanosB.set(columnIndexB);
             } else {

@@ -121,9 +121,10 @@ public final class HashJoinGroupByKeys {
             symbolAsString.set(key);
         } else if (probeType != buildType) {
             // Both are timestamps of different units, the one pair the gate above still admits;
-            // both sides encode as exact 128-bit nanos (LONG128) so out-of-range TIMESTAMP never wraps.
+            // both sides encode as canonical 8-byte micros (TIMESTAMP) with disjoint sentinels so
+            // out-of-range TIMESTAMP and sub-microsecond TIMESTAMP_NS never falsely match.
             // Two STRING keys fall through to the branch below.
-            type = ColumnType.LONG128;
+            type = ColumnType.TIMESTAMP;
             probeTimestampAsNanos.set(key);
             buildTimestampAsNanos.set(key);
         } else {
@@ -180,7 +181,8 @@ public final class HashJoinGroupByKeys {
     }
 
     /**
-     * The build side writes its TIMESTAMP key in nanos, because the probe side is in nanos.
+     * The build side encodes its timestamp key into the canonical 8-byte microsecond mixed-unit
+     * key, because the probe side uses the other timestamp unit.
      */
     public boolean isBuildTimestampAsNanos(int key) {
         return buildTimestampAsNanos.get(key);
@@ -201,7 +203,8 @@ public final class HashJoinGroupByKeys {
     }
 
     /**
-     * The probe side writes its TIMESTAMP key in nanos, because the build side is in nanos.
+     * The probe side encodes its timestamp key into the canonical 8-byte microsecond mixed-unit
+     * key, because the build side uses the other timestamp unit.
      */
     public boolean isProbeTimestampAsNanos(int key) {
         return probeTimestampAsNanos.get(key);

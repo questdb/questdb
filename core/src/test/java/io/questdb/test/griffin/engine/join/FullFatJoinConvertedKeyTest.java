@@ -239,8 +239,8 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
     @Test
     public void testRecordReadsTimestampKeyComparedWithNanosWithEitherAccessor() throws Exception {
         // A record reads a TIMESTAMP column alike through getLong() and getTimestamp(), in microseconds, when
-        // the join map stores it as exact 128-bit nanos as well, see assertTimestampKeyComparedWithNanos(): a1.k of the
-        // rows at 1s and 3s, and NULL for the rows at 5s, 7s and 9s.
+        // the join map stores it as a canonical 8-byte microsecond key as well, see
+        // assertTimestampKeyComparedWithNanos(): a1.k of the rows at 1s and 3s, and NULL for the rows at 5s, 7s and 9s.
         assertMemoryLeak(() -> {
             createTimestampOverNanosTables();
             for (String join : new String[]{"ASOF", "LT"}) {
@@ -268,7 +268,7 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
     @Test
     public void testRecordReadsTimestampNanosKeyComparedWithMicrosWithEitherAccessor() throws Exception {
         // A record reads a TIMESTAMP_NS column alike through getLong() and getTimestamp(), in nanoseconds,
-        // when the join map stores it as exact 128-bit nanos.
+        // when the join map stores it as a canonical 8-byte microsecond key (Unordered8Map for 1 key).
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m (k TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE s (k TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -277,14 +277,22 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
                         ('2024-01-01T00:00:00.000001Z', '1970-01-01T00:00:01Z'),
                         ('1969-12-31T23:59:59.999999Z', '1970-01-01T00:00:03Z'),
                         (2305843009213693952::TIMESTAMP, '1970-01-01T00:00:05Z'),
-                        (NULL, '1970-01-01T00:00:07Z')
+                        (9223372036854775806::TIMESTAMP, '1970-01-01T00:00:07Z'),
+                        (9223372036854775807::TIMESTAMP, '1970-01-01T00:00:09Z'),
+                        ((-9223372036854775)::TIMESTAMP, '1970-01-01T00:00:11Z'),
+                        (9223372036854775::TIMESTAMP, '1970-01-01T00:00:13Z'),
+                        (NULL, '1970-01-01T00:00:15Z')
                     """);
             execute("""
                     INSERT INTO s VALUES
                         ('2024-01-01T00:00:00.000001000Z', '1970-01-01T00:00:00Z'),
                         ('1969-12-31T23:59:59.999999000Z', '1970-01-01T00:00:02Z'),
                         (0::TIMESTAMP_NS, '1970-01-01T00:00:04Z'),
-                        (NULL, '1970-01-01T00:00:06Z')
+                        (1::TIMESTAMP_NS, '1970-01-01T00:00:06Z'),
+                        (9223372036854775807::TIMESTAMP_NS, '1970-01-01T00:00:08Z'),
+                        ((-9223372036854775000)::TIMESTAMP_NS, '1970-01-01T00:00:10Z'),
+                        (9223372036854775000::TIMESTAMP_NS, '1970-01-01T00:00:12Z'),
+                        (NULL, '1970-01-01T00:00:14Z')
                     """);
             for (String join : new String[]{"ASOF", "LT"}) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -293,7 +301,16 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
                             RecordCursorFactory factory = select(compiler, "SELECT a0.ts, a1.k FROM m a0 " + join + " JOIN s a1 ON a1.k = a0.k", sqlExecutionContext);
                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)
                     ) {
-                        final long[] expected = {1_704_067_200_000_001_000L, -1000L, Numbers.LONG_NULL, Numbers.LONG_NULL};
+                        final long[] expected = {
+                                1_704_067_200_000_001_000L,
+                                -1000L,
+                                Numbers.LONG_NULL,
+                                Numbers.LONG_NULL,
+                                Numbers.LONG_NULL,
+                                -9_223_372_036_854_775_000L,
+                                9_223_372_036_854_775_000L,
+                                Numbers.LONG_NULL
+                        };
                         final Record record = cursor.getRecord();
                         int row = 0;
                         while (cursor.hasNext()) {

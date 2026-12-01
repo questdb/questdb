@@ -75,23 +75,36 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             RecordSinkFactory.SINK_TYPE_CHUNKED,
             RecordSinkFactory.SINK_TYPE_LOOPING
     };
-    // NULL, 1970-01-01, one microsecond either side of it, the last and the first TIMESTAMP_NS
-    // microsecond, one microsecond past each TIMESTAMP_NS bound, 9999-12-31T23:59:59.999999Z,
-    // 2^60 (whose low 64 bits * 1000 equal LONG_NULL), 2^61 (whose low 64 bits * 1000 equal 0),
-    // and the extreme non-NULL TIMESTAMP values
+    // NULL, 1970-01-01, sub-microsecond and exact microsecond values around 0, the last and the
+    // first TIMESTAMP_NS microsecond (and their exact/fractional nanosecond neighbors), one
+    // microsecond past each TIMESTAMP_NS bound, 9999-12-31T23:59:59.999999Z, 2^60 (whose low 64
+    // bits * 1000 equal LONG_NULL), 2^61 (whose low 64 bits * 1000 equal 0), and extreme values
+    // including Long.MAX_VALUE and Long.MAX_VALUE - 1 (the two disjoint mixed-key sentinels)
     private static final long[] TIMESTAMP_AS_NANOS_VALUES = {
             Numbers.LONG_NULL,
             0,
             1,
             -1,
+            8,
+            -8,
+            1_000L,
+            -1_000L,
+            1_001L,
+            -1_001L,
             9_223_372_036_854_775L,
             -9_223_372_036_854_775L,
             9_223_372_036_854_776L,
             -9_223_372_036_854_776L,
+            9_223_372_036_854_775_000L,
+            -9_223_372_036_854_775_000L,
+            9_223_372_036_854_775_008L,
+            -9_223_372_036_854_775_008L,
             253_402_300_799_999_999L,
             1L << 60,
             1L << 61,
             Long.MIN_VALUE + 1,
+            Long.MIN_VALUE + 8,
+            Long.MAX_VALUE - 1,
             Long.MAX_VALUE
     };
 
@@ -177,6 +190,107 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
     public void testColumnKeysSymAsString() {
         BitSet writeSymbolAsString = new BitSet();
         testColumnKeysAllSupportedTypes(writeSymbolAsString);
+    }
+
+    @Test
+    public void testEncodeMixedTimestampKeyBoundaries() {
+        final long minMicro = Long.MIN_VALUE / 1000L;
+        final long maxMicro = Long.MAX_VALUE / 1000L;
+        final long[] micros = {
+                Numbers.LONG_NULL,
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE + 8,
+                -(1L << 61),
+                -(1L << 60),
+                minMicro - 1,
+                minMicro,
+                minMicro + 1,
+                -1000,
+                -8,
+                -1,
+                0,
+                1,
+                8,
+                1000,
+                maxMicro - 1,
+                maxMicro,
+                maxMicro + 1,
+                253_402_300_799_999_999L,
+                1L << 60,
+                1L << 61,
+                Long.MAX_VALUE - 2,
+                Long.MAX_VALUE - 1,
+                Long.MAX_VALUE
+        };
+        final long[] nanos = {
+                Numbers.LONG_NULL,
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE + 8,
+                Long.MIN_VALUE + 192,
+                minMicro * 1000L - 8,
+                minMicro * 1000L - 1,
+                minMicro * 1000L,
+                minMicro * 1000L + 1,
+                minMicro * 1000L + 8,
+                -1_000_000L,
+                -8_000L,
+                -1_001L,
+                -1_000L,
+                -999L,
+                -8L,
+                -1L,
+                0L,
+                1L,
+                8L,
+                999L,
+                1_000L,
+                1_001L,
+                8_000L,
+                1_000_000L,
+                maxMicro * 1000L - 8,
+                maxMicro * 1000L - 1,
+                maxMicro * 1000L,
+                maxMicro * 1000L + 1,
+                maxMicro * 1000L + 8,
+                Long.MAX_VALUE - 7,
+                Long.MAX_VALUE - 1,
+                Long.MAX_VALUE
+        };
+        for (long m : micros) {
+            final long encM = RecordSinkFactory.encodeMicrosForMixedKey(m);
+            for (long n : nanos) {
+                final long encN = RecordSinkFactory.encodeNanosForMixedKey(n);
+                Assert.assertEquals(
+                        "m=" + m + ", n=" + n,
+                        RecordSinkFactory.microsEqualsNanos(m, n),
+                        encM == encN
+                );
+            }
+        }
+        // Exhaustively verify dense windows of nanosecond values around 0 and both 64-bit extremes
+        final long[] windows = {
+                Long.MIN_VALUE,
+                minMicro * 1000L - 1000L,
+                -2000L,
+                maxMicro * 1000L - 1000L,
+                Long.MAX_VALUE - 2000L
+        };
+        for (long base : windows) {
+            for (int d = 0; d <= 2000; d++) {
+                final long n = base + d;
+                final long encN = RecordSinkFactory.encodeNanosForMixedKey(n);
+                if (n == Numbers.LONG_NULL) {
+                    Assert.assertEquals(Numbers.LONG_NULL, encN);
+                } else if (n % 1000L == 0) {
+                    Assert.assertEquals("n=" + n, n / 1000L, encN);
+                    Assert.assertEquals("n=" + n, RecordSinkFactory.encodeMicrosForMixedKey(n / 1000L), encN);
+                } else {
+                    Assert.assertEquals("n=" + n, Long.MAX_VALUE - 1L, encN);
+                    // Must not equal any micro encoding, including the out-of-range sentinel
+                    Assert.assertNotEquals("n=" + n, RecordSinkFactory.encodeMicrosForMixedKey(encN), encN);
+                }
+            }
+        }
     }
 
     @Test
@@ -720,20 +834,23 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLoopingRecordSinkTimestampAsNanos() {
-        // Test exact 128-bit nanosecond encoding in LoopingRecordSink for both TIMESTAMP and TIMESTAMP_NS
+        // Test canonical 8-byte microsecond encoding in LoopingRecordSink for TIMESTAMP and TIMESTAMP_NS
         ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         columnTypes.add(ColumnType.TIMESTAMP);
         columnTypes.add(ColumnType.TIMESTAMP);
+        columnTypes.add(ColumnType.TIMESTAMP_NANO);
         columnTypes.add(ColumnType.TIMESTAMP_NANO);
 
         ListColumnFilter columnFilter = new ListColumnFilter();
         columnFilter.add(1);
         columnFilter.add(2);
         columnFilter.add(3);
+        columnFilter.add(4);
 
         BitSet writeTimestampAsNanos = new BitSet();
-        writeTimestampAsNanos.set(0); // TIMESTAMP encoded as exact 128-bit nanos
-        writeTimestampAsNanos.set(2); // TIMESTAMP_NS encoded as exact 128-bit nanos
+        writeTimestampAsNanos.set(0); // TIMESTAMP encoded for mixed-precision key
+        writeTimestampAsNanos.set(2); // TIMESTAMP_NS (fractional) encoded for mixed-precision key
+        writeTimestampAsNanos.set(3); // TIMESTAMP_NS (exact microsecond) encoded for mixed-precision key
 
         io.questdb.cairo.LoopingRecordSink sink = new io.questdb.cairo.LoopingRecordSink(
                 columnTypes,
@@ -744,14 +861,11 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 writeTimestampAsNanos
         );
 
-        final LongList recordedLong128 = new LongList();
         final LongList recordedTimestamps = new LongList();
         TestRecordSink testRecordSink = new TestRecordSink() {
             @Override
             public void putLong128(long lo, long hi) {
-                recordedLong128.add(lo);
-                recordedLong128.add(hi);
-                super.putLong128(lo, hi);
+                Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
             }
 
             @Override
@@ -761,18 +875,23 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             }
         };
 
-        TestRecord testRecord = new TestRecord();
+        TestRecord testRecord = new TestRecord() {
+            @Override
+            public long getTimestamp(int col) {
+                return col == 3 ? 1000L : super.getTimestamp(col);
+            }
+        };
         sink.copy(testRecord, testRecordSink);
 
-        // Column 0 (TIMESTAMP=1): (1000, 0); column 2 (TIMESTAMP_NS=1): (1, 0)
-        Assert.assertEquals(4, recordedLong128.size());
-        Assert.assertEquals(1000L, recordedLong128.getQuick(0));
-        Assert.assertEquals(0L, recordedLong128.getQuick(1));
-        Assert.assertEquals(1L, recordedLong128.getQuick(2));
-        Assert.assertEquals(0L, recordedLong128.getQuick(3));
-        // Column 1 (TIMESTAMP=1, flag not set): written as plain 64-bit timestamp
-        Assert.assertEquals(1, recordedTimestamps.size());
+        // Column 0 (TIMESTAMP=1, flag set): 1
+        // Column 1 (TIMESTAMP=1, flag not set): 1
+        // Column 2 (TIMESTAMP_NS=1, flag set, sub-microsecond): fractional sentinel
+        // Column 3 (TIMESTAMP_NS=1000, flag set, exact micro): 1
+        Assert.assertEquals(4, recordedTimestamps.size());
         Assert.assertEquals(1L, recordedTimestamps.getQuick(0));
+        Assert.assertEquals(1L, recordedTimestamps.getQuick(1));
+        Assert.assertEquals(RecordSinkFactory.encodeNanosForMixedKey(1L), recordedTimestamps.getQuick(2));
+        Assert.assertEquals(1L, recordedTimestamps.getQuick(3));
     }
 
     @Test
@@ -1121,7 +1240,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             stringAsVarchar.set(columnTypes.getColumnCount());
             addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.STRING, ColumnType.VARCHAR);
             timestampAsNanos.set(columnTypes.getColumnCount());
-            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.TIMESTAMP, ColumnType.LONG128);
+            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.TIMESTAMP, ColumnType.TIMESTAMP);
 
             final RecordSink sink = RecordSinkFactory.getInstance(
                     copierConfiguration(sinkType),
@@ -1219,7 +1338,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         expectedPutTypes.add(ColumnType.INT);
         expectedPutTypes.add(ColumnType.STRING);
         expectedPutTypes.add(ColumnType.VARCHAR);
-        expectedPutTypes.add(ColumnType.LONG128);
+        expectedPutTypes.add(ColumnType.TIMESTAMP);
 
         final int[] copierTypes = {
                 RecordSinkFactory.SINK_TYPE_SINGLE_METHOD,
@@ -1249,58 +1368,56 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             Assert.assertSame(first.getClass(), second.getClass());
 
             for (RecordSink sink : new RecordSink[]{first, second}) {
-                final long[] recordedLong128 = new long[2];
+                final long[] recordedTimestamp = new long[1];
                 TestRecordSink testRecordSink = new TestRecordSink() {
                     @Override
                     public void putLong128(long lo, long hi) {
-                        recordedLong128[0] = lo;
-                        recordedLong128[1] = hi;
-                        super.putLong128(lo, hi);
+                        Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
+                    }
+
+                    @Override
+                    public void putTimestamp(long value) {
+                        recordedTimestamp[0] = value;
+                        super.putTimestamp(value);
                     }
                 };
                 sink.copy(new TestRecord(), testRecordSink);
                 Assert.assertEquals("copierType=" + copierType, expectedPutTypes, testRecordSink.recordedTypes);
-                // the test record returns 1 for every timestamp, and the flag encodes it as exact 128-bit nanos
-                Assert.assertEquals("copierType=" + copierType, 1000L, recordedLong128[0]);
-                Assert.assertEquals("copierType=" + copierType, 0L, recordedLong128[1]);
+                // the test record returns 1 for every timestamp, and in-range micros stay 1
+                Assert.assertEquals("copierType=" + copierType, 1L, recordedTimestamp[0]);
             }
         }
     }
 
     @Test
     public void testTimestampAsNanosKeepsNull() {
-        // Mixed TIMESTAMP / TIMESTAMP_NS join keys encode both sides as exact signed 128-bit nanos
-        // (LONG128), with NULL encoded as (LONG_NULL, LONG_NULL). 500 columns make the chunked sink
-        // split the copy across two methods.
+        // Mixed TIMESTAMP / TIMESTAMP_NS join keys encode both sides as canonical 8-byte micros
+        // (TIMESTAMP), keeping NULL as LONG_NULL. 500 columns make the chunked sink split the copy
+        // across two methods.
         final int columnCount = 500;
         ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         ListColumnFilter columnFilter = new ListColumnFilter();
         BitSet writeTimestampAsNanos = new BitSet();
         final long[] timestamps = new long[columnCount];
-        final LongList expectedLo = new LongList();
-        final LongList expectedHi = new LongList();
+        final LongList expected = new LongList();
         for (int i = 0; i < columnCount; i++) {
             final boolean isNanoCol = (i & 1) == 1 && i < columnCount - 1;
             columnTypes.add(isNanoCol ? ColumnType.TIMESTAMP_NANO : ColumnType.TIMESTAMP);
             columnFilter.add(i + 1);
-            timestamps[i] = switch (i % 3) {
+            timestamps[i] = switch (i % 4) {
                 case 0 -> Numbers.LONG_NULL;
                 case 1 -> 0;
-                default -> (i % 6 == 2) ? -i : i;
+                case 2 -> (i % 8 == 2) ? -i * 1000L : i * 1000L;
+                default -> (i % 8 == 3) ? -i : i;
             };
             // the last column stays in plain 64-bit micros
             if (i < columnCount - 1) {
                 writeTimestampAsNanos.set(i);
-                if (timestamps[i] == Numbers.LONG_NULL) {
-                    expectedLo.add(Numbers.LONG_NULL);
-                    expectedHi.add(Numbers.LONG_NULL);
-                } else if (isNanoCol) {
-                    expectedLo.add(timestamps[i]);
-                    expectedHi.add(timestamps[i] >> 63);
-                } else {
-                    expectedLo.add(timestamps[i] * 1000L);
-                    expectedHi.add(Math.multiplyHigh(timestamps[i], 1000L));
-                }
+                expected.add(isNanoCol
+                        ? RecordSinkFactory.encodeNanosForMixedKey(timestamps[i])
+                        : RecordSinkFactory.encodeMicrosForMixedKey(timestamps[i]));
+            } else {
+                expected.add(timestamps[i]);
             }
         }
 
@@ -1329,20 +1446,16 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             final String sinkClass = sink.getClass().getName();
             Assert.assertTrue(sinkClass, sinkClass.startsWith(expectedSinkClass));
 
-            final LongList writtenLo = new LongList();
-            final LongList writtenHi = new LongList();
-            final LongList writtenPlain = new LongList();
+            final LongList written = new LongList();
             TestRecordSink testRecordSink = new TestRecordSink() {
                 @Override
                 public void putLong128(long lo, long hi) {
-                    writtenLo.add(lo);
-                    writtenHi.add(hi);
-                    super.putLong128(lo, hi);
+                    Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
                 }
 
                 @Override
                 public void putTimestamp(long value) {
-                    writtenPlain.add(value);
+                    written.add(value);
                     super.putTimestamp(value);
                 }
             };
@@ -1354,19 +1467,15 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 }
             };
             sink.copy(testRecord, testRecordSink);
-            Assert.assertEquals(expectedSinkClass, expectedLo, writtenLo);
-            Assert.assertEquals(expectedSinkClass, expectedHi, writtenHi);
-            Assert.assertEquals(1, writtenPlain.size());
-            Assert.assertEquals(expectedSinkClass, timestamps[columnCount - 1], writtenPlain.getQuick(0));
+            Assert.assertEquals(expectedSinkClass, expected, written);
         }
     }
 
     @Test
     public void testTimestampAsNanosValueClasses() {
-        // A join key copier encodes TIMESTAMP and TIMESTAMP_NS columns of a mixed group as exact
-        // signed 128-bit nanoseconds (LONG128). NULL encodes as (LONG_NULL, LONG_NULL), out-of-range
-        // TIMESTAMP values keep their exact high word instead of wrapping, and decoding micros back
-        // recovers every 64-bit value losslessly. Column 1 takes two key positions, column 2 stays
+        // A join key copier encodes TIMESTAMP and TIMESTAMP_NS columns of a mixed group as
+        // canonical 8-byte micros (TIMESTAMP) with disjoint sentinels for out-of-range TIMESTAMP
+        // and sub-microsecond TIMESTAMP_NS. Column 1 takes two key positions, column 2 stays
         // unconverted, and column 3 is TIMESTAMP_NS.
         final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         columnTypes.add(ColumnType.TIMESTAMP);
@@ -1400,22 +1509,16 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
             );
             Assert.assertEquals(sinkType == RecordSinkFactory.SINK_TYPE_LOOPING, sink instanceof io.questdb.cairo.LoopingRecordSink);
             for (long value : TIMESTAMP_AS_NANOS_VALUES) {
-                final long microLo = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000L;
-                final long microHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.multiplyHigh(value, 1000L);
-                final long nanoLo = value;
-                final long nanoHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value >> 63;
+                final long encodedMicro = RecordSinkFactory.encodeMicrosForMixedKey(value);
+                final long encodedNano = RecordSinkFactory.encodeNanosForMixedKey(value);
                 final LongList written = copyTimestamps(sink, value);
                 final String message = "sinkType=" + sinkType + ", value=" + value;
-                // 3 LONG128 writes (6 longs) + 1 plain timestamp write (1 long) = 7 longs
-                Assert.assertEquals(message, 7, written.size());
-                Assert.assertEquals(message, microLo, written.getQuick(0));
-                Assert.assertEquals(message, microHi, written.getQuick(1));
-                Assert.assertEquals(message, value, written.getQuick(2));
-                Assert.assertEquals(message, microLo, written.getQuick(3));
-                Assert.assertEquals(message, microHi, written.getQuick(4));
-                Assert.assertEquals(message, nanoLo, written.getQuick(5));
-                Assert.assertEquals(message, nanoHi, written.getQuick(6));
-                Assert.assertEquals(message, value, RecordSinkFactory.decodeMicrosFromExactNanos(microLo, microHi));
+                // 4 8-byte timestamp writes (no LONG128)
+                Assert.assertEquals(message, 4, written.size());
+                Assert.assertEquals(message, encodedMicro, written.getQuick(0));
+                Assert.assertEquals(message, value, written.getQuick(1));
+                Assert.assertEquals(message, encodedMicro, written.getQuick(2));
+                Assert.assertEquals(message, encodedNano, written.getQuick(3));
             }
         }
     }
@@ -1423,7 +1526,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
     @Test
     public void testTimestampAsNanosValueClassesAcrossChunks() {
         // 600 converted TIMESTAMP/TIMESTAMP_NS columns exceed one generated method, so the copier
-        // splits them across two chunk methods, and each must encode exact 128-bit nanos and NULL
+        // splits them across two chunk methods, and each must encode canonical 8-byte micros
         final int columnCount = 600;
         final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
         final ListColumnFilter columnFilter = new ListColumnFilter();
@@ -1444,16 +1547,13 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         );
         Assert.assertFalse(sink instanceof io.questdb.cairo.LoopingRecordSink);
         for (long value : TIMESTAMP_AS_NANOS_VALUES) {
-            final long microLo = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value * 1000L;
-            final long microHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.multiplyHigh(value, 1000L);
-            final long nanoLo = value;
-            final long nanoHi = value == Numbers.LONG_NULL ? Numbers.LONG_NULL : value >> 63;
+            final long encodedMicro = RecordSinkFactory.encodeMicrosForMixedKey(value);
+            final long encodedNano = RecordSinkFactory.encodeNanosForMixedKey(value);
             final LongList written = copyTimestamps(sink, value);
-            Assert.assertEquals(columnCount * 2, written.size());
+            Assert.assertEquals(columnCount, written.size());
             for (int i = 0; i < columnCount; i++) {
                 final boolean isMicro = (i & 1) == 0;
-                Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? microLo : nanoLo, written.getQuick(i * 2));
-                Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? microHi : nanoHi, written.getQuick(i * 2 + 1));
+                Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? encodedMicro : encodedNano, written.getQuick(i));
             }
         }
     }
@@ -1561,8 +1661,7 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 new TestRecordSink() {
                     @Override
                     public void putLong128(long lo, long hi) {
-                        written.add(lo);
-                        written.add(hi);
+                        Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
                     }
 
                     @Override

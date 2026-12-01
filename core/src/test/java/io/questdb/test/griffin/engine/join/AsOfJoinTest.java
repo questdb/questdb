@@ -3584,6 +3584,224 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinOutOfRangeTimestampSentinelsAndSharedGroups() throws Exception {
+        // Mixed TIMESTAMP / TIMESTAMP_NS join keys encode as canonical 8-byte micros with two
+        // disjoint sentinels: Long.MAX_VALUE for out-of-range TIMESTAMP and Long.MAX_VALUE - 1 for
+        // sub-microsecond TIMESTAMP_NS. Verify:
+        // 1. RIGHT/FULL/LEFT/INNER joins (both light and full-fat) never cross-match sentinels and
+        //    emit every unmatched row with its exact original timestamp value.
+        // 2. Fused AsyncHashJoinGroupBy matches the exact same rows on both join directions.
+        // 3. Shared key groups mixing TIMESTAMP and TIMESTAMP_NS unify encoding on every position
+        //    even when all pair keyTypes are TIMESTAMP (e.g. a.t1(us)=b.t(us) AND a.t2(ns)=b.t(us)).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tm (id INT, k TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE tn (id INT, k TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tm VALUES
+                        (1, (-9223372036854775)::TIMESTAMP, '2024-01-01T00:00:01Z'),
+                        (2, 0::TIMESTAMP, '2024-01-01T00:00:02Z'),
+                        (3, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:03Z'),
+                        (4, NULL, '2024-01-01T00:00:04Z'),
+                        (5, (-9223372036854776)::TIMESTAMP, '2024-01-01T00:00:05Z'),
+                        (6, 9223372036854776::TIMESTAMP, '2024-01-01T00:00:06Z'),
+                        (7, 9223372036854775806::TIMESTAMP, '2024-01-01T00:00:07Z'),
+                        (8, 9223372036854775807::TIMESTAMP, '2024-01-01T00:00:08Z'),
+                        (9, (-9223372036854775807)::TIMESTAMP, '2024-01-01T00:00:09Z')
+                    """);
+            execute("""
+                    INSERT INTO tn VALUES
+                        (101, (-9223372036854775000)::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (102, 0::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (103, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:02.500000Z'),
+                        (104, NULL, '2024-01-01T00:00:03.500000Z'),
+                        (105, 1::TIMESTAMP_NS, '2024-01-01T00:00:04.500000Z'),
+                        (106, 8::TIMESTAMP_NS, '2024-01-01T00:00:05.500000Z'),
+                        (107, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:06.500000Z'),
+                        (108, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:07.500000Z'),
+                        (109, (-9223372036854775800)::TIMESTAMP_NS, '2024-01-01T00:00:08.500000Z')
+                    """);
+
+            final String expectedRight = """
+                    mid\tmk\tnid\tnk
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    null\tnull\t105\t1
+                    null\tnull\t106\t8
+                    null\tnull\t107\t9223372036854775806
+                    null\tnull\t108\t9223372036854775807
+                    null\tnull\t109\t-9223372036854775800
+                    """;
+            final String expectedRightRev = """
+                    mid\tmk\tnid\tnk
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    5\t-9223372036854776\tnull\tnull
+                    6\t9223372036854776\tnull\tnull
+                    7\t9223372036854775806\tnull\tnull
+                    8\t9223372036854775807\tnull\tnull
+                    9\t-9223372036854775807\tnull\tnull
+                    """;
+            final String expectedFull = """
+                    mid\tmk\tnid\tnk
+                    null\tnull\t105\t1
+                    null\tnull\t106\t8
+                    null\tnull\t107\t9223372036854775806
+                    null\tnull\t108\t9223372036854775807
+                    null\tnull\t109\t-9223372036854775800
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    5\t-9223372036854776\tnull\tnull
+                    6\t9223372036854776\tnull\tnull
+                    7\t9223372036854775806\tnull\tnull
+                    8\t9223372036854775807\tnull\tnull
+                    9\t-9223372036854775807\tnull\tnull
+                    """;
+
+            final String rightSql = "SELECT a.id mid, a.k::LONG mk, b.id nid, b.k::LONG nk FROM tm a RIGHT JOIN tn b ON a.k = b.k ORDER BY b.id, a.id";
+            final String rightRevSql = "SELECT b.id mid, b.k::LONG mk, a.id nid, a.k::LONG nk FROM tn a RIGHT JOIN tm b ON a.k = b.k ORDER BY b.id, a.id";
+            final String fullSql = "SELECT a.id mid, a.k::LONG mk, b.id nid, b.k::LONG nk FROM tm a FULL JOIN tn b ON a.k = b.k ORDER BY a.id, b.id";
+            final String fullRevSql = "SELECT b.id mid, b.k::LONG mk, a.id nid, a.k::LONG nk FROM tn a FULL JOIN tm b ON a.k = b.k ORDER BY b.id, a.id";
+            for (boolean fullFat : new boolean[]{false, true}) {
+                assertQuery(rightSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedRight);
+                assertQuery(rightRevSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedRightRev);
+                assertQuery(fullSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedFull);
+                assertQuery(fullRevSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedFull);
+            }
+
+            // Fused AsyncHashJoinGroupBy on single-key mixed TIMESTAMP/TIMESTAMP_NS (both orders, INNER and LEFT)
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a JOIN tn b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            4\t10\t410
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a JOIN tm b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            4\t410\t10
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a LEFT JOIN tn b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            9\t45\t410
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a LEFT JOIN tm b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            9\t945\t10
+                            """);
+
+            // Shared key group with TIMESTAMP slave column (all pair keyTypes are TIMESTAMP,
+            // so unifyRepeatedKeyColumnTypes must detect mixed micro/nano column types)
+            execute("CREATE TABLE sm (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE ss_us (v INT, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE ss_ns (v INT, t TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO sm VALUES
+                        (1, 1::TIMESTAMP, 1000::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, 1::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 9223372036854775807::TIMESTAMP, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:03Z'),
+                        (4, 9223372036854775806::TIMESTAMP, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:04Z'),
+                        (5, 9223372036854775::TIMESTAMP, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:05Z'),
+                        (6, NULL, NULL, '2024-01-01T00:00:06Z')
+                    """);
+            execute("""
+                    INSERT INTO ss_us VALUES
+                        (10, 1::TIMESTAMP, '2024-01-01T00:00:00.500000Z'),
+                        (20, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, '2024-01-01T00:00:01.500000Z'),
+                        (30, 9223372036854775807::TIMESTAMP, '2024-01-01T00:00:02.500000Z'),
+                        (40, 9223372036854775806::TIMESTAMP, '2024-01-01T00:00:03.500000Z'),
+                        (50, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:04.500000Z'),
+                        (60, NULL, '2024-01-01T00:00:05.500000Z')
+                    """);
+            execute("""
+                    INSERT INTO ss_ns VALUES
+                        (10, 1000::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (20, 1::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (30, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:02.500000Z'),
+                        (40, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:03.500000Z'),
+                        (50, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:04.500000Z'),
+                        (60, NULL, '2024-01-01T00:00:05.500000Z')
+                    """);
+
+            final String expectedShared = """
+                    id\tv
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\t60
+                    """;
+            final String expectedSharedInner = """
+                    id\tv
+                    1\t10
+                    5\t50
+                    6\t60
+                    """;
+            final String expectedSharedFull = """
+                    id\tv
+                    null\t20
+                    null\t30
+                    null\t40
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\t60
+                    """;
+            for (String slave : new String[]{"ss_us", "ss_ns"}) {
+                for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.t", "a.t2 = b.t AND a.t1 = b.t"}) {
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedSharedInner);
+                    assertQuery("SELECT a.id, first(b.v) v FROM sm a HORIZON JOIN " + slave + " b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                            .noLeakCheck().expectSize().returns(expectedShared);
+                }
+                // Mixed casing on b.t / b.T keeps mergeContexts from rewriting into a filter,
+                // so both key pairs reach unifyRepeatedKeyColumnTypes() across INNER/LEFT/RIGHT/FULL/ASOF/LT/HORIZON.
+                for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.T", "a.t2 = b.T AND a.t1 = b.t"}) {
+                    assertQuery("SELECT a.id, b.v FROM sm a JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedSharedInner);
+                    assertQuery("SELECT a.id, b.v FROM sm a LEFT JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a FULL JOIN " + slave + " b ON " + on + " ORDER BY a.id, b.v")
+                            .noLeakCheck().returns(expectedSharedFull);
+                    assertQuery("SELECT a.id, b.v FROM sm a FULL JOIN " + slave + " b ON " + on + " ORDER BY a.id, b.v")
+                            .noLeakCheck().fullFatJoins().returns(expectedSharedFull);
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, first(b.v) v FROM sm a HORIZON JOIN " + slave + " b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                            .noLeakCheck().expectSize().returns(expectedShared);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAsOfJoinSymbolAndDecimalKeys() throws Exception {
         assertMemoryLeak(() -> {
             assertAsOfJoinSymbolAndDecimalKey("dec8", "DECIMAL(2,1)", "1.2", "2.3");

@@ -55,23 +55,52 @@ public class RecordSinkFactory {
     // Target size for each chunk, leaving buffer below 8KB limit
     private static final int CHUNK_TARGET_SIZE = 6000;
     private static final int FIELD_POOL_OFFSET = 3;
-    // 125^-1 mod 2^64, for exact decoding of 1000 * m = 8 * (125 * m) back to m
+    // 125^-1 mod 2^64, for exact division of 1000 * m = 8 * (125 * m) by 1000
     private static final long INV_125_MOD_2_64 = 0x1cac083126e978d5L;
     private static final Log LOG = LogFactory.getLog(RecordSinkFactory.class);
     // Bounds of TIMESTAMP (micros) values that fit into signed 64-bit TIMESTAMP_NS (nanos)
     private static final long MAX_MICRO_FOR_NANO = Long.MAX_VALUE / 1000L;
     private static final long MIN_MICRO_FOR_NANO = Long.MIN_VALUE / 1000L;
+    // Disjoint 8-byte sentinels outside [MIN_MICRO_FOR_NANO, MAX_MICRO_FOR_NANO] and != LONG_NULL:
+    // an out-of-range TIMESTAMP never matches any TIMESTAMP_NS, and a sub-microsecond TIMESTAMP_NS
+    // never matches any TIMESTAMP.
+    private static final long MIXED_TIMESTAMP_MICRO_OOR_SENTINEL = Long.MAX_VALUE;
+    private static final long MIXED_TIMESTAMP_MICRO_SPAN = MAX_MICRO_FOR_NANO - MIN_MICRO_FOR_NANO;
+    private static final long MIXED_TIMESTAMP_NANO_FRAC_SENTINEL = Long.MAX_VALUE - 1L;
 
     /**
-     * Decodes a TIMESTAMP (micros) value back from the signed 128-bit nanosecond key written by
-     * {@link #putMicrosAsExactNanos(RecordSinkSPI, long)}. Exact for every 64-bit microsecond
-     * value, including NULL and values outside the TIMESTAMP_NS range.
+     * Encodes a TIMESTAMP (micros) value into an 8-byte canonical microsecond join key for mixed
+     * TIMESTAMP/TIMESTAMP_NS comparisons, matching {@link #encodeNanosForMixedKey(long)}.
+     * In-range values ([1677-09-21..2262-04-11]) stay as exact micros, NULL stays LONG_NULL,
+     * and out-of-range values map to a sentinel disjoint from every encoded TIMESTAMP_NS key.
      */
-    public static long decodeMicrosFromExactNanos(long lo, long hi) {
-        if (hi == Numbers.LONG_NULL) {
-            return Numbers.LONG_NULL;
+    public static long encodeMicrosForMixedKey(long micros) {
+        if (Long.compareUnsigned(micros - MIN_MICRO_FOR_NANO, MIXED_TIMESTAMP_MICRO_SPAN) <= 0) {
+            return micros;
         }
-        return ((lo >>> 3) | (hi << 61)) * INV_125_MOD_2_64;
+        return micros == Numbers.LONG_NULL ? Numbers.LONG_NULL : MIXED_TIMESTAMP_MICRO_OOR_SENTINEL;
+    }
+
+    /**
+     * Encodes a TIMESTAMP_NS (nanos) value into an 8-byte canonical microsecond join key for mixed
+     * TIMESTAMP/TIMESTAMP_NS comparisons, matching {@link #encodeMicrosForMixedKey(long)}.
+     * Exact multiples of 1000 ns map to their exact microsecond value, NULL stays LONG_NULL, and
+     * sub-microsecond values map to a sentinel disjoint from every encoded TIMESTAMP key.
+     */
+    public static long encodeNanosForMixedKey(long nanos) {
+        if ((nanos & 7L) == 0) {
+            // 1000 = 8 * 125. For k = nanos >> 3 in [-2^60, 2^60 - 1], q = (k * 125^-1) mod 2^64
+            // lies in [MIN_MICRO_FOR_NANO, MAX_MICRO_FOR_NANO] iff 125 * q == k over Z (and
+            // nanos != LONG_NULL, since 125 does not divide -2^60).
+            final long micros = (nanos >> 3) * INV_125_MOD_2_64;
+            if (Long.compareUnsigned(micros - MIN_MICRO_FOR_NANO, MIXED_TIMESTAMP_MICRO_SPAN) <= 0) {
+                return micros;
+            }
+            if (nanos == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+        }
+        return MIXED_TIMESTAMP_NANO_FRAC_SENTINEL;
     }
 
     /**
@@ -475,32 +504,6 @@ public class RecordSinkFactory {
     }
 
     /**
-     * Writes a TIMESTAMP (micros) key as an exact signed 128-bit nanosecond value (LONG128) for
-     * mixed TIMESTAMP/TIMESTAMP_NS join keys. NULL is written as (LONG_NULL, LONG_NULL), whose
-     * hi word (-2^63) is disjoint from every non-null hi word ([-500, 499] for micros, [-1, 0]
-     * for nanos).
-     */
-    public static void putMicrosAsExactNanos(RecordSinkSPI w, long micros) {
-        if (micros == Numbers.LONG_NULL) {
-            w.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
-        } else {
-            w.putLong128(micros * 1000L, Math.multiplyHigh(micros, 1000L));
-        }
-    }
-
-    /**
-     * Writes a TIMESTAMP_NS (nanos) key as an exact signed 128-bit nanosecond value (LONG128) for
-     * mixed TIMESTAMP/TIMESTAMP_NS join keys, matching {@link #putMicrosAsExactNanos}.
-     */
-    public static void putNanosAsExactNanos(RecordSinkSPI w, long nanos) {
-        if (nanos == Numbers.LONG_NULL) {
-            w.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
-        } else {
-            w.putLong128(nanos, nanos >> 63);
-        }
-    }
-
-    /**
      * Calculates chunk boundaries for splitting columns across multiple methods.
      * Returns an IntList where boundaries[i] to boundaries[i+1] defines chunk i.
      */
@@ -891,8 +894,8 @@ public class RecordSinkFactory {
         final int wPutDecimal128 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal128", "(Lio/questdb/std/Decimal128;)V");
         final int wPutDecimal256 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal256", "(Lio/questdb/std/Decimal256;)V");
 
-        final int putMicrosAsExactNanosIndex = asm.poolMethod(RecordSinkFactory.class, "putMicrosAsExactNanos", "(Lio/questdb/cairo/RecordSinkSPI;J)V");
-        final int putNanosAsExactNanosIndex = asm.poolMethod(RecordSinkFactory.class, "putNanosAsExactNanos", "(Lio/questdb/cairo/RecordSinkSPI;J)V");
+        final int encodeMicrosForMixedKeyIndex = asm.poolMethod(RecordSinkFactory.class, "encodeMicrosForMixedKey", "(J)J");
+        final int encodeNanosForMixedKeyIndex = asm.poolMethod(RecordSinkFactory.class, "encodeNanosForMixedKey", "(J)J");
         final int copyNameIndex = asm.poolUtf8("copy");
         final int copySigIndex = asm.poolUtf8("(Lio/questdb/cairo/sql/Record;Lio/questdb/cairo/RecordSinkSPI;)V");
         final int setFunctionsIndex = asm.poolUtf8("setFunctions");
@@ -1316,10 +1319,9 @@ public class RecordSinkFactory {
                         asm.iconst(skewedIdx);
                         asm.invokeInterface(rGetTimestamp, 1);
                         if (timestampAsNanos) {
-                            asm.invokeStatic(ColumnType.isTimestampNano(type) ? putNanosAsExactNanosIndex : putMicrosAsExactNanosIndex);
-                        } else {
-                            asm.invokeInterface(wPutTimestamp, 2);
+                            asm.invokeStatic(ColumnType.isTimestampNano(type) ? encodeNanosForMixedKeyIndex : encodeMicrosForMixedKeyIndex);
                         }
+                        asm.invokeInterface(wPutTimestamp, 2);
                         break;
                     case ColumnType.BYTE:
                         asm.aload(2);
@@ -1700,8 +1702,8 @@ public class RecordSinkFactory {
         final int wPutDecimal128 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal128", "(Lio/questdb/std/Decimal128;)V");
         final int wPutDecimal256 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal256", "(Lio/questdb/std/Decimal256;)V");
 
-        final int putMicrosAsExactNanosIndex = asm.poolMethod(RecordSinkFactory.class, "putMicrosAsExactNanos", "(Lio/questdb/cairo/RecordSinkSPI;J)V");
-        final int putNanosAsExactNanosIndex = asm.poolMethod(RecordSinkFactory.class, "putNanosAsExactNanos", "(Lio/questdb/cairo/RecordSinkSPI;J)V");
+        final int encodeMicrosForMixedKeyIndex = asm.poolMethod(RecordSinkFactory.class, "encodeMicrosForMixedKey", "(J)J");
+        final int encodeNanosForMixedKeyIndex = asm.poolMethod(RecordSinkFactory.class, "encodeNanosForMixedKey", "(J)J");
         final int copyNameIndex = asm.poolUtf8("copy");
         final int copySigIndex = asm.poolUtf8("(Lio/questdb/cairo/sql/Record;Lio/questdb/cairo/RecordSinkSPI;)V");
         final int setFunctionsIndex = asm.poolUtf8("setFunctions");
@@ -1839,10 +1841,9 @@ public class RecordSinkFactory {
                     asm.iconst(getSkewedIndex(index, skewIndex));
                     asm.invokeInterface(rGetTimestamp, 1);
                     if (timestampAsNanos) {
-                        asm.invokeStatic(ColumnType.isTimestampNano(type) ? putNanosAsExactNanosIndex : putMicrosAsExactNanosIndex);
-                    } else {
-                        asm.invokeInterface(wPutTimestamp, 2);
+                        asm.invokeStatic(ColumnType.isTimestampNano(type) ? encodeNanosForMixedKeyIndex : encodeMicrosForMixedKeyIndex);
                     }
+                    asm.invokeInterface(wPutTimestamp, 2);
                     break;
                 case ColumnType.BYTE:
                     asm.aload(2);
