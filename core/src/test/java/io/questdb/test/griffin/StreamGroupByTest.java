@@ -4218,7 +4218,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
     // itself. With isBatchSpent, a fiber launches a fiber that reduces frame h + L instead, and a worker thread leaves
     // frame h + L to the owner, which publishes it. With failure, the worker fails right after it takes frame h + L,
     // which fails the query rather than leave it waiting for the frame. With blocker, which needs a single worker so
-    // that no other fiber touches the dispatcher meanwhile, the first lane claim keeps the fiber from launching a fiber
+    // that no other fiber touches the dispatcher meanwhile, claiming frame h + L keeps the fiber from launching a fiber
     // for frame h + L: it reduces the frame itself.
     private void assertHeldFrameHoldsOnlyItsLane(
             WorkerPoolMode workerPoolMode,
@@ -4232,15 +4232,20 @@ public class StreamGroupByTest extends AbstractCairoTest {
         final AtomicReference<PageFrameReduceDispatcher> dispatcherRef = new AtomicReference<>();
         final AtomicInteger claimCount = new AtomicInteger();
         final AtomicBoolean isFailureArmed = new AtomicBoolean();
+        final AtomicBoolean isBlockerArmed = new AtomicBoolean();
         final AtomicBoolean isBlocked = new AtomicBoolean();
+        final AtomicLong laneLaunchCountAtBlock = new AtomicLong();
         final String queryFailure = blocker != null ? blocker.getQueryFailure() : failure;
         PageFrameSequence.setLaneClaimHookForTesting(taskIndex -> {
             claimCount.incrementAndGet();
             if (isFailureArmed.compareAndSet(true, false)) {
                 throw CairoException.nonCritical().put(failure);
             }
-            if (blocker != null && isBlocked.compareAndSet(false, true)) {
-                blocker.block(pool, dispatcherRef.get());
+            if (isBlockerArmed.compareAndSet(true, false)) {
+                final PageFrameReduceDispatcher dispatcher = dispatcherRef.get();
+                laneLaunchCountAtBlock.set(dispatcher.getLaneLaunchCount());
+                isBlocked.set(true);
+                blocker.block(pool, dispatcher);
             }
         });
         try {
@@ -4296,6 +4301,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             heldState.set("reduced: " + factory.getReducedFrameCount() + ", dispatched: " + factory.getDispatchedFrameCount());
                             // The next lane task to be taken is frame h + L, by this worker.
                             isFailureArmed.set(failure != null);
+                            isBlockerArmed.set(blocker != null);
                         }
                         return true;
                     }
@@ -4329,7 +4335,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     } else if (blocker != null) {
                         Assert.assertTrue(isBlocked.get());
                         if (blocker.isBlockedForGood()) {
-                            Assert.assertEquals(0, engine.getMessageBus().getPageFrameReduceDispatcher().getLaneLaunchCount());
+                            Assert.assertEquals(laneLaunchCountAtBlock.get(), engine.getMessageBus().getPageFrameReduceDispatcher().getLaneLaunchCount());
                         }
                         if (blocker.getQueryFailure() == null) {
                             // The single worker reduced frame h + L, on its fiber or on one it launched.
