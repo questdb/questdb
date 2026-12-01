@@ -348,6 +348,28 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
+     * The distinct Parquet base leases the cached frame buffers retain that still hold the
+     * chunk resource mapping or pinning their source, other than the prepared window's lease,
+     * which holds it while the window reads the base.
+     */
+    @TestOnly
+    public int getRetainedBaseLeaseResourceCount() {
+        final PartitionFrameWindowContext.ParquetBaseLease prepared = partitionFrameWindowContext != null
+                ? partitionFrameWindowContext.baseLease()
+                : null;
+        final ObjList<PartitionFrameWindowContext.ParquetBaseLease> leases = new ObjList<>();
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
+                if (lease != prepared && lease.holdsResource() && leases.indexOf(lease) < 0) {
+                    leases.add(lease);
+                }
+            }
+        }
+        return leases.size();
+    }
+
+    /**
      * The decode resources the cached frame buffers retain: chunk leases for a Parquet frame,
      * native decode outputs for a custom frame.
      */

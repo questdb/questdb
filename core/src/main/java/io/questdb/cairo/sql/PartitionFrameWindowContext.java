@@ -510,8 +510,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
      * The window holds one reference; a decoded frame buffer of the frame that covers the window
      * holds another while it keeps a decode resource that lends VARCHAR slices. When the window
      * lets go of a lease that a frame still retains, the lease keeps only what the slices point
-     * into, the bytes of its VARCHAR columns, as a plain Parquet frame keeps them. The last release
-     * frees the buffers and the chunk resource, and returns the lease for reuse.
+     * into: the bytes of its VARCHAR columns, and the chunk resource only if a slice points into
+     * the source. The last release frees the buffers and the chunk resource, and returns the lease
+     * for reuse.
      */
     static final class ParquetBaseLease implements QuietCloseable {
         private static final byte FREED_BUFFER_POISON = (byte) 0xA5;
@@ -546,6 +547,11 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         // The decoded bytes the lease still holds.
         long heldBytes() {
             return slotCount == 0 ? 0 : buffers.sumChunkBytes(0, slotCount);
+        }
+
+        // Whether the lease still holds the chunk resource that maps or pins its source.
+        boolean holdsResource() {
+            return resource != 0;
         }
 
         boolean isCacheAccounted() {
@@ -584,14 +590,21 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 poisonBuffers();
             }
             buffers.close();
-            if (resource != 0 && releaser != null) {
-                releaser.releaseDecodeResource(resource);
-            }
-            resource = 0;
-            releaser = null;
+            releaseResource();
             bytes = 0;
             sliceCount = 0;
             slotCount = 0;
+        }
+
+        // Whether a slice may point into the source, which lends a page that needs no
+        // decompression as it is, rather than into the kept buffers.
+        private boolean isSourceBorrowed() {
+            for (int slot = 0; slot < sliceCount; slot++) {
+                if (buffers.isChunkSourceBorrowed(slot)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static void poison(long address, long size) {
@@ -618,9 +631,18 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
         }
 
+        private void releaseResource() {
+            if (resource != 0 && releaser != null) {
+                releaser.releaseDecodeResource(resource);
+            }
+            resource = 0;
+            releaser = null;
+        }
+
         // Frees the columns the decoder copied and the slice entries, which it copied as well. The
-        // slices point into the kept VARCHAR data and page buffers, or into the chunk itself for an
-        // uncompressed page, which the kept resource pins, as a plain Parquet frame's does.
+        // slices point into the kept VARCHAR data and page buffers, or into the source for a page
+        // it lends as it is; only then does the lease keep the chunk resource that maps or pins
+        // the source.
         private void trimToSlices() {
             if (owner.isFreedBufferPoisonEnabled) {
                 for (int slot = 0; slot < slotCount; slot++) {
@@ -632,6 +654,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
             buffers.releaseChunks(sliceCount, slotCount - sliceCount);
             buffers.releaseAux(0, sliceCount);
+            if (!isSourceBorrowed()) {
+                releaseResource();
+            }
         }
     }
 

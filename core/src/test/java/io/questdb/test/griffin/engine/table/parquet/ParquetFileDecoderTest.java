@@ -273,118 +273,14 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
 
     @Test
     public void testVarcharSliceReleaseKeepsTheValues() throws Exception {
-        // A VARCHAR_SLICE chunk whose entries were copied out keeps only the bytes they point
-        // into: releaseChunks frees the other decoded columns, releaseAux frees the entries, and
-        // the copies still read every value.
-        final FilesFacade ff = configuration.getFilesFacade();
-        final int rows = 20_000;
-        assertMemoryLeak(() -> {
-            execute("create table x as (select" +
-                    " rnd_varchar(10, 80, 5) v," +
-                    " timestamp_sequence(0, 1000) designated_ts" +
-                    " from long_sequence(" + rows + ")) timestamp(designated_ts) partition by day");
+        // Compressed, so the values live in retained page buffers rather than the mmap.
+        assertVarcharSliceRelease(ParquetCompression.COMPRESSION_LZ4_RAW, false);
+    }
 
-            long fd = -1;
-            long addr = 0;
-            long fileSize = 0;
-            long entries = 0;
-            final long entriesSize = 16L * rows;
-            try (
-                    Path path = new Path();
-                    RowGroupBuffers rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    DirectIntList columns = new DirectIntList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    ParquetFileDecoder parquetFileDecoder = new ParquetFileDecoder();
-                    TableReader reader = engine.getReader("x");
-                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor()
-            ) {
-                path.of(root).concat("x.parquet").$();
-                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
-                // Compressed, so the values live in retained page buffers rather than the mmap.
-                PartitionEncoder.encodeWithOptions(
-                        partitionDescriptor,
-                        path,
-                        ParquetCompression.packCompressionCodecLevel(ParquetCompression.COMPRESSION_LZ4_RAW, 0),
-                        true,
-                        false,
-                        0,
-                        0,
-                        ParquetVersion.PARQUET_VERSION_V1,
-                        0.0
-                );
-
-                fd = TableUtils.openRO(ff, path.$(), LOG);
-                fileSize = ff.length(fd);
-                addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                parquetFileDecoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                columns.add(0);
-                columns.add(ColumnType.VARCHAR_SLICE);
-                columns.add(1);
-                columns.add(ColumnType.TIMESTAMP);
-                parquetFileDecoder.decodeRowGroup(rowGroupBuffers, columns, 0, 0, rows);
-
-                final long auxSize = rowGroupBuffers.getChunkAuxSize(0);
-                Assert.assertEquals(entriesSize, auxSize);
-                final long withoutAux = rowGroupBuffers.sumChunkBytesWithoutAux(0, 1);
-                Assert.assertEquals(rowGroupBuffers.sumChunkBytes(0, 1) - auxSize, withoutAux);
-                Assert.assertTrue("page buffers must hold the values, got " + rowGroupBuffers.getChunkPageBuffersSize(0),
-                        rowGroupBuffers.getChunkPageBuffersSize(0) > 0);
-
-                entries = Unsafe.malloc(entriesSize, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.getUnsafe().copyMemory(rowGroupBuffers.getChunkAuxPtr(0), entries, entriesSize);
-                final String[] expected = new String[rows];
-                final Utf8SplitString view = new Utf8SplitString();
-                for (int row = 0; row < rows; row++) {
-                    final Utf8Sequence value = VarcharTypeDriver.getSliceValue(rowGroupBuffers.getChunkAuxPtr(0), row, view);
-                    expected[row] = value == null ? null : value.toString();
-                }
-
-                final long timestampBytes = rowGroupBuffers.getChunkDataSize(1);
-                Assert.assertEquals(8L * rows, timestampBytes);
-                long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                rowGroupBuffers.releaseChunks(1, 1);
-                Assert.assertEquals(0, rowGroupBuffers.getChunkDataPtr(1));
-                Assert.assertEquals(0, rowGroupBuffers.sumChunkBytes(1, 1));
-                Assert.assertTrue("releaseChunks must free the column",
-                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) <= memBefore - timestampBytes);
-                Assert.assertEquals("releaseChunks must keep the other chunks", auxSize, rowGroupBuffers.getChunkAuxSize(0));
-                TestUtils.assertContains(
-                        Assert.assertThrows(CairoException.class, () -> rowGroupBuffers.releaseChunks(1, 2)).getFlyweightMessage(),
-                        "chunk range is out of bounds"
-                );
-                TestUtils.assertContains(
-                        Assert.assertThrows(CairoException.class, () -> rowGroupBuffers.releaseChunks(-1, 1)).getFlyweightMessage(),
-                        "invalid chunk release arguments"
-                );
-
-                memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                rowGroupBuffers.releaseAux(0, 1);
-
-                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxPtr(0));
-                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxSize(0));
-                Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytes(0, 1));
-                Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytesWithoutAux(0, 1));
-                Assert.assertTrue("releaseAux must free the entries",
-                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) <= memBefore - entriesSize);
-                int nulls = 0;
-                for (int row = 0; row < rows; row++) {
-                    final Utf8Sequence value = VarcharTypeDriver.getSliceValue(entries, row, view);
-                    if (expected[row] == null) {
-                        Assert.assertNull(value);
-                        nulls++;
-                    } else {
-                        Assert.assertNotNull(value);
-                        Assert.assertEquals(expected[row], value.toString());
-                    }
-                }
-                Assert.assertTrue("the column must hold nulls and values", nulls > 0 && nulls < rows);
-            } finally {
-                if (entries != 0) {
-                    Unsafe.free(entries, entriesSize, MemoryTag.NATIVE_DEFAULT);
-                }
-                ff.close(fd);
-                ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            }
-        });
+    @Test
+    public void testVarcharSliceReleaseKeepsTheValuesOfUncompressedPages() throws Exception {
+        // Uncompressed, so the entries point into the mmap, which the chunk reports.
+        assertVarcharSliceRelease(ParquetCompression.COMPRESSION_UNCOMPRESSED, true);
     }
 
     /**
@@ -442,6 +338,123 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
                         badDecodeRowGroup.getMessage(),
                         "row group index 1000 out of range [0,1)");
             } finally {
+                ff.close(fd);
+                ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            }
+        });
+    }
+
+    // A VARCHAR_SLICE chunk whose entries were copied out keeps only the bytes they point into:
+    // releaseChunks frees the other decoded columns, releaseAux frees the entries, and the copies
+    // still read every value. The chunk reports whether the entries point into the source.
+    private void assertVarcharSliceRelease(int codec, boolean borrowed) throws Exception {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int rows = 20_000;
+        assertMemoryLeak(() -> {
+            execute("create table x as (select" +
+                    " rnd_varchar(10, 80, 5) v," +
+                    " timestamp_sequence(0, 1000) designated_ts" +
+                    " from long_sequence(" + rows + ")) timestamp(designated_ts) partition by day");
+
+            long fd = -1;
+            long addr = 0;
+            long fileSize = 0;
+            long entries = 0;
+            final long entriesSize = 16L * rows;
+            try (
+                    Path path = new Path();
+                    RowGroupBuffers rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    DirectIntList columns = new DirectIntList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    ParquetFileDecoder parquetFileDecoder = new ParquetFileDecoder();
+                    TableReader reader = engine.getReader("x");
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor()
+            ) {
+                path.of(root).concat("x.parquet").$();
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encodeWithOptions(
+                        partitionDescriptor,
+                        path,
+                        ParquetCompression.packCompressionCodecLevel(codec, 0),
+                        true,
+                        false,
+                        0,
+                        0,
+                        ParquetVersion.PARQUET_VERSION_V1,
+                        0.0
+                );
+
+                fd = TableUtils.openRO(ff, path.$(), LOG);
+                fileSize = ff.length(fd);
+                addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                parquetFileDecoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                columns.add(0);
+                columns.add(ColumnType.VARCHAR_SLICE);
+                columns.add(1);
+                columns.add(ColumnType.TIMESTAMP);
+                parquetFileDecoder.decodeRowGroup(rowGroupBuffers, columns, 0, 0, rows);
+
+                final long auxSize = rowGroupBuffers.getChunkAuxSize(0);
+                Assert.assertEquals(entriesSize, auxSize);
+                final long withoutAux = rowGroupBuffers.sumChunkBytesWithoutAux(0, 1);
+                Assert.assertEquals(rowGroupBuffers.sumChunkBytes(0, 1) - auxSize, withoutAux);
+                Assert.assertEquals("page buffers must hold the values unless the source lends them, got "
+                        + rowGroupBuffers.getChunkPageBuffersSize(0), borrowed, rowGroupBuffers.getChunkPageBuffersSize(0) == 0);
+                Assert.assertEquals(borrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
+                Assert.assertFalse("a timestamp chunk lends no slices", rowGroupBuffers.isChunkSourceBorrowed(1));
+
+                entries = Unsafe.malloc(entriesSize, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.getUnsafe().copyMemory(rowGroupBuffers.getChunkAuxPtr(0), entries, entriesSize);
+                final String[] expected = new String[rows];
+                final Utf8SplitString view = new Utf8SplitString();
+                for (int row = 0; row < rows; row++) {
+                    final Utf8Sequence value = VarcharTypeDriver.getSliceValue(rowGroupBuffers.getChunkAuxPtr(0), row, view);
+                    expected[row] = value == null ? null : value.toString();
+                }
+
+                final long timestampBytes = rowGroupBuffers.getChunkDataSize(1);
+                Assert.assertEquals(8L * rows, timestampBytes);
+                long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                rowGroupBuffers.releaseChunks(1, 1);
+                Assert.assertEquals(0, rowGroupBuffers.getChunkDataPtr(1));
+                Assert.assertEquals(0, rowGroupBuffers.sumChunkBytes(1, 1));
+                Assert.assertTrue("releaseChunks must free the column",
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) <= memBefore - timestampBytes);
+                Assert.assertEquals("releaseChunks must keep the other chunks", auxSize, rowGroupBuffers.getChunkAuxSize(0));
+                TestUtils.assertContains(
+                        Assert.assertThrows(CairoException.class, () -> rowGroupBuffers.releaseChunks(1, 2)).getFlyweightMessage(),
+                        "chunk range is out of bounds"
+                );
+                TestUtils.assertContains(
+                        Assert.assertThrows(CairoException.class, () -> rowGroupBuffers.releaseChunks(-1, 1)).getFlyweightMessage(),
+                        "invalid chunk release arguments"
+                );
+
+                memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                rowGroupBuffers.releaseAux(0, 1);
+
+                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxPtr(0));
+                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxSize(0));
+                Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytes(0, 1));
+                Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytesWithoutAux(0, 1));
+                Assert.assertEquals("the copies still point where the entries did", borrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
+                Assert.assertTrue("releaseAux must free the entries",
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) <= memBefore - entriesSize);
+                int nulls = 0;
+                for (int row = 0; row < rows; row++) {
+                    final Utf8Sequence value = VarcharTypeDriver.getSliceValue(entries, row, view);
+                    if (expected[row] == null) {
+                        Assert.assertNull(value);
+                        nulls++;
+                    } else {
+                        Assert.assertNotNull(value);
+                        Assert.assertEquals(expected[row], value.toString());
+                    }
+                }
+                Assert.assertTrue("the column must hold nulls and values", nulls > 0 && nulls < rows);
+            } finally {
+                if (entries != 0) {
+                    Unsafe.free(entries, entriesSize, MemoryTag.NATIVE_DEFAULT);
+                }
                 ff.close(fd);
                 ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             }

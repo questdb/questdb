@@ -55,6 +55,7 @@ impl ColumnChunkBuffers {
             aux_size: 0,
             page_buffers_size: 0,
             page_buffers: Vec::new(),
+            borrows_source: 0,
             top_rows_ptr: ptr::null(),
             top_rows_count: 0,
             top_rows: AcVec::new_in(allocator),
@@ -255,6 +256,7 @@ impl ColumnChunkBuffers {
         self.page_buffers_capacity = 0;
         self.page_buffers.clear();
         self.page_buffers_counted = 0;
+        self.borrows_source = 0;
         self.top_rows.clear();
         self.refresh_top_rows_ptr();
     }

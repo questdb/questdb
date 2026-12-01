@@ -48,6 +48,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     private static final long CHUNKS_PTR_OFFSET;
     private static final long CHUNK_AUX_PTR_OFFSET;
     private static final long CHUNK_AUX_SIZE_OFFSET;
+    private static final long CHUNK_BORROWS_SOURCE_OFFSET;
     private static final long CHUNK_DATA_PTR_OFFSET;
     private static final long CHUNK_DATA_SIZE_OFFSET;
     private static final long CHUNK_PAGE_BUFFERS_SIZE_OFFSET;
@@ -191,6 +192,18 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     }
 
     /**
+     * Whether {@code VARCHAR_SLICE} entries of the decoded chunk may point into the source column
+     * chunk, which lends a page that needs no decompression as it is. The decode resource that maps
+     * or pins the source must then outlive the entries; otherwise they point only into the chunk's
+     * own data and page buffers.
+     */
+    public boolean isChunkSourceBorrowed(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_BORROWS_SOURCE_OFFSET) != 0;
+    }
+
+    /**
      * @return the native {@code {used, limit}} block of the bound per-query
      * memory tracker, or {@code 0} when no tracker is set. The read-side twin of
      * {@link #setMemoryTracker(MemoryTracker)}, letting a downstream native
@@ -283,6 +296,8 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
 
     private static native long chunkAuxSizeOffset();
 
+    private static native long chunkBorrowsSourceOffset();
+
     private static native long chunkDataPtrOffset();
 
     private static native long chunkDataSizeOffset();
@@ -322,6 +337,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         CHUNK_PAGE_BUFFERS_SIZE_OFFSET = chunkPageBuffersSizeOffset();
         CHUNK_AUX_PTR_OFFSET = chunkAuxPtrOffset();
         CHUNK_AUX_SIZE_OFFSET = chunkAuxSizeOffset();
+        CHUNK_BORROWS_SOURCE_OFFSET = chunkBorrowsSourceOffset();
         CHUNK_TOP_ROWS_PTR_OFFSET = chunkTopRowsPtrOffset();
         CHUNK_TOP_ROWS_COUNT_OFFSET = chunkTopRowsCountOffset();
     }
