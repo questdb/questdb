@@ -105,6 +105,9 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private String parquetExportTableName;
     private boolean queryCacheable = false;
+    // The key getSelectCacheKey() built for the lookup, which clearing the state returns the factory to, or null for
+    // the clearing to build it, see setSelectCacheCompiledBy().
+    private CharSequence selectCacheLookupKey;
     private HTTPSerialParquetExporter serialParquetExporter;
 
     public ExportQueryProcessorState(HttpConnectionContext httpConnectionContext, CopyExportContext copyContext) {
@@ -194,7 +197,9 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             if (queryCacheable && !isClosing && isOwnerEnded) {
                 try {
                     httpConnectionContext.getSelectCache().put(
-                            httpConnectionContext.getSelectCacheKey(selectCacheKey, sqlText, queryVariables.getText()),
+                            selectCacheLookupKey != null
+                                    ? selectCacheLookupKey
+                                    : httpConnectionContext.getSelectCacheKey(selectCacheKey, sqlText, queryVariables.getText()),
                             recordCursorFactory
                     );
                 } catch (Throwable th) {
@@ -205,6 +210,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             }
         }
         queryCacheable = false;
+        selectCacheLookupKey = null;
         selectCacheKey.clear();
         sqlText.clear();
         queryVariables.clear();
@@ -268,11 +274,12 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
 
     /**
      * Returns the select cache key of the query and its variables for the principal it runs for and the planner the
-     * server names now, and remembers both, so that clearing the state returns a cached factory to the key it came
-     * from. The query and the variables stay intact until then.
+     * server names now, and remembers it, so that clearing the state returns a cached factory to the key it came
+     * from. The query, the variables and the key stay intact until then.
      */
     public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
-        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), sqlText, queryVariables.getText());
+        selectCacheLookupKey = httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), sqlText, queryVariables.getText());
+        return selectCacheLookupKey;
     }
 
     public boolean isQueryCacheable() {
@@ -326,7 +333,10 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
      * Remembers the planner that compiled the query, whose select cache key clearing the state returns the factory to.
      */
     public void setSelectCacheCompiledBy(SqlCompiler compiler) {
-        selectCacheKey.setCompiledBy(compiler);
+        if (selectCacheKey.setCompiledBy(compiler)) {
+            // the key the lookup built reaches the other planner's plans, clearing builds the compiling planner's
+            selectCacheLookupKey = null;
+        }
     }
 
     @TestOnly

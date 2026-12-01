@@ -114,10 +114,14 @@ public final class SelectCacheKey implements Mutable {
 
     /**
      * Holds the planner that compiled the statement the compiler compiled last, the one whose key the statement
-     * returns to.
+     * returns to, and returns whether it differs from the planner the key held: a key built before then reaches
+     * the plans of the other planner.
      */
-    public void setCompiledBy(@NotNull SqlCompiler compiler) {
-        isLegacyPlanner = compiler.isCompiledByLegacyPlanner();
+    public boolean setCompiledBy(@NotNull SqlCompiler compiler) {
+        final boolean isCompiledByLegacyPlanner = compiler.isCompiledByLegacyPlanner();
+        final boolean isPlannerChanged = isCompiledByLegacyPlanner != isLegacyPlanner;
+        isLegacyPlanner = isCompiledByLegacyPlanner;
+        return isPlannerChanged;
     }
 
     private static boolean startsWithMarker(@NotNull CharSequence sqlText) {

@@ -149,6 +149,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
     private Rnd rnd;
+    // The key getSelectCacheKey() built for the lookup, which clear() returns the factory to, or null for clear() to
+    // build it, see setSelectCacheCompiledBy().
+    private CharSequence selectCacheLookupKey;
     private long skip;
     private long stop;
     private boolean timings = false;
@@ -205,7 +208,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             if (recordCursorFactory != null) {
                 if (queryCacheable && ownerEndFailure == null) {
                     httpConnectionContext.getSelectCache().put(
-                            httpConnectionContext.getSelectCacheKey(selectCacheKey, query, queryVariables.getText()),
+                            selectCacheLookupKey != null
+                                    ? selectCacheLookupKey
+                                    : httpConnectionContext.getSelectCacheKey(selectCacheKey, query, queryVariables.getText()),
                             recordCursorFactory
                     );
                 } else {
@@ -213,6 +218,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 }
                 recordCursorFactory = null;
             }
+            selectCacheLookupKey = null;
             selectCacheKey.clear();
             query.clear();
             queryVariables.clear();
@@ -358,11 +364,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     /**
      * Returns the select cache key of the query and its variables for the principal it runs for and the planner the
-     * server names now, and remembers both, so that clear() returns a cached factory to the key it came from. The
-     * query and the variables stay intact until then.
+     * server names now, and remembers it, so that clear() returns a cached factory to the key it came from. The
+     * query, the variables and the key stay intact until then.
      */
     public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
-        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), query, queryVariables.getText());
+        selectCacheLookupKey = httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), query, queryVariables.getText());
+        return selectCacheLookupKey;
     }
 
     public long getStatementTimeout() {
@@ -523,7 +530,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
      * Remembers the planner that compiled the query, whose select cache key clear() returns the factory to.
      */
     public void setSelectCacheCompiledBy(SqlCompiler compiler) {
-        selectCacheKey.setCompiledBy(compiler);
+        if (selectCacheKey.setCompiledBy(compiler)) {
+            // the key the lookup built reaches the other planner's plans, clear() builds the compiling planner's
+            selectCacheLookupKey = null;
+        }
     }
 
 
