@@ -34,6 +34,11 @@ variables:
   # loses packets, and a restore that loses a handshake reply stalls for minutes.
   - name: AZURE_PIPELINES_DEDUP_PARALLELISM
     value: 32
+  # A chunk request that lands on such a dead connection waits this long before the client
+  # retries it. The client's default is 60 seconds; a chunk is 64 KB and normally takes
+  # milliseconds. See https://github.com/microsoft/azure-pipelines-agent/pull/4077.
+  - name: VSO_DEDUP_REDIRECT_TIMEOUT_IN_SEC
+    value: 10
   - name: QDB_LOG_W_FILE_LOCATION
     value: "$(Build.BinariesDirectory)/tests.log"
   - name: ARCHIVED_LOGS
