@@ -383,6 +383,78 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConvertedLiteralKeepsItsTextInPlan() throws Exception {
+        // a constant the binder reads from a timestamp literal shows the literal, in every comparison and in either
+        // order of BETWEEN bounds; an epoch number, a zone date, NULL text and a literal the operand cannot hold show
+        // the value, but for an IN member the key cannot hold, which stays at its own precision beside a runtime text
+        // that would otherwise read alone as intervals; 1704153600000000 is 2024-01-02, 1704240000000000 is 2024-01-03
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k TIMESTAMP, n TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01', '2024-01-01', '2024-01-01', 1),
+                        ('2024-01-02', '2024-01-02', '2024-01-02', 2),
+                        ('2024-01-02T12:00', '2024-01-02T12:00', '2024-01-02T12:00', 3),
+                        ('2024-01-03', '2024-01-03', '2024-01-03', 4),
+                        ('2024-01-04', '2024-01-04', '2024-01-04', 5)
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-03");
+            final String[][] cases = {
+                    {"k = '2024-01-02'", "k", "k = '2024-01-02'::TIMESTAMP", "2"},
+                    {"k != '2024-01-02'", "k", "k != '2024-01-02'::TIMESTAMP", "1,3,4,5"},
+                    {"k < '2024-01-02T00:00:00.000001Z'", "k", "k < '2024-01-02T00:00:00.000001Z'::TIMESTAMP", "1,2"},
+                    {"k >= '2024-01-02'", "k", "k >= '2024-01-02'::TIMESTAMP", "2,3,4,5"},
+                    {"'2024-01-02' <= k", "k", "'2024-01-02'::TIMESTAMP <= k", "2,3,4,5"},
+                    {"k BETWEEN '2024-01-02' AND '2024-01-03'", "k", "between(k, '2024-01-02'::TIMESTAMP, '2024-01-03'::TIMESTAMP)", "2,3,4"},
+                    {"k BETWEEN '2024-01-03' AND '2024-01-02'", "k", "between(k, '2024-01-03'::TIMESTAMP, '2024-01-02'::TIMESTAMP)", "2,3,4"},
+                    {"k BETWEEN '2024-01-02' AND '2024-01-02'", "k", "between(k, '2024-01-02'::TIMESTAMP, '2024-01-02'::TIMESTAMP)", "2"},
+                    {"k NOT BETWEEN '2024-01-02' AND '2024-01-03'", "k", "not(between(k, '2024-01-02'::TIMESTAMP, '2024-01-03'::TIMESTAMP))", "1,5"},
+                    {"ts BETWEEN '2024-01-02' AND '2024-01-03'", "ts", "between(ts, '2024-01-02'::TIMESTAMP, '2024-01-03'::TIMESTAMP)", "2,3,4"},
+                    {"k BETWEEN '2024-01-02' AND ts", "ts, k", "between(k, '2024-01-02'::TIMESTAMP, ts)", "1,2,3,4,5"},
+                    {"k BETWEEN '2024-01-02T00:00:00.0000005Z' AND ts", "ts, k", "between(k, '2024-01-02T00:00:00.0000005Z'::TIMESTAMP_NS, ts)", "1,2,3,4,5"},
+                    {"n BETWEEN '2024-01-02' AND '2024-01-03T00:00:00.000000001Z'", "n",
+                            "between(n, '2024-01-02'::TIMESTAMP_NS, '2024-01-03T00:00:00.000000001Z'::TIMESTAMP_NS)", "2,3,4"},
+                    {"n BETWEEN '2024-01-03T00:00:00.000000001Z' AND '2024-01-02'", "n",
+                            "between(n, '2024-01-03T00:00:00.000000001Z'::TIMESTAMP_NS, '2024-01-02'::TIMESTAMP_NS)", "2,3,4"},
+                    {"k IN ('2024-01-02', '2024-01-03')", "k", "in(k, '2024-01-02'::TIMESTAMP, '2024-01-03'::TIMESTAMP)", "2,4"},
+                    {"k NOT IN ('2024-01-02', '2024-01-03')", "k", "not(in(k, '2024-01-02'::TIMESTAMP, '2024-01-03'::TIMESTAMP))", "1,3,5"},
+                    {"n IN ('2024-01-02', '2024-01-03T00:00:00.000000001Z')", "n",
+                            "in(n, '2024-01-02'::TIMESTAMP_NS, '2024-01-03T00:00:00.000000001Z'::TIMESTAMP_NS)", "2"},
+                    {"CASE k WHEN '2024-01-02' THEN true ELSE false END", "k", "switch(k, '2024-01-02', true, false)", "2"},
+                    {"'2024-01-02'::SYMBOL = k", "k", "'2024-01-02' = k", "2"},
+                    {"k = '2024-01-02'::SYMBOL", "k", "k = '2024-01-02'", "2"},
+                    {"k = '1704153600000000'", "k", "k = 1704153600000000::TIMESTAMP", "2"},
+                    {"k = '2024-01-02 UTC'", "k", "k = 1704153600000000::TIMESTAMP", "2"},
+                    {"k < '2024-01-02T00:00:00.0000005Z'", "k", "k < 1704153600000001::TIMESTAMP", "1,2"},
+                    {"k <= '2024-01-02T00:00:00.0000005Z'", "k", "k <= 1704153600000000::TIMESTAMP", "1,2"},
+                    {"k = NULL::STRING", "k", "k = null::TIMESTAMP", ""},
+                    {"k BETWEEN '1704153600000000' AND '2024-01-03'", "k", "between(k, 1704153600000000::TIMESTAMP, '2024-01-03'::TIMESTAMP)", "2,3,4"},
+                    {"k BETWEEN '2024-01-03' AND '2024-01-02 UTC'", "k", "between(k, '2024-01-03'::TIMESTAMP, 1704153600000000::TIMESTAMP)", "2,3,4"},
+                    {"k BETWEEN '2024-01-03' AND '2024-01-02T00:00:00.0000005Z'", "k", "between(k, '2024-01-03'::TIMESTAMP, 1704153600000001::TIMESTAMP)", "3,4"},
+                    {"k BETWEEN '2024-01-02' AND '2024-01-03T00:00:00.0000005Z'", "k", "between(k, '2024-01-02'::TIMESTAMP, 1704240000000000::TIMESTAMP)", "2,3,4"},
+                    {"k IN ('2024-01-02', '1704240000000000')", "k", "in(k, '2024-01-02'::TIMESTAMP, 1704240000000000::TIMESTAMP)", "2,4"},
+                    {"k IN ('2024-01-02T00:00:00.0000005Z', $1)", "k", "in(k, '2024-01-02T00:00:00.0000005Z'::TIMESTAMP_NS, $1)", "4"}
+            };
+            for (String[] c : cases) {
+                final String query = "SELECT v FROM t WHERE " + c[0];
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [v]
+                                  Filter
+                                    predicate: #predicate
+                                    Scan
+                                      table: t
+                                      columns: [v, #columns]
+                                """.replace("#predicate", c[2]).replace("#columns", c[1]));
+                assertQuery(query).noLeakCheck().returns(c[3].isEmpty() ? "v\n" : "v\n" + c[3].replace(',', '\n') + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testProjectedConstantTextReadsAsLiteral() throws Exception {
         // a constant column a sub-query projects reads, compared with a TIMESTAMP or DATE above it, as the same text
         // written there as a literal, whether or not the optimiser puts the constant in place of the column
