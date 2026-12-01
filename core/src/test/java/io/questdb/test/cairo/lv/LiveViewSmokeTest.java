@@ -6364,6 +6364,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 Assert.assertNotNull(restored);
                 Assert.assertEquals("the seal must publish over a failed sweep", 0, restored.getCheckpointSealFailures());
                 Assert.assertEquals(2L, restored.getHeadCheckpointBaseSeqTxn());
+                capture.drain();
                 capture.assertLogged("could not purge live view checkpoint segments, deferring to the next sweep");
                 Assert.assertFalse(
                         "a failed sweep must leave the reconciliation owed",

@@ -1206,18 +1206,19 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     // A stalled stdout backs the async log ring up, and a full ring drops every record that
     // does not wait for a slot. Hosted CI agents stall it for seconds at a time, which dropped
     // the refresh job lines tests assert through LogCapture. A guaranteed logger waits instead.
-    // Both hooks carry their own names, so a subclass overriding setUp() or tearDown() without
-    // calling super cannot skip them.
+    // LiveViewCheckpointLifecycle, whose purge sweep runs inside the refresh job's seals, gets
+    // the same logger mode. Both hooks carry their own names, so a subclass overriding setUp()
+    // or tearDown() without calling super cannot skip them.
     @Before
     public void enableGuaranteedRefreshJobLogging() {
         if (isRefreshJobLoggingGuaranteed()) {
-            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class);
+            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
         }
     }
 
     @After
     public void restoreRefreshJobLogging() {
-        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class);
+        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
     }
 
     @Before
@@ -1630,11 +1631,11 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
-     * Whether {@link LiveViewRefreshJob} logs through a guaranteed logger for the test. A
-     * guaranteed record waits for a ring slot, so while stdout stalls the refresh job stalls
-     * with it. A suite that asserts no refresh job lines and runs refresh workers under a
-     * liveness deadline overrides this to return false, keeping a stdout stall out of its
-     * refresh workers.
+     * Whether {@link LiveViewRefreshJob} and {@link LiveViewCheckpointLifecycle} log through a
+     * guaranteed logger for the test. A guaranteed record waits for a ring slot, so while stdout
+     * stalls the refresh job stalls with it. A suite that asserts no refresh job lines and runs
+     * refresh workers under a liveness deadline overrides this to return false, keeping a stdout
+     * stall out of its refresh workers.
      */
     protected boolean isRefreshJobLoggingGuaranteed() {
         return true;

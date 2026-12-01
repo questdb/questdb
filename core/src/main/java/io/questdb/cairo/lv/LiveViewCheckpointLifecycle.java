@@ -61,7 +61,9 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class LiveViewCheckpointLifecycle {
 
-    private static final Log LOG = LogFactory.getLog(LiveViewCheckpointLifecycle.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(LiveViewCheckpointLifecycle.class);
 
     private LiveViewCheckpointLifecycle() {
     }

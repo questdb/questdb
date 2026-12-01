@@ -997,9 +997,4 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
         drainWalQueue();
         driveRefreshToQuiescence(job);
     }
-
-    @Override
-    protected boolean isRefreshJobLoggingGuaranteed() {
-        return false;
-    }
 }
