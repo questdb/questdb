@@ -6287,18 +6287,43 @@ class LateralJoinRewriter implements Mutable {
 
     // Resolves a column that a clause of layer reads, a column that the layers below it project, to the
     // column of the data source layer that they project under its name. Returns null when a layer
-    // computes the column.
-    private static CharSequence resolveToDataSourceLayer(CharSequence column, IQueryModel layer, IQueryModel dataSourceLayer) {
+    // computes the column, reads another joined relation, uses a wildcard, or applies an operator whose
+    // partitioning or row selection would change if equated to an outer column at dataSourceLayer.
+    private CharSequence resolveToDataSourceLayer(CharSequence column, IQueryModel layer, IQueryModel dataSourceLayer) {
+        if (layer.getJoinModels().size() > 1
+                && (lastMasterNullingJoin(layer.getJoinModels()) > 0 || scopeRelationIndex(column, layer) != 0)) {
+            return null;
+        }
         for (IQueryModel m = layer.getNestedModel(); m != dataSourceLayer; m = m.getNestedModel()) {
-            final ObjList<QueryColumn> columns = m.getBottomUpColumns();
-            if (columns.size() == 0 || hasBareWildcard(columns)) {
-                continue;
-            }
-            final QueryColumn projected = m.getAliasToColumnMap().get(unqualify(column));
-            if (projected == null || projected.getAst().type != ExpressionNode.LITERAL) {
+            if (m.getLimitLo() != null
+                    || m.getLimitHi() != null
+                    || m.getLatestBy().size() > 0
+                    || m.getSampleBy() != null
+                    || m.getUnionModel() != null
+                    || hasWindowColumns(m)) {
                 return null;
             }
-            column = projected.getAst().token;
+            final ObjList<QueryColumn> columns = m.getBottomUpColumns();
+            if (columns.size() > 0) {
+                if (hasBareWildcard(columns)) {
+                    return null;
+                }
+                final QueryColumn projected = m.getAliasToColumnMap().get(unqualify(column));
+                if (projected == null
+                        || projected.getAst().type != ExpressionNode.LITERAL
+                        || projected.getAst().isWildcard()) {
+                    return null;
+                }
+                column = projected.getAst().token;
+            }
+            if (m.getJoinModels().size() > 1
+                    && (lastMasterNullingJoin(m.getJoinModels()) > 0 || scopeRelationIndex(column, m) != 0)) {
+                return null;
+            }
+        }
+        final int dot = Chars.indexOfLastUnquoted(column, '.');
+        if (dot > 0 && dataSourceLayer.getModelAliasIndex(column, 0, dot) < 0) {
+            return null;
         }
         return column;
     }
@@ -6870,33 +6895,31 @@ class LateralJoinRewriter implements Mutable {
         outerToInnerAlias.clear();
         ExpressionNode joinCrit = outerRefJm.getJoinCriteria();
 
+        if (dataSourceLayer.getWhereClause() != null) {
+            scanWhereForOuterRefEqualities(dataSourceLayer.getWhereClause(), outerRefAlias, outerToInnerAlias);
+        }
         if (joinCrit != null) {
             scanWhereForOuterRefEqualities(joinCrit, outerRefAlias, outerToInnerAlias);
         }
         current = branchTop;
-        while (current != null) {
+        while (current != null && current != dataSourceLayer) {
             ExpressionNode where = current.getWhereClause();
             if (where != null) {
-                if (current == dataSourceLayer) {
-                    scanWhereForOuterRefEqualities(where, outerRefAlias, outerToInnerAlias);
-                } else {
-                    // the WHERE clause of a layer above the data source layer reads the columns that
-                    // the layers below it project, which the rewrite below needs as columns of the
-                    // data source layer
-                    layerEqualities.clear();
-                    scanWhereForOuterRefEqualities(where, outerRefAlias, layerEqualities);
-                    final ObjList<CharSequence> keys = layerEqualities.keys();
-                    for (int k = 0, kn = keys.size(); k < kn; k++) {
-                        final CharSequence key = keys.getQuick(k);
+                // the WHERE clause of a layer above the data source layer reads the columns that
+                // the layers below it project, which the rewrite below needs as columns of the
+                // data source layer
+                layerEqualities.clear();
+                scanWhereForOuterRefEqualities(where, outerRefAlias, layerEqualities);
+                final ObjList<CharSequence> keys = layerEqualities.keys();
+                for (int k = 0, kn = keys.size(); k < kn; k++) {
+                    final CharSequence key = keys.getQuick(k);
+                    if (outerToInnerAlias.excludes(key)) {
                         final CharSequence column = resolveToDataSourceLayer(layerEqualities.get(key), current, dataSourceLayer);
                         if (column != null) {
                             outerToInnerAlias.put(key, column);
                         }
                     }
                 }
-            }
-            if (current == dataSourceLayer) {
-                break;
             }
             current = current.getNestedModel();
         }
