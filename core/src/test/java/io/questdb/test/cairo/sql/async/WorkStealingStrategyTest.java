@@ -36,13 +36,11 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Pins the contract of {@link WorkStealingStrategy#shouldSteal(int)} and
- * {@link WorkStealingStrategy#shouldStealNow(int)}: callers pass a non-negative count of finished tasks.
+ * Pins the contract of {@link WorkStealingStrategy#shouldSteal(int)}: callers pass a non-negative
+ * count of finished tasks.
  * <p>
  * The owner loops read that count from a {@code SOUnboundedCountDownLatch}, which counts down from
  * zero, so they have to negate it. A caller that passes the raw latch count makes
@@ -84,34 +82,6 @@ public class WorkStealingStrategyTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testAdaptiveStrategyStealsNowWithoutWaiting() throws Exception {
-        final AtomicInteger startedCounter = new AtomicInteger();
-        // With an hour-long spin, shouldStealNow() would hang where shouldSteal() would wait for a worker.
-        final WorkStealingStrategy strategy = new AdaptiveWorkStealingStrategy(16, TimeUnit.HOURS.toNanos(1)).of(startedCounter);
-        final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final Thread owner = new Thread(() -> {
-            try {
-                // Nothing is in flight: the owner steals at once, although no worker starts a task meanwhile.
-                Assert.assertTrue(strategy.shouldStealNow(0));
-                startedCounter.set(100);
-                Assert.assertTrue(strategy.shouldStealNow(100));
-                Assert.assertTrue(strategy.shouldStealNow(85));
-
-                // 16 or more tasks are in flight: the owner leaves the queue to the workers.
-                Assert.assertFalse(strategy.shouldStealNow(84));
-                Assert.assertFalse(strategy.shouldStealNow(0));
-            } catch (Throwable th) {
-                failure.set(th);
-            }
-        });
-        owner.setDaemon(true);
-        owner.start();
-        owner.join(TimeUnit.SECONDS.toMillis(30));
-        Assert.assertFalse("shouldStealNow() waited for a worker", owner.isAlive());
-        Assert.assertNull(failure.get());
-    }
-
-    @Test
     public void testLongTopKOwnerDrainsQueueWithoutWorkers() throws Exception {
         assertMemoryLeak(() -> {
             assertAdaptiveStrategy();
@@ -147,19 +117,13 @@ public class WorkStealingStrategyTest extends AbstractCairoTest {
 
         final WorkStealingStrategy adaptive = new AdaptiveWorkStealingStrategy(16, 1).of(new AtomicInteger());
         for (WorkStealingStrategy strategy : new WorkStealingStrategy[]{adaptive, AlwaysWorkStealingStrategy.INSTANCE}) {
-            for (boolean isNow : new boolean[]{false, true}) {
-                boolean isTripped = false;
-                try {
-                    if (isNow) {
-                        strategy.shouldStealNow(-1);
-                    } else {
-                        strategy.shouldSteal(-1);
-                    }
-                } catch (AssertionError e) {
-                    isTripped = true;
-                }
-                Assert.assertTrue(strategy.getClass().getSimpleName() + (isNow ? ".shouldStealNow" : ".shouldSteal"), isTripped);
+            boolean isTripped = false;
+            try {
+                strategy.shouldSteal(-1);
+            } catch (AssertionError e) {
+                isTripped = true;
             }
+            Assert.assertTrue(strategy.getClass().getSimpleName(), isTripped);
         }
     }
 

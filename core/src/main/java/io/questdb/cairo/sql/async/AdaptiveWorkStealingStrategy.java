@@ -79,12 +79,4 @@ public class AdaptiveWorkStealingStrategy implements WorkStealingStrategy {
         } while (System.nanoTime() < deadline);
         return true;
     }
-
-    // Leaves the published tasks to the workers while enough of them are in flight, as shouldSteal() does, and steals at
-    // once otherwise, without the pause and the spin that give an idle worker the chance to pick a task up.
-    @Override
-    public boolean shouldStealNow(int finishedCount) {
-        assert finishedCount >= 0;
-        return startedCounter.get() - finishedCount < noStealingThreshold;
-    }
 }

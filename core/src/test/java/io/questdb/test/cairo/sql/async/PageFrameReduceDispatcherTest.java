@@ -1489,11 +1489,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCompletionTrackedOwnerLeavesPublishedTasksToBusyWorkers() throws Exception {
-        assertCompletionTrackedOwnerBesideBusyWorker(false);
-    }
-
-    @Test
     public void testCompletionTrackedOwnerOnQueryFiberKeepsErrorType() throws Exception {
         assertOwnerOnQueryFiberReducesLocally(true, true);
     }
@@ -1511,6 +1506,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testCompletionTrackedLocalSlotFailureLetsOwnerClose() throws Exception {
         assertResultSlotFailureLeavesShardUsable(true);
+    }
+
+    @Test
+    public void testCompletionTrackedOwnerStealsBesideBusyWorker() throws Exception {
+        assertCompletionTrackedOwnerBesideBusyWorker(false);
     }
 
     @Test
@@ -5656,10 +5656,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     // A query fiber takes task 0 and parks in its reducer before the owner first decides whether to steal. The shard
-    // holds two of the six tasks and the strategy holds the owner back from one task in flight. While tasks remain to
-    // publish, the owner then leaves task 1 to the workers and parks; once no worker is busy, it reduces the tasks that
-    // are left, those it has yet to publish included. A stopped sequence publishes nothing more, so the owner drains task
-    // 1 at once instead.
+    // holds two of the six tasks, and four workers at a threshold of one select AdaptiveWorkStealingStrategy, which
+    // finds one task in flight enough to hold an owner back. The owner of a completion-tracked sequence steals without
+    // asking it: it reduces task 1 and the tasks it can publish meanwhile, then parks until task 0 is reduced. A
+    // stopped sequence publishes nothing more, so the owner takes task 1 off the shard without reducing it.
     private void assertCompletionTrackedOwnerBesideBusyWorker(boolean isStopped) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
@@ -5779,19 +5779,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         Assert.assertTrue("the owner did not park", System.nanoTime() < deadline);
                         Os.pause();
                     }
-                    Assert.assertEquals(0, ownerReducedFrames.get());
-                    Assert.assertEquals(0b1, reducedFrames.get());
                     if (isStopped) {
                         // The owner took task 1 off the shard, which a stopped sequence does not reduce.
-                        Assert.assertEquals(1, sequence.getReducedTaskCount());
-                        Assert.assertTrue(dispatcher.consumeOrdered(0, queue, subSeq, null));
-                    } else {
-                        // The owner left task 1 in the shard, so the next worker takes it.
-                        Assert.assertEquals(0, sequence.getReducedTaskCount());
-                        Assert.assertFalse(dispatcher.consumeOrdered(0, queue, subSeq, null));
-                        Assert.assertEquals(0b11, reducedFrames.get());
                         Assert.assertEquals(0, ownerReducedFrames.get());
+                        Assert.assertEquals(0b1, reducedFrames.get());
+                        Assert.assertEquals(1, sequence.getReducedTaskCount());
+                    } else {
+                        // The owner reduced task 1 itself, while task 0 is still parked in the query fiber.
+                        Assert.assertEquals(0b10, ownerReducedFrames.get() & 0b11);
+                        Assert.assertEquals(0b11, reducedFrames.get() & 0b11);
                     }
+                    // Nothing is left in the shard for a worker to take.
+                    Assert.assertTrue(dispatcher.consumeOrdered(0, queue, subSeq, null));
                 } finally {
                     isWorkerBusy.countDown();
                     waitQueue.fire(1, false);
@@ -5815,7 +5814,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     Assert.assertEquals(6, collectedCount.get());
                     Assert.assertEquals(6, reduceCount.get());
                     Assert.assertEquals(0b111111, reducedFrames.get());
-                    Assert.assertEquals(0b111100, ownerReducedFrames.get());
+                    // The query fiber reduced task 0, the owner every other task.
+                    Assert.assertEquals(0b111110, ownerReducedFrames.get());
                 }
                 sequence.await();
             } finally {

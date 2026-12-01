@@ -1344,16 +1344,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
                 continue;
             }
-            // Once the owner published every task, or stopped publishing, it joins the workers. Before that, it leaves
-            // the published tasks to the workers while the strategy finds enough of them in flight, as dispatch0()
-            // does when the shard is full, but asks without waiting: the owner waits for a task of its own here, which
-            // it reduces sooner itself than an idle worker that the strategy would pause for.
-            final boolean hasTasksToPublish = isActive() && dispatchStartTaskIndex < taskCount;
-            if (!hasTasksToPublish || workStealingStrategy.shouldStealNow(reduceFinishedCounter.get())) {
-                workStealingStrategy.onBeforeDirectSteal();
-                if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
-                    continue;
-                }
+            // The owner steals without asking the work-stealing strategy. Leaving published tasks to busy workers made
+            // short ordered queries slower, alone and beside a scan (AsyncFilterBenchmark,
+            // AsyncFilterConcurrencyBenchmark): an idle owner leaves every task to the workers, so a LIMIT waits for the
+            // slowest of them, and its own tasks queue behind other queries' tasks. A read that parks in a task the
+            // owner stole from its own query still sees the query's timeout, see enterReducerCancellationScope().
+            workStealingStrategy.onBeforeDirectSteal();
+            if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                continue;
             }
             if (canPark) {
                 awaitProgress(dispatcher, observedProgress, false);

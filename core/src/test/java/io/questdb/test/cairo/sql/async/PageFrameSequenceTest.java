@@ -61,18 +61,33 @@ import java.util.concurrent.atomic.AtomicReference;
 public class PageFrameSequenceTest extends AbstractCairoTest {
 
     @Test
-    public void testCompletionTrackedOwnerCountsReducedTasksAsFinished() throws Exception {
-        assertOwnerCountsFinishedTasks(true);
-    }
-
-    @Test
     public void testCompletionTrackedOwnerStealsBesideIdleWorkersAtOnce() throws Exception {
         // No worker takes a task, so none is in flight and the owner reduces each task itself. Four workers at a
-        // threshold of one select AdaptiveWorkStealingStrategy, whose shouldSteal() pauses and then spins for ten
-        // seconds before each steal, waiting for a worker to pick a task up. The owner of a completion-tracked
-        // sequence asks without waiting, so it collects every task long before one such spin ends.
+        // threshold of one select AdaptiveWorkStealingStrategy, whose shouldSteal() yields and spins for an idle
+        // worker to pick a task up before it lets the owner steal, and lets it steal only if none did. The owner of a
+        // completion-tracked sequence asks shouldStealNow() instead, which answers at once, and never shouldSteal().
+        final AtomicInteger waitingDecisionCount = new AtomicInteger();
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                    @NotNull CairoConfiguration configuration,
+                    int workerCount,
+                    @NotNull StatefulAtom atom
+            ) {
+                Assert.assertTrue(super.getWorkStealingStrategy(configuration, workerCount, atom) instanceof AdaptiveWorkStealingStrategy);
+                return new AdaptiveWorkStealingStrategy(
+                        configuration.getSqlParallelWorkStealingThreshold(),
+                        configuration.getSqlParallelWorkStealingSpinTimeout()
+                ) {
+                    @Override
+                    public boolean shouldSteal(int finishedCount) {
+                        waitingDecisionCount.incrementAndGet();
+                        return super.shouldSteal(finishedCount);
+                    }
+                };
+            }
+        };
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 1);
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, TimeUnit.SECONDS.toNanos(10));
         assertMemoryLeak(() -> {
             // four daily partitions, so four page frames
             execute("""
@@ -102,15 +117,14 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                 sequence.of(factory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
                 sequence.prepareForDispatch();
                 Assert.assertEquals(4, sequence.getTaskCount());
-                final long startNanos = System.nanoTime();
                 for (int i = 0; i < 4; i++) {
                     // The dispatch limit of two keeps tasks to publish while the owner waits for the first ones.
                     final long cursor = sequence.next(2, false);
                     Assert.assertEquals(i, cursor);
                     sequence.collect(cursor, false);
                 }
-                Assert.assertTrue("the owner waited for an idle worker", System.nanoTime() - startNanos < TimeUnit.SECONDS.toNanos(5));
                 Assert.assertEquals(4, ownerReduceCount.get());
+                Assert.assertEquals("the owner asked the strategy to wait for an idle worker", 0, waitingDecisionCount.get());
                 sequence.await();
             } finally {
                 Misc.free(sequence);
@@ -172,13 +186,14 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
 
     @Test
     public void testOwnerCountsCollectedTasksAsFinished() throws Exception {
-        assertOwnerCountsFinishedTasks(false);
+        assertOwnerCountsFinishedTasks();
     }
 
-    // A worker holds task 0 while another reduces task 1, so one task is reduced and none collected when the owner,
-    // short of dispatch room, asks the strategy whether to steal. A completion-tracked owner counts the reduced task as
-    // finished, any other owner only the collected ones.
-    private void assertOwnerCountsFinishedTasks(boolean isCompletionTracked) throws Exception {
+    // A worker holds task 0 while another reduces task 1, so one task is reduced and none collected when the owner of
+    // a sequence with a collect subscriber, short of dispatch room, asks the strategy whether to steal: it counts only
+    // the collected tasks as finished. A completion-tracked owner never asks, see
+    // testCompletionTrackedOwnerStealsBesideIdleWorkersAtOnce().
+    private void assertOwnerCountsFinishedTasks() throws Exception {
         final IntList finishedCounts = new IntList();
         final AtomicBoolean isStealAllowed = new AtomicBoolean();
         factoryProvider = new DefaultFactoryProvider() {
@@ -248,7 +263,7 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                 sequence.of(
                         factory,
                         sqlExecutionContext,
-                        isCompletionTracked ? null : new SCSequence(),
+                        new SCSequence(),
                         PartitionFrameCursorFactory.ORDER_ASC
                 );
                 sequence.prepareForDispatch();
@@ -273,7 +288,7 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
 
                 finishedCounts.clear();
                 Assert.assertEquals(-1, sequence.next(2, false));
-                Assert.assertEquals(isCompletionTracked ? "[1]" : "[0]", finishedCounts.toString());
+                Assert.assertEquals("[0]", finishedCounts.toString());
 
                 isTaskReleased.countDown();
                 worker.join();
