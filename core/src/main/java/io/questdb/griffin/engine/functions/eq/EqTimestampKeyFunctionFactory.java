@@ -60,8 +60,8 @@ public class EqTimestampKeyFunctionFactory implements FunctionFactory {
     ) {
         final Function left = args.getQuick(0);
         final Function right = args.getQuick(1);
-        final int leftType = left.getType();
-        final int rightType = right.getType();
+        final int leftType = ColumnType.getTimestampType(left.getType());
+        final int rightType = ColumnType.getTimestampType(right.getType());
         final boolean isLeftMicro = ColumnType.isTimestampMicro(leftType) && ColumnType.isTimestampNano(rightType);
         final boolean isRightMicro = ColumnType.isTimestampNano(leftType) && ColumnType.isTimestampMicro(rightType);
         return new Func(left, right, isLeftMicro, isRightMicro);
