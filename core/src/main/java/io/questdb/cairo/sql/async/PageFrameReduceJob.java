@@ -313,9 +313,12 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
         final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                 ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                 : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
         try {
             if (isFiberSuspendable) {
-                frameSequence.enterReducerCancellationScope();
+                frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
             }
             LOG.debug()
                     .$("reducing [shard=").$(frameSequence.getShard())
@@ -353,6 +356,7 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
                             previousSupplementalCancellationSignal,
                             previousSupplementalCancellationSignalGeneration
                     );
+                    SuspensionScope.enterCancellationSource(previousCancellationSource);
                 } else {
                     SuspensionScope.restoreMode(suspensionScope, previousMode);
                 }
