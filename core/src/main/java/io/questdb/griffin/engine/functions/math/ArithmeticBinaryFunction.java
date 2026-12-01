@@ -24,12 +24,11 @@
 
 package io.questdb.griffin.engine.functions.math;
 
-import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 
 public interface ArithmeticBinaryFunction extends BinaryFunction {
     @Override
-    default int getComplexity() {
-        return Function.addComplexity(COMPLEXITY_ARITHMETIC, BinaryFunction.super.getComplexity());
+    default int getOwnComplexity() {
+        return COMPLEXITY_ARITHMETIC;
     }
 }

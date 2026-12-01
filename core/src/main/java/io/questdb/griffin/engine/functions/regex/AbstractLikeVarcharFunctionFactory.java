@@ -261,8 +261,8 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

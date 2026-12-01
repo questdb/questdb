@@ -27,18 +27,44 @@ package io.questdb.test.griffin.engine.orderby;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlCodeGenerator;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.IntColumn;
 import io.questdb.griffin.engine.functions.columns.StrColumn;
 import io.questdb.griffin.engine.functions.columns.VarcharColumn;
+import io.questdb.griffin.engine.functions.conditional.CoalesceFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
+import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.File;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
 
 public class FunctionComplexityTest extends AbstractCairoTest {
 
@@ -155,6 +181,7 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             });
             try (folded) {
                 Assert.assertEquals(Function.COMPLEXITY_NONE, folded.getComplexity());
+                Assert.assertEquals(Function.COMPLEXITY_NONE, folded.getOwnComplexity());
             }
 
             // Composite variable-length producers default to COMPLEXITY_STRING_OP, while zero-copy passthroughs
@@ -195,6 +222,219 @@ public class FunctionComplexityTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testIsExpensiveDirectScanFilterIsLinearIterativeAndSaturationSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            // Trivial inputs
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(null));
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(IntConstant.newInstance(1)));
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(IntColumn.newInstance(0)));
+
+            // Non-composite custom leaf overriding only getComplexity() remains detected as expensive
+            final Function customExpensiveLeaf = new IntFunction() {
+                @Override
+                public int getComplexity() {
+                    return Function.COMPLEXITY_GEO;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+
+                @Override
+                public void toPlan(PlanSink sink) {
+                    sink.val("custom_leaf");
+                }
+            };
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(customExpensiveLeaf));
+
+            // All composite arities (Unary, Binary, Ternary, Quaternary, MultiArg) including null children
+            final Function cheapLeaf = IntColumn.newInstance(0);
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubTernary(null, cheapLeaf, null, Function.COMPLEXITY_NONE)));
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubTernary(null, customExpensiveLeaf, null, Function.COMPLEXITY_NONE)));
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubTernary(cheapLeaf, cheapLeaf, cheapLeaf, Function.COMPLEXITY_STRING_OP)));
+
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubQuaternary(null, cheapLeaf, null, cheapLeaf, Function.COMPLEXITY_NONE)));
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubQuaternary(cheapLeaf, cheapLeaf, cheapLeaf, customExpensiveLeaf, Function.COMPLEXITY_NONE)));
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubQuaternary(cheapLeaf, cheapLeaf, cheapLeaf, cheapLeaf, Function.COMPLEXITY_STRING_OP)));
+
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubMultiArg(null, Function.COMPLEXITY_NONE)));
+            final ObjList<Function> multiArgs = new ObjList<>();
+            multiArgs.add(cheapLeaf);
+            multiArgs.add(null);
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubMultiArg(multiArgs, Function.COMPLEXITY_NONE)));
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubMultiArg(multiArgs, Function.COMPLEXITY_STRING_OP)));
+            multiArgs.add(customExpensiveLeaf);
+            Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(new StubMultiArg(multiArgs, Function.COMPLEXITY_NONE)));
+
+            // Deep right-deep coalesce, +, and unary NOT chains of depth 20,000 (> COMPLEXITY_MAX and
+            // deeper than default JVM stack for recursive walks): O(N), zero calls to leaf getComplexity()
+            // or isConstant(), and never misclassified at COMPLEXITY_MAX.
+            final int depth = 20_000;
+            final long[] forbiddenLeafCalls = new long[1];
+            final long[] leafOwnCalls = new long[1];
+
+            final CoalesceFunctionFactory coalesceFactory = new CoalesceFunctionFactory();
+            final AddIntFunctionFactory addFactory = new AddIntFunctionFactory();
+            final NotFunctionFactory notFactory = new NotFunctionFactory();
+            final EqIntFunctionFactory eqFactory = new EqIntFunctionFactory();
+            final ObjList<Function> args = new ObjList<>(2);
+            final IntList pos = new IntList(2);
+            pos.add(0);
+            pos.add(0);
+
+            Function coalesceAcc = new CountingLeaf(forbiddenLeafCalls, leafOwnCalls);
+            for (int i = 0; i < depth; i++) {
+                args.clear();
+                args.add(new CountingLeaf(forbiddenLeafCalls, leafOwnCalls));
+                args.add(coalesceAcc);
+                coalesceAcc = coalesceFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            }
+            try (Function f = coalesceAcc) {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+                Assert.assertEquals(0, forbiddenLeafCalls[0]);
+                Assert.assertEquals(depth + 1, leafOwnCalls[0]);
+            }
+
+            leafOwnCalls[0] = 0;
+            Function addAcc = new CountingLeaf(forbiddenLeafCalls, leafOwnCalls);
+            for (int i = 0; i < depth; i++) {
+                args.clear();
+                args.add(new CountingLeaf(forbiddenLeafCalls, leafOwnCalls));
+                args.add(addAcc);
+                addAcc = addFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            }
+            try (Function f = addAcc) {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+                Assert.assertEquals(0, forbiddenLeafCalls[0]);
+                Assert.assertEquals(depth + 1, leafOwnCalls[0]);
+            }
+
+            leafOwnCalls[0] = 0;
+            args.clear();
+            args.add(new CountingLeaf(forbiddenLeafCalls, leafOwnCalls));
+            args.add(IntConstant.newInstance(1));
+            Function notAcc = eqFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            final IntList pos1 = new IntList(1);
+            pos1.add(0);
+            for (int i = 0; i < depth; i++) {
+                args.clear();
+                args.add(notAcc);
+                notAcc = notFactory.newInstance(0, args, pos1, configuration, sqlExecutionContext);
+            }
+            try (Function f = notAcc) {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+                Assert.assertEquals(0, forbiddenLeafCalls[0]);
+                Assert.assertEquals(1, leafOwnCalls[0]);
+            }
+
+            // 10,000-branch cheap OR saturates getComplexity() at COMPLEXITY_MAX yet remains cheap;
+            // adding one expensive leaf inside the saturated OR still reports expensive=true.
+            final OrFunctionFactory orFactory = new OrFunctionFactory();
+            args.clear();
+            args.add(IntColumn.newInstance(0));
+            args.add(IntConstant.newInstance(1));
+            Function orAcc = eqFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            for (int i = 2; i <= Function.COMPLEXITY_MAX; i++) {
+                args.clear();
+                args.add(IntColumn.newInstance(0));
+                args.add(IntConstant.newInstance(i));
+                final Function eq = eqFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+                args.clear();
+                args.add(orAcc);
+                args.add(eq);
+                orAcc = orFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            }
+            Assert.assertEquals(Function.COMPLEXITY_MAX, orAcc.getComplexity());
+            Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(orAcc));
+
+            args.clear();
+            args.add(customExpensiveLeaf);
+            args.add(IntConstant.newInstance(0));
+            final Function expensiveEq = eqFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            args.clear();
+            args.add(orAcc);
+            args.add(expensiveEq);
+            try (Function saturatedWithExpensive = orFactory.newInstance(0, args, pos, configuration, sqlExecutionContext)) {
+                Assert.assertEquals(Function.COMPLEXITY_MAX, saturatedWithExpensive.getComplexity());
+                Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(saturatedWithExpensive));
+            }
+        });
+    }
+
+    @Test
+    public void testNoCompositeFunctionOverridesGetComplexityWithoutGetOwnComplexity() throws Exception {
+        final URL location = Function.class.getProtectionDomain().getCodeSource().getLocation();
+        Assert.assertNotNull(location);
+        final Path root = new File(location.toURI()).toPath();
+        final Path functionsDir = root.resolve("io/questdb/griffin/engine/functions");
+        if (!Files.isDirectory(functionsDir)) {
+            return;
+        }
+
+        final Set<String> baseArityInterfaces = Set.of(
+                UnaryFunction.class.getName(),
+                BinaryFunction.class.getName(),
+                TernaryFunction.class.getName(),
+                QuaternaryFunction.class.getName(),
+                MultiArgFunction.class.getName()
+        );
+        final Set<String> explicitComplexityAllowlist = Set.of(
+                RuntimeConstFunction.class.getName(),
+                "io.questdb.griffin.engine.functions.str.TrimVarcharFunctionFactory$ConstFunc",
+                "io.questdb.griffin.engine.functions.bool.OrFunctionFactory$MyBooleanFunction",
+                "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$AndBooleanFunction",
+                "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$TernaryAndBooleanFunction",
+                "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$QuaternaryAndBooleanFunction"
+        );
+
+        final List<String> violations = new ArrayList<>();
+        int compositeCount = 0;
+        final ClassLoader loader = Function.class.getClassLoader();
+        try (Stream<Path> paths = Files.walk(functionsDir)) {
+            for (Path p : (Iterable<Path>) paths.filter(path -> path.toString().endsWith(".class"))::iterator) {
+                final String rel = root.relativize(p).toString();
+                final String className = rel.substring(0, rel.length() - ".class".length()).replace(File.separatorChar, '.');
+                final Class<?> clazz = Class.forName(className, false, loader);
+                if (!Function.class.isAssignableFrom(clazz)) {
+                    continue;
+                }
+                final boolean isComposite = UnaryFunction.class.isAssignableFrom(clazz)
+                        || BinaryFunction.class.isAssignableFrom(clazz)
+                        || TernaryFunction.class.isAssignableFrom(clazz)
+                        || QuaternaryFunction.class.isAssignableFrom(clazz)
+                        || MultiArgFunction.class.isAssignableFrom(clazz);
+                if (!isComposite || baseArityInterfaces.contains(className)) {
+                    continue;
+                }
+                compositeCount++;
+                final boolean declaresComplexity = declaresNoArgMethod(clazz, "getComplexity");
+                if (!declaresComplexity) {
+                    continue;
+                }
+                final boolean declaresOwn = declaresNoArgMethod(clazz, "getOwnComplexity");
+                if (!declaresOwn || !explicitComplexityAllowlist.contains(className)) {
+                    violations.add(className + " (declaresOwn=" + declaresOwn + ")");
+                }
+            }
+        }
+        Assert.assertTrue("Expected > 100 composite Function classes, scanned " + compositeCount, compositeCount > 100);
+        Assert.assertTrue(
+                "Composite Function classes must override getOwnComplexity() instead of getComplexity(): " + violations,
+                violations.isEmpty()
+        );
+    }
+
+    private static boolean declaresNoArgMethod(Class<?> clazz, String name) {
+        try {
+            final Method m = clazz.getDeclaredMethod(name);
+            return m.getParameterCount() == 0;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
     private int columnComplexity(String sql) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
             RecordCursorFactory current = factory;
@@ -203,6 +443,161 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             }
             Assert.assertNotNull(current);
             return ((VirtualRecordCursorFactory) current).getColumnComplexity(0);
+        }
+    }
+
+    private static final class CountingLeaf extends IntFunction {
+        private final long[] forbiddenCalls;
+        private final long[] ownCalls;
+
+        CountingLeaf(long[] forbiddenCalls, long[] ownCalls) {
+            this.forbiddenCalls = forbiddenCalls;
+            this.ownCalls = ownCalls;
+        }
+
+        @Override
+        public int getComplexity() {
+            // Non-composite leaf: isExpensiveDirectScanFilter() calls getComplexity() directly once
+            ownCalls[0]++;
+            return Function.COMPLEXITY_COLUMN;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return 1;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            ownCalls[0]++;
+            return Function.COMPLEXITY_COLUMN;
+        }
+
+        @Override
+        public boolean isConstant() {
+            forbiddenCalls[0]++;
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            forbiddenCalls[0]++;
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val("counting_leaf");
+        }
+    }
+
+    private static final class StubMultiArg extends BooleanFunction implements MultiArgFunction {
+        private final ObjList<Function> args;
+        private final int own;
+
+        StubMultiArg(ObjList<Function> args, int own) {
+            this.args = args;
+            this.own = own;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return true;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return own;
+        }
+    }
+
+    private static final class StubQuaternary extends BooleanFunction implements QuaternaryFunction {
+        private final Function f0;
+        private final Function f1;
+        private final Function f2;
+        private final Function f3;
+        private final int own;
+
+        StubQuaternary(Function f0, Function f1, Function f2, Function f3, int own) {
+            this.f0 = f0;
+            this.f1 = f1;
+            this.f2 = f2;
+            this.f3 = f3;
+            this.own = own;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return true;
+        }
+
+        @Override
+        public Function getFunc0() {
+            return f0;
+        }
+
+        @Override
+        public Function getFunc1() {
+            return f1;
+        }
+
+        @Override
+        public Function getFunc2() {
+            return f2;
+        }
+
+        @Override
+        public Function getFunc3() {
+            return f3;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return own;
+        }
+    }
+
+    private static final class StubTernary extends BooleanFunction implements TernaryFunction {
+        private final Function center;
+        private final Function left;
+        private final int own;
+        private final Function right;
+
+        StubTernary(Function left, Function center, Function right, int own) {
+            this.left = left;
+            this.center = center;
+            this.right = right;
+            this.own = own;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return true;
+        }
+
+        @Override
+        public Function getCenter() {
+            return center;
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return own;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
         }
     }
 }

@@ -174,6 +174,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // deferViewMetadataChecks()
     private SqlExecutionRequirements deferredViewMetadataRequirements;
     private int executionRequirementPosition = -1;
+    private boolean hasRuntimeConst;
     private String lastFunctionFactorySignature;
     private RecordMetadata metadata;
     private SqlCodeGenerator sqlCodeGenerator;
@@ -286,6 +287,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         this.lastFunctionFactorySignature = null;
         this.sqlExecutionContext = null;
         this.cursorFunctionInstantiated = false;
+        this.hasRuntimeConst = false;
     }
 
     /**
@@ -420,6 +422,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         // traversal still holds its pending operands on the same stacks.
         final int functionDepth = functionStack.size();
         final int positionDepth = positionStack.size();
+        final boolean prevHasRuntimeConst = this.hasRuntimeConst;
+        this.hasRuntimeConst = false;
 
         if (this.metadata != null) {
             metadataStack.push(this.metadata);
@@ -453,6 +457,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             }
             return function;
         } finally {
+            this.hasRuntimeConst = prevHasRuntimeConst;
             if (metadataStack.isEmpty()) {
                 this.metadata = null;
             } else {
@@ -478,6 +483,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     functionStack.push(createColumn(node.position, node.token, metadata));
                     break;
                 case ExpressionNode.BIND_VARIABLE:
+                    hasRuntimeConst = true;
                     functionStack.push(createBindVariable0(node.position, node.token));
                     break;
                 case ExpressionNode.MEMBER_ACCESS:
@@ -488,10 +494,16 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     break;
                 case ExpressionNode.QUERY:
                     functionStack.push(createCursorFunction(node));
+                    // Scalar subqueries may be wrapped in BooleanSubQueryFunction (runtime constant).
+                    hasRuntimeConst = true;
                     break;
                 default:
                     // lookup zero arg function from symbol table
-                    functionStack.push(createFunction(node, null, null));
+                    final Function zeroArgFunc = createFunction(node, null, null);
+                    if (!hasRuntimeConst && zeroArgFunc != null && zeroArgFunc.isRuntimeConstant()) {
+                        hasRuntimeConst = true;
+                    }
+                    functionStack.push(zeroArgFunc);
                     break;
             }
         } else {
@@ -499,13 +511,18 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             mutableArgs.setPos(argCount);
             mutableArgPositions.clear();
             mutableArgPositions.setPos(argCount);
+            boolean allArgsConst = true;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
 
                 try {
-                    if (arg != null && arg.isConstant() && arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
-                        arg = functionToConstant(arg);
+                    if (arg != null && arg.isConstant()) {
+                        if (arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
+                            arg = functionToConstant(arg);
+                        }
+                    } else {
+                        allArgsConst = false;
                     }
                 } catch (Throwable th) {
                     // these args were already popped from functionStack.
@@ -524,8 +541,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     throw ex;
                 }
             }
-            RuntimeConstFunction.foldBoundaryArgs(mutableArgs, argCount);
-            functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
+            if (hasRuntimeConst) {
+                RuntimeConstFunction.foldBoundaryArgs(mutableArgs, argCount);
+            }
+            final Function fn = createFunction(node, mutableArgs, mutableArgPositions);
+            if (!hasRuntimeConst
+                    && fn != null
+                    && (allArgsConst || !RuntimeConstFunction.isComposite(fn))
+                    && fn.isRuntimeConstant()) {
+                hasRuntimeConst = true;
+            }
+            functionStack.push(fn);
         }
         positionStack.push(node.position);
     }

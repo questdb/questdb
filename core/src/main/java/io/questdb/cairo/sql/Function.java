@@ -149,6 +149,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     default int getComplexity() {
+        return getOwnComplexity();
+    }
+
+    /**
+     * Returns this node's own per-row execution complexity excluding its children.
+     * Composite functions ({@code UnaryFunction}, {@code BinaryFunction}, etc.) should override
+     * this method rather than {@link #getComplexity()} so per-node cost can be inspected in O(1)
+     * without recomputing or saturating subtree sums.
+     */
+    default int getOwnComplexity() {
         return COMPLEXITY_COLUMN;
     }
 

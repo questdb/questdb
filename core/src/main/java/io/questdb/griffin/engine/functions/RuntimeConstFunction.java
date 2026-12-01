@@ -175,7 +175,7 @@ public interface RuntimeConstFunction extends UnaryFunction {
     // functions (e.g. arithmetic over a column) correctly report isRuntimeConstant()==false. Trivial
     // runtime-constant leaves (bind variables, now()) are deliberately excluded by the composite check:
     // they already cache their value, so wrapping them would only add an indirection.
-    private static boolean isComposite(Function function) {
+    static boolean isComposite(Function function) {
         return function instanceof UnaryFunction
                 || function instanceof BinaryFunction
                 || function instanceof TernaryFunction
@@ -186,6 +186,11 @@ public interface RuntimeConstFunction extends UnaryFunction {
     @Override
     default int getComplexity() {
         // Evaluated once per cursor in init() and served from a cached primitive field per row.
+        return COMPLEXITY_NONE;
+    }
+
+    @Override
+    default int getOwnComplexity() {
         return COMPLEXITY_NONE;
     }
 

@@ -153,7 +153,7 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
-    public int getComplexity() {
+    public int getOwnComplexity() {
         return COMPLEXITY_JSON;
     }
 

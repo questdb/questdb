@@ -126,6 +126,11 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
         public Function getLeft() {
             return left;
         }
@@ -187,6 +192,11 @@ public class AndFunctionFactory implements FunctionFactory {
         @Override
         public int getComplexity() {
             return complexity;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override
@@ -267,6 +277,11 @@ public class AndFunctionFactory implements FunctionFactory {
         @Override
         public int getComplexity() {
             return complexity;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override

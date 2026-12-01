@@ -64,8 +64,8 @@ public class DoubleArrayCountFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_GEO, childrenComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
         }
 
         @Override

@@ -174,8 +174,8 @@ public class CoalesceFunctionFactory implements FunctionFactory {
 
     private interface BinaryCoalesceFunction extends BinaryFunction {
         @Override
-        default int getComplexity() {
-            return childrenComplexity();
+        default int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override
@@ -186,8 +186,8 @@ public class CoalesceFunctionFactory implements FunctionFactory {
 
     private interface MultiArgCoalesceFunction extends MultiArgFunction {
         @Override
-        default int getComplexity() {
-            return childrenComplexity();
+        default int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override

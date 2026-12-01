@@ -78,8 +78,8 @@ public class GlobStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, BinaryFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         public Function getLeft() {

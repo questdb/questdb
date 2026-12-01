@@ -112,8 +112,8 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, childrenComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override

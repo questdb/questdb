@@ -1693,6 +1693,185 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDeepCheapPredicatesAtAndAboveComplexityMaxStayOnDirectScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // 1. Flat 1,000-branch cheap OR of (a.id::double + a.c::double) = i:
+            //    each branch has subtree complexity 10 (own <= COMPLEXITY_CAST = 3 < COMPLEXITY_STRING_OP),
+            //    so aggregate complexity saturates at COMPLEXITY_MAX (10,000), yet per-node own complexity
+            //    stays cheap and the DIRECT scan filter must stay on table `a`'s scan.
+            final StringBuilder richOr = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE (");
+            for (int i = 1; i <= 1_000; i++) {
+                if (i > 1) {
+                    richOr.append(" OR ");
+                }
+                richOr.append("(a.id::double + a.c::double) = ").append(i);
+            }
+            richOr.append(") ORDER BY a.id, b.k");
+            final String richOrSql = richOr.toString();
+            assertMatchesReference(richOrSql);
+            final String richOrPlan = explainPlan(richOrSql);
+            final int richOrHjIdx = richOrPlan.indexOf("Hash Join Light");
+            Assert.assertTrue(richOrPlan, richOrHjIdx >= 0);
+            Assert.assertFalse("Expected post-join Filter elided for saturated cheap OR\n" + richOrPlan, richOrPlan.substring(0, richOrHjIdx).contains("Filter"));
+            Assert.assertTrue("Expected DIRECT scan Filter kept for saturated cheap OR\n" + richOrPlan, richOrPlan.substring(richOrHjIdx).contains("Filter"));
+
+            // 2. Same 1,000-branch saturated cheap OR plus an expensive leaf inside the OR:
+            //    must still be detected as expensive and pruned off the DIRECT scan.
+            final String richOrWithMd5Sql = richOrSql.replace(") ORDER BY", " OR md5(a.s) = 'deadbeef') ORDER BY");
+            assertMatchesReference(richOrWithMd5Sql);
+            final String richOrWithMd5Plan = explainPlan(richOrWithMd5Sql);
+            final int richOrMd5HjIdx = richOrWithMd5Plan.indexOf("Hash Join Light");
+            Assert.assertTrue(richOrWithMd5Plan, richOrMd5HjIdx >= 0);
+            Assert.assertTrue(richOrWithMd5Plan, richOrWithMd5Plan.substring(0, richOrMd5HjIdx).contains("Filter"));
+            Assert.assertFalse(richOrWithMd5Plan, richOrWithMd5Plan.substring(richOrMd5HjIdx).contains("Filter"));
+
+            // 3. Saturated cheap OR paired with an expensive sibling conjunct (AND md5(...)):
+            //    cheap saturated OR stays on the DIRECT scan while md5 stays post-join only.
+            final String richOrAndMd5Sql = richOrSql.replace(" ORDER BY", " AND md5(a.s) IS NOT NULL ORDER BY");
+            assertMatchesReference(richOrAndMd5Sql);
+            final String richOrAndMd5Plan = explainPlan(richOrAndMd5Sql);
+            final int richOrAndMd5HjIdx = richOrAndMd5Plan.indexOf("Hash Join Light");
+            Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5HjIdx >= 0);
+            Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5Plan.substring(0, richOrAndMd5HjIdx).contains("md5("));
+            Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5Plan.substring(richOrAndMd5HjIdx).contains("Filter"));
+            Assert.assertFalse(richOrAndMd5Plan, richOrAndMd5Plan.substring(richOrAndMd5HjIdx).contains("md5("));
+
+            // 4. Balanced 10,000-branch cheap OR of a.c = i (complexity == COMPLEXITY_MAX = 10,000):
+            //    must stay on the DIRECT scan and elide the post-join filter.
+            final StringBuilder balancedOr = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE ");
+            appendBalancedOr(balancedOr, 1, Function.COMPLEXITY_MAX);
+            balancedOr.append(" ORDER BY a.id, b.k");
+            final String balancedOrSql = balancedOr.toString();
+            assertMatchesReference(balancedOrSql);
+            final String balancedOrPlan = explainPlan(balancedOrSql);
+            final int balancedOrHjIdx = balancedOrPlan.indexOf("Hash Join Light");
+            Assert.assertTrue(balancedOrPlan, balancedOrHjIdx >= 0);
+            Assert.assertFalse(balancedOrPlan, balancedOrPlan.substring(0, balancedOrHjIdx).contains("Filter"));
+            Assert.assertTrue(balancedOrPlan, balancedOrPlan.substring(balancedOrHjIdx).contains("Filter"));
+
+            // 5. Flat 10,000-arg coalesce(a.id, ..., a.id) = 1 (complexity == COMPLEXITY_MAX):
+            //    must stay on the DIRECT scan and elide the post-join filter.
+            final StringBuilder flatCoalesce = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE coalesce(a.id");
+            for (int i = 1; i < Function.COMPLEXITY_MAX; i++) {
+                flatCoalesce.append(", a.id");
+            }
+            flatCoalesce.append(") = 1 ORDER BY a.id, b.k");
+            final String flatCoalesceSql = flatCoalesce.toString();
+            assertMatchesReference(flatCoalesceSql);
+            final String flatCoalescePlan = explainPlan(flatCoalesceSql);
+            final int flatCoalesceHjIdx = flatCoalescePlan.indexOf("Hash Join Light");
+            Assert.assertTrue(flatCoalescePlan, flatCoalesceHjIdx >= 0);
+            Assert.assertFalse(flatCoalescePlan, flatCoalescePlan.substring(0, flatCoalesceHjIdx).contains("Filter"));
+            Assert.assertTrue(flatCoalescePlan, flatCoalescePlan.substring(flatCoalesceHjIdx).contains("Filter"));
+
+            // 6. Right-deep coalesce(a.id, ...) at N=9,998 and N=10,000, and right-deep (a.id + ...) at N=3,400
+            //    (> COMPLEXITY_MAX): linear compile, kept on DIRECT scan, post-join filter elided.
+            for (int n : new int[]{9_998, 10_000}) {
+                final StringBuilder deepCoalesce = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE ");
+                for (int i = 0; i < n; i++) {
+                    deepCoalesce.append("coalesce(a.id, ");
+                }
+                deepCoalesce.append("a.id");
+                for (int i = 0; i < n; i++) {
+                    deepCoalesce.append(')');
+                }
+                deepCoalesce.append(" = 1 ORDER BY a.id, b.k");
+                final String sql = deepCoalesce.toString();
+                assertMatchesReference(sql);
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertNotNull(factory);
+                }
+            }
+
+            final int addDepth = 3_400;
+            final StringBuilder deepAdd = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE ");
+            for (int i = 0; i < addDepth; i++) {
+                deepAdd.append("(a.id + ");
+            }
+            deepAdd.append("a.id");
+            for (int i = 0; i < addDepth; i++) {
+                deepAdd.append(')');
+            }
+            deepAdd.append(" > 0 ORDER BY a.id, b.k");
+            final String deepAddSql = deepAdd.toString();
+            assertMatchesReference(deepAddSql);
+            final String deepAddPlan = explainPlan(deepAddSql);
+            final int deepAddHjIdx = deepAddPlan.indexOf("Hash Join Light");
+            Assert.assertTrue(deepAddPlan, deepAddHjIdx >= 0);
+            Assert.assertFalse(deepAddPlan, deepAddPlan.substring(0, deepAddHjIdx).contains("Filter"));
+            Assert.assertTrue(deepAddPlan, deepAddPlan.substring(deepAddHjIdx).contains("Filter"));
+        });
+    }
+
+    @Test
+    public void testFunctionParserRuntimeConstFastPathPreservesFoldingAndReentrancy() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // Constant-arg runtime-constant function (today('UTC')) inside an expensive string op
+            // (to_str + strpos): FunctionParser must detect runtime-constness on the all-const-args
+            // node and fold strpos(...) into RuntimeConstFunction so it stays on the DIRECT scan.
+            final String constArgRtSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND a.c >= strpos(to_str(interval_start(today('UTC')), 'yyyy-MM-dd'), '-') ORDER BY a.id, b.k";
+            assertMatchesReference(constArgRtSql);
+            final String constArgRtBelow = planFrom(constArgRtSql, "Hash Join Light");
+            Assert.assertTrue(constArgRtBelow, constArgRtBelow.contains("strpos("));
+
+            // 0-arg runtime-constant function (now()) inside expensive to_str + strpos:
+            // must also fold into RuntimeConstFunction and stay on the DIRECT scan.
+            final String zeroArgRtSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND a.c >= strpos(to_str(now(), 'yyyy-MM-dd'), '-') ORDER BY a.id, b.k";
+            assertMatchesReference(zeroArgRtSql);
+            final String zeroArgRtBelow = planFrom(zeroArgRtSql, "Hash Join Light");
+            Assert.assertTrue(zeroArgRtBelow, zeroArgRtBelow.contains("strpos("));
+
+            // Reentrant subquery parse inside a single outer expression containing $1: the nested
+            // parseFunction() (which has no runtime-const leaves) must restore outer hasRuntimeConst=true
+            // so the outer expression still folds its runtime-constant boundary correctly.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "alpha");
+            final String reentrantSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND (SELECT count() FROM t1) > 0 AND a.c >= strpos($1, 'a') ORDER BY a.id, b.k";
+            assertMatchesReference(reentrantSql);
+            final String reentrantBelow = planFrom(reentrantSql, "Hash Join Light");
+            Assert.assertTrue(reentrantBelow, reentrantBelow.contains("strpos($0::string,'a')"));
+
+            // Nested subquery inside the same parseFunction() call after a bind variable: outer
+            // hasRuntimeConst=true must survive the nested parseFunction() and still fold the
+            // outer runtime-constant boundary correctly.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-06");
+            final String sameExprReentrantSql = "SELECT a.id, CASE WHEN (to_timestamp($1, 'yyyy-MM-dd') >= (SELECT min(ts) FROM t1) AND a.c >= strpos($1, '2')) THEN a.c + 1 ELSE a.c END x FROM a ORDER BY a.id";
+            sink.clear();
+            printSql(sameExprReentrantSql);
+            Assert.assertTrue(sink.toString(), sink.toString().contains("1\t2"));
+
+            // Nested subquery with a bind variable inside an outer expression with no runtime consts:
+            // must compile and match reference cleanly after restoring hasRuntimeConst=false.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String innerBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND a.c >= (SELECT count()::int FROM t1 WHERE k >= $1) ORDER BY a.id, b.k";
+            assertMatchesReference(innerBindSql);
+        });
+    }
+
+    private static void appendBalancedOr(StringBuilder sb, int lo, int hi) {
+        if (lo == hi) {
+            sb.append("a.c = ").append(lo);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedOr(sb, lo, mid);
+        sb.append(" OR ");
+        appendBalancedOr(sb, mid + 1, hi);
+        sb.append(')');
+    }
+
     private static int countOccurrences(String haystack, String needle) {
         int count = 0;
         int from = 0;

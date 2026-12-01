@@ -161,8 +161,8 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_STRING_OP, childrenComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

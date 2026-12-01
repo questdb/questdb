@@ -50,8 +50,8 @@ public interface MemoizerFunction extends UnaryFunction {
     void clearMemo();
 
     @Override
-    default int getComplexity() {
-        return getArg().getComplexity();
+    default int getOwnComplexity() {
+        return COMPLEXITY_NONE;
     }
 
     @Override

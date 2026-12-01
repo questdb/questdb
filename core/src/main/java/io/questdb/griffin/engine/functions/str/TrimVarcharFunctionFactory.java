@@ -102,6 +102,11 @@ public class TrimVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
         public @Nullable Utf8Sequence getVarcharA(Record rec) {
             return sink;
         }

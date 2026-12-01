@@ -57,7 +57,12 @@ public interface TernaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return UnaryFunction.defaultCompositeComplexity(this, childrenComplexity());
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getLeft();

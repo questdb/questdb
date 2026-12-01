@@ -106,6 +106,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
@@ -460,6 +461,7 @@ public class SqlOptimiser implements Mutable {
     private final IntHashSet scanFilterCopyCandidates = new IntHashSet();
     private final IntIntHashMap scanFilterNullRejectorByTable = new IntIntHashMap(8, 0.5, -1);
     private final IntHashSet scanFilteredTables = new IntHashSet();
+    private final ObjStack<Function> scanFilterComplexityStack = new ObjStack<>();
     // Whether the most recent Function parsed by evaluateOnNullRecord() is expensive for a DIRECT
     // scan-filter copy (false when no function was parsed).
     private boolean lastNullProbeExpensive;
@@ -793,6 +795,10 @@ public class SqlOptimiser implements Mutable {
         lateralCountCarrierRefCounts.clear();
         lateralCountTemplateMap.clear();
         latestByImpliedEqualities.clear();
+        scanFilterComplexityStack.clear();
+        if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            scanFilterComplexityStack.resetCapacity();
+        }
         tempColumnAlias = null;
         tempQueryModel = null;
         tempIntHashSet.clear();
@@ -20973,7 +20979,7 @@ public class SqlOptimiser implements Mutable {
             // some functions, such as IN on a SYMBOL column, read their state from init()
             function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
             if (!function.getBool(nullRecord)) {
-                lastNullProbeExpensive = SqlCodeGenerator.isExpensiveDirectScanFilter(function);
+                lastNullProbeExpensive = SqlCodeGenerator.isExpensiveDirectScanFilter(function, scanFilterComplexityStack);
                 return NULL_ROW_FALSE;
             }
             return NULL_ROW_TRUE;

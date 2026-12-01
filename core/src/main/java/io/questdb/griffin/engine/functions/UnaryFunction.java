@@ -34,20 +34,21 @@ import io.questdb.griffin.SqlExecutionContext;
 public interface UnaryFunction extends Function {
 
     /**
-     * Computes default complexity for a composite function, charging {@link Function#COMPLEXITY_STRING_OP}
-     * for variable-length value producers ({@link StrFunction}, {@link VarcharFunction}, {@link BinFunction},
-     * {@link ArrayFunction}) so newly added allocating/copying functions are fail-closed for DIRECT scan
-     * pruning and sort-key materialization. Zero-copy passthroughs ({@code CASE}, {@code COALESCE},
-     * {@code NULLIF}, memoizers) override {@link #getComplexity()} using {@code childrenComplexity()}.
+     * Computes default per-node own complexity for a composite function, charging
+     * {@link Function#COMPLEXITY_STRING_OP} for variable-length value producers
+     * ({@link StrFunction}, {@link VarcharFunction}, {@link BinFunction}, {@link ArrayFunction})
+     * so newly added allocating/copying functions are fail-closed for DIRECT scan pruning and
+     * sort-key materialization. Zero-copy passthroughs ({@code CASE}, {@code COALESCE},
+     * {@code NULLIF}, memoizers) override {@link #getOwnComplexity()} accordingly.
      */
-    static int defaultCompositeComplexity(Function function, int childrenComplexity) {
+    static int defaultCompositeOwnComplexity(Function function) {
         if (function instanceof StrFunction
                 || function instanceof VarcharFunction
                 || function instanceof BinFunction
                 || function instanceof ArrayFunction) {
-            return Function.addComplexity(Function.COMPLEXITY_STRING_OP, childrenComplexity);
+            return Function.COMPLEXITY_STRING_OP;
         }
-        return childrenComplexity;
+        return Function.COMPLEXITY_NONE;
     }
 
     default int childrenComplexity() {
@@ -73,7 +74,12 @@ public interface UnaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return defaultCompositeComplexity(this, childrenComplexity());
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return defaultCompositeOwnComplexity(this);
     }
 
     @Override

@@ -433,6 +433,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
@@ -580,6 +581,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final NonStaticProbeMetadata nonStaticProbeMetadata = new NonStaticProbeMetadata();
     // Per top-level generate() tracking of scanFilterCopyId values enforced vs pruned on table scans.
     private final IntHashSet prunedScanFilterCopyIds = new IntHashSet();
+    private final ObjStack<Function> scanFilterComplexityStack = new ObjStack<>();
     private final IntHashSet seenScanFilterCopyIds = new IntHashSet();
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
@@ -855,6 +857,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         prefixes.clear();
         pushdownFilterExtractor.clear();
         markoutHorizonContext.clear();
+        scanFilterComplexityStack.clear();
+        if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            scanFilterComplexityStack.resetCapacity();
+        }
         clearSharedFactories();
         generationState.clear();
     }
@@ -3929,7 +3935,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final Function filter = compileScanFilterLeaf(node, metadata, executionContext, inAnd);
         if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT
-                && isExpensiveDirectScanFilter(filter)) {
+                && isExpensiveDirectScanFilter(filter, scanFilterComplexityStack)) {
             if (node.scanFilterCopyId > 0) {
                 prunedScanFilterCopyIds.add(node.scanFilterCopyId);
             }
@@ -4075,92 +4081,91 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return copyId > 0 && seenScanFilterCopyIds.contains(copyId) && !prunedScanFilterCopyIds.contains(copyId);
     }
 
-    static boolean isExpensiveDirectScanFilter(@Nullable Function f) {
-        if (f == null || f.isConstant() || f instanceof RuntimeConstFunction || f instanceof ColumnFunction) {
+    /**
+     * Checks in a single iterative O(N) pass whether any non-trivial node in a
+     * {@link FunctionParser}-folded filter tree has per-node own complexity at least
+     * {@link #SCAN_FILTER_COPY_MAX_COMPLEXITY}. Uses {@link Function#getOwnComplexity()} on
+     * composite nodes instead of aggregate {@link Function#getComplexity()}, avoiding both
+     * quadratic subtree re-walks and false positives when cheap expressions saturate
+     * {@link Function#COMPLEXITY_MAX}.
+     */
+    static boolean isExpensiveDirectScanFilter(@Nullable Function f, ObjStack<Function> stack) {
+        if (isTrivialDirectScanNode(f)) {
             return false;
         }
-        final int complexity = f.getComplexity();
-        if (complexity >= Function.COMPLEXITY_MAX) {
-            return true;
-        }
-        if (f instanceof UnaryFunction u) {
-            final Function arg = u.getArg();
-            final int childSum = arg != null ? arg.getComplexity() : 0;
-            return isNodeOwnComplexityExpensive(complexity, childSum)
-                    || isExpensiveDirectScanFilter(arg);
-        }
-        if (f instanceof BinaryFunction b) {
-            final Function left = b.getLeft();
-            final Function right = b.getRight();
-            final int childSum = Function.addComplexity(
-                    left != null ? left.getComplexity() : 0,
-                    right != null ? right.getComplexity() : 0
-            );
-            return isNodeOwnComplexityExpensive(complexity, childSum)
-                    || isExpensiveDirectScanFilter(left)
-                    || isExpensiveDirectScanFilter(right);
-        }
-        if (f instanceof TernaryFunction t) {
-            final Function left = t.getLeft();
-            final Function center = t.getCenter();
-            final Function right = t.getRight();
-            final int childSum = Function.addComplexity(
-                    left != null ? left.getComplexity() : 0,
-                    Function.addComplexity(
-                            center != null ? center.getComplexity() : 0,
-                            right != null ? right.getComplexity() : 0
-                    )
-            );
-            return isNodeOwnComplexityExpensive(complexity, childSum)
-                    || isExpensiveDirectScanFilter(left)
-                    || isExpensiveDirectScanFilter(center)
-                    || isExpensiveDirectScanFilter(right);
-        }
-        if (f instanceof QuaternaryFunction q) {
-            final Function f0 = q.getFunc0();
-            final Function f1 = q.getFunc1();
-            final Function f2 = q.getFunc2();
-            final Function f3 = q.getFunc3();
-            final int childSum = Function.addComplexity(
-                    Function.addComplexity(f0 != null ? f0.getComplexity() : 0, f1 != null ? f1.getComplexity() : 0),
-                    Function.addComplexity(f2 != null ? f2.getComplexity() : 0, f3 != null ? f3.getComplexity() : 0)
-            );
-            return isNodeOwnComplexityExpensive(complexity, childSum)
-                    || isExpensiveDirectScanFilter(f0)
-                    || isExpensiveDirectScanFilter(f1)
-                    || isExpensiveDirectScanFilter(f2)
-                    || isExpensiveDirectScanFilter(f3);
-        }
-        if (f instanceof MultiArgFunction m) {
-            final ObjList<Function> args = m.args();
-            int childSum = 0;
-            if (args != null) {
-                for (int i = 0, n = args.size(); i < n; i++) {
-                    final Function arg = args.getQuick(i);
-                    if (arg != null) {
-                        childSum = Function.addComplexity(childSum, arg.getComplexity());
-                    }
-                }
-            }
-            if (isNodeOwnComplexityExpensive(complexity, childSum)) {
-                return true;
-            }
-            if (args != null) {
-                for (int i = 0, n = args.size(); i < n; i++) {
-                    if (isExpensiveDirectScanFilter(args.getQuick(i))) {
+        try {
+            Function cur = f;
+            while (true) {
+                if (cur instanceof UnaryFunction u) {
+                    if (u.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
                         return true;
                     }
+                    pushIfNonTrivial(stack, u.getArg());
+                } else if (cur instanceof BinaryFunction b) {
+                    if (b.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, b.getRight());
+                    pushIfNonTrivial(stack, b.getLeft());
+                } else if (cur instanceof TernaryFunction t) {
+                    if (t.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, t.getRight());
+                    pushIfNonTrivial(stack, t.getCenter());
+                    pushIfNonTrivial(stack, t.getLeft());
+                } else if (cur instanceof QuaternaryFunction q) {
+                    if (q.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, q.getFunc3());
+                    pushIfNonTrivial(stack, q.getFunc2());
+                    pushIfNonTrivial(stack, q.getFunc1());
+                    pushIfNonTrivial(stack, q.getFunc0());
+                } else if (cur instanceof MultiArgFunction m) {
+                    if (m.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    final ObjList<Function> args = m.args();
+                    if (args != null) {
+                        for (int i = args.size() - 1; i >= 0; i--) {
+                            pushIfNonTrivial(stack, args.getQuick(i));
+                        }
+                    }
+                } else if (cur.getComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                    // Non-composite leaf: O(1) and stays compatible with custom/external leaf
+                    // Function implementations that override getComplexity() directly.
+                    return true;
+                }
+                cur = stack.pop();
+                if (cur == null) {
+                    return false;
                 }
             }
-            return false;
+        } finally {
+            stack.clear();
+            if (stack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+                stack.resetCapacity();
+            }
         }
-        return complexity >= SCAN_FILTER_COPY_MAX_COMPLEXITY;
     }
 
-    private static boolean isNodeOwnComplexityExpensive(int complexity, int childSum) {
-        final int own = complexity - childSum;
-        return own >= SCAN_FILTER_COPY_MAX_COMPLEXITY
-                || (own < 0 && complexity >= SCAN_FILTER_COPY_MAX_COMPLEXITY);
+    private static boolean isTrivialDirectScanNode(@Nullable Function f) {
+        return f == null
+                || f instanceof ConstantFunction
+                || f instanceof RuntimeConstFunction
+                || f instanceof ColumnFunction;
+    }
+
+    private static void pushIfNonTrivial(ObjStack<Function> stack, @Nullable Function f) {
+        if (!isTrivialDirectScanNode(f)) {
+            stack.push(f);
+        }
+    }
+
+    @TestOnly
+    public static boolean isExpensiveDirectScanFilter(@Nullable Function f) {
+        return isExpensiveDirectScanFilter(f, new ObjStack<>());
     }
 
     private void markExtractedScanFilterCopiesSeen(@Nullable IntList preExtractCopyIds, @Nullable ExpressionNode residualFilter) {

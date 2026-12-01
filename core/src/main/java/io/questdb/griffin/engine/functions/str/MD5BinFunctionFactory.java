@@ -73,8 +73,8 @@ public class MD5BinFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_HASH, childrenComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_HASH;
         }
 
         @Override

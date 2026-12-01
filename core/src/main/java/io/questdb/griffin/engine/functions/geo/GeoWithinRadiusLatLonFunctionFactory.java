@@ -413,7 +413,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
+        public int getOwnComplexity() {
             return COMPLEXITY_GEO;
         }
 
