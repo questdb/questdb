@@ -31,6 +31,7 @@ import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.GeoHashUtil;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
+import io.questdb.griffin.QueryVariablesText;
 import io.questdb.griffin.SqlException;
 import io.questdb.legacy.griffin.model.ExpressionNode;
 import io.questdb.legacy.griffin.model.IQueryModel;
@@ -2351,11 +2352,19 @@ public class ExpressionParser {
             }
 
             if (shadowParseMismatchFirstPosition != -1) {
+                CharSequence text = lexer.getContent();
+                int position = shadowParseMismatchFirstPosition;
+                if (text instanceof QueryVariablesText variablesText) {
+                    // A client's variables log as themselves, with the position in them. The
+                    // blanks their text holds ahead of them are no text, and there are a billion.
+                    text = variablesText.getVariables();
+                    position -= SqlParser.QUERY_VARIABLES_POSITION;
+                }
                 LOG.advisory()
                         .$("operator precedence compat mode: detected expression parsing behaviour change for query=[")
-                        .$(lexer.getContent())
+                        .$(text)
                         .$("] at position=")
-                        .$(shadowParseMismatchFirstPosition)
+                        .$(position)
                         .$();
             }
         } catch (SqlException e) {
