@@ -83,6 +83,7 @@ import org.junit.Test;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
@@ -1761,6 +1762,97 @@ public class TableReaderTest extends AbstractCairoTest {
                     Assert.assertEquals(data[index], value.charAt(0));
                     index++;
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testCloseReleasesResourcesWhenGoPassiveThrows() throws Exception {
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isArmed.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("fp");
+
+            // Case 1: goPassive() fails after releaseTxn() inside closeExcessPartitions().
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public int getInactiveReaderMaxOpenPartitions() {
+                    return 1;
+                }
+            };
+            final TableReader reader = new TableReader(
+                    0,
+                    cfg,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            );
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isArmed.set(true);
+            try {
+                reader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertFalse(reader.isActive());
+
+            // Case 2: goPassive() fails before releaseTxn(). close() must still release
+            // the scoreboard pin and partition overwrite tracking and free all resources.
+            final TableReader throwingGoPassiveReader = new TableReader(
+                    0,
+                    configuration,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            ) {
+                @Override
+                public void goPassive() {
+                    throw CairoException.critical(0).put("goPassive failed before releaseTxn");
+                }
+            };
+            throwingGoPassiveReader.openPartition(0);
+            final long pinnedTxn = throwingGoPassiveReader.getTxn();
+            try {
+                throwingGoPassiveReader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "goPassive failed before releaseTxn");
+            }
+            Assert.assertFalse(throwingGoPassiveReader.isOpen());
+            Assert.assertFalse(throwingGoPassiveReader.isActive());
+
+            // Advance the table and verify the reader's scoreboard slot ID (0) was unlocked
+            // and can be re-acquired by a subsequent reader without pinning the old txn.
+            execute("INSERT INTO fp VALUES ('2024-01-03T00:00:00.000000Z', 49)");
+            try (TableReader verifyReader = new TableReader(
+                    0,
+                    configuration,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            )) {
+                Assert.assertTrue(verifyReader.getTxn() > pinnedTxn);
+                Assert.assertTrue(verifyReader.getTxnScoreboard().isTxnAvailable(pinnedTxn));
             }
         });
     }

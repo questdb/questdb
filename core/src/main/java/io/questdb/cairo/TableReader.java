@@ -301,22 +301,7 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     @Override
     public void close() {
-        if (isOpen()) {
-            goPassive();
-            freeSymbolMapReaders();
-            freeIndexCache();
-            Misc.free(metadata);
-            Misc.free(txFile);
-            freeColumns();
-            freeParquetPartitions();
-            parquetMetaReader.clear();
-            freeTempMem();
-            Misc.free(txnScoreboard);
-            Misc.free(path);
-            Misc.free(columnVersionReader);
-            partitionGeometry = Misc.free(partitionGeometry);
-            LOG.debug().$("closed [table=").$(tableToken).I$();
-        }
+        close0(true);
     }
 
     public void closeExcessPartitions() {
@@ -1234,6 +1219,47 @@ public class TableReader implements Closeable, SymbolTableSource {
                         .$(", txn=").$(txn)
                         .$(']').$();
             }
+        }
+    }
+
+    private void close0(boolean callGoPassive) {
+        if (isOpen()) {
+            Throwable failure = null;
+            if (callGoPassive) {
+                try {
+                    goPassive();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+            }
+            if (isActive()) {
+                try {
+                    if (partitionOverwriteControl != null) {
+                        partitionOverwriteControl.releasePartitions(this);
+                    }
+                    releaseTxn();
+                } catch (Throwable releaseFailure) {
+                    failure = Misc.foldCleanupFailure(failure, releaseFailure);
+                }
+            }
+            try {
+                freeSymbolMapReaders();
+                freeIndexCache();
+                Misc.free(metadata);
+                Misc.free(txFile);
+                freeColumns();
+                freeParquetPartitions();
+                parquetMetaReader.clear();
+                freeTempMem();
+                Misc.free(txnScoreboard);
+                Misc.free(path);
+                Misc.free(columnVersionReader);
+                partitionGeometry = Misc.free(partitionGeometry);
+                LOG.debug().$("closed [table=").$(tableToken).I$();
+            } catch (Throwable closeFailure) {
+                failure = Misc.foldCleanupFailure(failure, closeFailure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -2891,5 +2917,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (partitionFrameStates != null) {
             partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID, baseId);
         }
+    }
+
+    protected final void closeWithoutGoPassive() {
+        close0(false);
     }
 }

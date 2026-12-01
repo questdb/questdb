@@ -41,18 +41,298 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
 public class ReaderLeakTest extends AbstractCairoTest {
+
+    @Test
+    public void testLeakCleanupClosesAllResourcesOnGoPassiveEnomem() throws Exception {
+        // When masterReader.goPassive() fails during sequential multi-reader cursor close
+        // (AbstractJoinCursor, AbstractAsOfJoinFastRecordCursor, AbstractSetRecordCursor),
+        // the remaining reader(s) route to QueryProgress.unregisterAndCleanup() -> closeAndExpel().
+        // Even if goPassive() fails again with ENOMEM on _txn mremap inside closeAndExpel(),
+        // every leaked reader must close its FDs, mmaps, native memory, and Parquet Rust handles
+        // and leave busyReaderCount == 0 immediately after cursor.close() (before factory.close()).
+        final String[] queries = {
+                "SELECT ts, id, sym FROM t UNION SELECT ts, id, sym FROM t",
+                "SELECT a.ts, a.id, b.id FROM t a ASOF JOIN t b",
+                "SELECT a.ts, a.id, b.id FROM t a JOIN t b ON a.id = b.id",
+                "SELECT ts, id, sym FROM t UNION SELECT ts, id, sym FROM t UNION SELECT ts, id, sym FROM t"
+        };
+        final boolean[] parquetModes = {false, true};
+
+        for (boolean isParquet : parquetModes) {
+            for (String sql : queries) {
+                final int expectedReaders = sql.contains("UNION SELECT ts, id, sym FROM t UNION") ? 3 : 2;
+                final AtomicBoolean isFailTxnMremap = new AtomicBoolean(false);
+                final AtomicInteger txnMremapFailCount = new AtomicInteger(0);
+                final ConcurrentHashMap<Long, Boolean> txnFds = new ConcurrentHashMap<>();
+
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public boolean close(long fd) {
+                        txnFds.remove(fd);
+                        return super.close(fd);
+                    }
+
+                    @Override
+                    public int errno() {
+                        if (isFailTxnMremap.get()) {
+                            return 12; // ENOMEM
+                        }
+                        return super.errno();
+                    }
+
+                    @Override
+                    public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                        if (isFailTxnMremap.get() && mode == Files.MAP_RO && Boolean.TRUE.equals(txnFds.get(fd))) {
+                            txnMremapFailCount.incrementAndGet();
+                            return FilesFacade.MAP_FAILED;
+                        }
+                        return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+                    }
+
+                    @Override
+                    public long openRO(LPSZ name) {
+                        long fd = super.openRO(name);
+                        if (fd > -1 && Utf8s.endsWithAscii(name, "_txn")) {
+                            txnFds.put(fd, Boolean.TRUE);
+                        }
+                        return fd;
+                    }
+                };
+
+                assertMemoryLeak(ff, () -> {
+                    staticOverrides.freeLeakedReaders(true);
+                    execute("DROP TABLE IF EXISTS t");
+                    execute("""
+                            CREATE TABLE t (
+                                ts TIMESTAMP,
+                                id LONG,
+                                sym SYMBOL
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """);
+                    execute("""
+                            INSERT INTO t
+                            SELECT
+                                timestamp_sequence('2026-01-01T00:00:00.000000Z', 1_000_000L) AS ts,
+                                x AS id,
+                                's' || (x % 3) AS sym
+                            FROM long_sequence(20)
+                            """);
+                    execute("""
+                            INSERT INTO t
+                            SELECT
+                                timestamp_sequence('2026-01-02T00:00:00.000000Z', 1_000_000L) AS ts,
+                                x + 20 AS id,
+                                's' || (x % 3) AS sym
+                            FROM long_sequence(20)
+                            """);
+                    if (isParquet) {
+                        execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= '2026-01-01' AND ts < '2026-01-02'");
+                    }
+
+                    final TableToken token = engine.verifyTableName("t");
+                    // Warm one extra pooled reader to pin the old _txn mapping in MmapCache.
+                    final ObjList<TableReader> warm = new ObjList<>(expectedReaders + 1);
+                    for (int i = 0; i < expectedReaders + 1; i++) {
+                        warm.add(engine.getReader(token));
+                    }
+                    for (int i = 0; i < warm.size(); i++) {
+                        warm.getQuick(i).close();
+                    }
+
+                    final long leaksBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
+                    try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                        ctx.with(sqlExecutionContext.getSecurityContext(), null);
+
+                        RecordCursorFactory factory = engine.select(sql, ctx);
+                        try {
+                            RecordCursor cursor = factory.getCursor(ctx);
+                            Assert.assertEquals(expectedReaders, engine.getBusyReaderCount());
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                cursor.getRecord().getLong(1);
+                                rows++;
+                            }
+                            Assert.assertTrue(rows > 0);
+
+                            // Grow _txn (new partition, MAP_RW bypasses MmapCache) and advance
+                            // TxnScoreboardV2.max via an O3 write into an existing partition.
+                            execute("INSERT INTO t VALUES ('2026-01-03T00:00:00.000000Z', 100, 's0')");
+                            execute("INSERT INTO t VALUES ('2026-01-02T00:00:01.000000Z', 102, 's2')");
+                            if ((warm.getQuick(0).getTxFile().unsafeReadVersion() & 1L) == 0L) {
+                                execute("INSERT INTO t VALUES ('2026-01-04T00:00:00.000000Z', 103, 's1')");
+                            }
+
+                            isFailTxnMremap.set(true);
+                            try {
+                                cursor.close();
+                                Assert.fail("Expected cursor.close() to fail on _txn mremap ENOMEM");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "could not remap file");
+                            } finally {
+                                isFailTxnMremap.set(false);
+                            }
+
+                            // All readers (master + every leaked reader) must have attempted _txn remap
+                            // and been released before factory.close() (which QueryCache skips in prod).
+                            Assert.assertTrue(
+                                    "Expected at least " + expectedReaders + " mremap failures, got " + txnMremapFailCount.get(),
+                                    txnMremapFailCount.get() >= expectedReaders
+                            );
+                            Assert.assertEquals(0, engine.getBusyReaderCount());
+                            Assert.assertEquals(
+                                    leaksBefore + expectedReaders - 1,
+                                    engine.getMetrics().healthMetrics().readerLeakCounter()
+                            );
+                        } finally {
+                            factory.close();
+                        }
+
+                        // Table remains healthy and queryable after recovery.
+                        try (
+                                RecordCursorFactory verifyFactory = engine.select("SELECT count() FROM t", ctx);
+                                RecordCursor verifyCursor = verifyFactory.getCursor(ctx)
+                        ) {
+                            Assert.assertTrue(verifyCursor.hasNext());
+                            Assert.assertTrue(verifyCursor.getRecord().getLong(0) >= 42);
+                        }
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testLeakCleanupPreservesPrimaryExceptionWhenCloseAndExpelThrows() throws Exception {
+        // When a query fails with a reused FiberLocal exception (e.g. SqlTimeoutException) and
+        // QueryProgress.unregisterAndCleanup() expels multiple leaked readers whose closeAndExpel()
+        // also throws, every leaked reader must still be freed, the primary exception must not be
+        // replaced by the cleanup failure, and the reused FiberLocal exception must not be mutated
+        // with suppressed exceptions.
+        final AtomicBoolean isFailTxnMremap = new AtomicBoolean(false);
+        final AtomicInteger txnMremapFailCount = new AtomicInteger(0);
+        final ConcurrentHashMap<Long, Boolean> txnFds = new ConcurrentHashMap<>();
+
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                txnFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public int errno() {
+                if (isFailTxnMremap.get()) {
+                    return 12; // ENOMEM
+                }
+                return super.errno();
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                if (isFailTxnMremap.get() && mode == Files.MAP_RO && Boolean.TRUE.equals(txnFds.get(fd))) {
+                    txnMremapFailCount.incrementAndGet();
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                long fd = super.openRO(name);
+                if (fd > -1 && Utf8s.endsWithAscii(name, "_txn")) {
+                    txnFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            staticOverrides.freeLeakedReaders(true);
+            execute("""
+                    CREATE TABLE t (
+                        ts TIMESTAMP,
+                        id LONG
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO t VALUES ('2026-01-01T00:00:00.000000Z', 1)");
+            execute("INSERT INTO t VALUES ('2026-01-02T00:00:10.000000Z', 2)");
+
+            final TableToken token = engine.verifyTableName("t");
+            // Warm 3 pooled readers so 1 stays idle pinning the old _txn mapping in MmapCache.
+            final TableReader p1 = engine.getReader(token);
+            final TableReader p2 = engine.getReader(token);
+            final TableReader p3 = engine.getReader(token);
+            p1.close();
+            p2.close();
+            p3.close();
+
+            try (TableMetadata metadata = engine.getTableMetadata(token)) {
+                try (
+                        RecordCursorFactory factory = new QueryProgress(
+                                engine.getQueryRegistry(),
+                                "select * from t",
+                                new TwoReaderLeakingTimeoutFactory(
+                                        metadata,
+                                        token,
+                                        () -> {
+                                            try {
+                                                execute("INSERT INTO t VALUES ('2026-01-03T00:00:00.000000Z', 3)");
+                                                execute("INSERT INTO t VALUES ('2026-01-02T00:00:01.000000Z', 4)");
+                                                if ((p1.getTxFile().unsafeReadVersion() & 1L) == 0L) {
+                                                    execute("INSERT INTO t VALUES ('2026-01-04T00:00:00.000000Z', 5)");
+                                                }
+                                            } catch (SqlException ex) {
+                                                throw new RuntimeException(ex);
+                                            }
+                                            isFailTxnMremap.set(true);
+                                        }
+                                )
+                        )
+                ) {
+                    try {
+                        factory.getCursor(sqlExecutionContext);
+                        Assert.fail("Expected SqlTimeoutException");
+                    } catch (SqlTimeoutException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "simulated timeout");
+                        Assert.assertEquals(
+                                "Reused FiberLocal exception must not accumulate suppressed cleanup failures",
+                                0,
+                                e.getSuppressed().length
+                        );
+                    } finally {
+                        isFailTxnMremap.set(false);
+                    }
+                    Assert.assertEquals(2, txnMremapFailCount.get());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(2, engine.getMetrics().healthMetrics().readerLeakCounter());
+                }
+            }
+        });
+    }
 
     @Test
     public void testLeakExpelsIntervalCursorReaderWithoutDoubleClose() throws Exception {
@@ -419,6 +699,30 @@ public class ReaderLeakTest extends AbstractCairoTest {
             executionContext.getReader(token);
             executionContext.getReader(token);
             return EmptyTableRecordCursor.INSTANCE;
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+    }
+
+    private static class TwoReaderLeakingTimeoutFactory extends AbstractRecordCursorFactory {
+        private final Runnable beforeThrow;
+        private final TableToken token;
+
+        private TwoReaderLeakingTimeoutFactory(RecordMetadata metadata, TableToken token, Runnable beforeThrow) {
+            super(metadata);
+            this.token = token;
+            this.beforeThrow = beforeThrow;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            executionContext.getReader(token);
+            executionContext.getReader(token);
+            beforeThrow.run();
+            throw SqlTimeoutException.timeout("simulated timeout");
         }
 
         @Override

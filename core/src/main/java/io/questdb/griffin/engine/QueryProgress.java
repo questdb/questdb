@@ -566,8 +566,12 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             } finally {
                 // Unregister must follow the base cursor close call to avoid concurrent access
                 // to cleaned up circuit breaker.
-                registry.unregister(sqlId, executionContext);
-                if (executionContext.getCairoEngine().getConfiguration().freeLeakedReaders()) {
+                final SqlExecutionContext ctx = executionContext;
+                // make sure we never double-unregister queries
+                executionContext = null;
+                registry.unregister(sqlId, ctx);
+                Throwable cleanupFailure = null;
+                if (ctx.getCairoEngine().getConfiguration().freeLeakedReaders()) {
                     // Each leaked reader still references this QueryProgress as its pool supervisor,
                     // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
                     // walk (Misc.freeObjListAndClear) would resize the list mid-iteration and skip
@@ -581,17 +585,33 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                         TableReader reader = readers.getQuick(last);
                         readers.remove(last);
                         if (reader instanceof ReaderPool.R pooled) {
-                            pooled.closeAndExpel();
+                            try {
+                                pooled.closeAndExpel();
+                            } catch (Throwable closeFailure) {
+                                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, closeFailure);
+                            }
                         } else {
-                            Misc.free(reader);
+                            cleanupFailure = Misc.freeBestEffort(cleanupFailure, reader);
                         }
                     }
                 } else {
                     // just clearing readers should fail leak test
                     readers.clear();
                 }
-                // make sure we never double-unregister queries
-                executionContext = null;
+                if (cleanupFailure != null) {
+                    if (th != null) {
+                        // Do not attach cleanupFailure to th via addSuppressed(): callers pass reused
+                        // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
+                        LOG.critical()
+                                .$("could not free leaked reader")
+                                .$(" [id=").$(sqlId)
+                                .$(", sql=`").$safe(queryTrace.queryText)
+                                .$(", error=").$(cleanupFailure)
+                                .I$();
+                    } else {
+                        CairoException.rethrowCleanupFailure(cleanupFailure);
+                    }
+                }
             }
         }
     }

@@ -32,6 +32,7 @@ import io.questdb.cairo.SymbolMapCachePool;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboardPool;
+import io.questdb.std.Misc;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -231,9 +232,9 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                         goPassive();
                     } catch (Throwable th) {
                         try {
-                            super.close();
+                            closeWithoutGoPassive();
                         } catch (Throwable closeFailure) {
-                            th.addSuppressed(closeFailure);
+                            Misc.foldCleanupFailure(th, closeFailure);
                         } finally {
                             if (pool != null) {
                                 pool.expelFromPool(this);
@@ -243,7 +244,7 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                         throw th;
                     }
                     if (pool == null || entry == null || !pool.returnToPool(this)) {
-                        super.close();
+                        closeWithoutGoPassive();
                     }
                 } else {
                     try {
