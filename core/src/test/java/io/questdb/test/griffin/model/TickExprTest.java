@@ -12901,6 +12901,23 @@ public class TickExprTest {
     }
 
     @Test
+    public void testTimezoneDstOverlapZeroDurationDropsInterval() throws SqlException {
+        // Zero-duration expressions inside a DST fall-back repeat must drop to [] just like @UTC
+        // and non-fall-back dates, instead of splitting into two inverted UTC intervals.
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;0s");
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;1h-60m");
+        assertBracketInterval("[]", "2024-10-27T01:00:00.000001@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:59:59.999999@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:30@UTC;0h");
+        assertBracketInterval("[]", "2024-10-26T01:30@Europe/London;0h");
+        assertBracketInterval("[]", "2024-11-03T01:30@America/New_York;0h");
+        assertParsedAndCompiledWithNow("[]", "$todayT01:30@Europe/London;0h", "2024-10-27T12:00:00.000000Z");
+        assertParsedAndCompiledWithNow("[]", "$now@Europe/London;0h", "2024-10-27T01:30:00.000000Z");
+        assertParsedAndCompiledWithNow("[]", "$todayT01:30@America/New_York;0h", "2024-11-03T12:00:00.000000Z");
+    }
+
+    @Test
     public void testShadowedInvalidTimezoneRejectedInParseAndCompile() throws SqlException {
         // When every time-list slot or date-list element overrides an enclosing timezone (or a
         // range yields no days), the shadowed timezone is still validated so an invalid one fails

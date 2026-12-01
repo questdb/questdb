@@ -29,6 +29,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -38,6 +39,8 @@ import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Chars;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
@@ -3450,6 +3453,55 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             } finally {
                 bindVariableService.clear();
                 setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testTickCalendarZeroDurationInsideDstFallBackReturnsNoRows() throws Exception {
+        // An inner ;0h interval inside a DST fall-back repeat must not split into two inverted UTC
+        // intervals or survive calendar intersection to be extended by an outer duration.
+        final LongList schedule = new LongList();
+        schedule.add(
+                MicrosFormatUtils.parseTimestamp("2024-10-01T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-10-31T23:59:59.999999Z")
+        );
+        final TickCalendarService calendarService = exchange -> Chars.equalsIgnoreCase("CAL", exchange) ? schedule : null;
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> calendarService;
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT timestamp_sequence('2024-10-25T00:00:00.000000Z', 900_000_000L) ts,
+                               timestamp_sequence('2024-10-25T00:00:00.000000Z', 900_000_000L) ts2
+                        FROM long_sequence(384)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] expressions = {
+                    "2024-10-27T[01:30;0h]@Europe/London#CAL;30m",
+                    "2024-10-27T[01:30;0h]@Europe/London#CAL;1h",
+                    "2024-10-[01..31]T[01:30;0h]@Europe/London#CAL;30m",
+                    "[2024-10-27T01:30;0h#CAL]@Europe/London;30m",
+                    "2024-10-27T[01:30;0h]@UTC#CAL;30m",
+                    "2024-10-27T[01:30;0h]@+00:00#CAL;30m",
+                    "2024-10-27T[01:30;0h]#CAL;30m",
+                    "2024-10-27T01:30@Europe/London;0h"
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String expr : expressions) {
+                        assertFilterRows("ts IN '" + expr + "'", "Empty table", "0\t\t");
+                        assertFilterRows("ts2 IN '" + expr + "'", "Empty table", "0\t\t");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
             }
         });
     }

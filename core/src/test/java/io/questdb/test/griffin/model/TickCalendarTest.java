@@ -1371,6 +1371,40 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testCalendarDropsZeroDurationInsideDstFallBack() throws SqlException {
+        // On Sunday 2025-10-26 London falls back at 01:00Z (01:00..01:59 repeats) and on Sunday
+        // 2025-11-02 New York falls back at 06:00Z (01:00..01:59 repeats). X24H is open all day on
+        // every day of 2025. An inner ;0h produces an empty interval that must be dropped before the
+        // calendar intersection and outer duration extension, across named DST zones, fixed zones,
+        // numeric offsets, and unzoned expressions.
+        final String[] emptyExpressions = {
+                "2025-10-26T[01:30;0h]@Europe/London#X24H;30m",
+                "2025-10-26T[01:30;0h]@Europe/London#X24H;1h",
+                "2025-10-[01..31]T[01:30;0h]@Europe/London#X24H;30m",
+                "[2025-10-26T01:30;0h#X24H]@Europe/London;30m",
+                "2025-10-26T[01:30;0h@Europe/London]#X24H;30m",
+                "2025-11-02T[01:30;0h]@America/New_York#X24H;30m",
+                "2025-10-26T[01:30;0h]@UTC#X24H;30m",
+                "2025-10-26T[01:30;0h]@+00:00#X24H;30m",
+                "2025-10-26T[01:30;0h]#X24H;30m",
+                "2025-10-25T[01:30;0h]@Europe/London#X24H;30m"
+        };
+        for (String expr : emptyExpressions) {
+            assertTickInterval("[]", expr);
+            assertTickIntervalNanos("[]", expr);
+        }
+
+        // A standalone zero-duration element inside a calendar list drops cleanly even without a
+        // covering interval next to it.
+        final long mondayNow = Micros.toMicros(2025, 1, 6, 1, 0);
+        assertCompiledTickIntervalWithNow(
+                "[{lo=2025-01-06T14:30:00.000000Z, hi=2025-01-06T20:59:59.999999Z}]",
+                "[$today,2025-01-02T15:30;0s]#XNYS",
+                mondayNow
+        );
+    }
+
+    @Test
     public void testCalendarKeepsSessionsOfNestedIntervals() throws SqlException {
         // The calendar keeps the sessions of the union of the list. The minute 15:30 of 2025-01-02 lies
         // inside the hour 15:00 and ends inside the XNYS session, 14:30 to 21:00 UTC, and it adds no

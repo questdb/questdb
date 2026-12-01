@@ -745,19 +745,23 @@ public final class IntervalUtils {
                     intervalB++;
                 }
 
-                assert writePoint <= aLower || writePoint >= sizeA;
-                if (writePoint == aLower && aLower < sizeA) {
-                    // We cannot keep A position, it will be overwritten, hence intervalB++; is not possible
-                    // Copy a point to A area instead
-                    concatenatedIntervals.add(
-                            concatenatedIntervals.getQuick(writePoint * 2),
-                            concatenatedIntervals.getQuick(writePoint * 2 + 1)
-                    );
-                    aUpperSize = concatenatedIntervals.size() / 2;
-                    aLower++;
-                }
+                final long lo = Math.max(aLo, bLo);
+                final long hi = Math.min(aHi, bHi);
+                if (lo <= hi) {
+                    assert writePoint <= aLower || writePoint >= sizeA;
+                    if (writePoint == aLower && aLower < sizeA) {
+                        // We cannot keep A position, it will be overwritten, hence intervalB++; is not possible
+                        // Copy a point to A area instead
+                        concatenatedIntervals.add(
+                                concatenatedIntervals.getQuick(writePoint * 2),
+                                concatenatedIntervals.getQuick(writePoint * 2 + 1)
+                        );
+                        aUpperSize = concatenatedIntervals.size() / 2;
+                        aLower++;
+                    }
 
-                writePoint = append(concatenatedIntervals, writePoint, Math.max(aLo, bLo), Math.min(aHi, bHi));
+                    writePoint = append(concatenatedIntervals, writePoint, lo, hi);
+                }
             }
         }
 
@@ -6805,6 +6809,9 @@ public final class IntervalUtils {
             for (int i = startIndex; i < size; i += 2) {
                 final long lo = intervals.getQuick(i);
                 final long hi = intervals.getQuick(i + 1);
+                if (lo > hi) {
+                    continue;
+                }
                 final long start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
                 final long end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
                 if (start <= end) {
@@ -6828,6 +6835,9 @@ public final class IntervalUtils {
         for (int i = startIndex; i < size; i += 2) {
             final long lo = intervals.getQuick(i);
             final long hi = intervals.getQuick(i + 1);
+            if (lo > hi) {
+                continue;
+            }
 
             // the first instant whose local time is lo or later
             long start = Long.MIN_VALUE;

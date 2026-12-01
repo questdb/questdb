@@ -185,6 +185,45 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testIntersectInplaceDropsInvertedIntervals() {
+        // Inverted pair inside a valid interval in the other list must not survive intersection.
+        LongList intervals = new LongList();
+        add(intervals, 100, 99);
+        add(intervals, 0, 200);
+        runTestIntersectInplace(intervals, 2, "");
+
+        // Inverted pair adjacent to a valid interval must not shrink the valid interval via append().
+        intervals.clear();
+        add(intervals, 0, 100);
+        add(intervals, 100, 99);
+        add(intervals, 105, 110);
+        add(intervals, 0, 200);
+        runTestIntersectInplace(intervals, 6, "[0,100], [105,110]");
+
+        // Wide inverted pair between valid intervals.
+        intervals.clear();
+        add(intervals, 0, 10);
+        add(intervals, 50, 20);
+        add(intervals, 60, 70);
+        add(intervals, 0, 100);
+        runTestIntersectInplace(intervals, 6, "[0,10], [60,70]");
+
+        // Both lists contain inverted pairs alongside valid overlapping intervals.
+        intervals.clear();
+        add(intervals, 10, 8);
+        add(intervals, 10, 12);
+        add(intervals, 9, 8);
+        add(intervals, 9, 15);
+        runTestIntersectInplace(intervals, 4, "[10,12]");
+
+        // Both lists contain only inverted pairs.
+        intervals.clear();
+        add(intervals, 100, 99);
+        add(intervals, 100, 99);
+        runTestIntersectInplace(intervals, 2, "");
+    }
+
+    @Test
     public void testIntersectRandomInplaceVsNonInplace() {
         long seed = System.currentTimeMillis();
         Random r = new Random(seed);
@@ -484,6 +523,87 @@ public class IntervalUtilsTest {
         Assert.assertEquals(tokyoDay1 - 8 * hour - 1, intervals.getQuick(1));
         Assert.assertEquals(tokyoDay2 - 9 * hour, intervals.getQuick(2));
         Assert.assertEquals(tokyoDay2 - 8 * hour - 1, intervals.getQuick(3));
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcDropsInvertedIntervals() throws NumericException {
+        final long hour = Micros.HOUR_MICROS;
+        final TimeZoneRules london = new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules());
+        final long fallBackDay = MicrosTimestampDriver.floor("2024-10-27T00:00:00.000000Z");
+
+        // Inverted intervals strictly inside London's fall-back repeat [01:00, 02:00) must be dropped,
+        // not split into two inverted UTC intervals.
+        final LongList intervals = new LongList();
+        final long oneThirty = fallBackDay + hour + 30 * Micros.MINUTE_MICROS;
+        intervals.add(oneThirty, oneThirty - 1);
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Exact microsecond boundaries inside the repeat and wide inversion spanning the repeat.
+        intervals.clear();
+        intervals.add(fallBackDay + hour + 1, fallBackDay + hour);
+        intervals.add(fallBackDay + 2 * hour - 1, fallBackDay + 2 * hour - 2);
+        intervals.add(fallBackDay + hour + 45 * Micros.MINUTE_MICROS, fallBackDay + hour + 15 * Micros.MINUTE_MICROS);
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Other DST zones during their respective fall-back hours.
+        final TimeZoneRules newYork = new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules());
+        final long nyFallBack = MicrosTimestampDriver.floor("2024-11-03T01:30:00.000000Z");
+        intervals.clear();
+        intervals.add(nyFallBack, nyFallBack - 1);
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        final TimeZoneRules sydney = new TimeZoneRulesMicros(ZoneId.of("Australia/Sydney").getRules());
+        final long sydFallBack = MicrosTimestampDriver.floor("2024-04-07T02:30:00.000000Z");
+        intervals.clear();
+        intervals.add(sydFallBack, sydFallBack - 1);
+        IntervalUtils.localIntervalsToUtc(sydney, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Nanosecond resolution during London's fall-back hour.
+        final TimeZoneRules londonNanos = new TimeZoneRulesNanos(ZoneId.of("Europe/London").getRules());
+        final long oneThirtyNanos = Nanos.toNanos(2024, true, 10, 27, 1, 30);
+        intervals.clear();
+        intervals.add(oneThirtyNanos, oneThirtyNanos - 1);
+        IntervalUtils.localIntervalsToUtc(londonNanos, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Mixed batch with non-zero startIndex, warm transition cache, inverted interval, and a valid
+        // splitting interval inside the same fall-back repeat: prefix stays untouched, inverted drops,
+        // and the valid intervals compact and merge accurately.
+        final long preFall = MicrosTimestampDriver.floor("2024-10-26T12:00:00.000000Z");
+        final long postFall = MicrosTimestampDriver.floor("2024-10-27T03:00:00.000000Z");
+        intervals.clear();
+        add(intervals, 1, 2); // prefix below startIndex=2
+        intervals.add(preFall, preFall + hour - 1); // warms cache for BST (+1h) -> GMT (0h)
+        intervals.add(oneThirty, oneThirty - 1); // inverted inside repeat -> dropped
+        intervals.add(oneThirty, oneThirty + 15 * Micros.MINUTE_MICROS - 1); // valid inside repeat -> splits in 2
+        intervals.add(postFall, postFall + hour - 1);
+        IntervalUtils.localIntervalsToUtc(london, intervals, 2);
+
+        final LongList expected = new LongList();
+        add(expected, 1, 2);
+        expected.add(preFall - hour, preFall - 1);
+        expected.add(oneThirty - hour, oneThirty - hour + 15 * Micros.MINUTE_MICROS - 1);
+        expected.add(oneThirty, oneThirty + 15 * Micros.MINUTE_MICROS - 1);
+        expected.add(postFall, postFall + hour - 1);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Fixed-offset inverted pairs straddling signed long underflow/overflow boundaries must drop
+        // instead of wrapping into [Long.MIN_VALUE, Long.MAX_VALUE].
+        final TimeZoneRules plusTwo = new FixedTimeZoneRule(2 * hour);
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE + 2 * hour, Long.MIN_VALUE + 2 * hour - 1);
+        IntervalUtils.localIntervalsToUtc(plusTwo, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        final TimeZoneRules minusTwo = new FixedTimeZoneRule(-2 * hour);
+        intervals.clear();
+        intervals.add(Long.MAX_VALUE - 2 * hour + 1, Long.MAX_VALUE - 2 * hour);
+        IntervalUtils.localIntervalsToUtc(minusTwo, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
     }
 
     @Test
