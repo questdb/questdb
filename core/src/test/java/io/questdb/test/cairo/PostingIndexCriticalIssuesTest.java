@@ -1072,6 +1072,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testCloseNoTruncateSkipsSealOnPoisonedWriter() throws Exception {
+        pinSealFlushingCommitMode();
         // SymbolMapWriter's emergency closeNoTruncate() runs a best-effort seal().
         // On a poisoned writer that seal() would throw via checkNotPoisoned() out
         // of cleanup, masking the original rebuild failure. The fix skips the seal
@@ -3975,10 +3976,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
             // Drain deferred purges with nothing pinned, then verify the exact final
             // covered totals (count exact; sum within epsilon to dodge double formatting).
-            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
-                runPostingSealPurgeJob(purgeJob);
-            }
-            engine.releaseAllWriters();
+            releaseAndDrainPostingSealPurges();
 
             final long expectedSum = initialSum + (expectedRows - initialRows); // each O3 row adds price 1.0
             try (
@@ -4530,10 +4528,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             }
 
             // Pool halted: drain the deferred purges with nothing pinned.
-            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
-                runPostingSealPurgeJob(purgeJob);
-            }
-            engine.releaseAllWriters();
+            releaseAndDrainPostingSealPurges();
 
             // 6 days * 2000 + 6 O3 rows.
             assertQuery("SELECT count() FROM t_mt WHERE sym = 'A'")
@@ -5704,6 +5699,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testOrphanPurgeKeepsReusedGenerationOfOpenReader() throws Exception {
+        pinSealFlushingCommitMode();
         // A failed reseal queues the purge of the generation it staged at sealTxn S, with a reader window that ends
         // there. Before the purge job runs, the next writer reseals at S again, the generation counter of the chain
         // having not moved, and an out-of-order append supersedes that reused generation while a reader of it is
@@ -5747,6 +5743,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testOrphanPurgeOfUnreadableChainRemovesStagedGeneration() throws Exception {
+        pinSealFlushingCommitMode();
         // When the purge cannot read the chain of the .pk, nothing proves that a reader above the window of an orphan
         // purge can see its generation, as nothing proves the head of the chain live: the purge goes on, and the
         // staged generation goes.
@@ -5779,6 +5776,78 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 runPostingSealPurgeJob(purgeJob);
             }
             Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn));
+        });
+    }
+
+    /**
+     * The state the concurrent fuzz tests leave when the pool's purge job never runs, as on a loaded CI agent: O3
+     * commits rewrite covered parquet partitions and reseal the native last one while the purge queue is full, so
+     * the writer keeps every purge they record. Closing the writer before the drain hands the drain all of them,
+     * and each partition keeps only its live value file.
+     */
+    @Test
+    public void testParquetCoveringSealPurgesHeldBehindFullQueueAreReclaimedAfterWriterClose() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);
+        node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_AUTO_INCLUDE_TIMESTAMP, false);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_held (
+                        ts TIMESTAMP,
+                        sym SYMBOL INDEX TYPE POSTING INCLUDE (price),
+                        price DOUBLE
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            for (int d = 1; d <= 3; d++) {
+                execute("INSERT INTO t_held SELECT dateadd('s', x::INT, '2024-02-0" + d
+                        + "T00:00:00.000000Z'::TIMESTAMP), 'A', x::DOUBLE FROM long_sequence(1000)");
+            }
+            // The last day stays native: CONVERT skips the active partition.
+            execute("ALTER TABLE t_held CONVERT PARTITION TO PARQUET LIST '2024-02-01', '2024-02-02'");
+            releaseAndDrainPostingSealPurges();
+
+            final TableToken token = engine.getTableTokenIfExists("t_held");
+            Assert.assertNotNull("table must exist", token);
+            final String[] days = {"2024-02-01", "2024-02-02", "2024-02-03"};
+            fillPostingSealPurgeQueue(token);
+            try {
+                for (int minute = 10; minute < 12; minute++) {
+                    execute("""
+                            INSERT INTO t_held VALUES
+                            ('2024-02-01T00:%1$d:00.500000Z', 'A', 1.0),
+                            ('2024-02-02T00:%1$d:00.500000Z', 'A', 1.0),
+                            ('2024-02-03T00:%1$d:00.500000Z', 'A', 1.0)
+                            """.formatted(minute));
+                }
+                for (String day : days) {
+                    final long partitionTimestamp = MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z");
+                    Assert.assertTrue(
+                            "the O3 commits must leave superseded value files in " + day,
+                            countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
+                    );
+                }
+
+                releaseAndDrainPostingSealPurges();
+
+                for (String day : days) {
+                    final long partitionTimestamp = MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z");
+                    Assert.assertEquals(
+                            "partition " + day + " must keep exactly one value file",
+                            1,
+                            countPostingValueFiles("t_held", "sym", partitionTimestamp)
+                    );
+                }
+            } finally {
+                drainPostingSealPurgeQueue();
+            }
+            // 3 days of rows 1..1000 and 6 O3 rows of price 1.0; the covered query reads the live value files.
+            assertQuery("SELECT count(), sum(price) FROM t_held WHERE sym = 'A'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count\tsum
+                            3006\t1501506.0
+                            """);
         });
     }
 
@@ -6502,6 +6571,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testPurgeKeepsGenerationVisibleAboveWindow() throws Exception {
+        pinSealFlushingCommitMode();
         // A purge deletes a generation only when no reader at or above the end of the window its scoreboard check
         // covers can see it. The reused generation of a failed reseal, superseded since, is visible from its
         // txnAtSeal up to the txnAtSeal of the generation that superseded it: a purge whose window ends below that
@@ -7047,6 +7117,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRebuildSidecarsByCopyPostSwitchSidecarSyncFailurePoisonsWriter() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -7167,6 +7238,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRebuildSidecarsPostPublishKeySyncFailureKeepsLiveFilesAndWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncFailingFacade pkSync = new PkSyncFailingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -9657,6 +9729,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackConditionallyToZeroSyncsKeyFileBeforePurgeUnlink() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncCountingFacade pkSync = new PkSyncCountingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -9858,6 +9931,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackPreSwitchValueSyncFailureCleansUpAndKeepsWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PvSyncFailingFacade pvSync = new PvSyncFailingFacade();
         ff = pvSync;
         assertMemoryLeak(ff, () -> {
@@ -9929,6 +10003,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testRollbackRealDiscardSidecarSyncFailureSchedulesStagedSealFilePurge() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -10038,6 +10113,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackRealDiscardSyncsKeyFileBeforePurgeUnlink() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncCountingFacade pkSync = new PkSyncCountingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -10592,6 +10668,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testSealPostSwitchSidecarSyncFailurePoisonsWriterAndOrphanPurgesStagedFiles() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -10675,6 +10752,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testSealPreSwitchValueSyncFailureUnlinksStagedFilesAndKeepsWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PvSyncFailingFacade pvSync = new PvSyncFailingFacade();
         ff = pvSync;
         assertMemoryLeak(ff, () -> {
@@ -12341,6 +12419,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testSwitchPartitionResealPostSwitchFailurePublishesStagedOrphanPurge() throws Exception {
+        pinSealFlushingCommitMode();
         // M1: switchPartition()'s native reseal (commit() + sealIfMultiGen()) on a
         // post-switch .pc sync failure poisons the writer and stages the failed
         // sealTxn's orphan purge. deferPendingPostingSealPurges must run in a
@@ -13125,6 +13204,12 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         return newestSidecarFile(token).length();
     }
 
+    // A seal flushes its files only under SYNC and ADAPTIVE. A test of that flush, or of a failure that a flush
+    // injects, pins ADAPTIVE, the default, so that it runs the same under a NOSYNC sweep.
+    private static void pinSealFlushingCommitMode() {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+    }
+
     /**
      * Reads the live region high-water straight out of the chain header of a raw, private
      * mapping of the .pk, bypassing any open {@link PostingIndexWriter} and its cached copy.
@@ -13139,6 +13224,20 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             PostingIndexChainWriter chain = new PostingIndexChainWriter();
             chain.openExisting(pk);
             return chain.getRegionLimit();
+        }
+    }
+
+    /**
+     * Drains every posting seal purge the pool's job left behind. A commit that finds the purge queue full keeps
+     * the rest of its purges until its next commit or its close, so the writers close first and hand them over. A
+     * pool whose workers start late, as on a loaded 2-CPU CI agent, may not run its purge job at all. The readers
+     * close too: Windows refuses to delete a file a pooled reader still maps.
+     */
+    private static void releaseAndDrainPostingSealPurges() throws SqlException {
+        engine.releaseAllWriters();
+        engine.releaseAllReaders();
+        try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+            runPostingSealPurgeJob(purgeJob);
         }
     }
 
