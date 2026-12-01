@@ -906,6 +906,142 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonZeroOriginFloorCachedSelectAcrossOrigin() throws Exception {
+        // A non-zero-origin floor widens any interval straddling its origin to [LONG_NULL, hi].
+        // When compiled before the origin (where hi < origin drops to empty), chains whose inner
+        // functions cannot invert [LONG_NULL, finiteHi] exactly must still keep their residual row
+        // filter so a cached factory does not fail once the clock reaches the origin, while chains
+        // whose inner functions invert [LONG_NULL, finiteHi] cleanly keep their filter-free fast
+        // path.
+        assertMemoryLeak(() -> {
+            final String origin = "'2024-01-02T00:00:00.000000Z'";
+            final long compileTime = parseMicros("2024-01-01T12:00:00.000000Z");
+            final long[] runTimes = {
+                    compileTime,
+                    parseMicros("2024-01-02T12:00:00.000000Z"),
+                    parseMicros("2024-01-03T12:00:00.000000Z")
+            };
+            try {
+                createTable("TIMESTAMP", "2023-12-31T00:00:00.000000Z", 720, 600_000_000L);
+                final String[] microFilteredChains = {
+                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', 1, {ts}, 'UTC'), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', 1, {ts}, 'America/New_York'), " + origin + ")",
+                        "timestamp_floor('1h', to_timezone(to_timezone({ts}, '+01:00'), '+01:00'), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', 1, timestamp_floor('1m', {ts})), " + origin + ")",
+                        "timestamp_floor('1h', timestamp_floor('1m', timestamp_ceil('h', {ts})), " + origin + ")",
+                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ", '00:00', '+02:00')",
+                        "timestamp_floor('1h', to_timezone(to_timezone({ts}, 'Europe/London'), '-02:00'), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', -2, to_timezone({ts}, '+03:00')), " + origin + ")",
+                        "cast(timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ") AS timestamp_ns)"
+                };
+                for (String chain : microFilteredChains) {
+                    assertHeldFactoryAcrossClocks(chain + " IN '$today'", true, compileTime, runTimes);
+                }
+                // Compile 1s before origin and re-execute 1s after origin on a multi-interval TICK list.
+                assertHeldFactoryAcrossClocks(
+                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ") IN '[$now - 5m..$now, 2024-01-04]'",
+                        true,
+                        parseMicros("2024-01-01T23:59:59.000000Z"),
+                        new long[]{
+                                parseMicros("2024-01-01T23:59:59.000000Z"),
+                                parseMicros("2024-01-02T00:00:01.000000Z"),
+                                parseMicros("2024-01-02T00:10:00.000000Z")
+                        }
+                );
+                final String[] microExactChains = {
+                        "timestamp_floor('1h', {ts}, " + origin + ")",
+                        "timestamp_floor('1h', timestamp_floor('15m', {ts}), " + origin + ")",
+                        "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ")",
+                        "timestamp_floor('1h', to_timezone({ts}, 'Europe/London'), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', -1, {ts}, 'UTC'), " + origin + ")"
+                };
+                for (String chain : microExactChains) {
+                    assertHeldFactoryAcrossClocks(chain + " IN '$today'", false, compileTime, runTimes);
+                }
+                execute("DROP TABLE t");
+
+                createTable("TIMESTAMP_NS", "2023-12-31T00:00:00.000000Z", 720, 600_000_000L);
+                final String[] nanoFilteredChains = {
+                        "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ")",
+                        "timestamp_floor('1h', dateadd('h', 2, {ts}), " + origin + ")",
+                        "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ", '00:00', '+02:00')"
+                };
+                for (String chain : nanoFilteredChains) {
+                    assertHeldFactoryAcrossClocks(chain + " IN '$today'", true, compileTime, runTimes);
+                }
+                final String[] nanoExactChains = {
+                        "timestamp_floor('1h', {ts}, " + origin + ")",
+                        "timestamp_floor('1h', to_timezone({ts}, '-02:00'), " + origin + ")"
+                };
+                for (String chain : nanoExactChains) {
+                    assertHeldFactoryAcrossClocks(chain + " IN '$today'", false, compileTime, runTimes);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testNonZeroOriginFloorWalUpdateReplayedAfterWindowExits() throws Exception {
+        // A WAL UPDATE whose TICK window straddles a non-zero floor origin at commit time must not
+        // lose rows when ApplyWal2TableJob compiles and replays it after the wall clock has exited
+        // that window.
+        assertMemoryLeak(() -> {
+            final String origin = "'2024-01-02T00:00:00.000000Z'";
+            try {
+                final String[][] cases = {
+                        {
+                                "2024-01-02T00:30:00.000000Z",
+                                "2024-01-02T03:00:00.000000Z",
+                                "timestamp_floor('1h', timestamp_ceil('h', ts), " + origin + ") IN '[$now - 1h..$now, 2024-01-04]'"
+                        },
+                        {
+                                "2024-01-02T12:00:00.000000Z",
+                                "2024-01-03T12:00:00.000000Z",
+                                "timestamp_floor('1h', timestamp_ceil('h', ts), " + origin + ", '00:00', '+02:00') IN '$today'"
+                        },
+                        {
+                                "2024-01-02T12:00:00.000000Z",
+                                "2024-01-03T12:00:00.000000Z",
+                                "timestamp_floor('1h', to_timezone(to_timezone(ts, 'Europe/London'), '-02:00'), " + origin + ") IN '$today'"
+                        }
+                };
+                for (int i = 0; i < cases.length; i++) {
+                    final String[] c = cases[i];
+                    final String walTable = "t_wal_" + i;
+                    final String noWalTable = "t_nowal_" + i;
+                    setCurrentMicros(parseMicros(c[0]));
+                    execute("CREATE TABLE " + walTable + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("CREATE TABLE " + noWalTable + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    final String values = "VALUES ('2024-01-01T10:00:00.000000Z', 1), ('2024-01-04T10:00:00.000000Z', 1)";
+                    execute("INSERT INTO " + walTable + " " + values);
+                    execute("INSERT INTO " + noWalTable + " " + values);
+                    drainWalQueue();
+
+                    execute("UPDATE " + walTable + " SET v = 99 WHERE " + c[2]);
+                    execute("UPDATE " + noWalTable + " SET v = 99 WHERE " + c[2]);
+
+                    // Advance the wall clock past the origin-straddling window before WAL apply runs.
+                    setCurrentMicros(parseMicros(c[1]));
+                    drainWalQueue();
+
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(walTable)));
+                    assertSqlCursors("SELECT ts, v FROM " + noWalTable + " ORDER BY ts", "SELECT ts, v FROM " + walTable + " ORDER BY ts");
+                    assertQuery("SELECT count() FROM " + walTable + " WHERE v = 99")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(i == 0 ? "count\n2\n" : "count\n1\n");
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testOpenStartAndEndOfZoneConversion() throws Exception {
         // An outer floor from an origin inside the day of the literal opens the start of the
         // intervals that it maps back, as every timestamp before the origin floors to it, and the
@@ -1098,6 +1234,33 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 // the factory keeps working on a day that maps back within range
                 setCurrentMicros(parseMicros("1970-01-03T00:00:00.000000Z"));
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n0\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testTickInversionExactUsesExecutionContextFixedClock() throws Exception {
+        // When a background job fixes the execution clock (as ApplyWal2TableJob does to the commit
+        // timestamp), compile-time exactness probing must evaluate the TICK expression at that
+        // fixed clock rather than the live wall clock. Here the wall clock is 1970-01-02 (where
+        // -15,000 weeks stays in TIMESTAMP_NS range), while the fixed clock is 2024-01-02 (where
+        // $today overflows past Long.MAX_VALUE on inversion); keeping the row filter preserves the
+        // row matching the 1970-01-02 element instead of leniently returning 0 rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            // 1970-01-02T12:00:00Z + 15,000 weeks = 2257-06-26T12:00:00Z, so dateadd('w', -15_000, ts) is 1970-01-02T12:00:00Z
+            execute("INSERT INTO t VALUES ('2257-06-26T12:00:00.000000000Z', 1)");
+            setCurrentMicros(parseMicros("1970-01-02T12:00:00.000000Z"));
+            try (SqlExecutionContextImpl engineJob = TickExprEngineJobTest.newEngineJobContext()) {
+                engineJob.setNowAndFixClock(parseMicros("2024-01-02T12:00:00.000000Z") * 1000L, ColumnType.TIMESTAMP_NANO);
+                final String sql = "SELECT count() FROM t WHERE dateadd('w', -15_000, ts) IN '[$today, 1970-01-02]'";
+                try (RecordCursorFactory factory = select(sql, engineJob)) {
+                    planSink.of(factory, engineJob);
+                    Assert.assertTrue("expected residual row filter\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                    assertFactory(factory).withContext(engineJob).noRandomAccess().expectSize().returns("count\n1\n");
+                }
             } finally {
                 setCurrentMicros(-1);
             }
@@ -1555,6 +1718,21 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 setCurrentMicros(-1);
             }
         });
+    }
+
+    private void assertHeldFactoryAcrossClocks(String predicate, boolean expectRowFilter, long compileTime, long[] runTimes) throws Exception {
+        setCurrentMicros(compileTime);
+        final String sql = "SELECT count() FROM t WHERE " + predicate.replace("{ts}", "ts");
+        try (RecordCursorFactory factory = select(sql)) {
+            planSink.of(factory, sqlExecutionContext);
+            final boolean hasFilter = Chars.contains(planSink.getSink(), "ilter");
+            Assert.assertEquals("filter presence mismatch [sql=" + sql + "]\n" + planSink.getSink(), expectRowFilter, hasFilter);
+            for (long runTime : runTimes) {
+                setCurrentMicros(runTime);
+                final long expected = rowCount(predicate);
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n" + expected + "\n");
+            }
+        }
     }
 
     private void assertNoRowFilter(String predicate) throws SqlException {

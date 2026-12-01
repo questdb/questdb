@@ -894,6 +894,11 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             sink.val('\'').val(tzStr).val('\'');
             sink.val(')');
         }
+
+        @Override
+        public boolean widensLowerBoundToOpen() {
+            return effectiveOffset != 0;
+        }
     }
 
     private static class AllConstTzFunc extends TimestampFloorUtcBucketCachingFunction {

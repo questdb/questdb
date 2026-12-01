@@ -1893,7 +1893,7 @@ public final class WhereClauseParser implements Mutable {
                     if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
                         return false;
                     }
-                    final boolean isExact = isTickInversionExact(head, tickExpr, outDriver);
+                    final boolean isExact = isTickInversionExact(head, tickExpr, outDriver, executionContext);
                     final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
                     // ownership transferred to the inverter
                     head = null;
@@ -3356,24 +3356,50 @@ public final class WhereClauseParser implements Mutable {
     /**
      * Returns whether the chain that {@code head} starts inverts the intervals of
      * {@code tickExpr} exactly whenever the scan opens, so that the predicate needs no residual
-     * filter: every function of the chain must invert any finite intervals exactly, and the
-     * intervals of the time that the query compiles at must invert exactly too. That rules out an
-     * overflow at the ends of the range when the query runs, unless the chain shifts the
+     * filter: every function of the chain must invert any finite intervals exactly, any inner
+     * sub-chain behind a function that can widen a finite lower bound to {@link Numbers#LONG_NULL}
+     * (e.g. a non-zero-origin floor) must invert {@code [LONG_NULL, finiteHi]} exactly too, and
+     * the intervals at the execution context's current clock must invert exactly. That rules out
+     * an overflow at the ends of the range when the query runs, unless the chain shifts the
      * timestamp by centuries and the query runs long after it compiles, when the inverter fails
      * the query. This checks the expression as in() would as the query compiles; an expression
      * that fails the check keeps in() as the residual filter, which fails the query as it did.
      */
-    private boolean isTickInversionExact(Function head, CompiledTickExpression tickExpr, TimestampDriver driver) {
+    private boolean isTickInversionExact(
+            Function head,
+            CompiledTickExpression tickExpr,
+            TimestampDriver driver,
+            SqlExecutionContext executionContext
+    ) {
+        boolean hasOpenLowerWidener = false;
         Function f = head;
         while (f instanceof MonotonicTimestampFunction m) {
             if (!m.isExactForFiniteIntervals(intervalScratch)) {
                 return false;
             }
+            hasOpenLowerWidener |= m.widensLowerBoundToOpen();
             f = m.getTimestampArg();
         }
+        if (hasOpenLowerWidener) {
+            f = head;
+            while (f instanceof MonotonicTimestampFunction m) {
+                final Function arg = m.getTimestampArg();
+                if (m.widensLowerBoundToOpen() && arg instanceof MonotonicTimestampFunction) {
+                    tempInIntervals.clear();
+                    tempInIntervals.add(Numbers.LONG_NULL, 0L);
+                    if (TimestampMonotonicInverter.invertTickIntervals(arg, tempInIntervals, intervalScratch) != MonotonicTimestampFunction.EXACT) {
+                        return false;
+                    }
+                }
+                f = arg;
+            }
+        }
+        final long now = ColumnType.isTimestampNano(driver.getTimestampType())
+                ? executionContext.getNanosecondTimestamp()
+                : executionContext.getMicrosecondTimestamp();
         tempInIntervals.clear();
         try {
-            tickExpr.validate(driver.getTicks(), tempInIntervals);
+            tickExpr.validate(now, tempInIntervals);
         } catch (SqlException e) {
             return false;
         }

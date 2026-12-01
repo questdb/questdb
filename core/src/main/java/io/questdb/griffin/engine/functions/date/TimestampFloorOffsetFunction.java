@@ -131,6 +131,11 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         sink.val(')');
     }
 
+    @Override
+    public boolean widensLowerBoundToOpen() {
+        return offset != 0;
+    }
+
     // EXACT only when add() reproduces the floor's bucket boundaries; a sub-resolution
     // stride (e.g. nanoseconds on a micro column) does not, and must stay a row filter.
     private boolean isExactlyInvertible() {

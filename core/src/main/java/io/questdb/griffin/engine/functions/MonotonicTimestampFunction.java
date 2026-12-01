@@ -333,6 +333,15 @@ public interface MonotonicTimestampFunction {
     }
 
     /**
+     * Returns whether inverting a finite interval {@code [lo, hi]} can widen the lower end to the
+     * open lower sentinel ({@link Numbers#LONG_NULL}) while leaving the upper end finite, as a
+     * floor with a non-zero origin does when {@code lo <= origin <= hi}.
+     */
+    default boolean widensLowerBoundToOpen() {
+        return false;
+    }
+
+    /**
      * Inverts a value range of this function's result into a range on its timestamp
      * argument.
      * <p>
