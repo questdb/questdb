@@ -219,7 +219,11 @@ abstract class AbstractPageFrameSequence {
                 : interruptionReason);
     }
 
-    void enterReducerCancellationScope() {
+    // The circuit breaker belongs to the owner's thread, so only the owner records it as the scope's cancellation
+    // source, and not for an uninterruptible sequence, as the owner's progress wait does. A drain records it too,
+    // although its progress wait does not check it: a read that parks in a drained task then ends early once the
+    // breaker trips, when the query has failed anyway.
+    void enterReducerCancellationScope(boolean isOwner) {
         final CancellationBinding cancellationBinding = SuspensionScope.getCancellationBindingScratch();
         getCircuitBreaker().copyCancelledFlagTo(cancellationBinding);
         final AtomicBoolean cancelledFlag = cancellationBinding.getFlag();
@@ -237,6 +241,7 @@ abstract class AbstractPageFrameSequence {
                 supplementalCancellationSignal,
                 supplementalCancellationSignalGeneration
         );
+        SuspensionScope.enterCancellationSource(isOwner && !isUninterruptible() ? getCircuitBreaker() : null);
     }
 
     FiberEventWaitQueue getProgressWaitQueue() {
