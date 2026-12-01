@@ -875,6 +875,21 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testUnionBracketExpandedIntervalsEmptyAndSingleBatch() {
+        LongList intervals = new LongList();
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        add(intervals, 5, 6);
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(intervals, 0);
+        TestUtils.assertEquals("[5,6]", toIntervalString(intervals, 0));
+
+        // empty tail after a prefix leaves the prefix intact
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(intervals, 2);
+        TestUtils.assertEquals("[5,6]", toIntervalString(intervals, 0));
+    }
+
+    @Test
     public void testUnionBracketExpandedIntervalsGapOfTwoStaysSeparate() {
         // lo == prevHi + 2 - not adjacent, must not coalesce
         LongList intervals = new LongList();

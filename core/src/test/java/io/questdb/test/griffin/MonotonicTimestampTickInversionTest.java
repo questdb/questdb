@@ -28,6 +28,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
@@ -55,6 +57,8 @@ import io.questdb.test.griffin.model.TickExprEngineJobTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.time.ZoneId;
 
 /**
  * g(ts) IN a TICK literal with a date variable, where g is a chain of monotonic functions of the
@@ -702,6 +706,57 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFloorNamedTzWideSpanAndLargeStrideDstGap() throws Exception {
+        // timestamp_floor() with a fixed-aligned stride wider than the 48h DST margin (5850m = 97.5h)
+        // hits a London spring-forward gap on 2060-03-28 (gap [01:00, 02:00), gapBucket=2060-03-24T00:00,
+        // bucket=2060-03-28T01:30). The transition is ~97h from lo/hi (outside [lo +- 48h] and
+        // [hi +- 48h]), but within 30m of pieceLo / pieceHi, verifying the O(1) endpoint windows
+        // center on pieceLo and pieceHi rather than lo and hi.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+            // Dense 15-minute rows across 2060-03-22..2060-04-03 around the 97.5h gap-straddling
+            // buckets, plus rows spanning 2050..2070 so both 10-year queries touch interior DST years.
+            final String dense = "('2060-03-22T00:00:00.000000Z'::timestamp + (x - 1) * 900_000_000)";
+            final String early = "('2050-06-15T12:00:00.000000Z'::timestamp + (x - 1) * 86_400_000_000 * 180)";
+            final String late = "('2060-06-15T12:00:00.000000Z'::timestamp + (x - 1) * 86_400_000_000 * 180)";
+            execute("INSERT INTO t SELECT " + early + ", " + early + ", x FROM long_sequence(18)");
+            execute("INSERT INTO t SELECT " + dense + ", " + dense + ", 100 + x FROM long_sequence(1_248)");
+            execute("INSERT INTO t SELECT " + late + ", " + late + ", 2_000 + x FROM long_sequence(20)");
+            try {
+                final String floor5850 = "timestamp_floor('5850m', {ts}, null, '00:00', 'Europe/London')";
+                // Case A (isBucketIn && !isGapBucketIn): lo = 2060-03-24T00:00:01 (just after gapBucket),
+                // hi = +10y -> pieceLo = 2060-03-28T01:30 (inside gap); bucket re-floors to gapBucket (< lo),
+                // so [gapHi, bucketHi) must be excluded.
+                setCurrentMicros(parseMicros("2060-03-24T00:00:01.000000Z"));
+                final String predA = floor5850 + " IN '$now;10y'";
+                assertNoRowFilter(predA);
+                assertSameRowsAsRowFilter(predA);
+                Assert.assertTrue(rowCount(predA) > 0);
+
+                // Case B (!isBucketIn && isGapBucketIn): lo = -10y, hi = 2060-03-24T00:00:00 (gapBucket),
+                // -> pieceHi = 2060-03-28T01:29:59.999999 (inside gap); [gapHi, bucketHi) re-floors into
+                // gapBucket (<= hi) and must be included.
+                setCurrentMicros(parseMicros("2060-03-24T00:00:00.000000Z"));
+                final String predB = floor5850 + " IN '$now - 10y..$now'";
+                assertNoRowFilter(predB);
+                assertSameRowsAsRowFilter(predB);
+                Assert.assertTrue(rowCount(predB) > 0);
+
+                // Also verify a 45m gap-straddling stride over a wide 20y span and a 100,000y future span.
+                final String floor45 = "timestamp_floor('45m', {ts}, null, '00:00', 'Europe/London')";
+                setCurrentMicros(parseMicros("2060-03-28T00:45:00.000000Z"));
+                for (String literal : new String[]{"$now - 10y..$now", "$now;10y", "$today;100000y"}) {
+                    final String predicate = floor45 + " IN '" + literal + "'";
+                    assertNoRowFilter(predicate);
+                    assertSameRowsAsRowFilter(predicate);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testInexactChainsKeepRowFilter() throws Exception {
         // a chain that maps intervals back to wider ones, or not at all, keeps the predicate as a
         // row filter that selects the rows
@@ -825,11 +880,11 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 setCurrentMicros(-1);
             }
         });
-        // The conversion of an open interval keeps the open ends, and splits a finite end where the
-        // clocks change: to_utc() maps to 2024-03-31T01:30Z from local 01:30 and before, as the
-        // skipped local times map with the offset from before, and from 02:00 to 02:30; from
-        // 2024-10-27T00:30Z on it maps from local 01:30 to 02:00, the first occurrences, and from
-        // 02:00 on
+        // The conversion of an open interval keeps the open ends, splits a finite end where the
+        // clocks spring forward, and coalesces adjacent runs where the clocks fall back: to_utc()
+        // maps to 2024-03-31T01:30Z from local 01:30 and before, as the skipped local times map
+        // with the offset from before, and from 02:00 to 02:30; from 2024-10-27T00:30Z on it maps
+        // from local 01:30 on (01:30..02:00 first occurrences joined with 02:00 on)
         final TimeZoneRules london = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
         final long margin = MicrosTimestampDriver.INSTANCE.fromHours(48);
         final LongList intervals = new LongList();
@@ -849,8 +904,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
         assertIntervals(
                 intervals,
-                parseMicros("2024-10-27T01:30:00.000000Z"), parseMicros("2024-10-27T01:59:59.999999Z"),
-                parseMicros("2024-10-27T02:00:00.000000Z"), Long.MAX_VALUE
+                parseMicros("2024-10-27T01:30:00.000000Z"), Long.MAX_VALUE
         );
         // the intervals before the start index stay, and those of two intervals that interleave
         // around the spring forward come out in order
@@ -1063,6 +1117,207 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUtcIntervalsToLocalWideSpansAndEdgeCases() throws Exception {
+        final long margin = MicrosTimestampDriver.INSTANCE.fromHours(48);
+        final TimeZoneRules london = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
+        final TimeZoneRules utc = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "UTC");
+        final TimeZoneRules fixedPlus2 = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Etc/GMT-2");
+
+        // Empty batch is a no-op
+        final LongList intervals = new LongList();
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        Assert.assertEquals(0, intervals.size());
+        intervals.add(10L, 20L);
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 2, margin);
+        assertIntervals(intervals, 10L, 20L);
+
+        // Fixed-offset fast path: open ends, finite shift, inverted interval dropped, prefix kept
+        intervals.clear();
+        intervals.add(1L, 2L);
+        intervals.add(Long.MIN_VALUE, parseMicros("2024-01-02T00:00:00.000000Z"));
+        intervals.add(parseMicros("2024-01-03T12:00:00.000000Z"), parseMicros("2024-01-03T10:00:00.000000Z")); // empty
+        intervals.add(parseMicros("2024-01-04T00:00:00.000000Z"), Long.MAX_VALUE);
+        IntervalUtils.utcIntervalsToLocal(fixedPlus2, intervals, 2, margin);
+        assertIntervals(
+                intervals,
+                1L, 2L,
+                Long.MIN_VALUE, parseMicros("2024-01-02T02:00:00.000000Z"),
+                parseMicros("2024-01-04T02:00:00.000000Z"), Long.MAX_VALUE
+        );
+        intervals.clear();
+        intervals.add(parseMicros("1976-12-01T00:00:00.000000Z"), parseMicros("2026-11-30T23:59:59.999999Z"));
+        IntervalUtils.utcIntervalsToLocal(utc, intervals, 0, margin);
+        assertIntervals(intervals, parseMicros("1976-12-01T00:00:00.000000Z"), parseMicros("2026-11-30T23:59:59.999999Z"));
+
+        // Wide finite spans across repeating DST zones emit 1 coalesced interval in O(1) getNextDST calls
+        final CountingTimeZoneRules countedLondon = new CountingTimeZoneRules(london);
+        intervals.clear();
+        intervals.add(parseMicros("1976-12-01T00:00:00.000000Z"), parseMicros("2026-11-30T23:59:59.999999Z"));
+        IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
+        assertIntervals(intervals, parseMicros("1976-12-01T00:00:00.000000Z"), parseMicros("2026-11-30T23:59:59.999999Z"));
+        Assert.assertEquals("50y span should only inspect the two endpoints", 2, countedLondon.nextDstCalls);
+
+        // 250,000-year future span also runs in O(1) getNextDST calls and emits 1 interval
+        countedLondon.reset();
+        final long start2026 = parseMicros("2026-12-01T00:00:00.000000Z");
+        final long end250k = MicrosTimestampDriver.INSTANCE.addYears(start2026, 250_000) - 1;
+        intervals.clear();
+        intervals.add(start2026, end250k);
+        IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
+        assertIntervals(intervals, start2026, end250k);
+        Assert.assertEquals("250,000y span should only inspect the two endpoints", 2, countedLondon.nextDstCalls);
+
+        // Multi-interval narrow list reuses the transition-free run cache across consecutive intervals
+        // and still handles intervals crossing DST and empty fall-back preimages
+        countedLondon.reset();
+        intervals.clear();
+        for (int day = 1; day <= 30; day++) {
+            final long lo = parseMicros(String.format("2024-01-%02dT09:00:00.000000Z", day));
+            intervals.add(lo, lo + 3_600_000_000L - 1);
+        }
+        // empty preimage (second occurrence of fall-back repeated hour) -> dropped
+        intervals.add(parseMicros("2024-10-27T01:10:00.000000Z"), parseMicros("2024-10-27T01:50:00.000000Z"));
+        IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
+        Assert.assertEquals(60, intervals.size());
+        Assert.assertTrue("expected cached narrow lookups, got " + countedLondon.nextDstCalls, countedLondon.nextDstCalls <= 4);
+
+        // Open-lo, open-hi, and empty (lo > hi) intervals hitting the transition-free run cache
+        countedLondon.reset();
+        intervals.clear();
+        intervals.add(parseMicros("2024-01-10T00:00:00.000000Z"), parseMicros("2024-01-10T01:00:00.000000Z"));
+        intervals.add(parseMicros("2024-01-11T02:00:00.000000Z"), parseMicros("2024-01-11T01:00:00.000000Z")); // empty
+        intervals.add(Long.MIN_VALUE, parseMicros("2024-01-12T00:00:00.000000Z"));
+        intervals.add(parseMicros("2024-01-13T00:00:00.000000Z"), Long.MAX_VALUE);
+        IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
+        assertIntervals(intervals, Long.MIN_VALUE, parseMicros("2024-01-12T00:00:00.000000Z"), parseMicros("2024-01-13T00:00:00.000000Z"), Long.MAX_VALUE);
+        Assert.assertEquals("all 4 intervals share one transition-free run", 1, countedLondon.nextDstCalls);
+
+        // Wide finite span with BOTH endpoints in spring-forward duplicate-mapping windows -> 3 disjoint intervals
+        intervals.clear();
+        intervals.add(parseMicros("2024-03-31T01:30:00.000000Z"), parseMicros("2034-03-26T01:30:00.000000Z"));
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        assertIntervals(
+                intervals,
+                parseMicros("2024-03-31T01:30:00.000000Z"), parseMicros("2024-03-31T01:59:59.999999Z"),
+                parseMicros("2024-03-31T02:30:00.000000Z"), parseMicros("2034-03-26T01:30:00.000000Z"),
+                parseMicros("2034-03-26T02:00:00.000000Z"), parseMicros("2034-03-26T02:30:00.000000Z")
+        );
+
+        // Wide finite span with BOTH endpoints inside fall-back second occurrence (no preimage at ends)
+        intervals.clear();
+        intervals.add(parseMicros("2024-10-27T01:30:00.000000Z"), parseMicros("2034-10-29T01:30:00.000000Z"));
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        assertIntervals(
+                intervals,
+                parseMicros("2024-10-27T02:00:00.000000Z"), parseMicros("2034-10-29T01:59:59.999999Z")
+        );
+
+        // Wide finite span with BOTH endpoints in fall-back first occurrence -> adjacent pieces coalesce to 1
+        intervals.clear();
+        intervals.add(parseMicros("2024-10-27T00:30:00.000000Z"), parseMicros("2034-10-29T00:30:00.000000Z"));
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        assertIntervals(
+                intervals,
+                parseMicros("2024-10-27T01:30:00.000000Z"), parseMicros("2034-10-29T01:30:00.000000Z")
+        );
+
+        // Exact 4 * margin split boundary (<= 4*margin uses single window, 4*margin + 1 uses two windows)
+        // across all IANA zones including 24h date-line jumps (Pacific/Apia, Pacific/Kwajalein)
+        final long[] boundaryStarts = {
+                parseMicros("2011-12-28T00:00:00.000000Z"),
+                parseMicros("1993-08-18T00:00:00.000000Z"),
+                parseMicros("2024-03-29T00:00:00.000000Z"),
+                parseMicros("2024-10-25T00:00:00.000000Z")
+        };
+        for (String zoneId : ZoneId.getAvailableZoneIds()) {
+            final TimeZoneRules rules = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zoneId);
+            for (long lo : boundaryStarts) {
+                for (long span : new long[]{4 * margin, 4 * margin + 1, 50L * 365 * 86_400_000_000L}) {
+                    final long hi = lo + span;
+                    intervals.clear();
+                    intervals.add(lo, hi);
+                    IntervalUtils.utcIntervalsToLocal(rules, intervals, 0, margin);
+                    Assert.assertTrue("zone=" + zoneId + " emitted too many intervals: " + intervals.size() / 2, intervals.size() <= 6);
+                    // Every emitted endpoint must satisfy lo <= to_utc(end) <= hi and remain strictly separated
+                    for (int i = 0; i < intervals.size(); i += 2) {
+                        final long resLo = intervals.getQuick(i);
+                        final long resHi = intervals.getQuick(i + 1);
+                        Assert.assertTrue(zoneId, resLo <= resHi);
+                        final long utcLo = resLo - rules.getLocalOffset(resLo);
+                        final long utcHi = resHi - rules.getLocalOffset(resHi);
+                        Assert.assertTrue(zoneId, utcLo >= lo && utcLo <= hi);
+                        Assert.assertTrue(zoneId, utcHi >= lo && utcHi <= hi);
+                        if (i > 0) {
+                            Assert.assertTrue("adjacent/overlapping pieces in " + zoneId, resLo > intervals.getQuick(i - 1) + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testWideSpanSqlPlanPageFramesAndRows() throws Exception {
+        for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+            assertMemoryLeak(() -> {
+                // 51 yearly partitions (1976..2026) with rows every 15 days so every year spans
+                // pre-spring, summer, and post-autumn DST segments.
+                execute("CREATE TABLE t (ts " + type + ", ts2 " + type + ", v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                final String ts = "dateadd('d', (x * 15)::int, '1976-12-02T12:00:00.000000Z'::timestamp)::" + type;
+                execute("INSERT INTO t SELECT " + ts + ", " + ts + ", x FROM long_sequence(1_217)");
+                setCurrentMicros(parseMicros("2026-12-01T12:00:00.000000Z"));
+                try {
+                    final int baselineFrames50y = countPageFrames("SELECT * FROM t WHERE to_timezone(ts, 'Europe/London') IN '$today - 50y;50y'");
+                    Assert.assertEquals(51, baselineFrames50y);
+
+                    for (String predicate : new String[]{
+                            "to_utc({ts}, 'Europe/London') IN '$today - 50y;50y'",
+                            "dateadd('h', 1, {ts}, 'Europe/London') IN '$today - 50y;50y'",
+                            "dateadd('d', 1, {ts}, 'Europe/London') IN '$today - 50y;50y'",
+                            "timestamp_floor('1h', {ts}, null, '00:00', 'Europe/London') IN '$today - 50y;50y'",
+                            "to_utc({ts}, 'UTC') IN '$today - 50y;50y'"
+                    }) {
+                        assertNoRowFilter(predicate);
+                        assertSameRowsAsRowFilter(predicate);
+                        final String sql = "SELECT * FROM t WHERE " + predicate.replace("{ts}", "ts");
+                        final CharSequence plan = getPlanSink(sql).getSink();
+                        Assert.assertEquals("expected 1 coalesced interval for " + sql + "\n" + plan, 1, countPlanIntervals(plan));
+                        Assert.assertEquals("expected no PageFrame fragmentation for " + sql, baselineFrames50y, countPageFrames(sql));
+                    }
+
+                    // 10-year $now range (easiest trigger)
+                    final String pred10y = "to_utc({ts}, 'Europe/London') IN '$now - 10y..$now'";
+                    assertNoRowFilter(pred10y);
+                    assertSameRowsAsRowFilter(pred10y);
+                    final String sql10y = "SELECT * FROM t WHERE " + pred10y.replace("{ts}", "ts");
+                    Assert.assertEquals(1, countPlanIntervals(getPlanSink(sql10y).getSink()));
+                    Assert.assertEquals(11, countPageFrames(sql10y));
+
+                    // Wide future spans beyond maxIntervalsAfterMerge = 1024 (microseconds only; nanos caps at 2262)
+                    if ("TIMESTAMP".equals(type)) {
+                        for (String predicate : new String[]{
+                                "to_utc({ts}, 'Europe/London') IN '$today;1000y'",
+                                "to_utc({ts}, 'Europe/London') IN '$today;250000y'",
+                                "dateadd('h', 1, {ts}, 'Europe/London') IN '$today;250000y'",
+                                "timestamp_floor('1h', {ts}, null, '00:00', 'Europe/London') IN '$today;250000y'"
+                        }) {
+                            assertNoRowFilter(predicate);
+                            assertSameRowsAsRowFilter(predicate);
+                            final String sql = "SELECT * FROM t WHERE " + predicate.replace("{ts}", "ts");
+                            final CharSequence plan = getPlanSink(sql).getSink();
+                            Assert.assertEquals("expected 1 interval for " + sql + "\n" + plan, 1, countPlanIntervals(plan));
+                            Assert.assertTrue("EXPLAIN plan unexpectedly large (" + plan.length() + " chars) for " + sql, plan.length() < 300);
+                        }
+                    }
+                } finally {
+                    setCurrentMicros(-1);
+                }
+                execute("DROP TABLE t");
+            });
+        }
+    }
+
     private static void assertIntervals(LongList intervals, long... expected) {
         Assert.assertEquals(expected.length, intervals.size());
         for (int i = 0; i < expected.length; i++) {
@@ -1080,6 +1335,30 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 Assert.assertEquals("interval end " + i, expected[i], intervals.getQuick(i));
             }
         }
+    }
+
+    private static int countPageFrames(String sql) throws SqlException {
+        try (
+                RecordCursorFactory factory = select(sql);
+                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)
+        ) {
+            int frames = 0;
+            while (cursor.next() != null) {
+                frames++;
+            }
+            return frames;
+        }
+    }
+
+    private static int countPlanIntervals(CharSequence plan) {
+        final String s = plan.toString();
+        int count = 0;
+        int idx = 0;
+        while ((idx = s.indexOf("(\"", idx)) >= 0) {
+            count++;
+            idx += 2;
+        }
+        return count;
     }
 
     private static void createTable(String type, String from, int count, long stepMicros) throws SqlException {
@@ -1252,6 +1531,81 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
             assertSqlCursors("SELECT * FROM t WHERE " + predicate.replace("{ts}", "ts2"), sql);
         } catch (Throwable th) {
             throw new AssertionError("rows differ [sql=" + sql + ", now=" + currentMicros + ']', th);
+        }
+    }
+
+    private static final class CountingTimeZoneRules implements TimeZoneRules {
+        private final TimeZoneRules delegate;
+        private int nextDstCalls;
+
+        private CountingTimeZoneRules(TimeZoneRules delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public long getDstGapOffset(long localEpoch) {
+            return delegate.getDstGapOffset(localEpoch);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch, int year) {
+            return delegate.getLocalOffset(localEpoch, year);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch) {
+            return delegate.getLocalOffset(localEpoch);
+        }
+
+        @Override
+        public long getMinRepeatGap() {
+            return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch, int year) {
+            nextDstCalls++;
+            return delegate.getNextDST(utcEpoch, year);
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch) {
+            nextDstCalls++;
+            return delegate.getNextDST(utcEpoch);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch, int year) {
+            return delegate.getOffset(utcEpoch, year);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch) {
+            return delegate.getOffset(utcEpoch);
+        }
+
+        @Override
+        public long getStandardOffset() {
+            return delegate.getStandardOffset();
+        }
+
+        @Override
+        public boolean hasFixedOffset() {
+            return delegate.hasFixedOffset();
+        }
+
+        @Override
+        public boolean hasRepeatedTimesOfDay() {
+            return delegate.hasRepeatedTimesOfDay();
+        }
+
+        @Override
+        public boolean isRepeatedTimeOfDay(long timeOfDay) {
+            return delegate.isRepeatedTimeOfDay(timeOfDay);
+        }
+
+        private void reset() {
+            nextDstCalls = 0;
         }
     }
 }

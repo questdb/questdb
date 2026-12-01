@@ -271,36 +271,25 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 }
             }
             if (pieceLo != Long.MIN_VALUE || pieceHi != Long.MAX_VALUE) {
-                // Walk the changes of the clocks from well before the piece to well after it. The
-                // gaps beyond an open end leave both their buckets in the interval.
-                final long walkHi = (pieceHi != Long.MAX_VALUE ? pieceHi : pieceLo) + margin;
-                long instant = (pieceLo != Long.MIN_VALUE ? pieceLo : pieceHi) - margin;
-                long offset = tzRules.getOffset(instant);
-                long transition;
-                while ((transition = tzRules.getNextDST(instant)) <= walkHi) {
-                    final long nextOffset = tzRules.getOffset(transition);
-                    if (nextOffset > offset) {
-                        // clocks spring forward over the local times [gapLo, gapHi)
-                        final long gapLo = transition + offset;
-                        final long gapHi = transition + nextOffset;
-                        final long bucket = floorFunc.floor(gapHi - 1, stride, 0);
-                        final long bucketHi = timestampDriver.add(bucket, addUnit, stride);
-                        if (bucket > gapLo && bucketHi > gapHi) {
-                            // the local times [gapHi, bucketHi) floor to gapBucket rather than bucket
-                            final long gapBucket = floorFunc.floor(gapLo, stride, 0);
-                            final boolean isBucketIn = bucket >= lo && bucket <= hi;
-                            final boolean isGapBucketIn = gapBucket >= lo && gapBucket <= hi;
-                            if (isBucketIn && !isGapBucketIn) {
-                                // they leave the bucket, which the piece holds
-                                intervals.add(pieceLo, gapHi - 1);
-                                pieceLo = bucketHi;
-                            } else if (!isBucketIn && isGapBucketIn) {
-                                intervals.add(gapHi, bucketHi - 1);
-                            }
-                        }
-                    }
-                    offset = nextOffset;
-                    instant = transition;
+                // Only transitions where one of gapBucket/bucket is inside [lo, hi] and the other
+                // is outside affect the preimage, which requires the transition to lie within
+                // margin of pieceLo (when gapBucket < lo <= bucket) or pieceHi (when
+                // gapBucket <= hi < bucket). Interior transitions leave both buckets inside
+                // [lo, hi], so wide finite intervals only walk the two endpoint windows in O(1).
+                if (pieceLo == Long.MIN_VALUE || pieceHi == Long.MAX_VALUE || pieceLo + margin >= pieceHi - margin) {
+                    final long walkLo = (pieceLo != Long.MIN_VALUE ? pieceLo : pieceHi) - margin;
+                    final long walkHi = (pieceHi != Long.MAX_VALUE ? pieceHi : pieceLo) + margin;
+                    pieceLo = adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, walkLo, walkHi, intervals
+                    );
+                } else {
+                    final long origPieceLo = pieceLo;
+                    pieceLo = adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, origPieceLo - margin, origPieceLo + margin, intervals
+                    );
+                    pieceLo = adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, pieceHi - margin, pieceHi + margin, intervals
+                    );
                 }
             }
             if (pieceLo <= pieceHi) {
@@ -365,6 +354,50 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             boolean returnUtc
     ) {
         return !returnUtc && effectiveOffset == 0 && isFloorExactlyInvertible(timestampDriver, floorFunc, unit, stride, 0);
+    }
+
+    private static long adjustFloorGapsInWindow(
+            TimeZoneRules tzRules,
+            TimestampDriver timestampDriver,
+            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
+            char addUnit,
+            int stride,
+            long lo,
+            long hi,
+            long pieceLo,
+            long walkLo,
+            long walkHi,
+            LongList intervals
+    ) {
+        long instant = walkLo;
+        long offset = tzRules.getOffset(instant);
+        long transition;
+        while ((transition = tzRules.getNextDST(instant)) <= walkHi) {
+            final long nextOffset = tzRules.getOffset(transition);
+            if (nextOffset > offset) {
+                // clocks spring forward over the local times [gapLo, gapHi)
+                final long gapLo = transition + offset;
+                final long gapHi = transition + nextOffset;
+                final long bucket = floorFunc.floor(gapHi - 1, stride, 0);
+                final long bucketHi = timestampDriver.add(bucket, addUnit, stride);
+                if (bucket > gapLo && bucketHi > gapHi) {
+                    // the local times [gapHi, bucketHi) floor to gapBucket rather than bucket
+                    final long gapBucket = floorFunc.floor(gapLo, stride, 0);
+                    final boolean isBucketIn = bucket >= lo && bucket <= hi;
+                    final boolean isGapBucketIn = gapBucket >= lo && gapBucket <= hi;
+                    if (isBucketIn && !isGapBucketIn) {
+                        // they leave the bucket, which the piece holds
+                        intervals.add(pieceLo, gapHi - 1);
+                        pieceLo = bucketHi;
+                    } else if (!isBucketIn && isGapBucketIn) {
+                        intervals.add(gapHi, bucketHi - 1);
+                    }
+                }
+            }
+            offset = nextOffset;
+            instant = transition;
+        }
+        return pieceLo;
     }
 
     private static boolean canSkipDstGapCorrection(TimestampDriver timestampDriver, int stride, char unit, long from, long offset) {

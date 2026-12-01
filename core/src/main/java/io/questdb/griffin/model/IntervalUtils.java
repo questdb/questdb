@@ -1727,6 +1727,30 @@ public final class IntervalUtils {
      */
     public static void utcIntervalsToLocal(TimeZoneRules tzRules, LongList intervals, int startIndex, long margin) {
         final int size = intervals.size();
+        if (size <= startIndex) {
+            return;
+        }
+        if (tzRules.hasFixedOffset()) {
+            final long offset = tzRules.getOffset(0);
+            int writeIndex = startIndex;
+            for (int i = startIndex; i < size; i += 2) {
+                final long lo = intervals.getQuick(i);
+                final long hi = intervals.getQuick(i + 1);
+                final long start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo + offset;
+                final long end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi + offset;
+                if (start <= end) {
+                    intervals.setQuick(writeIndex++, start);
+                    intervals.setQuick(writeIndex++, end);
+                }
+            }
+            intervals.setPos(writeIndex);
+            return;
+        }
+        // Cache the last transition-free run [cachedFrom, cachedNextDst) across consecutive narrow
+        // intervals (e.g. daily/hourly TICK lists between two DST transitions).
+        long cachedFrom = Long.MAX_VALUE;
+        long cachedNextDst = Long.MIN_VALUE;
+        long cachedOffset = 0;
         for (int i = startIndex; i < size; i += 2) {
             final long lo = intervals.getQuick(i);
             final long hi = intervals.getQuick(i + 1);
@@ -1734,42 +1758,66 @@ public final class IntervalUtils {
                 intervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
                 continue;
             }
-            // Walk the runs of one offset from well before the first instant of the interval to well
-            // after its last: the local times of the runs beyond map to instants beyond the interval.
-            // An open end walks from the other end.
-            final long walkHi = (hi != Long.MAX_VALUE ? hi : lo) + margin;
-            long instant = (lo != Long.MIN_VALUE ? lo : hi) - margin;
-            long offset = tzRules.getOffset(instant);
-            // the first local time of the run, where the first run starts well before the interval
-            long runLo = Long.MIN_VALUE;
-            while (true) {
-                final long transition = tzRules.getNextDST(instant);
-                final boolean isLastRun = transition > walkHi;
-                final long nextOffset = isLastRun ? offset : tzRules.getOffset(transition);
-                // the first local time after the run, where the last run ends well after the interval
-                final long runHi = isLastRun ? Long.MAX_VALUE : transition + Math.max(offset, nextOffset);
-                final long pieceLo = Math.max(lo != Long.MIN_VALUE ? lo + offset : Long.MIN_VALUE, runLo);
-                final long pieceHi = Math.min(hi != Long.MAX_VALUE ? hi + offset : Long.MAX_VALUE, isLastRun ? Long.MAX_VALUE : runHi - 1);
-                if (pieceLo <= pieceHi) {
-                    assert pieceLo == Long.MIN_VALUE || tzRules.getLocalOffset(pieceLo) == offset;
-                    assert pieceHi == Long.MAX_VALUE || tzRules.getLocalOffset(pieceHi) == offset;
-                    intervals.add(pieceLo, pieceHi);
+            if (lo == Long.MIN_VALUE || hi == Long.MAX_VALUE || lo + 2 * margin >= hi - 2 * margin) {
+                // Single window covers the whole interval (or the single finite endpoint).
+                final long walkLo = (lo != Long.MIN_VALUE ? lo : hi) - margin;
+                final long walkHi = (hi != Long.MAX_VALUE ? hi : lo) + margin;
+                if (walkLo >= cachedFrom && walkHi < cachedNextDst) {
+                    final long pieceLo = lo != Long.MIN_VALUE ? lo + cachedOffset : Long.MIN_VALUE;
+                    final long pieceHi = hi != Long.MAX_VALUE ? hi + cachedOffset : Long.MAX_VALUE;
+                    if (pieceLo <= pieceHi) {
+                        assert pieceLo == Long.MIN_VALUE || tzRules.getLocalOffset(pieceLo) == cachedOffset;
+                        assert pieceHi == Long.MAX_VALUE || tzRules.getLocalOffset(pieceHi) == cachedOffset;
+                        intervals.add(pieceLo, pieceHi);
+                    }
+                    continue;
                 }
-                if (isLastRun) {
-                    break;
+                long instant = walkLo;
+                long offset = tzRules.getOffset(instant);
+                // the first local time of the run, where the first run starts well before the interval
+                long runLo = Long.MIN_VALUE;
+                boolean isFirstRun = true;
+                while (true) {
+                    final long transition = tzRules.getNextDST(instant);
+                    final boolean isLastRun = transition > walkHi;
+                    if (isFirstRun && isLastRun) {
+                        cachedFrom = walkLo;
+                        cachedNextDst = transition;
+                        cachedOffset = offset;
+                    }
+                    final long nextOffset = isLastRun ? offset : tzRules.getOffset(transition);
+                    // the first local time after the run, where the last run ends well after the interval
+                    final long runHi = isLastRun ? Long.MAX_VALUE : transition + Math.max(offset, nextOffset);
+                    final long pieceLo = Math.max(lo != Long.MIN_VALUE ? lo + offset : Long.MIN_VALUE, runLo);
+                    final long pieceHi = Math.min(hi != Long.MAX_VALUE ? hi + offset : Long.MAX_VALUE, isLastRun ? Long.MAX_VALUE : runHi - 1);
+                    if (pieceLo <= pieceHi) {
+                        assert pieceLo == Long.MIN_VALUE || tzRules.getLocalOffset(pieceLo) == offset;
+                        assert pieceHi == Long.MAX_VALUE || tzRules.getLocalOffset(pieceHi) == offset;
+                        intervals.add(pieceLo, pieceHi);
+                    }
+                    if (isLastRun) {
+                        break;
+                    }
+                    runLo = runHi;
+                    offset = nextOffset;
+                    instant = transition;
+                    isFirstRun = false;
                 }
-                runLo = runHi;
-                offset = nextOffset;
-                instant = transition;
+            } else {
+                // Wide finite interval (hi - lo > 4 * margin): every interior local time maps
+                // strictly inside [lo, hi], so interior DST transitions cannot create holes. Walk
+                // only the two endpoint windows and bridge them directly in O(1).
+                final long bridgeLo = walkUtcToLocalLoWindow(tzRules, lo, lo - margin, lo + margin, intervals);
+                walkUtcToLocalHiWindow(tzRules, hi, hi - margin, hi + margin, bridgeLo, intervals);
             }
         }
-        // move the pieces down over the UTC intervals, and join them
+        // move the pieces down over the UTC intervals, and join overlapping or adjacent pieces
         final int pieceSize = intervals.size() - size;
         for (int k = 0; k < pieceSize; k++) {
             intervals.setQuick(startIndex + k, intervals.getQuick(size + k));
         }
         intervals.setPos(startIndex + pieceSize);
-        sortAndUnionInPlace(intervals, startIndex);
+        unionBracketExpandedIntervals(intervals, startIndex);
     }
 
     /**
@@ -6115,6 +6163,76 @@ public final class IntervalUtils {
         }
     }
 
+    // Walks the upper endpoint window [walkLo, walkHi] of a wide UTC interval whose lower endpoint
+    // already bridged to bridgeLo across the interior, emitting the bridge and any upper pieces.
+    private static void walkUtcToLocalHiWindow(
+            TimeZoneRules tzRules,
+            long hi,
+            long walkLo,
+            long walkHi,
+            long bridgeLo,
+            LongList out
+    ) {
+        long instant = walkLo;
+        long offset = tzRules.getOffset(instant);
+        long runLo = bridgeLo;
+        boolean isBridgeRun = true;
+        while (true) {
+            final long transition = tzRules.getNextDST(instant);
+            final boolean isLastRun = transition > walkHi;
+            final long nextOffset = isLastRun ? offset : tzRules.getOffset(transition);
+            final long runHi = isLastRun ? Long.MAX_VALUE : transition + Math.max(offset, nextOffset);
+            final long pieceLo = runLo;
+            final long pieceHi = Math.min(hi + offset, isLastRun ? Long.MAX_VALUE : runHi - 1);
+            if (pieceLo <= pieceHi) {
+                assert isBridgeRun || tzRules.getLocalOffset(pieceLo) == offset;
+                assert tzRules.getLocalOffset(pieceHi) == offset;
+                out.add(pieceLo, pieceHi);
+            }
+            if (isLastRun) {
+                break;
+            }
+            runLo = runHi;
+            offset = nextOffset;
+            instant = transition;
+            isBridgeRun = false;
+        }
+    }
+
+    // Walks the lower endpoint window [walkLo, walkHi] of a wide UTC interval, emitting any pieces
+    // before the run that crosses walkHi and returning the starting local time of that bridge run.
+    private static long walkUtcToLocalLoWindow(
+            TimeZoneRules tzRules,
+            long lo,
+            long walkLo,
+            long walkHi,
+            LongList out
+    ) {
+        long instant = walkLo;
+        long offset = tzRules.getOffset(instant);
+        long runLo = Long.MIN_VALUE;
+        while (true) {
+            final long transition = tzRules.getNextDST(instant);
+            final boolean isLastRun = transition > walkHi;
+            final long pieceLo = Math.max(lo + offset, runLo);
+            if (isLastRun) {
+                assert tzRules.getLocalOffset(pieceLo) == offset;
+                return pieceLo;
+            }
+            final long nextOffset = tzRules.getOffset(transition);
+            final long runHi = transition + Math.max(offset, nextOffset);
+            final long pieceHi = runHi - 1;
+            if (pieceLo <= pieceHi) {
+                assert tzRules.getLocalOffset(pieceLo) == offset;
+                assert tzRules.getLocalOffset(pieceHi) == offset;
+                out.add(pieceLo, pieceHi);
+            }
+            runLo = runHi;
+            offset = nextOffset;
+            instant = transition;
+        }
+    }
+
     static int append(LongList list, int writePoint, long lo, long hi) {
         if (writePoint > 0) {
             long prevHi = list.getQuick(2 * writePoint - 1) + 1;
@@ -6591,7 +6709,9 @@ public final class IntervalUtils {
      */
     static void unionBracketExpandedIntervals(LongList out, int startIndex) {
         int bracketCount = (out.size() - startIndex) / 2;
-        // Note: caller guarantees bracketCount >= 2 via the guard: out.size() > outSize + 2
+        if (bracketCount < 2) {
+            return;
+        }
 
         // Sort intervals in-place by lo value
         LongGroupSort.quickSort(2, out, startIndex / 2, startIndex / 2 + bracketCount);
