@@ -772,12 +772,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getForwardRefOuterJoinCacheCapacityForTesting() {
+        return optimiser.getForwardRefOuterJoinCacheCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getForwardRefOuterJoinChecksForTesting() {
+        return optimiser.getForwardRefOuterJoinChecksForTesting();
+    }
+
+    @TestOnly
     public long getFromModelLinkReadsForTesting() {
         return optimiser.getFromModelLinkReadsForTesting();
     }
 
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
+    }
+
+    @TestOnly
+    public int getIntHashSetPoolPosForTesting() {
+        return optimiser.getIntHashSetPoolPosForTesting();
     }
 
     @TestOnly

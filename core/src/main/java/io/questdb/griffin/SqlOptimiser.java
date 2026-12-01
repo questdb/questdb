@@ -82,6 +82,7 @@ import io.questdb.griffin.model.WindowJoinContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BoolList;
+import io.questdb.std.ByteList;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -143,6 +144,12 @@ public class SqlOptimiser implements Mutable {
     private static final int DEFERRAL_NONE = 0;
     private static final int DEFERRAL_PENDING = 1;
     private static final int DEFERRAL_RAN = 2;
+    // Retained capacity threshold above which clear() shrinks forwardRefOuterJoins back to initial capacity
+    private static final int FORWARD_REF_CACHE_MAX_RETAINED_CAPACITY = 256;
+    // Tri-state entries of forwardRefOuterJoins, see attachImpliedOuterJoinKeys()
+    private static final byte FORWARD_REF_FALSE = 1;
+    private static final byte FORWARD_REF_TRUE = 2;
+    private static final byte FORWARD_REF_UNCHECKED = 0;
     private static final int JOIN_KEY_ENCODING_REJECTED = -2;
     private static final int JOIN_KEY_ENCODING_UNKNOWN = -1;
     // Retained capacity of the per-level join-model column-name index, see JoinModelNameIndex
@@ -269,6 +276,8 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
+    // Per-call lazy tri-state memo of isForwardReferencingOuterJoin(parent, p) for attachImpliedOuterJoinKeys().
+    private final ByteList forwardRefOuterJoins = new ByteList();
     // Scratch state of runFromModelFirst: the models that model 0 waits for, and by join model index the
     // position at which it places them, or -1.
     private final IntList fromModelAncestorRanks = new IntList();
@@ -514,6 +523,9 @@ public class SqlOptimiser implements Mutable {
     // the origin that resolveConflictingKeys gives the next key it derives, see keyOrigins
     private int derivedKeyOrigin;
     private ObjList<JoinContext> emittedJoinClauses;
+    // Number of non-null ON clauses inspected by isForwardReferencingOuterJoin() over the life of the
+    // optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long forwardRefOuterJoinChecks;
     // The number of links, see fromModelLinkHeads, that runFromModelFirst has added and followed over the
     // life of the optimiser; it adds each link once and follows it when it places the model of the list.
     // clear() keeps it, so tests read the delta around a compile.
@@ -784,6 +796,11 @@ public class SqlOptimiser implements Mutable {
         tempColumnAlias = null;
         tempQueryModel = null;
         tempIntHashSet.clear();
+        if (forwardRefOuterJoins.capacity() > FORWARD_REF_CACHE_MAX_RETAINED_CAPACITY) {
+            forwardRefOuterJoins.restoreInitialCapacity();
+        } else {
+            forwardRefOuterJoins.clear();
+        }
         tempBoolList.clear();
         tempColumns.clear();
         tempColumns2.clear();
@@ -820,12 +837,27 @@ public class SqlOptimiser implements Mutable {
     }
 
     @TestOnly
+    public int getForwardRefOuterJoinCacheCapacityForTesting() {
+        return forwardRefOuterJoins.capacity();
+    }
+
+    @TestOnly
+    public long getForwardRefOuterJoinChecksForTesting() {
+        return forwardRefOuterJoinChecks;
+    }
+
+    @TestOnly
     public long getFromModelLinkReadsForTesting() {
         return fromModelLinkReads;
     }
 
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
+    }
+
+    @TestOnly
+    public int getIntHashSetPoolPosForTesting() {
+        return intHashSetPool.getPos();
     }
 
     @TestOnly
@@ -3948,6 +3980,7 @@ public class SqlOptimiser implements Mutable {
         }
 
         final IntHashSet onRefs = intHashSetPool.next();
+        boolean hasForwardRefCache = false;
         boolean promotedAny = false;
         int kept = 0;
         for (int w = 0; w < whereCount; w++) {
@@ -4071,10 +4104,20 @@ public class SqlOptimiser implements Mutable {
                 final boolean isLeft = slaveModel.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
                 for (int p = 1; p < slaveIdx; p++) {
                     final IQueryModel prior = joinModels.getQuick(p);
-                    if (prior.getDependencies().contains(slaveIdx)
+                    if (prior.getOuterJoinExpressionClause() != null
+                            && (prior.getDependencies().contains(slaveIdx)
                             || onRefs.contains(p)
-                            || (isLeft && isMasterNullingJoinType(prior.getJoinType()))) {
-                        if (isForwardReferencingOuterJoin(parent, p)) {
+                            || (isLeft && isMasterNullingJoinType(prior.getJoinType())))) {
+                        if (!hasForwardRefCache) {
+                            forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                            hasForwardRefCache = true;
+                        }
+                        byte state = forwardRefOuterJoins.getQuick(p);
+                        if (state == FORWARD_REF_UNCHECKED) {
+                            state = isForwardReferencingOuterJoin(parent, p) ? FORWARD_REF_TRUE : FORWARD_REF_FALSE;
+                            forwardRefOuterJoins.setQuick(p, state);
+                        }
+                        if (state == FORWARD_REF_TRUE) {
                             hasForwardRef = true;
                             break;
                         }
@@ -9340,16 +9383,12 @@ public class SqlOptimiser implements Mutable {
         if (onClause == null) {
             return false;
         }
-        final IntHashSet refs = intHashSetPool.next();
+        forwardRefOuterJoinChecks++;
+        tempIntHashSet.clear();
         literalCollector.withModel(parent);
         literalCollector.resetCounts();
-        traversalAlgo.traverse(onClause, literalCollector.to(refs));
-        for (int i = 0, n = refs.size(); i < n; i++) {
-            if (refs.get(i) > boundaryIndex) {
-                return true;
-            }
-        }
-        return false;
+        traversalAlgo.traverse(onClause, literalCollector.to(tempIntHashSet));
+        return hasModelAfter(tempIntHashSet, boundaryIndex);
     }
 
     private boolean isGroupingSetsPushdownSafe(
