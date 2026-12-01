@@ -248,6 +248,21 @@ public class SeqTxnTrackerTest {
     }
 
     @Test
+    public void testMemoryPressureRegulationRecoversWithFewPartitions() {
+        for (int partitions = 1; partitions <= 3; partitions++) {
+            final var pressureControl = createPressureControl();
+            pressureControl.updateInflightPartitions(partitions);
+            pressureControl.updateInflightTxnBlockLength(2, 518);
+            pressureControl.onOutOfMemory();
+            assertEquals(1, pressureControl.getMemoryPressureLevel());
+            for (int i = 0; i < 1000 && pressureControl.getMemoryPressureLevel() > 0; i++) {
+                pressureControl.onEnoughMemory();
+            }
+            assertEquals("partitions=" + partitions, 0, pressureControl.getMemoryPressureLevel());
+        }
+    }
+
+    @Test
     public void testMemoryPressureRegulationReducesParallelism() {
         final var tracker = createPressureControl();
         int expectedParallelism = 16;

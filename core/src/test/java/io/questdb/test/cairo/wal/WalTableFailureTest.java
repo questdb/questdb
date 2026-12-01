@@ -1293,6 +1293,46 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPendingRowsAfterOomRetry() throws Exception {
+        AtomicBoolean failNextOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, "v.d") && failNextOpen.compareAndSet(true, false)) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("create table oom_retry (v long, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into oom_retry values (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            execute("insert into oom_retry select x, timestamp_sequence('2024-01-08', 1) from long_sequence(259)");
+            execute("insert into oom_retry select x, timestamp_sequence('2024-01-08T00:01', 1) from long_sequence(259)");
+
+            try (
+                    ApplyWal2TableJob apply = createWalApplyJob();
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                failNextOpen.set(true);
+                apply.run();
+                Assert.assertFalse(failNextOpen.get());
+                assertQuery("select suspended, memoryPressure from wal_tables() where name = 'oom_retry'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                check.run();
+                apply.drain(0);
+            }
+            assertQuery("select table_row_count, wal_pending_row_count from tables() where table_name = 'oom_retry'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_row_count\twal_pending_row_count\n520\t0\n");
+        });
+    }
+
+    @Test
     public void testPostingIndexOomReportedInWalTables() throws Exception {
         AtomicBoolean failIndexOpen = new AtomicBoolean();
         FilesFacade ff = new TestFilesFacadeImpl() {

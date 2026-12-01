@@ -28,7 +28,9 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboard;
+import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
@@ -184,6 +186,7 @@ public class SeqTxnTracker {
     private volatile int suspendedState = 0;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long waiterRegistrationCount;
+    private boolean walRowCountFloorInitialized;
     private volatile long writerTxn = UNINITIALIZED_TXN;
 
     public SeqTxnTracker(CairoConfiguration configuration) {
@@ -956,6 +959,17 @@ public class SeqTxnTracker {
             fireWaiters();
         }
         return writerTxn < seqTxn;
+    }
+
+    // The first local WAL writer and the startup scan can race. Publish the floor before either
+    // can queue a WAL apply. A later rescan must not move it past rows counted by this process.
+    synchronized void initWalRowCountFloor(RecentWriteTracker recentWrites, TableToken token, long appliedTxn, long logTxn) {
+        if (!walRowCountFloorInitialized) {
+            if (logTxn > 0 && appliedTxn < logTxn) {
+                recentWrites.setFloorSeqTxn(token, logTxn);
+            }
+            walRowCountFloorInitialized = true;
+        }
     }
 
     private void fireWaiters() {

@@ -1406,8 +1406,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (engine.getTableSequencerAPI().updateWriterTxns(tableToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {
                         if (queueDriven) {
-                            // The paced scan re-notifies the still-initialised tracker. A reset would make
-                            // the scan raise the RecentWriteTracker floor over the stopped transactions.
+                            // The paced scan will re-notify the table while its writer still lags.
                             engine.notifyWalTxnRepublisher();
                         }
                     } else {

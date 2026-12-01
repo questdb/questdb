@@ -100,13 +100,11 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
             memoryPressureRegulationValue = 1;
             return true;
         }
-        if (MEM_PRESSURE_RND.nextInt(4) == 0) { // 25% chance to double parallelism
-            int beforeDoubling = memoryPressureRegulationValue;
-            memoryPressureRegulationValue *= PARTITION_COUNT_SCALE_UP_FACTOR;
-            if (memoryPressureRegulationValue < beforeDoubling) {
-                // overflow
-                memoryPressureRegulationValue = Integer.MAX_VALUE;
-            }
+        if (MEM_PRESSURE_RND.nextInt(4) == 0) {
+            memoryPressureRegulationValue = (int) Math.min(
+                    Integer.MAX_VALUE,
+                    (long) memoryPressureRegulationValue * PARTITION_COUNT_SCALE_UP_FACTOR
+            );
         }
         return true;
     }
@@ -139,9 +137,9 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
             walBackoffUntilEpochMs = getTicks() + delayMillis;
             return;
         }
-        // There was some parallelism, halve max parallelism
+        // Limit parallelism but keep at least one partition available for the retry.
         walBackoffUntilEpochMs = Long.MIN_VALUE;
-        memoryPressureRegulationValue = maxRecordedInflightPartitions / PARTITION_COUNT_SCALE_DOWN_FACTOR;
+        memoryPressureRegulationValue = Math.max(1, maxRecordedInflightPartitions / PARTITION_COUNT_SCALE_DOWN_FACTOR);
         maxRecordedInflightPartitions = 1;
     }
 
