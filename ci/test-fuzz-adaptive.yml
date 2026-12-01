@@ -200,7 +200,7 @@ stages:
             MIN_ITERATION_MINUTES: 27
             ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
           setupScript: |
-            sudo apt-get update && sudo apt-get install -y openjdk-25-jdk maven build-essential zip
+            bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" update && bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" install -y openjdk-25-jdk maven build-essential zip
             JAVA_PATH="/usr/lib/jvm/java-25-openjdk-amd64"
             echo "##vso[task.setvariable variable=JAVA_HOME]$JAVA_PATH"
             echo "##vso[task.setvariable variable=JAVA_HOME_25_X64]$JAVA_PATH"
@@ -534,8 +534,8 @@ stages:
 
           - bash: |
               set -uo pipefail
-              sudo apt-get update
-              sudo apt-get install -y openjdk-25-jdk maven build-essential zip \
+              bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" update
+              bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" install -y openjdk-25-jdk maven build-essential zip \
                                       qemu-system-x86 qemu-utils genisoimage libcap2-bin acl
 
               # Take the /dev/kvm grant HERE, after the install, because the install is what

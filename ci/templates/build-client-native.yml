@@ -38,8 +38,9 @@ steps:
         # The apt-get install below still runs under set -e: a genuinely broken
         # Ubuntu mirror fails the step one line later. Revert once the agent
         # image drops the stale HashiCorp keyring.
-        sudo apt-get update || echo "apt-get update reported errors; continuing"
-        sudo apt-get install -y cmake nasm build-essential
+        # ci/apt-get-deadline.sh stops an apt-get that hangs: apt-get has no time limit of its own.
+        bash ci/apt-get-deadline.sh update || echo "apt-get update reported errors; continuing"
+        bash ci/apt-get-deadline.sh install -y cmake nasm build-essential
       fi
       export JAVA_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")}"
       cd java-questdb-client/core

@@ -30,6 +30,10 @@ variables:
   # (as GH_TOKEN) so github.com fetches do not go out anonymously. Fork PRs
   # never receive it and rely on the scripts' backoff retry instead.
   - group: github-public-read
+  # Cache@2 downloads over 192 parallel connections by default. On a 1 Gbit runner port that
+  # loses packets, and a restore that loses a handshake reply stalls for minutes.
+  - name: AZURE_PIPELINES_DEDUP_PARALLELISM
+    value: 32
   - name: QDB_LOG_W_FILE_LOCATION
     value: "$(Build.BinariesDirectory)/tests.log"
   - name: ARCHIVED_LOGS
@@ -184,7 +188,7 @@ stages:
             parameters:
               shouldRun: and(succeeded(), eq(variables['SHOULD_RUN'], 'true'))
           - bash: |
-              sudo apt-get update && sudo apt-get install -y openjdk-25-jdk maven
+              bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" update && bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" install -y openjdk-25-jdk maven
               JAVA_PATH="/usr/lib/jvm/java-25-openjdk-amd64"
               echo "##vso[task.setvariable variable=JAVA_HOME]$JAVA_PATH"
               echo "##vso[task.setvariable variable=JAVA_HOME_25_X64]$JAVA_PATH"
