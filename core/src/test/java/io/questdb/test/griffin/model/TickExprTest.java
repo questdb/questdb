@@ -7602,6 +7602,157 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariablePointInTimeOverLimitTimePartFailsFastAndBoundsScratchCapacity() throws SqlException {
+        // An element that keeps its own time still enforces the interval limit on the list's time
+        // part when TICK_CHECK_INTERVAL_LIMIT is active, preventing quadratic merge stalls and
+        // unbounded scratch buffer retention in tlTimeSuffixIntervals.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String[] overLimitExpressions = {
+                "[$now]T[00..23]:[00..59]:00",
+                "$nowT[00..23]:[00..59]:00",
+                "[$now]T[00..23]:[00..59]:[00..59].000",
+                "[$now]T[00..23]:[00..59]:[00..59].[0,2,4,6,8]",
+                "[$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$nowT[00..23,99]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$nowT[00..23]:[00..59]:[00..59].[0..9][0,2,4,6,8]",
+                "[$now - 1h..$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$now - 1h..$nowT[00..23]:[00..59]:[00..59].[0..9][0,2,4,6,8]",
+                "[2024-01-02T10:00]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]"
+        };
+        for (String expr : overLimitExpressions) {
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            if (expr.contains("$")) {
+                assertValidateFailsWith(expr, now, limitError);
+                Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            }
+        }
+
+        // Plain time-list brackets with >1,024 disjoint slots enforce the interval cap on both
+        // parse and compile paths (bare and bracketed).
+        final StringBuilder disjoint1025 = new StringBuilder("T[");
+        for (int i = 0; i < 1_025; i++) {
+            if (i > 0) {
+                disjoint1025.append(',');
+            }
+            final int sec = i * 2;
+            disjoint1025.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        disjoint1025.append(']');
+        final String slots1025 = disjoint1025.toString();
+        for (String prefix : new String[]{"[$now]", "$now", "[$now - 1h..$now]", "$now - 1h..$now"}) {
+            final String expr = prefix + slots1025;
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Bare point-in-time literal with >1,024 duplicate overlapping time slots still merges to 1
+        // and succeeds, matching parseTickExpr().
+        final StringBuilder duplicate1025 = new StringBuilder("$nowT[");
+        for (int i = 0; i < 1_025; i++) {
+            if (i > 0) {
+                duplicate1025.append(',');
+            }
+            duplicate1025.append("09:00");
+        }
+        duplicate1025.append(']');
+        final String expectedNow = forTimestampType("[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]");
+        assertParsedAtEveryCheckLevel(expectedNow, duplicate1025.toString(), now);
+        assertCompiledEvaluatesTo(expectedNow, duplicate1025.toString(), now, true);
+
+        // Large 5,000-slot disjoint plain time list fails at the interval cap and releases oversized scratch capacity.
+        final StringBuilder disjoint5000 = new StringBuilder("T[");
+        for (int i = 0; i < 5_000; i++) {
+            if (i > 0) {
+                disjoint5000.append(',');
+            }
+            final int sec = i * 2;
+            disjoint5000.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        disjoint5000.append(']');
+        assertParseFails("[$now]" + disjoint5000, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]" + disjoint5000, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Without TICK_CHECK_INTERVAL_LIMIT (checks = 0) or under a custom high cap, oversized
+        // scratch buffers are released in finally rather than permanently retained.
+        assertParsed(expectedNow, "[$now]T[00..23]:[00..59]:00", now, 0);
+        final CairoConfiguration highCapConfig = intervalLimitConfiguration(1_000, 5_000);
+        out.clear();
+        final String expr3000 = "[$now]T[00..23]:[00..59]:[00,30]";
+        IntervalUtils.parseTickExpr(timestampDriver, highCapConfig, expr3000, 0, expr3000.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        TestUtils.assertEquals(expectedNow, intervalToString(timestampDriver, out));
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Deduplicated same-day point-in-time elements (both static and $variable) under a valid
+        // merging suffix still produce the exact expected intervals across multiple days.
+        assertParsedAtEveryCheckLevel(
+                forTimestampType(
+                        "[{lo=2024-01-01T10:00:00.000000Z, hi=2024-01-01T10:00:00.000000Z},"
+                                + "{lo=2024-01-02T09:59:00.000000Z, hi=2024-01-02T09:59:00.000000Z},"
+                                + "{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]"
+                ),
+                "[$now, $now - 1m, $now - 1d]T[00..23]:[00..59]",
+                now
+        );
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T10:59:59.999999Z}]"),
+                "[2024-01-02T09, 2024-01-02T10, $now]T[00..23]:[00..59]",
+                now
+        );
+
+        // When a date list pairs a point-in-time element with a day range that ends up producing
+        // zero days (e.g., an inverted range below TICK_CHECK_RANGE_ORDER or a weekend business-day
+        // range), deferred validation still rejects both malformed and over-limit time suffixes.
+        assertParseFails(
+                "[$now, $today + 1d..$today]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT,
+                7,
+                limitError
+        );
+        assertParseFails(
+                "[$now, $today + 1d..$today]T25:00",
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT,
+                7,
+                "Invalid date: 2024-01-02T25:00"
+        );
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        assertParseFails(
+                "[$now, $today..$today + 0bd]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+        assertParseFails(
+                "[$now, $today..$today + 0bd]T25:00",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                "Invalid date: 2024-01-06T25:00"
+        );
+        assertParseFails(
+                "[$now - 1h..$now, $today..$today + 0bd]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariablePointInTimeRangeSuffixErrorOrder() throws SqlException {
         // The parser checks the text after the first ';' of a range between two points in time
         // before the timezone, as it does on a day, and after the order of the range: a range that
@@ -7953,11 +8104,10 @@ public class TickExprTest {
     @Test
     public void testDateVariablePointInTimeWellFormedTimePartKeepsInterval() throws SqlException {
         // An element that keeps its own time ignores a time part of the list that parses: with every
-        // time part that a day takes, the expression selects what it selects without one, at every
-        // check level, and the compiled form evaluates to that as well, from its IR where it has
-        // one. The parser checks the time part as it reads it after a day, but without the interval
-        // limit, as the time part adds no interval: 1,440 separate seconds take a day past the
-        // limit of 1,024 intervals, and not a point in time.
+        // time part that a day takes within the interval limit, the expression selects what it
+        // selects without one, at every check level, and the compiled form evaluates to that as well,
+        // from its IR where it has one. Adjacent expansions such as T[00..23]:[00..59] merge to a
+        // single interval and pass, while disjoint expansions past the limit fail just as after a day.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
         final String[] irTimeParts = {
@@ -7966,7 +8116,7 @@ public class TickExprTest {
         // time parts that the compiled form parses on every evaluation
         final String[] parsedTimeParts = {
                 "T[09..10]:30", "T[01,02]:30", "T[10:30@+02:00]", "T[09:00@Europe/London,10:00]", "T[09:00,10:00]:[15,45]",
-                "T[00..23]:[00..59]", "T[00..23]:[00..59]:00", "T09:00:00Z", "T09:00:00+01:00", "T[09:00:00Z]", "T[09:00:00Z,10:00]"
+                "T[00..23]:[00..59]", "T09:00:00Z", "T09:00:00+01:00", "T[09:00:00Z]", "T[09:00:00Z,10:00]"
         };
         // time parts that the parser takes after a day, and the IR rejects, with its error
         final String[][] irRejectedTimeParts = {

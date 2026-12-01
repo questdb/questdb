@@ -81,8 +81,14 @@ public final class IntervalUtils {
     private static final int COMPILE_IR = 1;
     private static final int COMPILE_NONE = 0;
     private static final int FRIDAY = 5;
+    // Cap retained capacity of tlTimeSuffixIntervals (4096 longs = 32 KiB, sufficient for the
+    // default maxIntervalsAfterMerge=1024 + mergeThreshold=256 + sort stack without reallocating)
+    private static final int MAX_RETAINED_TIME_SUFFIX_CAPACITY = 4096;
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
+    // Bitmask flags returned by expandDateVariableRange()
+    private static final int RANGE_GLOBAL_TZ_USED = 1;
+    private static final int RANGE_SUFFIX_TIME_USED = 2;
     private static final int SATURDAY = 6;
     private static final int SUNDAY = 7;
     private static final int DAY_FILTER_WEEKEND = (1 << (SATURDAY - 1)) | (1 << (SUNDAY - 1)); // Sat-Sun
@@ -374,6 +380,7 @@ public final class IntervalUtils {
 
             // 3d: Time overrides
             parseSink.clear();
+            final int irTimeOverridesLo = irList.size();
             if (timeLo < timeHi) {
                 final boolean hasDurationForTime = durationSemicolon >= 0 && (isBareVar || exchangeSchedule == null);
                 timeOverrideCount = compileTimeOverrides(
@@ -392,8 +399,8 @@ public final class IntervalUtils {
             irElementsLo = irList.size();
             elemCount = compileElements(
                     timestampDriver, configuration, effectiveSeq,
-                    elemListLo, elemListHi, isBareVar,
-                    timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                    elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
+                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                     position, irList, parseSink, tmp, !isOwnExtentCalendarList
             );
@@ -638,6 +645,16 @@ public final class IntervalUtils {
     @TestOnly
     public static long getStaticOwnExtentMergeIntervalCountForTesting() {
         return staticOwnExtentMergeIntervalCount;
+    }
+
+    /**
+     * Returns the backing capacity (in longs) of the current thread/fiber's {@code tlTimeSuffixIntervals}
+     * scratch list, for tests asserting that time suffix validation never permanently retains oversized
+     * buffers.
+     */
+    @TestOnly
+    public static int getTimeSuffixIntervalsCapacityForTesting() {
+        return tlTimeSuffixIntervals.get().capacity();
     }
 
     public static TimestampDriver getTimestampDriverByIntervalType(int intervalType) {
@@ -2592,8 +2609,10 @@ public final class IntervalUtils {
             int elemListLo,
             int elemListHi,
             boolean isBareVar,
+            boolean isBoundOnlyTimeList,
             int timeLo,
             int timeHi,
+            int irTimeOverridesLo,
             int timeOverrideCount,
             int tzMarkerPos,
             int durationSemicolon,
@@ -2610,9 +2629,53 @@ public final class IntervalUtils {
             boolean isStaticCapChecked
     ) throws SqlException {
         if (isBareVar) {
-            return compileBareVarElement(
-                    timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList
-            ) ? 1 : -1;
+            final int elementLo = irList.size();
+            if (!compileBareVarElement(timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList)) {
+                return -1;
+            }
+            if (!isBoundOnlyTimeList && timeOverrideCount > configuration.getSqlIntervalMaxIntervalsAfterMerge()) {
+                // A point-in-time element or range ignores the time overrides when its IR runs,
+                // while parseTickExpr() still enforces the interval cap on the time suffix. Check
+                // the merged override count here so bare literals match bind variables and
+                // bracketed lists without rejecting >cap overlapping duplicates that merge below it.
+                final long firstWord = irList.getQuick(elementLo);
+                final boolean isRange = irList.size() - elementLo > 1;
+                final boolean isPointInTime = !DateVariableExpr.isDayLevel(firstWord)
+                        && (!isRange || !DateVariableExpr.isDayLevel(irList.getQuick(elementLo + 1)));
+                if (isPointInTime) {
+                    // Only merge in local/fixed-offset coordinates when all slots share the same
+                    // simple zone representation and there is no named list timezone (DST rules).
+                    // Otherwise fall back to parseTickExpr(), where validateTimeSuffix() evaluates
+                    // exact timezone conversions on the date and enforces the cap.
+                    if (tzRules != null) {
+                        return -1;
+                    }
+                    final long firstZoneMatch = irList.getQuick(irTimeOverridesLo + 2);
+                    if (firstZoneMatch != Long.MIN_VALUE && firstZoneMatch != Long.MAX_VALUE) {
+                        return -1;
+                    }
+                    for (int j = 1; j < timeOverrideCount; j++) {
+                        if (irList.getQuick(irTimeOverridesLo + j * 3 + 2) != firstZoneMatch) {
+                            return -1;
+                        }
+                    }
+                    tmp.clear();
+                    try {
+                        for (int j = 0; j < timeOverrideCount; j++) {
+                            final int slot = irTimeOverridesLo + j * 3;
+                            final long offset = irList.getQuick(slot);
+                            tmp.add(offset, offset + irList.getQuick(slot + 1));
+                        }
+                        mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
+                    } finally {
+                        tmp.clear();
+                        if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
+                            tlCompileTmp.removeAndFree();
+                        }
+                    }
+                }
+            }
+            return 1;
         }
         return compileBracketListElements(
                 timestampDriver, configuration, effectiveSeq,
@@ -3736,409 +3799,492 @@ public final class IntervalUtils {
         // Parse comma-separated date elements, respecting nested brackets
         int elementStart = contentStart;
         boolean globalTzUsed = false;
+        // Whether the date list contains any day element that can consume the list's time suffix:
+        // -1 = unchecked, 0 = no day element (validate inline per distinct date), 1 = has a day
+        // element (skip inline validation and only validate at the end if every day element turns
+        // out empty, e.g., a weekend business-day range).
+        int listHasDayElement = -1;
+        boolean suffixTimeUsed = false;
+        // Pooled sink lazily acquired either to deduplicate inline validateTimeSuffix() calls on
+        // repeated dates (listHasDayElement == 0) or to record the first point-in-time element's
+        // date for deferred validation if all day elements add no days (listHasDayElement == 1).
+        StringSink timeSuffixDateSink = null;
 
-        for (int i = contentStart; i <= contentEnd; i++) {
-            char c = i < contentEnd ? seq.charAt(i) : ','; // Treat end as virtual comma
+        try {
+            for (int i = contentStart; i <= contentEnd; i++) {
+                char c = i < contentEnd ? seq.charAt(i) : ','; // Treat end as virtual comma
 
-            if (c == '[') {
-                depth++;
-            } else if (c == ']') {
-                depth--;
-            } else if (c == ',' && depth == 0) {
-                // Found element boundary
-                int elementEnd = i;
+                if (c == '[') {
+                    depth++;
+                } else if (c == ']') {
+                    depth--;
+                } else if (c == ',' && depth == 0) {
+                    // Found element boundary
+                    int elementEnd = i;
 
-                // Trim whitespace from element
-                while (elementStart < elementEnd && Chars.isAsciiWhitespace(seq.charAt(elementStart))) {
-                    elementStart++;
-                }
-                while (elementEnd > elementStart && Chars.isAsciiWhitespace(seq.charAt(elementEnd - 1))) {
-                    elementEnd--;
-                }
-
-                if (elementStart >= elementEnd) {
-                    throw SqlException.$(errorPos, "Empty element in date list");
-                }
-
-                // Check if element starts with '$' (date variable expression)
-                // Date variables like $today, $now, $yesterday, $tomorrow, $today+3bd
-                // The expression ends at '@' (timezone), '#' (day filter), or element end
-                CharSequence elementSeq = seq;
-                int resolvedElementStart = elementStart;
-                int resolvedElementEnd = elementEnd;
-
-                if (seq.charAt(elementStart) == '$') {
-                    if ((checks & TICK_CHECK_NO_DATE_VARIABLES) != 0
-                            && DateExpressionEvaluator.containsDateVariable(seq, elementStart, elementEnd)) {
-                        final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, elementStart, elementEnd);
-                        throw SqlException.$(errorPos, "non-deterministic date variable cannot be used here: ")
-                                .put(dateVar != null ? dateVar : "$now");
+                    // Trim whitespace from element
+                    while (elementStart < elementEnd && Chars.isAsciiWhitespace(seq.charAt(elementStart))) {
+                        elementStart++;
                     }
-                    // Check for range operator (..) in element - e.g., "$today..$today+5d"
-                    int rangeOpPos = findRangeOperator(seq, elementStart, elementEnd);
-
-                    if (rangeOpPos >= 0) {
-                        // Handle date variable range - expand into multiple dates
-                        globalTzUsed |= expandDateVariableRange(
-                                timestampDriver,
-                                configuration,
-                                checks,
-                                seq,
-                                elementStart,
-                                elementEnd,
-                                rangeOpPos,
-                                lim,
-                                suffixStart,
-                                suffixTimeEnd,
-                                globalTzMarker,
-                                globalTzLo,
-                                globalTzHi,
-                                dayFilterMask,
-                                nowTimestamp,
-                                errorPos,
-                                out,
-                                sink,
-                                outSizeBeforeExpansion,
-                                mergeRange,
-                                isDurationAfterCalendar
-                        );
-                        elementStart = i + 1;
-                        continue;
+                    while (elementEnd > elementStart && Chars.isAsciiWhitespace(seq.charAt(elementEnd - 1))) {
+                        elementEnd--;
                     }
 
-                    // Find where the date expression ends
-                    int exprEnd = elementEnd;
-                    for (int j = elementStart; j < elementEnd; j++) {
-                        char ec = seq.charAt(j);
-                        if (ec == '@' || ec == '#') {
-                            exprEnd = j;
-                            break;
+                    if (elementStart >= elementEnd) {
+                        throw SqlException.$(errorPos, "Empty element in date list");
+                    }
+
+                    // Check if element starts with '$' (date variable expression)
+                    // Date variables like $today, $now, $yesterday, $tomorrow, $today+3bd
+                    // The expression ends at '@' (timezone), '#' (day filter), or element end
+                    CharSequence elementSeq = seq;
+                    int resolvedElementStart = elementStart;
+                    int resolvedElementEnd = elementEnd;
+
+                    if (seq.charAt(elementStart) == '$') {
+                        if ((checks & TICK_CHECK_NO_DATE_VARIABLES) != 0
+                                && DateExpressionEvaluator.containsDateVariable(seq, elementStart, elementEnd)) {
+                            final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, elementStart, elementEnd);
+                            throw SqlException.$(errorPos, "non-deterministic date variable cannot be used here: ")
+                                    .put(dateVar != null ? dateVar : "$now");
                         }
-                    }
+                        // Check for range operator (..) in element - e.g., "$today..$today+5d"
+                        int rangeOpPos = findRangeOperator(seq, elementStart, elementEnd);
 
-                    // Evaluate the date expression
-                    long resolvedTimestamp = DateExpressionEvaluator.evaluate(
-                            timestampDriver, seq, elementStart, exprEnd, nowTimestamp, errorPos
-                    );
-
-                    // The expression, not its value, decides whether the element is a whole day or a
-                    // point in time, so a point in time that falls exactly on midnight keeps its time
-                    StringSink dateVarSink = tlDateVarSink.get();
-                    dateVarSink.clear();
-                    if (DateVariableExpr.isDayLevel(DateVariableExpr.parseEncoded(seq, elementStart, exprEnd, errorPos))) {
-                        // $today, $yesterday, $tomorrow, optionally shifted by whole days - format as date only
-                        appendDate(timestampDriver, resolvedTimestamp, dateVarSink);
-                    } else {
-                        // $now, or a shift below a day - format with full datetime, timezone suffix still applies
-                        appendDateTime(timestampDriver, resolvedTimestamp, dateVarSink);
-                    }
-
-                    // Append any suffix (timezone/day filter) from the original element
-                    if (exprEnd < elementEnd) {
-                        dateVarSink.put(seq, exprEnd, elementEnd);
-                    }
-
-                    elementSeq = dateVarSink;
-                    resolvedElementStart = 0;
-                    resolvedElementEnd = dateVarSink.length();
-                }
-
-                // Check for per-element day filter (e.g., "2024-01-01#Mon")
-                // Order is: date@timezone#dayFilter, so find # first, then @ before it
-                int elemDayFilterMarker = -1;
-                for (int j = resolvedElementStart; j < resolvedElementEnd; j++) {
-                    if (elementSeq.charAt(j) == '#') {
-                        elemDayFilterMarker = j;
-                        break;
-                    }
-                }
-
-                int elemDayFilterMask = 0;
-                LongList elemExchangeSchedule = null;
-                int effectiveElementEndForTz = resolvedElementEnd;
-                if (elemDayFilterMarker >= 0) {
-                    // First try to look up as tick calendar
-                    elemExchangeSchedule = getExchangeSchedule(configuration, elementSeq, elemDayFilterMarker + 1, resolvedElementEnd);
-                    if (elemExchangeSchedule == null) {
-                        // Not an tick calendar, parse as day filter
-                        elemDayFilterMask = parseDayFilter(elementSeq, elemDayFilterMarker + 1, resolvedElementEnd, errorPos);
-                    }
-                    effectiveElementEndForTz = elemDayFilterMarker;
-                }
-
-                // Check if element has per-date timezone (e.g., "2024-01-01@Europe/London")
-                // Look for @ only before the day filter marker (if present)
-                int elemTzMarker = findTimezoneMarker(elementSeq, resolvedElementStart, effectiveElementEndForTz);
-                int elemTzLo;
-                int elemTzHi;
-                int effectiveElementEnd = effectiveElementEndForTz;
-
-                // Determine which timezone to use: per-element takes precedence over global
-                // Track both the timezone bounds and the sequence they reference
-                int activeTzLo = -1;
-                int activeTzHi = -1;
-                CharSequence activeTzSeq = seq;
-
-                if (elemTzMarker >= 0) {
-                    // Per-element timezone
-                    elemTzLo = elemTzMarker + 1;
-                    elemTzHi = effectiveElementEndForTz;
-                    effectiveElementEnd = elemTzMarker;
-                    activeTzLo = elemTzLo;
-                    activeTzHi = elemTzHi;
-                    activeTzSeq = elementSeq;
-                } else if (globalTzMarker >= 0) {
-                    // Use global timezone from suffix
-                    activeTzLo = globalTzLo;
-                    activeTzHi = globalTzHi;
-                }
-
-                // Determine which day filter to use: per-element takes precedence over global
-                int activeDayFilterMask = elemDayFilterMask != 0 ? elemDayFilterMask : dayFilterMask;
-                // Per-element exchange schedule (no global fallback here - global is applied after expandDateList)
-                LongList activeExchangeSchedule = elemExchangeSchedule;
-                // the dates keep their own extent only under the tick calendar of the list, whose
-                // '#' the parser strips, so the element has no tick calendar of its own
-                assert !isDurationAfterCalendar || activeExchangeSchedule == null;
-
-                // Remember output size before parsing this element
-                int outSizeBeforeElement = out.size();
-
-                // Check if element already has a time component (contains 'T' followed by digit)
-                int elementTimeStart = -1;
-                for (int j = resolvedElementStart; j < effectiveElementEnd - 1; j++) {
-                    char ec = elementSeq.charAt(j);
-                    if (ec == 'T' && Chars.isAsciiDigit(elementSeq.charAt(j + 1))) {
-                        elementTimeStart = j;
-                        break;
-                    }
-                }
-                boolean elementHasTime = elementTimeStart >= 0;
-                if (elementHasTime && suffixStart < suffixTimeEnd) {
-                    // The element keeps its own time and skips the time part of the list below. That
-                    // time part still fails it as it fails a day, on the date of the element, before
-                    // the text after the first ';' does.
-                    validateTimeSuffix(timestampDriver, configuration, elementSeq, resolvedElementStart, elementTimeStart, seq, suffixStart, suffixTimeEnd, errorPos);
-                }
-
-                // When the element is an imprecise date (month or year level) and
-                // the suffix adds a time component or there is a day filter with
-                // duration, rewrite the element to include day-level bracket
-                // expansion so the existing bracket machinery produces valid
-                // YYYY-MM-DD dates. Without expansion, parseRange collapses
-                // a month+duration to a single interval from the month start.
-                boolean hasSuffixTime = !elementHasTime
-                        && suffixStart < lim
-                        && seq.charAt(suffixStart) == 'T'
-                        && suffixStart + 1 < lim
-                        && (Chars.isAsciiDigit(seq.charAt(suffixStart + 1)) || seq.charAt(suffixStart + 1) == '[');
-                boolean hasDuration = !elementHasTime
-                        && globalDurationSemicolon >= 0;
-                if ((hasSuffixTime || hasDuration)
-                        && !hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd)) {
-                    int hyphenCount = 0;
-                    int firstHyphenPos = -1;
-                    boolean elemHasBrackets = false;
-                    for (int j = resolvedElementStart; j < effectiveElementEnd; j++) {
-                        char ch = elementSeq.charAt(j);
-                        if (ch == '-' && firstHyphenPos < 0) {
-                            firstHyphenPos = j;
-                            hyphenCount++;
-                        } else if (ch == '-') {
-                            hyphenCount++;
-                        } else if (ch == '[') {
-                            elemHasBrackets = true;
-                        }
-                    }
-                    if (!elemHasBrackets) {
-                        // Rewrite imprecise date to include day-level brackets.
-                        // tlDateVarSink is safe to reuse here: the $variable branch
-                        // (which also uses tlDateVarSink) always produces day-precision
-                        // dates via appendDate(), so hasDatePrecision() returns true
-                        // and this block is never reached for $variable elements.
-                        StringSink rewriteSink = tlDateVarSink.get();
-                        rewriteSink.clear();
-                        if (hyphenCount == 1 && firstHyphenPos > resolvedElementStart) {
-                            // Month-level YYYY-MM: append -[01..DD]
-                            long packed = parseMonthLevelDate(elementSeq, resolvedElementStart, effectiveElementEnd);
-                            if (packed < 0) {
-                                throw SqlException.$(errorPos, "Invalid date: ").put(elementSeq, resolvedElementStart, effectiveElementEnd);
+                        if (rangeOpPos >= 0) {
+                            if (suffixStart < suffixTimeEnd && !suffixTimeUsed) {
+                                if (isDayElementCandidate(seq, elementStart, elementEnd)) {
+                                    listHasDayElement = 1;
+                                } else {
+                                    if (listHasDayElement < 0) {
+                                        listHasDayElement = hasDayElementInDateList(seq, contentStart, contentEnd) ? 1 : 0;
+                                    }
+                                    if (timeSuffixDateSink == null) {
+                                        timeSuffixDateSink = tlExpansionSinks.get().next();
+                                    }
+                                }
                             }
-                            int lastDay = (int) (packed & 0xFF);
-                            rewriteSink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
-                            rewriteSink.put("-[01..");
-                            appendPaddedInt(rewriteSink, lastDay, 2);
-                            rewriteSink.put(']');
-                        } else if (hyphenCount == 0) {
-                            // Year-level YYYY: append -[01..12] so bracket expansion
-                            // produces month-level dates, which then trigger per-month
-                            // day expansion via expandImpreciseDateInBracket.
-                            rewriteSink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
-                            rewriteSink.put("-[01..12]");
+                            // Handle date variable range - expand into multiple dates
+                            int rangeFlags = expandDateVariableRange(
+                                    timestampDriver,
+                                    configuration,
+                                    checks,
+                                    seq,
+                                    elementStart,
+                                    elementEnd,
+                                    rangeOpPos,
+                                    lim,
+                                    suffixStart,
+                                    suffixTimeEnd,
+                                    globalTzMarker,
+                                    globalTzLo,
+                                    globalTzHi,
+                                    dayFilterMask,
+                                    nowTimestamp,
+                                    errorPos,
+                                    out,
+                                    sink,
+                                    outSizeBeforeExpansion,
+                                    mergeRange,
+                                    isDurationAfterCalendar,
+                                    !suffixTimeUsed && listHasDayElement == 0,
+                                    timeSuffixDateSink
+                            );
+                            globalTzUsed |= (rangeFlags & RANGE_GLOBAL_TZ_USED) != 0;
+                            suffixTimeUsed |= (rangeFlags & RANGE_SUFFIX_TIME_USED) != 0;
+                            elementStart = i + 1;
+                            continue;
                         }
-                        if (!rewriteSink.isEmpty()) {
-                            elementSeq = rewriteSink;
-                            resolvedElementStart = 0;
-                            effectiveElementEnd = rewriteSink.length();
-                        }
-                    }
-                }
 
-                // Build the full interval string: element (without tz) + suffix (without tz)
-                // When tick calendar filter is present, exclude duration from parsing
-                // (duration will be applied after the tick calendar filter)
-                sink.clear();
-                sink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
-
-                // If element already has time, skip the time part of suffix but include duration
-                int effectiveSuffixStart = elementHasTime ? suffixTimeEnd : suffixStart;
-
-                // Determine suffix end - exclude duration if tick calendar is active
-                int effectiveSuffixEnd = lim;
-                if (activeExchangeSchedule != null && globalDurationSemicolon >= 0) {
-                    effectiveSuffixEnd = globalDurationSemicolon;
-                }
-
-                if (globalTzMarker >= 0) {
-                    // Add suffix without timezone: part before @
-                    if (effectiveSuffixStart < globalTzMarker) {
-                        sink.put(seq, effectiveSuffixStart, globalTzMarker);
-                    }
-                    // Add part after timezone but before duration end
-                    if (globalTzHi < effectiveSuffixEnd) {
-                        sink.put(seq, globalTzHi, effectiveSuffixEnd);
-                    }
-                } else {
-                    sink.put(seq, effectiveSuffixStart, effectiveSuffixEnd);
-                }
-
-                // Check if the combined string contains brackets that need expansion
-                // This includes brackets in the element part AND in the suffix part
-                boolean hasBrackets = false;
-                int expandedLen = sink.length();
-                for (int j = 0; j < expandedLen; j++) {
-                    if (sink.charAt(j) == '[') {
-                        hasBrackets = true;
-                        break;
-                    }
-                }
-
-                // The day filter, timezone and tick calendar steps of this element. The incremental
-                // merge of the bracket expansion runs them early on the intervals it is about to merge.
-                final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
-                final PendingSteps elementSteps = stepsPool.next();
-                try {
-                    elementSteps.isElement = true;
-                    elementSteps.startAt(outSizeBeforeElement);
-                    elementSteps.isDayFiltered = activeDayFilterMask != 0 && activeExchangeSchedule == null;
-                    elementSteps.dayFilterMask = activeDayFilterMask;
-                    // Only expand to individual days if the element is an imprecise date (year/month)
-                    // Precise dates (with day component) should just be filtered, not expanded
-                    elementSteps.isMultiDayIgnored = hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd);
-                    elementSteps.tzSeq = activeTzSeq;
-                    elementSteps.tzLo = activeTzLo;
-                    elementSteps.tzHi = activeTzHi;
-                    elementSteps.exchangeSchedule = activeExchangeSchedule;
-                    elementSteps.durationSeq = seq;
-                    elementSteps.durationLo = globalDurationSemicolon >= 0 ? globalDurationSemicolon + 1 : -1;
-                    elementSteps.durationLim = lim;
-                    elementSteps.isDurationAfterCalendar = isDurationAfterCalendar;
-                    elementSteps.isAppendedUnion = isAppendedUnion;
-
-                    if (hasBrackets) {
-                        // Element has field expansion brackets - use existing recursive expansion
-                        // Find where semicolon would be in the expanded string
-                        int expandedLim = sink.length();
-                        int dateLim = expandedLim;
-                        for (int j = 0; j < expandedLim; j++) {
-                            char ch = sink.charAt(j);
-                            if (ch == ';') {
-                                // Semicolon always appears after brackets close (in suffix like T[09,14]:30;1h)
-                                dateLim = j;
+                        // Find where the date expression ends
+                        int exprEnd = elementEnd;
+                        for (int j = elementStart; j < elementEnd; j++) {
+                            char ec = seq.charAt(j);
+                            if (ec == '@' || ec == '#') {
+                                exprEnd = j;
                                 break;
                             }
                         }
 
-                        // The time zone, expanding day filter and tick calendar of this element
-                        // convert or filter its intervals only, so an element with any of them merges
-                        // its intervals in a range of its own, whose count the cap bounds. Any other
-                        // element adds its intervals to the merge range of the list, where its merges
-                        // union them with the finished intervals of the earlier elements.
-                        final boolean hasOwnMergeRange = activeTzLo >= 0
-                                || activeExchangeSchedule != null
-                                || (activeDayFilterMask != 0 && !elementSteps.isMultiDayIgnored);
-                        final int listMergedLim = mergeRange.mergedLim;
-                        if (hasOwnMergeRange) {
-                            mergeRange.openMergeRange(outSizeBeforeElement);
+                        // Evaluate the date expression
+                        long resolvedTimestamp = DateExpressionEvaluator.evaluate(
+                                timestampDriver, seq, elementStart, exprEnd, nowTimestamp, errorPos
+                        );
+
+                        // The expression, not its value, decides whether the element is a whole day or a
+                        // point in time, so a point in time that falls exactly on midnight keeps its time
+                        StringSink dateVarSink = tlDateVarSink.get();
+                        dateVarSink.clear();
+                        if (DateVariableExpr.isDayLevel(DateVariableExpr.parseEncoded(seq, elementStart, exprEnd, errorPos))) {
+                            // $today, $yesterday, $tomorrow, optionally shifted by whole days - format as date only
+                            appendDate(timestampDriver, resolvedTimestamp, dateVarSink);
+                        } else {
+                            // $now, or a shift below a day - format with full datetime, timezone suffix still applies
+                            appendDateTime(timestampDriver, resolvedTimestamp, dateVarSink);
                         }
-                        final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
-                        final StringSink expansionSink = sinks.next();
-                        final boolean hadTimeListBracket;
-                        try {
-                            hadTimeListBracket = expandBracketsRecursive(
-                                    timestampDriver,
-                                    configuration,
-                                    checks,
-                                    sink,
-                                    0,
-                                    dateLim,
-                                    sink.length(),
-                                    errorPos,
-                                    out,
-                                    expansionSink,
-                                    0,
-                                    mergeRange,
-                                    elementSteps,
-                                    activeTzSeq,   // tzSeq - for time list TZ fallback
-                                    activeTzLo,    // tzLo
-                                    activeTzHi     // tzHi
-                            );
-                        } finally {
-                            sinks.release(expansionSink);
-                            if (hasOwnMergeRange) {
-                                mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim);
+
+                        // Append any suffix (timezone/day filter) from the original element
+                        if (exprEnd < elementEnd) {
+                            dateVarSink.put(seq, exprEnd, elementEnd);
+                        }
+
+                        elementSeq = dateVarSink;
+                        resolvedElementStart = 0;
+                        resolvedElementEnd = dateVarSink.length();
+                    }
+
+                    // Check for per-element day filter (e.g., "2024-01-01#Mon")
+                    // Order is: date@timezone#dayFilter, so find # first, then @ before it
+                    int elemDayFilterMarker = -1;
+                    for (int j = resolvedElementStart; j < resolvedElementEnd; j++) {
+                        if (elementSeq.charAt(j) == '#') {
+                            elemDayFilterMarker = j;
+                            break;
+                        }
+                    }
+
+                    int elemDayFilterMask = 0;
+                    LongList elemExchangeSchedule = null;
+                    int effectiveElementEndForTz = resolvedElementEnd;
+                    if (elemDayFilterMarker >= 0) {
+                        // First try to look up as tick calendar
+                        elemExchangeSchedule = getExchangeSchedule(configuration, elementSeq, elemDayFilterMarker + 1, resolvedElementEnd);
+                        if (elemExchangeSchedule == null) {
+                            // Not an tick calendar, parse as day filter
+                            elemDayFilterMask = parseDayFilter(elementSeq, elemDayFilterMarker + 1, resolvedElementEnd, errorPos);
+                        }
+                        effectiveElementEndForTz = elemDayFilterMarker;
+                    }
+
+                    // Check if element has per-date timezone (e.g., "2024-01-01@Europe/London")
+                    // Look for @ only before the day filter marker (if present)
+                    int elemTzMarker = findTimezoneMarker(elementSeq, resolvedElementStart, effectiveElementEndForTz);
+                    int elemTzLo;
+                    int elemTzHi;
+                    int effectiveElementEnd = effectiveElementEndForTz;
+
+                    // Determine which timezone to use: per-element takes precedence over global
+                    // Track both the timezone bounds and the sequence they reference
+                    int activeTzLo = -1;
+                    int activeTzHi = -1;
+                    CharSequence activeTzSeq = seq;
+
+                    if (elemTzMarker >= 0) {
+                        // Per-element timezone
+                        elemTzLo = elemTzMarker + 1;
+                        elemTzHi = effectiveElementEndForTz;
+                        effectiveElementEnd = elemTzMarker;
+                        activeTzLo = elemTzLo;
+                        activeTzHi = elemTzHi;
+                        activeTzSeq = elementSeq;
+                    } else if (globalTzMarker >= 0) {
+                        // Use global timezone from suffix
+                        activeTzLo = globalTzLo;
+                        activeTzHi = globalTzHi;
+                    }
+
+                    // Determine which day filter to use: per-element takes precedence over global
+                    int activeDayFilterMask = elemDayFilterMask != 0 ? elemDayFilterMask : dayFilterMask;
+                    // Per-element exchange schedule (no global fallback here - global is applied after expandDateList)
+                    LongList activeExchangeSchedule = elemExchangeSchedule;
+                    // the dates keep their own extent only under the tick calendar of the list, whose
+                    // '#' the parser strips, so the element has no tick calendar of its own
+                    assert !isDurationAfterCalendar || activeExchangeSchedule == null;
+
+                    // Remember output size before parsing this element
+                    int outSizeBeforeElement = out.size();
+
+                    // Check if element already has a time component (contains 'T' followed by digit)
+                    int elementTimeStart = -1;
+                    for (int j = resolvedElementStart; j < effectiveElementEnd - 1; j++) {
+                        char ec = elementSeq.charAt(j);
+                        if (ec == 'T' && Chars.isAsciiDigit(elementSeq.charAt(j + 1))) {
+                            elementTimeStart = j;
+                            break;
+                        }
+                    }
+                    boolean elementHasTime = elementTimeStart >= 0;
+                    if (suffixStart < suffixTimeEnd) {
+                        if (!elementHasTime) {
+                            suffixTimeUsed = true;
+                        } else if (!suffixTimeUsed) {
+                            if (listHasDayElement < 0) {
+                                listHasDayElement = hasDayElementInDateList(seq, contentStart, contentEnd) ? 1 : 0;
+                            }
+                            if (listHasDayElement == 0) {
+                                // The element keeps its own time and skips the time part of the list below.
+                                // When no day element in the list consumes the time part, validate it here
+                                // (once per distinct date) as a day would, before the text after ';'.
+                                if (timeSuffixDateSink == null
+                                        || !Chars.equals(elementSeq, resolvedElementStart, elementTimeStart, timeSuffixDateSink, 0, timeSuffixDateSink.length())) {
+                                    validateTimeSuffix(
+                                            timestampDriver,
+                                            configuration,
+                                            checks,
+                                            elementSeq,
+                                            resolvedElementStart,
+                                            elementTimeStart,
+                                            seq,
+                                            suffixStart,
+                                            suffixTimeEnd,
+                                            errorPos
+                                    );
+                                    if (timeSuffixDateSink == null) {
+                                        timeSuffixDateSink = tlExpansionSinks.get().next();
+                                    } else {
+                                        timeSuffixDateSink.clear();
+                                    }
+                                    timeSuffixDateSink.put(elementSeq, resolvedElementStart, elementTimeStart);
+                                }
+                            } else if (timeSuffixDateSink == null) {
+                                // A day element exists in the list and is expected to consume the time
+                                // suffix; record this date in case every day element turns out empty.
+                                timeSuffixDateSink = tlExpansionSinks.get().next();
+                                timeSuffixDateSink.put(elementSeq, resolvedElementStart, elementTimeStart);
                             }
                         }
-                        // Time list brackets have run the day filter and TZ of the element on their
-                        // slots, and marked the element so that its steps skip them
-                        assert elementSteps.hasTimeList == hadTimeListBracket;
-                    } else {
-                        // No brackets - parse directly
-                        parseExpandedInterval(timestampDriver, sink, errorPos, out, isDurationAfterCalendar);
                     }
 
-                    // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
-                    // filter AFTER it (intersects with UTC trading hours)
-                    applyPendingSteps(timestampDriver, configuration, out, elementSteps, errorPos);
-                    if (elemTzMarker >= 0) {
-                        if (!elementSteps.isTzUsed) {
-                            // Every time-list slot carried its own timezone and skipped the element's;
-                            // validate the shadowed element timezone.
-                            applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), elementSteps.tzSeq, elementSteps.tzLo, elementSteps.tzHi, errorPos);
+                    // When the element is an imprecise date (month or year level) and
+                    // the suffix adds a time component or there is a day filter with
+                    // duration, rewrite the element to include day-level bracket
+                    // expansion so the existing bracket machinery produces valid
+                    // YYYY-MM-DD dates. Without expansion, parseRange collapses
+                    // a month+duration to a single interval from the month start.
+                    boolean hasSuffixTime = !elementHasTime
+                            && suffixStart < lim
+                            && seq.charAt(suffixStart) == 'T'
+                            && suffixStart + 1 < lim
+                            && (Chars.isAsciiDigit(seq.charAt(suffixStart + 1)) || seq.charAt(suffixStart + 1) == '[');
+                    boolean hasDuration = !elementHasTime
+                            && globalDurationSemicolon >= 0;
+                    if ((hasSuffixTime || hasDuration)
+                            && !hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd)) {
+                        int hyphenCount = 0;
+                        int firstHyphenPos = -1;
+                        boolean elemHasBrackets = false;
+                        for (int j = resolvedElementStart; j < effectiveElementEnd; j++) {
+                            char ch = elementSeq.charAt(j);
+                            if (ch == '-' && firstHyphenPos < 0) {
+                                firstHyphenPos = j;
+                                hyphenCount++;
+                            } else if (ch == '-') {
+                                hyphenCount++;
+                            } else if (ch == '[') {
+                                elemHasBrackets = true;
+                            }
                         }
-                    } else if (globalTzMarker >= 0) {
-                        globalTzUsed |= elementSteps.isTzUsed;
+                        if (!elemHasBrackets) {
+                            // Rewrite imprecise date to include day-level brackets.
+                            // tlDateVarSink is safe to reuse here: the $variable branch
+                            // (which also uses tlDateVarSink) always produces day-precision
+                            // dates via appendDate(), so hasDatePrecision() returns true
+                            // and this block is never reached for $variable elements.
+                            StringSink rewriteSink = tlDateVarSink.get();
+                            rewriteSink.clear();
+                            if (hyphenCount == 1 && firstHyphenPos > resolvedElementStart) {
+                                // Month-level YYYY-MM: append -[01..DD]
+                                long packed = parseMonthLevelDate(elementSeq, resolvedElementStart, effectiveElementEnd);
+                                if (packed < 0) {
+                                    throw SqlException.$(errorPos, "Invalid date: ").put(elementSeq, resolvedElementStart, effectiveElementEnd);
+                                }
+                                int lastDay = (int) (packed & 0xFF);
+                                rewriteSink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
+                                rewriteSink.put("-[01..");
+                                appendPaddedInt(rewriteSink, lastDay, 2);
+                                rewriteSink.put(']');
+                            } else if (hyphenCount == 0) {
+                                // Year-level YYYY: append -[01..12] so bracket expansion
+                                // produces month-level dates, which then trigger per-month
+                                // day expansion via expandImpreciseDateInBracket.
+                                rewriteSink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
+                                rewriteSink.put("-[01..12]");
+                            }
+                            if (!rewriteSink.isEmpty()) {
+                                elementSeq = rewriteSink;
+                                resolvedElementStart = 0;
+                                effectiveElementEnd = rewriteSink.length();
+                            }
+                        }
                     }
-                } finally {
-                    stepsPool.release(elementSteps);
-                }
 
-                // An element with a merge range of its own unions only its own intervals, and any
-                // element may end below the threshold since the last union of the list, so this check
-                // counts the intervals that the elements added since the last union of the list, after
-                // each element's steps, against the list's merge watermark. The union then joins
-                // finished intervals only.
-                if ((out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
-                    unionRange(configuration, checks, out, isAppendedUnion, mergeRange, errorPos, "Bracket expansion");
-                }
+                    // Build the full interval string: element (without tz) + suffix (without tz)
+                    // When tick calendar filter is present, exclude duration from parsing
+                    // (duration will be applied after the tick calendar filter)
+                    sink.clear();
+                    sink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
 
-                elementStart = i + 1;
+                    // If element already has time, skip the time part of suffix but include duration
+                    int effectiveSuffixStart = elementHasTime ? suffixTimeEnd : suffixStart;
+
+                    // Determine suffix end - exclude duration if tick calendar is active
+                    int effectiveSuffixEnd = lim;
+                    if (activeExchangeSchedule != null && globalDurationSemicolon >= 0) {
+                        effectiveSuffixEnd = globalDurationSemicolon;
+                    }
+
+                    if (globalTzMarker >= 0) {
+                        // Add suffix without timezone: part before @
+                        if (effectiveSuffixStart < globalTzMarker) {
+                            sink.put(seq, effectiveSuffixStart, globalTzMarker);
+                        }
+                        // Add part after timezone but before duration end
+                        if (globalTzHi < effectiveSuffixEnd) {
+                            sink.put(seq, globalTzHi, effectiveSuffixEnd);
+                        }
+                    } else {
+                        sink.put(seq, effectiveSuffixStart, effectiveSuffixEnd);
+                    }
+
+                    // Check if the combined string contains brackets that need expansion
+                    // This includes brackets in the element part AND in the suffix part
+                    boolean hasBrackets = false;
+                    int expandedLen = sink.length();
+                    for (int j = 0; j < expandedLen; j++) {
+                        if (sink.charAt(j) == '[') {
+                            hasBrackets = true;
+                            break;
+                        }
+                    }
+
+                    // The day filter, timezone and tick calendar steps of this element. The incremental
+                    // merge of the bracket expansion runs them early on the intervals it is about to merge.
+                    final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
+                    final PendingSteps elementSteps = stepsPool.next();
+                    try {
+                        elementSteps.isElement = true;
+                        elementSteps.startAt(outSizeBeforeElement);
+                        elementSteps.isDayFiltered = activeDayFilterMask != 0 && activeExchangeSchedule == null;
+                        elementSteps.dayFilterMask = activeDayFilterMask;
+                        // Only expand to individual days if the element is an imprecise date (year/month)
+                        // Precise dates (with day component) should just be filtered, not expanded
+                        elementSteps.isMultiDayIgnored = hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd);
+                        elementSteps.tzSeq = activeTzSeq;
+                        elementSteps.tzLo = activeTzLo;
+                        elementSteps.tzHi = activeTzHi;
+                        elementSteps.exchangeSchedule = activeExchangeSchedule;
+                        elementSteps.durationSeq = seq;
+                        elementSteps.durationLo = globalDurationSemicolon >= 0 ? globalDurationSemicolon + 1 : -1;
+                        elementSteps.durationLim = lim;
+                        elementSteps.isDurationAfterCalendar = isDurationAfterCalendar;
+                        elementSteps.isAppendedUnion = isAppendedUnion;
+
+                        if (hasBrackets) {
+                            // Element has field expansion brackets - use existing recursive expansion
+                            // Find where semicolon would be in the expanded string
+                            int expandedLim = sink.length();
+                            int dateLim = expandedLim;
+                            for (int j = 0; j < expandedLim; j++) {
+                                char ch = sink.charAt(j);
+                                if (ch == ';') {
+                                    // Semicolon always appears after brackets close (in suffix like T[09,14]:30;1h)
+                                    dateLim = j;
+                                    break;
+                                }
+                            }
+
+                            // The time zone, expanding day filter and tick calendar of this element
+                            // convert or filter its intervals only, so an element with any of them merges
+                            // its intervals in a range of its own, whose count the cap bounds. Any other
+                            // element adds its intervals to the merge range of the list, where its merges
+                            // union them with the finished intervals of the earlier elements.
+                            final boolean hasOwnMergeRange = activeTzLo >= 0
+                                    || activeExchangeSchedule != null
+                                    || (activeDayFilterMask != 0 && !elementSteps.isMultiDayIgnored);
+                            final int listMergedLim = mergeRange.mergedLim;
+                            if (hasOwnMergeRange) {
+                                mergeRange.openMergeRange(outSizeBeforeElement);
+                            }
+                            final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
+                            final StringSink expansionSink = sinks.next();
+                            final boolean hadTimeListBracket;
+                            try {
+                                hadTimeListBracket = expandBracketsRecursive(
+                                        timestampDriver,
+                                        configuration,
+                                        checks,
+                                        sink,
+                                        0,
+                                        dateLim,
+                                        sink.length(),
+                                        errorPos,
+                                        out,
+                                        expansionSink,
+                                        0,
+                                        mergeRange,
+                                        elementSteps,
+                                        activeTzSeq,   // tzSeq - for time list TZ fallback
+                                        activeTzLo,    // tzLo
+                                        activeTzHi     // tzHi
+                                );
+                            } finally {
+                                sinks.release(expansionSink);
+                                if (hasOwnMergeRange) {
+                                    mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim);
+                                }
+                            }
+                            // Time list brackets have run the day filter and TZ of the element on their
+                            // slots, and marked the element so that its steps skip them
+                            assert elementSteps.hasTimeList == hadTimeListBracket;
+                        } else {
+                            // No brackets - parse directly
+                            parseExpandedInterval(timestampDriver, sink, errorPos, out, isDurationAfterCalendar);
+                        }
+
+                        // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
+                        // filter AFTER it (intersects with UTC trading hours)
+                        applyPendingSteps(timestampDriver, configuration, out, elementSteps, errorPos);
+                        if (elemTzMarker >= 0) {
+                            if (!elementSteps.isTzUsed) {
+                                // Every time-list slot carried its own timezone and skipped the element's;
+                                // validate the shadowed element timezone.
+                                applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), elementSteps.tzSeq, elementSteps.tzLo, elementSteps.tzHi, errorPos);
+                            }
+                        } else if (globalTzMarker >= 0) {
+                            globalTzUsed |= elementSteps.isTzUsed;
+                        }
+                    } finally {
+                        stepsPool.release(elementSteps);
+                    }
+
+                    // An element with a merge range of its own unions only its own intervals, and any
+                    // element may end below the threshold since the last union of the list, so this check
+                    // counts the intervals that the elements added since the last union of the list, after
+                    // each element's steps, against the list's merge watermark. The union then joins
+                    // finished intervals only.
+                    if ((out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
+                        unionRange(configuration, checks, out, isAppendedUnion, mergeRange, errorPos, "Bracket expansion");
+                    }
+
+                    elementStart = i + 1;
+                }
             }
-        }
-        if (globalTzMarker >= 0 && !globalTzUsed) {
-            // Every element or time-list slot overrode the list timezone (or no element produced
-            // days); validate the shadowed list timezone so an invalid one still fails.
-            applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, globalTzLo, globalTzHi, errorPos);
+            if (suffixStart < suffixTimeEnd && !suffixTimeUsed && listHasDayElement == 1
+                    && timeSuffixDateSink != null && !timeSuffixDateSink.isEmpty()) {
+                // Every day element in the list turned out empty, so nothing consumed the list's time
+                // suffix; validate it now against the deferred point-in-time element's date.
+                validateTimeSuffix(
+                        timestampDriver,
+                        configuration,
+                        checks,
+                        timeSuffixDateSink,
+                        0,
+                        timeSuffixDateSink.length(),
+                        seq,
+                        suffixStart,
+                        suffixTimeEnd,
+                        errorPos
+                );
+            }
+            if (globalTzMarker >= 0 && !globalTzUsed) {
+                // Every element or time-list slot overrode the list timezone (or no element produced
+                // days); validate the shadowed list timezone so an invalid one still fails.
+                applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, globalTzLo, globalTzHi, errorPos);
+            }
+        } finally {
+            if (timeSuffixDateSink != null) {
+                tlExpansionSinks.get().release(timeSuffixDateSink);
+            }
         }
     }
 
@@ -4168,7 +4314,7 @@ public final class IntervalUtils {
      * <p>
      * Consider extracting a shared helper method if this becomes a maintenance burden.
      */
-    private static boolean expandDateVariableRange(
+    private static int expandDateVariableRange(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             int checks,
@@ -4189,7 +4335,9 @@ public final class IntervalUtils {
             StringSink sink,
             int outSizeBeforeExpansion,
             MergeRange mergeRange,
-            boolean isDurationAfterCalendar
+            boolean isDurationAfterCalendar,
+            boolean validatePointInTimeSuffixNow,
+            @Nullable StringSink timeSuffixDateSink
     ) throws SqlException {
         // Find duration semicolon in suffix (for applying duration after tick calendar filter)
         int durationSemicolon = findDurationSemicolon(seq, suffixStart, lim);
@@ -4265,7 +4413,17 @@ public final class IntervalUtils {
             if (suffixStart < suffixTimeEnd) {
                 sink.clear();
                 appendDate(timestampDriver, startTimestamp, sink);
-                validateTimeSuffix(timestampDriver, configuration, sink, 0, sink.length(), seq, suffixStart, suffixTimeEnd, errorPos);
+                if (validatePointInTimeSuffixNow) {
+                    if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty() || !Chars.equals(sink, timeSuffixDateSink)) {
+                        validateTimeSuffix(timestampDriver, configuration, checks, sink, 0, sink.length(), seq, suffixStart, suffixTimeEnd, errorPos);
+                        if (timeSuffixDateSink != null) {
+                            timeSuffixDateSink.clear();
+                            timeSuffixDateSink.put(sink);
+                        }
+                    }
+                } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()) {
+                    timeSuffixDateSink.put(sink);
+                }
             }
             if (durationSemicolon >= 0) {
                 validateDurationSuffix(timestampDriver, seq, durationSemicolon, lim, errorPos);
@@ -4275,7 +4433,7 @@ public final class IntervalUtils {
             // without the range order check, such a range adds no interval, and still fails on a
             // timezone or day filter of its element that does not parse, as a day of it would
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, startDay, errorPos, out, sink);
-            return false;
+            return 0;
         }
 
         if (isPointInTimeRange) {
@@ -4337,7 +4495,7 @@ public final class IntervalUtils {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
                         durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
             }
-            return elemTzMarker < 0 && globalTzMarker >= 0;
+            return elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0;
         }
 
         // Day-based range: iterate from start to end by days. When one endpoint is a point in time,
@@ -4592,7 +4750,11 @@ public final class IntervalUtils {
             // timezone or day filter of its element that does not parse, as a day of it would
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, false, startTimestamp, errorPos, out, sink);
         }
-        return rangeGlobalTzUsed;
+        int flags = rangeGlobalTzUsed ? RANGE_GLOBAL_TZ_USED : 0;
+        if (hasDay) {
+            flags |= RANGE_SUFFIX_TIME_USED;
+        }
+        return flags;
     }
 
     /**
@@ -5189,6 +5351,38 @@ public final class IntervalUtils {
         return false;
     }
 
+    /**
+     * Returns whether any element in the date list {@code seq[contentStart, contentEnd)} is a day
+     * element (a static date without a time component, a day-level date variable, or a date
+     * variable range with at least one day-level endpoint) that can consume the list's time suffix.
+     */
+    private static boolean hasDayElementInDateList(CharSequence seq, int contentStart, int contentEnd) {
+        int depth = 0;
+        int elemStart = contentStart;
+        for (int i = contentStart; i <= contentEnd; i++) {
+            char c = i < contentEnd ? seq.charAt(i) : ',';
+            if (c == '[') {
+                depth++;
+            } else if (c == ']') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                int s = elemStart;
+                int e = i;
+                while (s < e && Chars.isAsciiWhitespace(seq.charAt(s))) {
+                    s++;
+                }
+                while (e > s && Chars.isAsciiWhitespace(seq.charAt(e - 1))) {
+                    e--;
+                }
+                if (s < e && isDayElementCandidate(seq, s, e)) {
+                    return true;
+                }
+                elemStart = i + 1;
+            }
+        }
+        return false;
+    }
+
     // a 'T' that starts a time part, see DateExpressionEvaluator.isTimeSuffixStart(), as in
     // 2024-01-05T09:00 or 2024-01T[09:00,10:00]
     private static boolean hasTimePart(CharSequence seq, int lo, int hi) {
@@ -5403,6 +5597,153 @@ public final class IntervalUtils {
             if (s.isElement) {
                 return s.isDayFiltered && s.isMultiDayIgnored;
             }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a trimmed date-list element {@code seq[elemStart, elemEnd)} can consume a
+     * list-level time suffix (i.e. does not carry its own time component). Does not throw on
+     * malformed syntax.
+     */
+    private static boolean isDayElementCandidate(CharSequence seq, int elemStart, int elemEnd) {
+        if (seq.charAt(elemStart) == '$') {
+            int rangeOpPos = findRangeOperator(seq, elemStart, elemEnd);
+            if (rangeOpPos >= 0) {
+                int rangeEnd = elemEnd;
+                for (int j = rangeOpPos + 2; j < elemEnd; j++) {
+                    char ec = seq.charAt(j);
+                    if (ec == '@' || ec == '#') {
+                        rangeEnd = j;
+                        break;
+                    }
+                }
+                int startHi = rangeOpPos;
+                while (startHi > elemStart && Chars.isAsciiWhitespace(seq.charAt(startHi - 1))) {
+                    startHi--;
+                }
+                int endLo = rangeOpPos + 2;
+                int endHi = rangeEnd;
+                while (endLo < endHi && Chars.isAsciiWhitespace(seq.charAt(endLo))) {
+                    endLo++;
+                }
+                while (endHi > endLo && Chars.isAsciiWhitespace(seq.charAt(endHi - 1))) {
+                    endHi--;
+                }
+                return isDayLevelDateVarExpr(seq, elemStart, startHi) || isDayLevelDateVarExpr(seq, endLo, endHi);
+            }
+            int exprEnd = elemEnd;
+            for (int j = elemStart; j < elemEnd; j++) {
+                char ec = seq.charAt(j);
+                if (ec == '@' || ec == '#') {
+                    exprEnd = j;
+                    break;
+                }
+            }
+            while (exprEnd > elemStart && Chars.isAsciiWhitespace(seq.charAt(exprEnd - 1))) {
+                exprEnd--;
+            }
+            return isDayLevelDateVarExpr(seq, elemStart, exprEnd);
+        }
+        int effEnd = elemEnd;
+        for (int j = elemStart; j < elemEnd; j++) {
+            if (seq.charAt(j) == '#') {
+                effEnd = j;
+                break;
+            }
+        }
+        int tzMarker = findTimezoneMarker(seq, elemStart, effEnd);
+        if (tzMarker >= 0) {
+            effEnd = tzMarker;
+        }
+        for (int j = elemStart; j < effEnd - 1; j++) {
+            if (seq.charAt(j) == 'T' && Chars.isAsciiDigit(seq.charAt(j + 1))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Non-throwing counterpart of {@link DateVariableExpr#isDayLevel(long)} for pre-scanning
+     * date-list elements.
+     */
+    private static boolean isDayLevelDateVarExpr(CharSequence seq, int lo, int hi) {
+        if (lo >= hi || seq.charAt(lo) != '$') {
+            return false;
+        }
+        int varEnd = lo + 1;
+        for (; varEnd < hi; varEnd++) {
+            char c = seq.charAt(varEnd);
+            if (c == ' ' || c == '+' || c == '-') {
+                break;
+            }
+        }
+        int varStart = lo + 1;
+        int varLen = varEnd - varStart;
+        boolean isDayVar = false;
+        if (varLen == 5) {
+            isDayVar = (seq.charAt(varStart) | 32) == 't'
+                    && (seq.charAt(varStart + 1) | 32) == 'o'
+                    && (seq.charAt(varStart + 2) | 32) == 'd'
+                    && (seq.charAt(varStart + 3) | 32) == 'a'
+                    && (seq.charAt(varStart + 4) | 32) == 'y';
+        } else if (varLen == 8) {
+            isDayVar = (seq.charAt(varStart) | 32) == 't'
+                    && (seq.charAt(varStart + 1) | 32) == 'o'
+                    && (seq.charAt(varStart + 2) | 32) == 'm'
+                    && (seq.charAt(varStart + 3) | 32) == 'o'
+                    && (seq.charAt(varStart + 4) | 32) == 'r'
+                    && (seq.charAt(varStart + 5) | 32) == 'r'
+                    && (seq.charAt(varStart + 6) | 32) == 'o'
+                    && (seq.charAt(varStart + 7) | 32) == 'w';
+        } else if (varLen == 9) {
+            isDayVar = (seq.charAt(varStart) | 32) == 'y'
+                    && (seq.charAt(varStart + 1) | 32) == 'e'
+                    && (seq.charAt(varStart + 2) | 32) == 's'
+                    && (seq.charAt(varStart + 3) | 32) == 't'
+                    && (seq.charAt(varStart + 4) | 32) == 'e'
+                    && (seq.charAt(varStart + 5) | 32) == 'r'
+                    && (seq.charAt(varStart + 6) | 32) == 'd'
+                    && (seq.charAt(varStart + 7) | 32) == 'a'
+                    && (seq.charAt(varStart + 8) | 32) == 'y';
+        }
+        if (!isDayVar) {
+            return false;
+        }
+        int opPos = varEnd;
+        while (opPos < hi && seq.charAt(opPos) == ' ') {
+            opPos++;
+        }
+        if (opPos >= hi) {
+            return true;
+        }
+        char op = seq.charAt(opPos);
+        if (op != '+' && op != '-') {
+            return false;
+        }
+        int offsetStart = opPos + 1;
+        while (offsetStart < hi && seq.charAt(offsetStart) == ' ') {
+            offsetStart++;
+        }
+        int numEnd = offsetStart;
+        while (numEnd < hi && (seq.charAt(numEnd) == '_' || Chars.isAsciiDigit(seq.charAt(numEnd)))) {
+            numEnd++;
+        }
+        if (numEnd == offsetStart) {
+            return false;
+        }
+        int unitStart = numEnd;
+        while (unitStart < hi && seq.charAt(unitStart) == ' ') {
+            unitStart++;
+        }
+        int remaining = hi - unitStart;
+        if (remaining == 2) {
+            return (seq.charAt(unitStart) | 32) == 'b' && (seq.charAt(unitStart + 1) | 32) == 'd';
+        }
+        if (remaining == 1) {
+            char u = seq.charAt(unitStart);
+            return u == 'd' || u == 'D' || u == 'w' || u == 'M' || u == 'y';
         }
         return false;
     }
@@ -6104,14 +6445,14 @@ public final class IntervalUtils {
      * day fails on it, for an element that keeps a time of its own and so ignores that time part: a
      * point in time, a range between two points in time, or a date with a time. It parses the date
      * {@code date[dateLo, dateHi)} followed by the time part the way {@link #expandDateList} parses a
-     * day of the list with it, with the same errors, into a list that it then drops, so it appends
-     * nothing to the intervals of the caller. The timezone and the text after the first ';' of the
-     * list are not part of the time part, and the time part adds no interval, so the interval limit
-     * does not apply.
+     * day of the list with it, with the same errors and interval limit checks, into a scratch list
+     * that it then drops, so it appends nothing to the intervals of the caller. The timezone and the
+     * text after the first ';' of the list are not part of the time part.
      */
     private static void validateTimeSuffix(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
+            int checks,
             CharSequence date,
             int dateLo,
             int dateHi,
@@ -6138,7 +6479,7 @@ public final class IntervalUtils {
                 expandBracketsRecursive(
                         timestampDriver,
                         configuration,
-                        0,
+                        checks,
                         timeSink,
                         0,
                         timeSink.length(),
@@ -6153,12 +6494,16 @@ public final class IntervalUtils {
                         -1,
                         -1
                 );
+                mergeAndValidateIntervals(configuration, checks, intervals, 0, errorPos);
             } finally {
                 mergeRanges.release(mergeRange);
                 sinks.release(expansionSink);
             }
         } finally {
             intervals.clear();
+            if (intervals.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
+                tlTimeSuffixIntervals.removeAndFree();
+            }
             sinks.release(timeSink);
         }
     }

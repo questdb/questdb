@@ -2721,6 +2721,41 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPointInTimeWithOverLimitTimePartFailsFast() throws Exception {
+        // Point-in-time elements must enforce the interval cap on their ignored time suffix so
+        // disjoint numeric-bracket and large time-list suffixes reject immediately at compile/eval
+        // time instead of hanging or retaining megabytes in tlTimeSuffixIntervals.
+        assertMemoryLeak(() -> {
+            createContextTables();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+            try {
+                final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+                for (String expr : new String[]{
+                        "$nowT[00..23,99]:[00..59]:[00..59].[8,6,4,2,0]",
+                        "$nowT[00..23]:[00..59]:[00..59].[0..9][0,2,4,6,8]",
+                        "[$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                        "[2024-01-01T10:00]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]"
+                }) {
+                    final String sql = "SELECT 0::TIMESTAMP IN '" + expr + "'";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf('\''), limitError);
+                    Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+                }
+
+                assertTickExprFailsInEveryContext(
+                        "$nowT[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                        limitError,
+                        "[$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                        limitError
+                );
+                Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testRowValueDateVariableResolvesAgainstQueryClock() throws Exception {
         // a date variable in a value of a row resolves against the time the query started, as one in
         // a literal does, even when the clock moves on to the next day while the query runs
