@@ -56,6 +56,29 @@ public class ExpressionNodeTest {
     }
 
     @Test
+    public void testClearResetsJoinKeyEquality() {
+        // FunctionParser dispatches mixed TIMESTAMP/TIMESTAMP_NS `=` nodes marked with
+        // isJoinKeyEquality to EqTimestampKeyFunctionFactory. ExpressionNode instances are pooled,
+        // so a mark surviving clear() would turn a later user-written `=` into key equality.
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
+        final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
+        Assert.assertFalse(node.isJoinKeyEquality);
+
+        node.isJoinKeyEquality = true;
+        node.clear();
+        Assert.assertFalse(node.isJoinKeyEquality);
+
+        node.isJoinKeyEquality = true;
+        node.of(ExpressionNode.OPERATION, "=", 0, 0);
+        Assert.assertFalse(node.isJoinKeyEquality);
+
+        node.isJoinKeyEquality = true;
+        pool.clear();
+        Assert.assertSame(node, pool.next());
+        Assert.assertFalse(node.isJoinKeyEquality);
+    }
+
+    @Test
     public void testClearResetsOptimiserAndOffset() {
         // WhereClauseParser rebuilds an and_offset wrapper that SqlOptimiser marked over any column,
         // and rejects an unmarked one over a non-timestamp column as a hand-written call. ExpressionNode
@@ -150,6 +173,31 @@ public class ExpressionNodeTest {
         copy.copyFrom(node);
         Assert.assertFalse(copy.isTimestampOrderInherited);
         Assert.assertFalse(ExpressionNode.deepClone(pool, node).isTimestampOrderInherited);
+    }
+
+    @Test
+    public void testDeepCloneAndCopyFromCarryJoinKeyEquality() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
+        node.lhs = pool.next().of(ExpressionNode.LITERAL, "a.ts", 0, 0);
+        node.rhs = pool.next().of(ExpressionNode.LITERAL, "b.tsn", 0, 0);
+        node.paramCount = 2;
+        node.isJoinKeyEquality = true;
+
+        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+        Assert.assertNotSame(node, clone);
+        Assert.assertTrue(clone.isJoinKeyEquality);
+        Assert.assertFalse(clone.lhs.isJoinKeyEquality);
+        Assert.assertFalse(clone.rhs.isJoinKeyEquality);
+
+        final ExpressionNode copy = pool.next().copyFrom(node);
+        Assert.assertTrue(copy.isJoinKeyEquality);
+
+        node.isJoinKeyEquality = false;
+        Assert.assertTrue(clone.isJoinKeyEquality);
+        copy.copyFrom(node);
+        Assert.assertFalse(copy.isJoinKeyEquality);
+        Assert.assertFalse(ExpressionNode.deepClone(pool, node).isJoinKeyEquality);
     }
 
     @Test

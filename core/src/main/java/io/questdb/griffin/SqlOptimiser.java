@@ -2307,9 +2307,7 @@ public class SqlOptimiser implements Mutable {
                         // Outer joins match on the extra equality without dropping preserved rows. The join
                         // context keeps ao and bo as keys, and the filter push-down rewrites its nodes in
                         // place, so the outer join expression gets its own copies.
-                        final ExpressionNode node = isTimestampPrecisionPair(aModel, an, bModel, bn)
-                                ? makeTimestampKeyEquality(ao, bo)
-                                : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
+                        final ExpressionNode node = makeJoinKeyEquality(aModel, an, ao, bModel, bn, bo);
                         contextModel.setOuterJoinExpressionClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, contextModel.getOuterJoinExpressionClause(), node));
                     }
                     // mergeContexts drops the parent of the deleted key, and a later merge rebuilds
@@ -2337,9 +2335,7 @@ public class SqlOptimiser implements Mutable {
             // the join context keeps ao and bo as keys, and the filter push-down rewrites
             // its nodes in place, so the filter gets its own copies
             final IQueryModel keyedModel = parent.getJoinModels().getQuick(ai);
-            final ExpressionNode node = isTimestampPrecisionPair(keyedModel, an, bn)
-                    ? makeTimestampKeyEquality(ao, bo)
-                    : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
+            final ExpressionNode node = makeJoinKeyEquality(keyedModel, an, ao, keyedModel, bn, bo);
             if (ai < contextSlaveIndex && isInnerContext) {
                 // The equality holds for the rows that the INNER join of the context matches. Place it
                 // like an ON conjunct of that join: at the table, unless a master-nulling join executes
@@ -2391,9 +2387,7 @@ public class SqlOptimiser implements Mutable {
                 // master-nulling join, so it filters like an ON conjunct of the INNER join instead.
                 // Mixed TIMESTAMP/TIMESTAMP_NS pairs keep key-equality semantics so out-of-range TIMESTAMPs
                 // do not fail with ImplicitCastException if the predicate stays a filter.
-                final ExpressionNode node = isTimestampPrecisionPair(aModel, an, bModel, bn)
-                        ? makeTimestampKeyEquality(ao, bo)
-                        : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
+                final ExpressionNode node = makeJoinKeyEquality(aModel, an, ao, bModel, bn, bo);
                 parent.addParsedWhereNode(node, true);
                 if (isDerivedKeyEligible) {
                     deferredInnerKeyNodes.add(node);
@@ -10405,6 +10399,37 @@ public class SqlOptimiser implements Mutable {
         CharacterStoreEntry characterStoreEntry = characterStore.newEntry();
         characterStoreEntry.put(IQueryModel.SUB_QUERY_ALIAS_PREFIX).put(defaultAliasCount++);
         return nextLiteral(characterStoreEntry.toImmutable());
+    }
+
+    // Builds the filter for an equality derived from two merged join keys. Known mixed
+    // TIMESTAMP/TIMESTAMP_NS pairs emit __timestamp_key_eq() directly. When either column type is
+    // unresolved here (virtual expression, GROUP BY aggregate, window function, nested sub-query,
+    // etc.) and the other is not a known non-timestamp, marks `=` with isJoinKeyEquality so
+    // FunctionParser dispatches mixed TIMESTAMP/TIMESTAMP_NS pairs to EqTimestampKeyFunctionFactory
+    // once RecordMetadata types are resolved, while keeping plain `=` (and JIT) for all other types.
+    private ExpressionNode makeJoinKeyEquality(
+            IQueryModel aModel,
+            CharSequence aName,
+            ExpressionNode ao,
+            IQueryModel bModel,
+            CharSequence bName,
+            ExpressionNode bo
+    ) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        if (ColumnType.isTimestamp(aType) && ColumnType.isTimestamp(bType) && aType != bType) {
+            return makeTimestampKeyEquality(ao, bo);
+        }
+        final ExpressionNode node = makeOperation(
+                "=",
+                ExpressionNode.deepClone(expressionNodePool, ao),
+                ExpressionNode.deepClone(expressionNodePool, bo)
+        );
+        if ((aType < 0 && (bType < 0 || ColumnType.isTimestamp(bType)))
+                || (bType < 0 && ColumnType.isTimestamp(aType))) {
+            node.isJoinKeyEquality = true;
+        }
+        return node;
     }
 
     private ExpressionNode makeModelAlias(CharSequence modelAlias, ExpressionNode node) {

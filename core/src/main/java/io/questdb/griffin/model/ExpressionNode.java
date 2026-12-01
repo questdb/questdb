@@ -101,6 +101,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public int scanFilterOriginId;
     // Execution position of the table whose scan copy was created for this post-join origin, or -1.
     public int scanFilterOriginExecPos = -1;
+    // True on optimiser-synthesized join-key equality filters (=) whose column types were unresolved
+    // during optimisation; FunctionParser dispatches mixed TIMESTAMP/TIMESTAMP_NS pairs to
+    // EqTimestampKeyFunctionFactory so out-of-range TIMESTAMPs compare by key equality instead of throwing.
+    public boolean isJoinKeyEquality;
     // True on intermediate null-extension-only clones added by SqlOptimiser.addNullExtensionFilters().
     public boolean isNullExtensionFilter;
     // A synthetic timestamp reference keeps the column live without declaring output order.
@@ -364,6 +368,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         scanFilterOriginId = 0;
         scanFilterOriginExecPos = -1;
         isNullExtensionFilter = false;
+        isJoinKeyEquality = false;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
@@ -402,6 +407,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.scanFilterOriginId = other.scanFilterOriginId;
         this.scanFilterOriginExecPos = other.scanFilterOriginExecPos;
         this.isNullExtensionFilter = other.isNullExtensionFilter;
+        this.isJoinKeyEquality = other.isJoinKeyEquality;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
@@ -914,6 +920,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.scanFilterOriginId = node.scanFilterOriginId;
         copy.scanFilterOriginExecPos = node.scanFilterOriginExecPos;
         copy.isNullExtensionFilter = node.isNullExtensionFilter;
+        copy.isJoinKeyEquality = node.isJoinKeyEquality;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;

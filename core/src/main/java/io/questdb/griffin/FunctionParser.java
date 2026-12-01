@@ -123,6 +123,7 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ScalarSubQueryCompileCache;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
@@ -156,6 +157,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // order of values matters here, partial match must have greater value than fuzzy match
     private static final int MATCH_NO_MATCH = 0;
     private static final int MATCH_PARTIAL_MATCH = 2;
+    private static final EqTimestampKeyFunctionFactory TIMESTAMP_KEY_EQ_FACTORY = new EqTimestampKeyFunctionFactory();
     private final CairoConfiguration configuration;
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
@@ -1154,12 +1156,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             @Transient ObjList<Function> args,
             @Transient IntList argPositions
     ) throws SqlException {
+        final int argCount = args == null ? 0 : args.size();
+        if (node.isJoinKeyEquality
+                && argCount == 2
+                && ColumnType.isTimestamp(args.getQuick(0).getType())
+                && ColumnType.isTimestamp(args.getQuick(1).getType())
+                && args.getQuick(0).getType() != args.getQuick(1).getType()) {
+            return checkAndCreateFunction(TIMESTAMP_KEY_EQ_FACTORY, args, argPositions, node, configuration);
+        }
+
         final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(node.token);
         if (overload == null) {
             throw invalidFunction(node, args);
         }
-
-        final int argCount = args == null ? 0 : args.size();
         FunctionFactory candidate = null;
         FunctionFactoryDescriptor candidateDescriptor = null;
         boolean candidateSigVarArgConst = false;

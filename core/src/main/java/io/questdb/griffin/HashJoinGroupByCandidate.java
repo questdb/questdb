@@ -1086,6 +1086,7 @@ public final class HashJoinGroupByCandidate {
             }
             ExpressionNode copy = ExpressionNode.FACTORY.newInstance().of(node.type, node.token, node.precedence, node.position);
             copy.paramCount = node.paramCount;
+            copy.isJoinKeyEquality = node.isJoinKeyEquality;
             if (node.lhs != null && (copy.lhs = resolve(node.lhs, model, source, depth + 1)) == null) {
                 return null;
             }

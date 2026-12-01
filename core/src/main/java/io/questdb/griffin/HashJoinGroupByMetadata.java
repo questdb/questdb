@@ -512,6 +512,7 @@ public final class HashJoinGroupByMetadata implements Closeable {
         }
         ExpressionNode copy = ExpressionNode.FACTORY.newInstance().of(node.type, token, node.precedence, node.position);
         copy.paramCount = node.paramCount;
+        copy.isJoinKeyEquality = node.isJoinKeyEquality;
         copy.lhs = remap(node.lhs, resolved, indexes, target);
         copy.rhs = remap(node.rhs, resolved, indexes, target);
         for (int i = 0; i < node.args.size(); i++) {

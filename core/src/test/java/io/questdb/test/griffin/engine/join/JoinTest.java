@@ -10353,6 +10353,212 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinOnKeysSharingColumnMixedTimestampsDerivedColumnsOutOfRange() throws Exception {
+        // When merged join keys involve columns whose types are unresolved during optimisation
+        // (virtual expressions, GROUP BY aggregates, window functions, nested sub-queries),
+        // SqlOptimiser marks the derived `=` with isJoinKeyEquality so FunctionParser dispatches
+        // mixed TIMESTAMP/TIMESTAMP_NS pairs to __timestamp_key_eq once RecordMetadata is known,
+        // without changing same-precision or user-written `=` semantics.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '9999-12-31T00:00:00.000000Z'),
+                        (3, '1500-01-01T00:00:00.000000Z'),
+                        (4, '2024-01-01T00:00:00.000000Z'),
+                        (5, NULL)
+                    """);
+            execute("CREATE TABLE y (id INT, tsn TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO y VALUES
+                        (1, '2024-01-01T00:00:00.000000000Z'),
+                        (2, '2024-01-01T00:00:00.000000000Z'),
+                        (3, '2024-01-01T00:00:00.000000000Z'),
+                        (4, '2024-01-02T00:00:00.000000000Z'),
+                        (5, NULL)
+                    """);
+            execute("CREATE TABLE b (id INT, tsn TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO b VALUES
+                        (10, '2024-01-01T00:00:00.000000000Z'),
+                        (20, NULL),
+                        (30, '2024-03-03T00:00:00.000000000Z')
+                    """);
+            execute("CREATE TABLE a2 (id INT, ts TIMESTAMP, tsn TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO a2 VALUES
+                        (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (2, '9999-12-31T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (3, '1500-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (4, NULL, NULL)
+                    """);
+
+            final String expectedMatched = """
+                    id\tid1\tid2
+                    1\t1\t10
+                    5\t5\t20
+                    """;
+            final String expectedLeft = """
+                    id\tid1\tid2
+                    1\t1\t10
+                    2\t2\tnull
+                    3\t3\tnull
+                    4\t4\tnull
+                    5\t5\t20
+                    """;
+            final String expectedLeftRight = """
+                    id\tid1\tid2
+                    null\tnull\t30
+                    1\t1\t10
+                    5\t5\t20
+                    """;
+            final String expectedLeftFull = """
+                    id\tid1\tid2
+                    null\tnull\t30
+                    1\t1\t10
+                    2\t2\tnull
+                    3\t3\tnull
+                    4\t4\tnull
+                    5\t5\t20
+                    """;
+
+            final String[] derivedSources = {
+                    // Single-level virtual expression
+                    "SELECT id, dateadd('s', 0, ts) AS ts FROM x",
+                    // GROUP BY aggregate
+                    "SELECT id, max(ts) AS ts FROM x GROUP BY id",
+                    // Window function
+                    "SELECT id, first_value(ts) OVER (PARTITION BY id) AS ts FROM x",
+                    // Nested 2-level virtual expression
+                    "SELECT id, dateadd('s', 0, ts) AS ts FROM (SELECT id, dateadd('s', 0, ts) AS ts FROM x)"
+            };
+
+            for (boolean fullFat : new boolean[]{false, true}) {
+                for (String src : derivedSources) {
+                    // Site 1: outer-join own-ON shared keys (LEFT JOIN with and without WHERE,
+                    // LEFT -> RIGHT JOIN, LEFT -> FULL JOIN)
+                    assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s INNER JOIN y ON s.id = y.id"
+                            + " LEFT JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn WHERE b.id IS NOT NULL ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("__timestamp_key_eq(")
+                            .returns(expectedMatched);
+                    assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s INNER JOIN y ON s.id = y.id"
+                            + " LEFT JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("__timestamp_key_eq(")
+                            .returns(expectedLeft);
+                    assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s LEFT JOIN y ON s.id = y.id"
+                            + " RIGHT JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("__timestamp_key_eq(")
+                            .returns(expectedLeftRight);
+                    assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s LEFT JOIN y ON s.id = y.id"
+                            + " FULL JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("__timestamp_key_eq(")
+                            .returns(expectedLeftFull);
+
+                    // Site 3: deferred INNER join key across an earlier outer join
+                    for (String on : new String[]{"s.ts = b.tsn AND y.tsn = b.tsn", "y.tsn = b.tsn AND s.ts = b.tsn"}) {
+                        assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s LEFT JOIN y ON s.id = y.id"
+                                + " INNER JOIN b ON " + on + " ORDER BY 1, 2, 3")
+                                .noLeakCheck()
+                                .fullFatJoins(fullFat)
+                                .expectSize(fullFat)
+                                .withPlanContaining("__timestamp_key_eq(")
+                                .returns(expectedMatched);
+                    }
+                }
+
+                // Site 2: same-table derived filter on a GROUP BY sub-query (INNER, RIGHT master, LEFT slave)
+                final String agSub = "(SELECT id, max(ts) AS ts, max(tsn) AS tsn FROM a2 GROUP BY id) ag";
+                assertQuery("SELECT ag.id, b.id FROM " + agSub + " INNER JOIN b ON ag.ts = b.tsn AND ag.tsn = b.tsn ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(fullFat)
+                        .expectSize(fullFat)
+                        .withPlanContaining("__timestamp_key_eq(")
+                        .returns("""
+                                id\tid1
+                                1\t10
+                                4\t20
+                                """);
+                assertQuery("SELECT ag.id, b.id FROM " + agSub + " RIGHT JOIN b ON ag.ts = b.tsn AND ag.tsn = b.tsn ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(fullFat)
+                        .withPlanContaining("__timestamp_key_eq(")
+                        .returns("""
+                                id\tid1
+                                null\t30
+                                1\t10
+                                4\t20
+                                """);
+                assertQuery("SELECT b.id, ag.id FROM b LEFT JOIN " + agSub + " ON b.tsn = ag.ts AND b.tsn = ag.tsn ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(fullFat)
+                        .withPlanContaining("__timestamp_key_eq(")
+                        .returns("""
+                                id\tid1
+                                10\t1
+                                20\t4
+                                30\tnull
+                                """);
+            }
+
+            // Constant out-of-range TIMESTAMP column in a virtual sub-query must not throw on constant evaluation
+            assertQuery("SELECT c.id, y.id, b.id FROM (SELECT id, '9999-12-31T00:00:00.000000Z'::TIMESTAMP AS ts FROM x WHERE id <= 2) c"
+                    + " INNER JOIN y ON c.id = y.id LEFT JOIN b ON c.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanContaining("__timestamp_key_eq(")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t1\tnull
+                            2\t2\tnull
+                            """);
+
+            // Positive controls: same-precision derived timestamps and non-timestamp derived columns keep `=`
+            assertQuery("SELECT xv.id, xv2.id, x3.id"
+                    + " FROM (SELECT id, dateadd('s', 0, ts) AS ts FROM x WHERE id IN (1, 5)) xv"
+                    + " INNER JOIN (SELECT id, dateadd('s', 0, ts) AS ts FROM x WHERE id IN (1, 5)) xv2 ON xv.id = xv2.id"
+                    + " LEFT JOIN x x3 ON xv.ts = x3.ts AND xv2.ts = x3.ts ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanNotContaining("__timestamp_key_eq")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t1\t1
+                            1\t1\t4
+                            5\t5\t5
+                            """);
+            assertQuery("SELECT yg.id, y.id, b.id"
+                    + " FROM (SELECT id, max(tsn) AS tsn FROM y GROUP BY id) yg"
+                    + " INNER JOIN y ON yg.id = y.id"
+                    + " LEFT JOIN b ON yg.tsn = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanNotContaining("__timestamp_key_eq")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t1\t10
+                            2\t2\t10
+                            3\t3\t10
+                            4\t4\tnull
+                            5\t5\t20
+                            """);
+
+            // User-written `=` filter on mixed derived TIMESTAMP/TIMESTAMP_NS keeps SQL `=` semantics and still throws
+            try {
+                printSql("SELECT av.id FROM (SELECT id, dateadd('s', 0, ts) AS ts, tsn FROM a2) av WHERE av.ts = av.tsn");
+                Assert.fail("expected ImplicitCastException for user-written mixed timestamp equality");
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+            }
+        });
+    }
+
+    @Test
     public void testJoinOnKeysSharingColumnMixedTimestampsOutOfRange() throws Exception {
         // When an outer join merges two ON keys that share a column across mixed TIMESTAMP and
         // TIMESTAMP_NS columns, the derived outer-join expression must compare them with
