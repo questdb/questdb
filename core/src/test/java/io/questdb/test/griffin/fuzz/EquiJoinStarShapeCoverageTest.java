@@ -24,9 +24,14 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
@@ -67,7 +72,12 @@ import java.util.regex.Pattern;
  */
 public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
     private static final Pattern ALIAS = Pattern.compile("\\b(l|r\\d*)\\.");
+    // How long a star of the column top budget test may run: a star of 22,801 rows at most runs in well
+    // under a second, one that multiplies the column tops of its inputs for minutes.
+    private static final long COLUMN_TOP_STAR_TIMEOUT_MILLIS = 60_000;
     private static final int CORPUS_SIZE = 4_000;
+    // The table that a join's input reads, as itself or through a sub-query.
+    private static final Pattern INPUT_TABLE = Pattern.compile("^(?:\\(SELECT .*? FROM )?(\\w+)");
     // Queries of the corpus that pins the LIMIT forms over stars: the first CORPUS_SIZE queries of
     // the same seed, and four times as many after them. A form takes a star with a LIMIT and one
     // draw in twelve of the forms' generator, and the WHERE that holds no column also takes a query
@@ -75,6 +85,11 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
     // one seed in ten, so a change to the generator's draws that keeps the form would fail the pin
     // as often; this many hold four or more for every seed of the hundreds tried.
     private static final int LIMIT_FORM_CORPUS_SIZE = 5 * CORPUS_SIZE;
+    // Rows that a star over the three tables of the budget test may return when their key columns hold
+    // column tops in their first rows: its first join pairs at most every row of its two inputs, and
+    // each later join keys on the designated timestamps, see
+    // testStarOutputOverColumnTopKeysStaysWithinBudget().
+    private static final int MAX_COLUMN_TOP_STAR_ROWS = 151 * 151;
     // Rows that a star query over three fuzz tables of their largest size may return. The fan-out
     // budget keeps the estimate of a query to about 3_600 rows, of which the test's seed draws up to
     // about 5_100; a star without the budget reaches tens of thousands with two joins and hundreds of
@@ -157,6 +172,44 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         }
         Assert.assertTrue("no query bound a value", bound > 0);
         Assert.assertTrue("no star bound a value", boundStars > 0);
+    }
+
+    @Test
+    public void testColumnTopsKeepTheDraws() {
+        // FuzzTableFactory draws the storage shapes from a generator of their own, so that a seed makes
+        // the same draws whatever shapes its tables take, and QueryFuzzTest regenerates a query from
+        // the same state for its bind and spelling forms. A later join that keys on the designated
+        // timestamps in place of a key over column tops, see testLaterJoinsKeyOffColumnTops(), draws
+        // the key it replaces all the same: the generator ends every query in the same state over
+        // tables with column tops as over their plain twins, and the two queries differ in the keys of
+        // such joins alone.
+        final ObjList<FuzzTable> tables = columnTopTables();
+        final ObjList<FuzzTable> twins = tables();
+        final Rnd rnd = new Rnd(0x5eed, 0xc07a);
+        final Rnd twinRnd = new Rnd(0x5eed, 0xc07a);
+        int differing = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final String sql = EquiJoinClause.generate(rnd, tables.getQuick(rnd.nextInt(3)), tables.getQuick(rnd.nextInt(3)), tables, null, false).sql();
+            final String twinSql = EquiJoinClause.generate(twinRnd, twins.getQuick(twinRnd.nextInt(3)), twins.getQuick(twinRnd.nextInt(3)), twins, null, false).sql();
+            Assert.assertEquals(sql, twinRnd.getSeed0(), rnd.getSeed0());
+            Assert.assertEquals(sql, twinRnd.getSeed1(), rnd.getSeed1());
+            final Query query = new Query(sql);
+            final Query twin = new Query(twinSql);
+            Assert.assertEquals(sql, twin.joins.size(), query.joins.size());
+            // The twin's text, with the timestamps' key in place of each later join's key that differs.
+            String expected = twinSql;
+            for (int j = 1, n = twin.joins.size(); j < n; j++) {
+                final Join twinJoin = twin.joins.getQuick(j);
+                final String key = query.joins.getQuick(j).key();
+                if (!key.equals(twinJoin.key())) {
+                    Assert.assertEquals(sql, tsKey(twinJoin), key);
+                    expected = expected.replace(' ' + twinJoin.alias + " ON " + twinJoin.key(), ' ' + twinJoin.alias + " ON " + key);
+                }
+            }
+            Assert.assertEquals(expected, sql);
+            differing += sql.equals(twinSql) ? 0 : 1;
+        }
+        Assert.assertTrue("queries that key a later join on the timestamps in place of column tops: " + differing, differing > 0);
     }
 
     @Test
@@ -293,6 +346,67 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaterJoinsKeyOffColumnTops() {
+        // A later join never keys on a column that its input's table adds late, see FuzzStorage: the
+        // first rows of the table hold NULL column tops of it, which match every NULL of the key's
+        // source, and stacked joins over them multiply the rows of a star far past the fan-out budget.
+        // Where the same seed over plain twins of the tables keys a later join on such a column, the
+        // join keys on the designated timestamps instead, on every key column. It keeps its key over a
+        // column that its input's table holds from the first row, whether the key's source holds column
+        // tops or the input's table adds other columns late, so stacked stages still probe column
+        // tops. The first join keeps its key over column tops on either side.
+        final ObjList<FuzzTable> tables = columnTopTables();
+        final ObjList<FuzzTable> twins = tables();
+        final FuzzTable lateIntAndSymbolKeys = tables.getQuick(0);
+        final FuzzTable plain = tables.getQuick(2);
+        final Rnd rnd = new Rnd(0x5eed, 0xc07a);
+        final Rnd twinRnd = new Rnd(0x5eed, 0xc07a);
+        final Set<String> replacedColumns = new HashSet<>();
+        int firstOverInputColumnTops = 0;
+        int firstOverLeftColumnTops = 0;
+        int keptOverLeftColumnTops = 0;
+        int keptOverColumnFromFirstRow = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final Query query = new Query(EquiJoinClause.generate(rnd, tables.getQuick(rnd.nextInt(3)), tables.getQuick(rnd.nextInt(3)), tables, null, false).sql());
+            final Query twin = new Query(EquiJoinClause.generate(twinRnd, twins.getQuick(twinRnd.nextInt(3)), twins.getQuick(twinRnd.nextInt(3)), twins, null, false).sql());
+            Assert.assertEquals(query.sql, twin.joins.size(), query.joins.size());
+            // A null table: an input whose name FuzzNames garbled, which reads no table.
+            final FuzzTable left = tableOf(tables, query.leftInput);
+            final Join first = query.joins.getQuick(0);
+            final FuzzTable firstRight = tableOf(tables, first.input);
+            Assert.assertEquals(query.sql, twin.joins.getQuick(0).key(), first.key());
+            firstOverInputColumnTops += firstRight != null && !lateColumns(firstRight, first.keyColumns(first.alias)).isEmpty() ? 1 : 0;
+            firstOverLeftColumnTops += left != null && !lateColumns(left, first.keyColumns("l")).isEmpty() ? 1 : 0;
+            for (int j = 1, n = query.joins.size(); j < n; j++) {
+                final Join join = query.joins.getQuick(j);
+                final FuzzTable table = tableOf(tables, join.input);
+                if (table == null) {
+                    continue;
+                }
+                Assert.assertEquals(query.sql, Set.of(), lateColumns(table, join.keyColumns(join.alias)));
+                final Join twinJoin = twin.joins.getQuick(j);
+                final Set<String> replaced = lateColumns(table, twinJoin.keyColumns(join.alias));
+                if (replaced.isEmpty()) {
+                    Assert.assertEquals(query.sql, twinJoin.key(), join.key());
+                    keptOverLeftColumnTops += left == lateIntAndSymbolKeys && table == plain && join.isKeyedOn("k") ? 1 : 0;
+                    keptOverColumnFromFirstRow += table == lateIntAndSymbolKeys && join.isKeyedOn("lk") ? 1 : 0;
+                } else {
+                    Assert.assertEquals(query.sql, tsKey(twinJoin), join.key());
+                    replacedColumns.addAll(replaced);
+                }
+            }
+        }
+        for (String column : new String[]{"k", "sym", "lk", "vk"}) {
+            Assert.assertTrue("no later join keyed on the timestamps in place of the column tops of " + column + ", only of " + replacedColumns,
+                    replacedColumns.contains(column));
+        }
+        Assert.assertTrue("first joins over column tops of their input: " + firstOverInputColumnTops, firstOverInputColumnTops > 0);
+        Assert.assertTrue("first joins over column tops of the left input: " + firstOverLeftColumnTops, firstOverLeftColumnTops > 0);
+        Assert.assertTrue("later joins of t2 keyed on the INT key of a left input of t0: " + keptOverLeftColumnTops, keptOverLeftColumnTops > 0);
+        Assert.assertTrue("later joins of t0 keyed on the LONG key: " + keptOverColumnFromFirstRow, keptOverColumnFromFirstRow > 0);
+    }
+
+    @Test
     public void testSingleJoinDrawsNoStar() {
         // The single join keeps the shape EquiJoinShapeCoverageTest pins: one join, no window. The
         // ASOF or LT join of a LIMIT form goes with the form, which Query leaves out.
@@ -304,6 +418,71 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
             Assert.assertEquals(query.sql(), 1, q.joins.size());
             Assert.assertEquals(query.sql(), "", q.windows());
         }
+    }
+
+    @Test
+    public void testStarOutputOverColumnTopKeysStaysWithinBudget() throws Exception {
+        // The tables and draws of testStarOutputStaysWithinBudget(), but each table gains its four key
+        // columns by ALTER TABLE ADD COLUMN after the first three quarters of its rows, as
+        // FuzzTableFactory adds the late columns of a table with column tops: those rows hold NULL
+        // keys, which match each other. The first join of a star pairs at most every row of its two
+        // inputs, 151 x 151, and every later join keys on the designated timestamps, in place of the
+        // column tops or as drawn, which match one row at most, since the timestamps of a table are
+        // unique: no star returns more than MAX_COLUMN_TOP_STAR_ROWS rows, of which a UNION ALL form
+        // returns two copies. A first join on one key column without a filter still pairs the 111 x 111
+        // column tops or more. Each star runs under a timeout, and the test stops reading it past the
+        // bound, so that a star that multiplies its column tops fails the test rather than run for
+        // minutes.
+        assertMemoryLeak(() -> {
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            for (int i = 0; i < 3; i++) {
+                final int rows = 149 + i;
+                final FuzzTable table = columnTopTable("t" + i, rows * 3 / 4, "sym", "k", "lk", "vk");
+                createColumnTopTable(table, rows);
+                tables.add(table);
+            }
+            final SqlExecutionCircuitBreaker previousBreaker = sqlExecutionContext.getCircuitBreaker();
+            try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public long getQueryTimeout() {
+                    return COLUMN_TOP_STAR_TIMEOUT_MILLIS;
+                }
+            })) {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                final Rnd rnd = new Rnd(0x5eed, 0xb0d6);
+                int stars = 0;
+                long maxRows = 0;
+                for (int i = 0; i < STAR_BUDGET_DRAWS; i++) {
+                    final String sql = EquiJoinClause.generate(rnd, tables.getQuick(rnd.nextInt(3)), tables.getQuick(rnd.nextInt(3)), tables, null, false).sql();
+                    final Query q = new Query(sql);
+                    if (q.joins.size() < 2) {
+                        continue;
+                    }
+                    final int copies = q.limitForm == EquiJoinClause.LIMIT_FORM_UNION_ALL ? 2 : 1;
+                    long rows = 0;
+                    breaker.resetTimer();
+                    try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            if (++rows > (long) copies * MAX_COLUMN_TOP_STAR_ROWS) {
+                                Assert.fail("more than " + MAX_COLUMN_TOP_STAR_ROWS + " rows per copy of the star: " + sql);
+                            }
+                        }
+                    } catch (SqlException e) {
+                        // A generated condition that does not compile fails the query in every plan.
+                        continue;
+                    } catch (CairoException e) {
+                        // The timeout, among others.
+                        throw new AssertionError(sql, e);
+                    }
+                    stars++;
+                    maxRows = Math.max(maxRows, rows / copies);
+                }
+                Assert.assertTrue("stars: " + stars, stars > STAR_BUDGET_DRAWS / 4);
+                Assert.assertTrue("max rows: " + maxRows, maxRows > 10_000);
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
+            }
+        });
     }
 
     @Test
@@ -400,6 +579,26 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         return aliases;
     }
 
+    // A table of table()'s columns that adds the given ones late, after its first rows, see FuzzStorage.
+    private static FuzzTable columnTopTable(String name, int firstChunkRows, String... lateColumns) {
+        final ObjList<String> late = new ObjList<>();
+        for (String column : lateColumns) {
+            late.add(column);
+        }
+        return new FuzzTable(name, table(name).getColumns(), "ts", FuzzTableFactory.ParquetMode.NONE, null, null, null,
+                new FuzzStorage(true, true, late, firstChunkRows, -1, false));
+    }
+
+    // The tables of tables(), of which t0 adds its INT and SYMBOL keys late, t1 its LONG and VARCHAR
+    // keys and t2 none.
+    private static ObjList<FuzzTable> columnTopTables() {
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        tables.add(columnTopTable("t0", 111, "k", "sym"));
+        tables.add(columnTopTable("t1", 112, "lk", "vk"));
+        tables.add(table("t2"));
+        return tables;
+    }
+
     // The first queries of the corpus, as many as given: a longer corpus starts with a shorter one.
     private static ObjList<Query> corpus(int size) {
         final Rnd rnd = new Rnd(0x5eed, 0xe7a4);
@@ -412,6 +611,39 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
             corpus.add(new Query(EquiJoinClause.generate(rnd, tables.getQuick(left), tables.getQuick(right), tables, null, i % 50 == 0).sql()));
         }
         return corpus;
+    }
+
+    // Creates the table with the given rows as FuzzTableFactory creates a table with column tops: its
+    // late columns come by ALTER TABLE ADD COLUMN after its first rows, which hold column tops of them,
+    // and the rows after them continue the timestamps.
+    private static void createColumnTopTable(FuzzTable table, int rows) throws SqlException {
+        final FuzzStorage storage = table.getStorage();
+        final StringBuilder firstRows = new StringBuilder();
+        final StringBuilder laterRows = new StringBuilder();
+        final StringBuilder lateColumns = new StringBuilder();
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            final String name = column.getName();
+            if (storage.isLate(name)) {
+                lateColumns.append(", ").append(column.getType().getRndCall()).append(' ').append(name);
+            } else if (name.equals("ts")) {
+                firstRows.append(", timestamp_sequence('2024-01-01', 1_800_000_000L) ts");
+                laterRows.append(", timestamp_sequence('2024-01-01'::TIMESTAMP + ").append(storage.firstChunkRows()).append(" * 1_800_000_000L, 1_800_000_000L) ts");
+            } else {
+                firstRows.append(", ").append(column.getType().getRndCall()).append(' ').append(name);
+                laterRows.append(", ").append(column.getType().getRndCall()).append(' ').append(name);
+            }
+        }
+        execute("CREATE TABLE " + table.getName() + " AS (SELECT " + firstRows.substring(2) + " FROM long_sequence(" + storage.firstChunkRows()
+                + ")) TIMESTAMP(ts) PARTITION BY DAY");
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            if (storage.isLate(column.getName())) {
+                execute("ALTER TABLE " + table.getName() + " ADD COLUMN " + column.getName() + ' ' + column.getType().getDdl());
+            }
+        }
+        execute("INSERT INTO " + table.getName() + " SELECT " + laterRows.substring(2) + lateColumns + " FROM long_sequence("
+                + (rows - storage.firstChunkRows()) + ')');
     }
 
     // The first index of one of the texts at or after the given index outside any parentheses and
@@ -437,6 +669,17 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         return -1;
     }
 
+    // The columns of the given ones that the table adds late, see FuzzStorage.
+    private static Set<String> lateColumns(FuzzTable table, Set<String> columns) {
+        final Set<String> late = new HashSet<>();
+        for (String column : columns) {
+            if (table.getStorage().isLate(column)) {
+                late.add(column);
+            }
+        }
+        return late;
+    }
+
     private static FuzzTable table(String name) {
         final ObjList<FuzzColumn> columns = new ObjList<>();
         columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
@@ -450,6 +693,18 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         return new FuzzTable(name, columns, "ts");
     }
 
+    // The table that a join's input reads, or null for an input whose name FuzzNames garbled.
+    private static FuzzTable tableOf(ObjList<FuzzTable> tables, String input) {
+        final Matcher matcher = INPUT_TABLE.matcher(input);
+        Assert.assertTrue(input, matcher.find());
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            if (tables.getQuick(i).getName().equals(matcher.group(1))) {
+                return tables.getQuick(i);
+            }
+        }
+        return null;
+    }
+
     private static ObjList<FuzzTable> tables() {
         final ObjList<FuzzTable> tables = new ObjList<>();
         tables.add(table("t0"));
@@ -458,14 +713,43 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         return tables;
     }
 
+    // The key that the generator writes in place of a later join's key over column tops: the designated
+    // timestamps of the key's source and of the join's input.
+    private static String tsKey(Join join) {
+        for (String alias : aliases(join.key())) {
+            if (!alias.equals(join.alias)) {
+                return alias + ".ts = " + join.alias + ".ts";
+            }
+        }
+        throw new AssertionError("a key that reads no other input: " + join.on);
+    }
+
     /**
      * One join of a generated query: its type, its input's SQL, its alias and its ON condition.
      */
     private record Join(boolean isLeftJoin, String input, String alias, String on) {
+        // True when the key is the given column of the left input against the same column of the
+        // join's input.
+        boolean isKeyedOn(String column) {
+            return keyColumns("l").equals(Set.of(column)) && keyColumns(alias).equals(Set.of(column));
+        }
+
         // The equalities of the ON condition, without its residual.
         String key() {
             final int residual = indexAtDepthZero(on, 0, " AND (");
             return residual < 0 ? on : on.substring(0, residual);
+        }
+
+        // The base columns that the key reads off the input of the given alias: a projection that
+        // renames a column exposes it as its name with _v.
+        Set<String> keyColumns(String inputAlias) {
+            final Set<String> columns = new HashSet<>();
+            final Matcher matcher = Pattern.compile("\\b" + inputAlias + "\\.(\\w+)").matcher(key());
+            while (matcher.find()) {
+                final String column = matcher.group(1);
+                columns.add(column.endsWith("_v") ? column.substring(0, column.length() - 2) : column);
+            }
+            return columns;
         }
 
         // The residual of the ON condition, without its parentheses, or null.

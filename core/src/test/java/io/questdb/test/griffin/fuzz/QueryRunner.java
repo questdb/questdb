@@ -258,9 +258,11 @@ public class QueryRunner {
     // doubles the page up to this many times, so it runs with a page just above the entry size.
     private static final int MAP_PAGE_MAX_DOUBLINGS = 10;
     // The rows a run reads before it gives up on the query, which it then skips. The generators
-    // aim at a few thousand rows, but NULL keys match in a hash join, so a star over keys that
-    // are NULL in many rows of each input pairs every such row with every other, and may return
-    // hundreds of millions of rows, which every axis would materialize.
+    // aim at a few thousand rows, but NULL keys match in a hash join, so a join over keys that are
+    // NULL in many rows of both inputs, as column tops are, pairs every such row with every other.
+    // EquiJoinClause keys no later join of a star on the column tops of its input, which would
+    // multiply those pairs into hundreds of millions of rows; the cap stays a backstop for whatever
+    // query the generators still size wrong.
     private static final int MAX_MATERIALIZED_ROWS = 250_000;
     private final boolean diffFused;
     private final boolean diffJit;

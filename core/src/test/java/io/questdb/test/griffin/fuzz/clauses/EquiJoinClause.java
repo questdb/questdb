@@ -30,6 +30,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.FuzzColumn;
 import io.questdb.test.griffin.fuzz.FuzzNames;
+import io.questdb.test.griffin.fuzz.FuzzStorage;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
@@ -77,6 +78,17 @@ import java.util.regex.Pattern;
  * the estimated output past {@link #FAN_OUT_BUDGET} rows per left row takes a selective key (a
  * composite or the timestamps) or a dimension narrowed to the first hours of its table, whose few
  * rows still repeat keys.
+ * <p>
+ * A table may add some of its key columns after its first rows, which then hold column tops of them,
+ * NULL in up to three quarters of the table's rows (see {@link FuzzStorage}). NULL keys match each
+ * other, so a later join whose key reads such a column of its input's table, as a single key, in a
+ * composite or in a narrowed dimension, whose rows are the first ones, pairs each NULL key of its
+ * source with all those rows, and stacked joins multiply that past any budget. Such a join keys on
+ * the designated timestamps instead, once it has drawn the key it replaces, so that a seed makes the
+ * same draws whatever storage shapes its tables take. The first join keeps its key over column
+ * tops of either input, which pairs at most every row of the two, and a later join keeps its key
+ * over column tops of the left input or of an earlier join's, so that stacked stages still probe
+ * column tops.
  * <p>
  * An input is the table itself, a projection over it that renames some columns and may filter
  * (a probe or build filter that the operator steals), the table scanned backward under
@@ -164,8 +176,10 @@ public final class EquiJoinClause {
     // The estimated rows that the joins produce per left row, past which a later join takes a
     // selective key or a narrowed dimension. The fuzz tables hold up to about 150 rows, so a query
     // returns a few thousand rows at most, which every axis materializes several times. The
-    // estimate leaves out NULL keys, which match each other: a star over keys that are NULL in
-    // many rows of its inputs may return far more, and QueryRunner skips it past its row cap.
+    // estimate counts the NULL keys of the random data, see keyFanOut(), but not column tops, which
+    // are NULL in up to three quarters of a table's rows and match each other: a later join never
+    // keys on its input's column tops, see appendKey(), and the first join pairs at most every row
+    // of its two inputs.
     private static final double FAN_OUT_BUDGET = 24;
     // A fault query's test_fault() goes into the WHERE clause of a join's input, into the ON residual
     // of a join, or at the head of the query's WHERE clause; see generate().
@@ -357,7 +371,8 @@ public final class EquiJoinClause {
                     isSnowflake ? joins.getQuick(join.keySource).alias : LEFT_ALIAS,
                     isSnowflake ? joins.getQuick(join.keySource).input : l,
                     join.alias,
-                    join.input
+                    join.input,
+                    j > 0
             );
             if (rnd.nextInt(3) == 0) {
                 // A residual over the left input, over both inputs or over the join's input and an
@@ -570,46 +585,62 @@ public final class EquiJoinClause {
 
     /**
      * The key of a join: the source input's key columns against the join's input's, as the key pick
-     * says (see {@link #KEY_PICKS}).
+     * says (see {@link #KEY_PICKS}). A later join whose key reads a column that its input's table
+     * adds late, whose first rows hold NULL column tops of it, keys on the designated timestamps
+     * instead, once the key it replaces has made its draws, so that every later draw stays the same.
      */
-    private static void appendKey(StringSink sql, Rnd rnd, int keyPick, String sourceAlias, Input source, String alias, Input input) {
+    private static void appendKey(StringSink sql, Rnd rnd, int keyPick, String sourceAlias, Input source, String alias, Input input, boolean isLaterJoin) {
+        final int keyStart = sql.length();
+        boolean isOverColumnTops;
         if (keyPick >= 46 && keyPick < 51) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input.name(LONG_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
             sql.put(" AND ");
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input.name(VARCHAR_KEY));
+            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input, VARCHAR_KEY);
         } else if (keyPick >= 51 && keyPick < 56) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input.name(INT_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, INT_KEY);
             sql.put(" AND ");
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input.name(LONG_KEY));
+            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
         } else if (keyPick >= 56 && keyPick < 58) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input.name(LONG_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, LONG_KEY);
         } else if (keyPick >= 58) {
-            appendKeyEquality(sql, rnd, sourceAlias, TS, alias, TS);
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, TS, alias, input, TS);
         } else if (keyPick < 12 || keyPick >= 38) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input.name(INT_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, INT_KEY);
         } else if (keyPick < 24) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input.name(SYMBOL_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, SYMBOL_KEY);
         } else if (keyPick < 30) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input.name(LONG_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
         } else if (keyPick < 36) {
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input.name(VARCHAR_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input, VARCHAR_KEY);
         } else {
             // vk holds sym's texts, so the pair matches rows; both sides stage their text.
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input.name(VARCHAR_KEY));
+            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, VARCHAR_KEY);
         }
         if (keyPick >= 38 && keyPick < 46) {
             sql.put(" AND ");
-            appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input.name(SYMBOL_KEY));
+            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, SYMBOL_KEY);
+        }
+        if (isLaterJoin && isOverColumnTops) {
+            // The timestamps of a fuzz table are unique, so the join matches one row at most per row
+            // of the joins before it, whatever the key's source holds.
+            sql.clear(keyStart);
+            sql.put(sourceAlias).put('.').put(TS).put(" = ").put(alias).put('.').put(TS);
         }
     }
 
-    // Both operand orders: the join context records the key per model either way.
-    private static void appendKeyEquality(StringSink sql, Rnd rnd, String sourceAlias, String sourceColumn, String alias, String column) {
+    /**
+     * Appends the equality of the source's column with the given base column of the join's input, in
+     * either operand order: the join context records the key per model either way. Returns true when
+     * the input's table adds the column late, see {@link FuzzStorage}.
+     */
+    private static boolean appendKeyEquality(StringSink sql, Rnd rnd, String sourceAlias, String sourceColumn, String alias, Input input, String baseColumn) {
+        final String column = input.name(baseColumn);
         if (rnd.nextBoolean()) {
             sql.put(sourceAlias).put('.').put(sourceColumn).put(" = ").put(alias).put('.').put(column);
         } else {
             sql.put(alias).put('.').put(column).put(" = ").put(sourceAlias).put('.').put(sourceColumn);
         }
+        return input.storage.isLate(baseColumn);
     }
 
     /**
@@ -760,7 +791,9 @@ public final class EquiJoinClause {
      * says. Every key domain holds NULL, which matches NULL: the INT and LONG keys take one of 16
      * values or NULL (one row in eight), so a value repeats in about 10 rows; the SYMBOL and VARCHAR
      * keys take one of 8 values or NULL, each in a ninth of the rows; a composite key matches about
-     * one row, and the designated timestamps, which the fuzz tables share, at most one.
+     * one row, and the designated timestamps, which the fuzz tables share, at most one. The estimate
+     * holds for key columns that hold the random data from the table's first row on: a later join
+     * keys on the timestamps in place of a column that its input's table adds late, see appendKey().
      */
     private static double keyFanOut(int keyPick) {
         if (keyPick < 12 || (keyPick >= 24 && keyPick < 30) || (keyPick >= 56 && keyPick < 58)) {
@@ -793,12 +826,12 @@ public final class EquiJoinClause {
     private static Input narrowedInput(Rnd rnd, FuzzTable table) {
         final String fromSql = "(SELECT * FROM " + FuzzNames.table(rnd, table.getName())
                 + " WHERE " + TS + " < " + hourOf2024(1 + rnd.nextInt(6)) + ')';
-        return new Input(fromSql, table.getColumns(), false, false, false, NARROWED_SHARE);
+        return new Input(fromSql, table.getColumns(), table.getStorage(), false, false, false, NARROWED_SHARE);
     }
 
     // The table itself, unfiltered.
     private static Input tableInput(Rnd rnd, FuzzTable table) {
-        return new Input(FuzzNames.table(rnd, table.getName()), table.getColumns(), true, false, false, 1);
+        return new Input(FuzzNames.table(rnd, table.getName()), table.getColumns(), table.getStorage(), true, false, false, 1);
     }
 
     /**
@@ -814,14 +847,14 @@ public final class EquiJoinClause {
         final String tableName = FuzzNames.table(rnd, table.getName());
         final int pick = rnd.nextInt(40);
         if (pick < 30) {
-            return new Input(tableName, table.getColumns(), true, false, false, 1);
+            return new Input(tableName, table.getColumns(), table.getStorage(), true, false, false, 1);
         }
         if (pick >= 38) {
             final int limit = 10 + rnd.nextInt(50);
-            return new Input("(SELECT * FROM " + tableName + " LIMIT " + limit + ')', table.getColumns(), false, false, false, limit / 150.0);
+            return new Input("(SELECT * FROM " + tableName + " LIMIT " + limit + ')', table.getColumns(), table.getStorage(), false, false, false, limit / 150.0);
         }
         if (pick >= 36) {
-            return new Input("(SELECT * FROM " + tableName + " ORDER BY " + TS + " DESC)", table.getColumns(), false, false, true, 1);
+            return new Input("(SELECT * FROM " + tableName + " ORDER BY " + TS + " DESC)", table.getColumns(), table.getStorage(), false, false, true, 1);
         }
         final ObjList<FuzzColumn> exposed = new ObjList<>();
         final StringSink sql = new StringSink();
@@ -846,7 +879,7 @@ public final class EquiJoinClause {
             sql.put(" WHERE ").put(new PredicateGenerator(rnd, 1).generate(table.getColumns(), null, ctx));
         }
         sql.put(')');
-        return new Input(sql.toString(), exposed, false, isFiltered, false, 1);
+        return new Input(sql.toString(), exposed, table.getStorage(), false, isFiltered, false, 1);
     }
 
     /**
@@ -952,8 +985,8 @@ public final class EquiJoinClause {
 
     /**
      * One join input: the SQL after {@code FROM} (or after the join keyword), the columns it
-     * exposes, under the names it exposes them by, and the share of its table's rows it reads at
-     * most.
+     * exposes, under the names it exposes them by, its table's storage shape, and the share of its
+     * table's rows it reads at most.
      */
     private static final class Input {
         final ObjList<FuzzColumn> columns;
@@ -964,10 +997,13 @@ public final class EquiJoinClause {
         final boolean isFiltered;
         final boolean isTable;
         final double rowShare;
+        // The storage shape of the input's table, which names the columns it adds late.
+        final FuzzStorage storage;
 
-        Input(String fromSql, ObjList<FuzzColumn> columns, boolean isTable, boolean isFiltered, boolean isBackward, double rowShare) {
+        Input(String fromSql, ObjList<FuzzColumn> columns, FuzzStorage storage, boolean isTable, boolean isFiltered, boolean isBackward, double rowShare) {
             this.fromSql = fromSql;
             this.columns = columns;
+            this.storage = storage;
             this.isTable = isTable;
             this.isFiltered = isFiltered;
             this.isBackward = isBackward;

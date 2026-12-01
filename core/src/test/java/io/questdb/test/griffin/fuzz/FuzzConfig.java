@@ -282,7 +282,9 @@ public final class FuzzConfig {
         // non-partitioned tables, column tops and a dropped column (see FuzzTableFactory). On by
         // default; pass -Dquestdb.fuzz.storage=false to keep every table a partitioned WAL table
         // that holds every column from its first row. The shapes come from a generator of their
-        // own, so the property changes no query a seed generates.
+        // own, so the property changes no draw of a seed: its queries differ only where a later join
+        // of a star would key on the column tops of its input, which EquiJoinClause keys on the
+        // designated timestamps instead.
         this.isStorageAxesEnabled = Boolean.parseBoolean(System.getProperty(STORAGE_PROP, "true"));
         // LATEST ON shapes (latest row per PARTITION BY key) carve a band out of
         // the SIMPLE range (see QueryGenerator). On by default, like window. Pass

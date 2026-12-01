@@ -305,8 +305,10 @@ public final class FuzzTableFactory {
 
     /**
      * Draws the primary's storage shape (see {@link FuzzStorage}) from a generator seeded off the
-     * run's one, which this draws nothing from, so that a seed replays the same queries whatever
-     * shape its tables take. A table becomes, each with its own chance:
+     * run's one, which this draws nothing from, so that a seed replays the same draws whatever shape
+     * its tables take: its queries differ only in the key of a later join of a star that would read a
+     * column top of its input's table, which EquiJoinClause writes as the designated timestamps'
+     * instead. A table becomes, each with its own chance:
      * <ul>
      *   <li>a non-WAL or a non-partitioned table, see {@link #NON_WAL_CHANCE} and
      *   {@link #NON_PARTITIONED_CHANCE};</li>
