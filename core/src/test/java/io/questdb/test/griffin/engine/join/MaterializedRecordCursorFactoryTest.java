@@ -548,6 +548,11 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                         } catch (InterruptedException e) {
                             throw new AssertionError(e);
                         }
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        while (thread.getState() != Thread.State.BLOCKED) {
+                            Assert.assertTrue("allocator did not wait for copy lock", thread.isAlive() && System.nanoTime() < deadline);
+                            Os.pause();
+                        }
                     }
                     return true;
                 }
@@ -564,14 +569,22 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     for (int x = 1; x <= 1000; x++) {
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(x, record.getLong(0));
+                        if (x == 50) {
+                            // Let the thread free the copy before the loop exhausts the base and stops reclaims.
+                            allocator.get().join();
+                            Assert.assertNull(failure.get());
+                            Assert.assertEquals(size.get(), tracker.getUsed());
+                        }
                     }
                     Assert.assertFalse(cursor.hasNext());
-                    allocator.get().join();
-                    Assert.assertNull(failure.get());
                     // The thread freed the copy, so the cursor streamed the rest of the base.
                     Assert.assertEquals(size.get(), tracker.getUsed());
                     Assert.assertEquals(1, tracker.getReclaimerCount());
                 } finally {
+                    final Thread thread = allocator.get();
+                    if (thread != null) {
+                        thread.join();
+                    }
                     tracker.removeReclaimer(probe);
                     context.setMemoryTracker(null);
                     TestLatchedCounterFunctionFactory.reset(null);

@@ -4432,8 +4432,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
     // itself. With isBatchSpent, a fiber launches a fiber that reduces frame h + L instead, and a worker thread leaves
     // frame h + L to the owner, which publishes it. With failure, the worker fails right after it takes frame h + L,
     // which fails the query rather than leave it waiting for the frame. With blocker, which needs a single worker so
-    // that no other fiber touches the dispatcher meanwhile, the first lane claim keeps the fiber from launching a fiber
-    // for frame h + L: it reduces the frame itself.
+    // that no other fiber touches the dispatcher meanwhile, the claim of frame h + L keeps the fiber from launching a
+    // fiber for it: it reduces the frame itself. A worker also takes the next task of its lane after a frame that no
+    // worker holds, such as frame 0: the holder arms the hook, which fails or blocks only the next claim, that of frame
+    // h + L. With failure or blocker, no worker holds a frame before a lane claim, so that the hook always lets one go on.
     private void assertHeldFrameHoldsOnlyItsLane(
             WorkerPoolMode workerPoolMode,
             boolean isBatchSpent,
@@ -4445,16 +4447,24 @@ public class StreamGroupByTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool(workers, workerPoolMode);
         final AtomicReference<PageFrameReduceDispatcher> dispatcherRef = new AtomicReference<>();
         final AtomicInteger claimCount = new AtomicInteger();
-        final AtomicBoolean isFailureArmed = new AtomicBoolean();
+        // The holder arms the hook, which fails or blocks the next lane claim.
+        final AtomicBoolean isClaimArmed = new AtomicBoolean();
+        // The task index of the claim that the hook failed or blocked, or -1.
+        final AtomicInteger armedClaim = new AtomicInteger(-1);
         final AtomicBoolean isBlocked = new AtomicBoolean();
+        final AtomicLong launchCountBeforeBlock = new AtomicLong(-1);
         final String queryFailure = blocker != null ? blocker.getQueryFailure() : failure;
         PageFrameSequence.setLaneClaimHookForTesting(taskIndex -> {
             claimCount.incrementAndGet();
-            if (isFailureArmed.compareAndSet(true, false)) {
-                throw CairoException.nonCritical().put(failure);
-            }
-            if (blocker != null && isBlocked.compareAndSet(false, true)) {
-                blocker.block(pool, dispatcherRef.get());
+            if (isClaimArmed.compareAndSet(true, false)) {
+                armedClaim.set(taskIndex);
+                if (failure != null) {
+                    throw CairoException.nonCritical().put(failure);
+                }
+                final PageFrameReduceDispatcher dispatcher = dispatcherRef.get();
+                launchCountBeforeBlock.set(dispatcher.getLaneLaunchCount());
+                isBlocked.set(true);
+                blocker.block(pool, dispatcher);
             }
         });
         try {
@@ -4497,7 +4507,9 @@ public class StreamGroupByTest extends AbstractCairoTest {
                         }
                         // The owner publishes the frames, which it may not do while it holds one, so only a worker holds
                         // a frame, and one that leaves room for frame h + 2L in the table.
-                        if (frame > 0 && frame + 2L * laneCount <= 64 && Thread.currentThread() != owner && heldFrame.compareAndSet(-1, frame)) {
+                        // With failure or blocker, a lane claim comes before the hold.
+                        final boolean isHoldAllowed = (failure == null && blocker == null) || claimCount.get() > 0;
+                        if (frame > 0 && frame + 2L * laneCount <= 64 && Thread.currentThread() != owner && isHoldAllowed && heldFrame.compareAndSet(-1, frame)) {
                             holder.set(Thread.currentThread());
                             final long dispatchable = frame + 2L * laneCount;
                             final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -4509,7 +4521,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             }
                             heldState.set("reduced: " + factory.getReducedFrameCount() + ", dispatched: " + factory.getDispatchedFrameCount());
                             // The next lane task to be taken is frame h + L, by this worker.
-                            isFailureArmed.set(failure != null);
+                            isClaimArmed.set(failure != null || blocker != null);
                         }
                         return true;
                     }
@@ -4536,14 +4548,18 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     }
                     final long dispatchable = heldFrame.get() + 2L * laneCount;
                     Assert.assertEquals("reduced: " + (dispatchable - 2) + ", dispatched: " + (dispatchable - 1), heldState.get());
+                    if (failure != null || blocker != null) {
+                        // The hook let the claims before the hold go on, and failed or blocked the claim of frame h + L.
+                        Assert.assertEquals(heldFrame.get() + laneCount, armedClaim.get());
+                    }
                     if (failure != null) {
                         // The worker took frame h + L and failed before it reduced it.
                         Assert.assertNull(nextFrameReducer.get());
-                        Assert.assertFalse(isFailureArmed.get());
                     } else if (blocker != null) {
                         Assert.assertTrue(isBlocked.get());
                         if (blocker.isBlockedForGood()) {
-                            Assert.assertEquals(0, engine.getMessageBus().getPageFrameReduceDispatcher().getLaneLaunchCount());
+                            // The lane claims before the block may have launched fibers, but none launched since.
+                            Assert.assertEquals(launchCountBeforeBlock.get(), engine.getMessageBus().getPageFrameReduceDispatcher().getLaneLaunchCount());
                         }
                         if (blocker.getQueryFailure() == null) {
                             // The single worker reduced frame h + L, on its fiber or on one it launched.
@@ -5140,7 +5156,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     private interface LaneLaunchBlocker {
-        // Runs on the fiber that took the first lane task, before the fiber tries to launch a fiber for it.
+        // Runs on the fiber that took frame h + L, before the fiber tries to launch a fiber for it.
         void block(WorkerPool pool, PageFrameReduceDispatcher dispatcher);
 
         @Nullable
