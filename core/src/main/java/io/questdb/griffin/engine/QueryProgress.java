@@ -707,6 +707,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             baseCursor.rampUpFrameSizes(firstFrameRowCount);
         }
 
+        @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
+        }
+
         // Qodana false positive
         @SuppressWarnings("unused")
         @Override
