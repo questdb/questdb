@@ -1271,9 +1271,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         });
     }
 
-    // Measures the table while the writer removes its last partition, with a hook between the
-    // read of _txn and the walk of 2024-01-04, then adds a partition, which seals 2024-01-04 again
-    // before any call sees it as the last partition.
     // ATTACH of a partition newer than the last one commits _txn and only then truncates the column files of
     // the previous last partition, which the writer held open for appends, grown to an append page.
     private static void assertDetectsAttachOfNewerPartitionMeasuredMidway(boolean isWal, boolean dropsLastPartitionFirst) throws Exception {
@@ -1349,6 +1346,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         });
     }
 
+    // Measures the table while the writer removes its last partition, with a hook between the
+    // read of _txn and the walk of 2024-01-04, then adds a partition, which seals 2024-01-04 again
+    // before any call sees it as the last partition.
     private static void assertDetectsLastPartitionRemovalMeasuredMidway(
             boolean isWal,
             TestUtils.LeakProneCode removeLastPartition,
@@ -1539,7 +1539,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
-    // Moves the test clock far enough ahead of every directory written so far to let the cache keep them.
     private static boolean partitionFileExists(String partition, String fileName) {
         try (Path path = new Path()) {
             return Files.exists(tableDir(path, "x").concat(partition).concat(fileName).$());
@@ -1552,6 +1551,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
+    // Moves the test clock far enough ahead of every directory written so far to let the cache keep them.
     private static void setClockPastRacyWindow() {
         setCurrentMicros((System.currentTimeMillis() + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS) * 1000L);
     }
