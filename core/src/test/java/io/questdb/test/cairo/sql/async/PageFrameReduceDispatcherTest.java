@@ -1487,6 +1487,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompletionTrackedOwnerLeavesPublishedTasksToBusyWorkers() throws Exception {
+        assertCompletionTrackedOwnerBesideBusyWorker(false);
+    }
+
+    @Test
     public void testCompletionTrackedOwnerOnQueryFiberKeepsErrorType() throws Exception {
         assertOwnerOnQueryFiberReducesLocally(true, true);
     }
@@ -1514,6 +1519,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testCompletionTrackedSlotFailureLeavesShardQueueFree() throws Exception {
         assertResultSlotFailureLeavesShardUsable(false);
+    }
+
+    @Test
+    public void testCompletionTrackedStoppedOwnerDrainsShardBesideBusyWorker() throws Exception {
+        assertCompletionTrackedOwnerBesideBusyWorker(true);
     }
 
     @Test
@@ -5413,6 +5423,184 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Misc.free(sequence);
             }
         });
+    }
+
+    // A query fiber takes task 0 and parks in its reducer before the owner first decides whether to steal. The shard
+    // holds two of the six tasks and the strategy holds the owner back from one task in flight. While tasks remain to
+    // publish, the owner then leaves task 1 to the workers and parks; once no worker is busy, it reduces the tasks that
+    // are left, those it has yet to publish included. A stopped sequence publishes nothing more, so the owner drains task
+    // 1 at once instead.
+    private void assertCompletionTrackedOwnerBesideBusyWorker(boolean isStopped) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 1);
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, sqlExecutionContext) -> {
+            execute(compiler, "CREATE TABLE busy_worker AS (SELECT x FROM long_sequence(6))", sqlExecutionContext);
+            final MessageBus messageBus = engine.getMessageBus();
+            final FiberRuntime ownerRuntime = new FiberRuntime(1);
+            // Two query fibers: one parks in task 0 while the other reduces task 1.
+            final FiberRuntime queryRuntime = new FiberRuntime(2);
+            final FiberWalWaitQueue waitQueue = new FiberWalWaitQueue();
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, queryRuntime);
+            final PageFrameReduceDispatcher previousDispatcher = messageBus.getPageFrameReduceDispatcher();
+            final AtomicReference<Thread> ownerCarrier = new AtomicReference<>();
+            final AtomicInteger reduceCount = new AtomicInteger();
+            final AtomicInteger reducedFrames = new AtomicInteger();
+            final AtomicInteger ownerReducedFrames = new AtomicInteger();
+            // Four workers at a threshold of one make the default factory hand out AdaptiveWorkStealingStrategy.
+            final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, task, _, _) -> {
+                        final int frameBit = 1 << task.getFrameIndex();
+                        reduceCount.incrementAndGet();
+                        reducedFrames.accumulateAndGet(frameBit, (frames, bit) -> frames | bit);
+                        if (Thread.currentThread() == ownerCarrier.get()) {
+                            ownerReducedFrames.accumulateAndGet(frameBit, (frames, bit) -> frames | bit);
+                        }
+                        if (task.getFrameIndex() == 0) {
+                            park(waitQueue);
+                        }
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    4,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            final CountDownLatch isOwnerDeciding = new CountDownLatch(1);
+            final CountDownLatch isWorkerBusy = new CountDownLatch(1);
+            final AtomicBoolean isHookArmed = new AtomicBoolean(true);
+            final AtomicInteger collectedCount = new AtomicInteger();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final AtomicBoolean isCarrierStopped = new AtomicBoolean();
+            final Thread carrier = new Thread(() -> {
+                while (!isCarrierStopped.get()) {
+                    if (ownerRuntime.drain(8) == 0) {
+                        Os.pause();
+                    }
+                }
+            });
+            ownerCarrier.set(carrier);
+            messageBus.setPageFrameReduceDispatcher(dispatcher);
+            // Runs on the owner once it published tasks 0 and 1, before it decides whether to steal.
+            PageFrameSequence.setReducedCheckHookForTesting(_ -> {
+                if (isHookArmed.compareAndSet(true, false)) {
+                    isOwnerDeciding.countDown();
+                    try {
+                        Assert.assertTrue(isWorkerBusy.await(20, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            });
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
+                    RecordCursorFactory factory = compiler.compile("busy_worker", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                sequence.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
+                sequence.prepareForDispatch();
+                Assert.assertEquals(6, sequence.getTaskCount());
+                final int shard = sequence.getShard();
+                final RingQueue<PageFrameReduceTask> queue = messageBus.getPageFrameReduceQueue(shard);
+                final MCSequence subSeq = messageBus.getPageFrameReduceSubSeq(shard);
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.set(th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        while (collectedCount.get() < sequence.getFrameCount()) {
+                            final long cursor = sequence.next();
+                            if (cursor == -2) {
+                                break;
+                            }
+                            if (cursor == -1) {
+                                Os.pause();
+                                continue;
+                            }
+                            sequence.collect(cursor, false);
+                            collectedCount.incrementAndGet();
+                        }
+                        return true;
+                    }
+                };
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask));
+                carrier.start();
+                try {
+                    Assert.assertTrue(isOwnerDeciding.await(20, TimeUnit.SECONDS));
+                    Assert.assertFalse(dispatcher.consumeOrdered(0, queue, subSeq, null));
+                    Assert.assertEquals(1, queryRuntime.getParkedFiberCount());
+                    if (isStopped) {
+                        // The owner stops the sequence, as a LIMIT does.
+                        sequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                    }
+                    isWorkerBusy.countDown();
+
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                    while (ownerRuntime.getParkedFiberCount() != 1) {
+                        Assert.assertNull(failure.get());
+                        Assert.assertTrue("the owner did not park", System.nanoTime() < deadline);
+                        Os.pause();
+                    }
+                    Assert.assertEquals(0, ownerReducedFrames.get());
+                    Assert.assertEquals(0b1, reducedFrames.get());
+                    if (isStopped) {
+                        // The owner took task 1 off the shard, which a stopped sequence does not reduce.
+                        Assert.assertEquals(1, sequence.getReducedTaskCount());
+                        Assert.assertTrue(dispatcher.consumeOrdered(0, queue, subSeq, null));
+                    } else {
+                        // The owner left task 1 in the shard, so the next worker takes it.
+                        Assert.assertEquals(0, sequence.getReducedTaskCount());
+                        Assert.assertFalse(dispatcher.consumeOrdered(0, queue, subSeq, null));
+                        Assert.assertEquals(0b11, reducedFrames.get());
+                        Assert.assertEquals(0, ownerReducedFrames.get());
+                    }
+                } finally {
+                    isWorkerBusy.countDown();
+                    waitQueue.fire(1, false);
+                    final long drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                    while (queryRuntime.getOutstandingTaskCount() > 0 && System.nanoTime() < drainDeadline) {
+                        queryRuntime.drain(8);
+                    }
+                }
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!ownerTask.isDone()) {
+                    Assert.assertTrue("the owner did not finish", System.nanoTime() < deadline);
+                    Os.pause();
+                }
+                Assert.assertNull(failure.get());
+                if (isStopped) {
+                    Assert.assertEquals(2, collectedCount.get());
+                    Assert.assertEquals(1, reduceCount.get());
+                    Assert.assertEquals(0b1, reducedFrames.get());
+                    Assert.assertEquals(0, ownerReducedFrames.get());
+                } else {
+                    Assert.assertEquals(6, collectedCount.get());
+                    Assert.assertEquals(6, reduceCount.get());
+                    Assert.assertEquals(0b111111, reducedFrames.get());
+                    Assert.assertEquals(0b111100, ownerReducedFrames.get());
+                }
+                sequence.await();
+            } finally {
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+                isCarrierStopped.set(true);
+                if (carrier.isAlive()) {
+                    carrier.join();
+                }
+                messageBus.setPageFrameReduceDispatcher(previousDispatcher);
+                close(ownerRuntime);
+                close(queryRuntime);
+                Misc.free(dispatcher);
+                Misc.free(sequence);
+            }
+        }, configuration, LOG));
     }
 
     // A completion-tracked owner on a fiber waits for task 1 while a query fiber reduces it, with nothing on the shard
