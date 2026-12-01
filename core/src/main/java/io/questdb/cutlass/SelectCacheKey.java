@@ -39,12 +39,16 @@ import org.jetbrains.annotations.Nullable;
  * planner the server names at the time, and a compile replaces it with the planner that compiled the statement, so the
  * statement returns to the key of its own planner even when a reload flips the switch in between.
  * <p>
- * The logical-plan planner keys the shared {@code null} scope by the SQL text itself. Every other key goes to the
- * sink: a NUL, or a SOH for the legacy planner, which no SQL text starts with; then the scope after its length, or a
- * '-', which no length starts with, for the shared scope; then the SQL text. So no planner, scope and text spell the
- * key of another.
+ * The logical-plan planner keys the shared {@code null} scope by the SQL text itself, unless the client declared
+ * variables outside the text, see {@link SqlExecutionContext#getQueryVariables()}, or the text starts with a NUL or a
+ * SOH, as an HTTP client can send one. Every other key goes to the sink: a NUL, or a SOH for the legacy planner; then,
+ * for variables, a 'V' and the variables after their length; then the scope after its length, or a '-', which no
+ * length starts with, for the shared scope; then the SQL text. So no planner, variables, scope and text spell the key
+ * of another.
  */
 public final class SelectCacheKey implements Mutable {
+    private static final char LEGACY_PLANNER_MARKER = '\u0001';
+    private static final char PLANNER_MARKER = '\u0000';
     private final StringSink sink = new StringSink();
     private boolean isLegacyPlanner;
     private @Nullable CharSequence scope;
@@ -68,14 +72,24 @@ public final class SelectCacheKey implements Mutable {
      * across principals, so the key carries no scope.
      */
     public CharSequence insertKey(@NotNull CharSequence sqlText) {
-        return build(null, sqlText);
+        return build(null, sqlText, "");
     }
 
     /**
      * Returns the select cache key of the SQL text in the scope and for the planner this key holds.
      */
     public CharSequence key(@NotNull CharSequence sqlText) {
-        return build(scope, sqlText);
+        return build(scope, sqlText, "");
+    }
+
+    /**
+     * Returns the select cache key of the SQL text compiled with the variables the client declared outside it, see
+     * {@link SqlExecutionContext#getQueryVariables()}, in the scope and for the planner this key holds. The compiled
+     * statement holds the values of the variables, so the same text with other values takes another key. Without
+     * variables, the key is the one {@link #key(CharSequence)} returns.
+     */
+    public CharSequence key(@NotNull CharSequence sqlText, @NotNull CharSequence variables) {
+        return build(scope, sqlText, variables);
     }
 
     /**
@@ -106,12 +120,23 @@ public final class SelectCacheKey implements Mutable {
         isLegacyPlanner = compiler.isCompiledByLegacyPlanner();
     }
 
-    private CharSequence build(@Nullable CharSequence scope, @NotNull CharSequence sqlText) {
-        if (scope == null && !isLegacyPlanner) {
+    private static boolean startsWithMarker(@NotNull CharSequence sqlText) {
+        if (sqlText.length() == 0) {
+            return false;
+        }
+        final char c = sqlText.charAt(0);
+        return c == PLANNER_MARKER || c == LEGACY_PLANNER_MARKER;
+    }
+
+    private CharSequence build(@Nullable CharSequence scope, @NotNull CharSequence sqlText, @NotNull CharSequence variables) {
+        if (scope == null && !isLegacyPlanner && variables.length() == 0 && !startsWithMarker(sqlText)) {
             return sqlText;
         }
         sink.clear();
-        sink.put(isLegacyPlanner ? '\u0001' : '\u0000');
+        sink.put(isLegacyPlanner ? LEGACY_PLANNER_MARKER : PLANNER_MARKER);
+        if (variables.length() > 0) {
+            sink.put('V').put(variables.length()).put(':').put(variables);
+        }
         if (scope == null) {
             sink.put('-');
         } else {
