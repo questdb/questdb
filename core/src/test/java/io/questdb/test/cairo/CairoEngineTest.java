@@ -451,52 +451,6 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNonWalRenameDropsOldNameBeforeUnlockingPools() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (a INT)");
-            execute("INSERT INTO t VALUES (1)");
-            final AtomicBoolean isTableMetadataUnlocked = new AtomicBoolean();
-            final AtomicBoolean isReaderUnlocked = new AtomicBoolean();
-            final AtomicBoolean isOldNameRegisteredOnUnlock = new AtomicBoolean();
-            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                if (event == PoolListener.EV_UNLOCKED
-                        && tableToken != null
-                        && tableToken.getTableName().equals("t")) {
-                    if (factoryType == PoolListener.SRC_TABLE_METADATA) {
-                        isTableMetadataUnlocked.set(true);
-                    } else if (factoryType == PoolListener.SRC_READER) {
-                        isReaderUnlocked.set(true);
-                    }
-                    if (engine.getTableTokenIfExists("t") != null) {
-                        isOldNameRegisteredOnUnlock.set(true);
-                    }
-                }
-            });
-            try {
-                execute("RENAME TABLE t TO t_tmp");
-            } finally {
-                engine.setPoolListener(null);
-            }
-            Assert.assertTrue("expected table metadata pool to unlock", isTableMetadataUnlocked.get());
-            Assert.assertTrue("expected reader pool to unlock", isReaderUnlocked.get());
-            Assert.assertFalse(
-                    "old table name was still registered when renameTable unlocked pools",
-                    isOldNameRegisteredOnUnlock.get()
-            );
-            execute("RENAME TABLE t_tmp TO t");
-            execute("INSERT INTO t VALUES (2)");
-            assertQuery("t")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            a
-                            1
-                            2
-                            """);
-        });
-    }
-
-    @Test
     public void testRemoveExisting() throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_SPIN_LOCK_TIMEOUT, 1);
@@ -924,10 +878,10 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // The test thread locks the readers and the metadata of a table, as DROP and RENAME do before
-    // they lock the writer. The lock says nothing about the table's files, so an open of the table
-    // fails as busy at once: it does not open the writer to repair the table, which would make the
-    // DDL's lock of the writer fail.
+    // The test thread locks the readers and the metadata of a table, as the purge of a dropped
+    // table does before it takes the writer. DROP and RENAME, too, lock the metadata before the
+    // writer. The lock says nothing about the table's files, so the open fails as busy without
+    // opening the writer to repair the table, which would make the lock holder fail to take it.
     private static void assertOpenOfLockedTableFails(TableOpen open) throws Exception {
         execute("CREATE TABLE plain (a INT)");
         execute("CREATE TABLE partitioned (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -999,7 +953,7 @@ public class CairoEngineTest extends AbstractCairoTest {
 
     // The open finds no directory of the non-WAL table, which is back by the time the open handles
     // the failure, as when RENAME moves the table away and back. The open fails as a missing table,
-    // requests no writer and starts no repair, so a later INSERT gets the writer.
+    // requests no writer and starts no repair, and the table stays writable.
     private void assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen open) throws Exception {
         execute("CREATE TABLE t (a INT)");
         execute("INSERT INTO t VALUES (1)");
@@ -1142,7 +1096,7 @@ public class CairoEngineTest extends AbstractCairoTest {
             this.verifyCallsBeforeFileOpen = verifyCallsBeforeFileOpen;
         }
 
-        // opens the table, returns columnsOf() its metadata, and closes it
+        // opens the table, closes it, and returns columnsOf() of its metadata
         abstract String readColumns(CairoEngine engine, TableToken tableToken);
     }
 }

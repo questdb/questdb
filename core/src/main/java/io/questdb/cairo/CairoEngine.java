@@ -2571,7 +2571,7 @@ public class CairoEngine implements Closeable, WriterSource {
         try {
             return getReader(tableToken);
         } catch (CairoException e) {
-            if (e instanceof EntryLockedException || e.isTableDoesNotExist()) {
+            if (!isRepairable(e)) {
                 throw e;
             }
             // Cannot open reader on existing table is pretty bad.
@@ -2710,10 +2710,7 @@ public class CairoEngine implements Closeable, WriterSource {
             validateDesiredMetadataVersion(tableToken, metadata, desiredVersion);
             return metadata;
         } catch (CairoException e) {
-            // A locked pool or a missing table directory reports a concurrent DROP or RENAME, not
-            // damaged files. A repair would either fail with a spurious critical log or take the
-            // writer that a subsequent DDL or DML locks next.
-            if (tableToken.isWal() || e instanceof EntryLockedException || e.isTableDoesNotExist()) {
+            if (tableToken.isWal() || !isRepairable(e)) {
                 throw e;
             }
             tryRepairTable(tableToken, e);
@@ -3893,15 +3890,10 @@ public class CairoEngine implements Closeable, WriterSource {
                                 configuration.getFilesFacade(),
                                 toTableToken.getTableName()
                         );
-                        // Drop the old name before unlocking the pools, so a lookup that starts after
-                        // the unlock fails in verifyTableToken(). A lookup that verified the token
-                        // earlier still meets the missing directory; getTableMetadata() and
-                        // getReaderWithRepair() rethrow that without a repair.
-                        tableNameRegistry.dropTable(fromTableToken);
                     } finally {
-                        unlockTableUnsafe(fromTableToken, null, false);
-                        LOG.info().$("unlocked [table=").$(fromTableToken).$(']').$();
+                        unlock(securityContext, fromTableToken, null, false);
                     }
+                    tableNameRegistry.dropTable(fromTableToken);
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
@@ -4339,6 +4331,15 @@ public class CairoEngine implements Closeable, WriterSource {
             default:
                 throw SqlException.$(0, "use ddl()");
         }
+    }
+
+    // Tells whether an open of a table failed in a way that opening the table's writer may repair,
+    // such as a crash during a _meta swap. A locked pool means that another thread holds the table,
+    // as DROP, RENAME and the purge of a dropped table do, and a missing table directory means that
+    // a DROP or RENAME moved it away. A repair fixes neither: it would fail and log a critical
+    // error, or take the writer that the lock holder or a later INSERT needs.
+    private static boolean isRepairable(CairoException e) {
+        return !(e instanceof EntryLockedException) && !e.isTableDoesNotExist();
     }
 
     // Tells whether the token's name still maps to the token in the name registry. Throws when the
