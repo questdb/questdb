@@ -54,6 +54,7 @@ import io.questdb.test.griffin.ParallelHashJoinTestUtils;
 import io.questdb.test.griffin.fuzz.clauses.EquiJoinClause;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -432,6 +433,20 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // A planner that stops fusing fails at the smallest guarded sample.
         Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(0, 33));
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(1, 33));
+        // run()'s guard passes a run of 32 completed comparisons with none fused and logs it as not
+        // guarded, fails a run of 33 with none fused, and passes one with one fused.
+        final LogCapture capture = new LogCapture();
+        try {
+            capture.start();
+            QueryFuzzDriver.assertFusedAxisShare(0, 32);
+            capture.waitFor("fuzz fused axis below the sample size, NOT guarded this run: 32/33 completed comparisons;"
+                    + " raise -Dquestdb.fuzz.queries to guard it");
+        } finally {
+            capture.stop();
+        }
+        final AssertionError error = Assert.assertThrows(AssertionError.class, () -> QueryFuzzDriver.assertFusedAxisShare(0, 33));
+        TestUtils.assertContains(error.getMessage(), "ran on only 0 of 33 completed comparisons, which a planner that fuses 30% of them");
+        QueryFuzzDriver.assertFusedAxisShare(1, 33);
         // A soak's larger sample holds the share to more: 26 of 170 (15%) fails and 27 passes, and
         // 204 of 871 (23%), a 40_000-query run's sample, fails and 205 passes.
         Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(26, 170));

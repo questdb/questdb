@@ -522,22 +522,7 @@ public final class QueryFuzzDriver {
         // whichever is larger, and logs below it.
         final int fusedCompleted = runner.getFusedAxisCompletedRuns();
         if (config.isDiffFusedEnabled() && generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()] > 0) {
-            if (!isFusedAxisGuarded(fusedCompleted)) {
-                LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
-                        .$(fusedCompleted).$('/').$(MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD)
-                        .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
-                        .$();
-            } else {
-                final int fusedSelected = runner.getFusedAxisSelected();
-                Assert.assertFalse(
-                        "the fused hash join GROUP BY ran on only " + fusedSelected + " of " + fusedCompleted
-                                + " completed comparisons, which a planner that fuses " + Math.round(100 * FUSED_SHARE_BASELINE)
-                                + "% of them does with probability "
-                                + binomialLowerTail(fusedSelected, fusedCompleted, FUSED_SHARE_BASELINE)
-                                + "; the fused on/off axis looks vacuous",
-                        isFusedShareImplausible(fusedSelected, fusedCompleted)
-                );
-            }
+            assertFusedAxisShare(runner.getFusedAxisSelected(), fusedCompleted);
         }
         // Guard the parallel join axis against going vacuous, as the fused axis is guarded above: it
         // compares two different plans only when the pivot selected the parallel hash join.
@@ -645,6 +630,30 @@ public final class QueryFuzzDriver {
             }
         }
         return runner;
+    }
+
+    /**
+     * run()'s guard of the fused on/off axis, over the run's counts: it logs a run of fewer than
+     * MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD completed comparisons as not guarded, and fails a
+     * run of that many or more whose fused count isFusedShareImplausible() rejects.
+     * testFusedShareGuard calls it directly, on counts that no seeded run can be steered to.
+     */
+    static void assertFusedAxisShare(int fusedSelected, int fusedCompleted) {
+        if (!isFusedAxisGuarded(fusedCompleted)) {
+            LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
+                    .$(fusedCompleted).$('/').$(MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD)
+                    .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                    .$();
+        } else {
+            Assert.assertFalse(
+                    "the fused hash join GROUP BY ran on only " + fusedSelected + " of " + fusedCompleted
+                            + " completed comparisons, which a planner that fuses " + Math.round(100 * FUSED_SHARE_BASELINE)
+                            + "% of them does with probability "
+                            + binomialLowerTail(fusedSelected, fusedCompleted, FUSED_SHARE_BASELINE)
+                            + "; the fused on/off axis looks vacuous",
+                    isFusedShareImplausible(fusedSelected, fusedCompleted)
+            );
+        }
     }
 
     /**
