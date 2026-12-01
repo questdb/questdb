@@ -82,9 +82,12 @@ import java.util.concurrent.TimeUnit;
  *       {@code BUILD_REGEX} (a regex over a 400 to 600 character VARCHAR, which the JIT does not
  *       compile, filters a 250,000-row build over 25 daily partitions), {@code BUILD_LIKE_TINY} (a
  *       LIKE filters a build of 500 rows over 50 daily partitions, ten rows each, for a probe of the
- *       fact table's first 10 seconds, an interval scan of about 2,800 rows) and
+ *       fact table's first 10 seconds, an interval scan of about 2,800 rows),
  *       {@code BUILD_LIKE_SPARSE} (the same LIKE and probe over a build of 1,000 rows, one per daily
- *       partition). {@code SYMBOL_10M_*} join
+ *       partition) and {@code BUILD_LIKE_SPARSE_SHORT} (the same LIKE over a build of 100 such rows on a
+ *       LONG key, of which it keeps 34, for a probe of the fact table's first 10 rows: at least 0.125 and
+ *       under 0.4 times the kept rows, the payload copy ratios of a build in rounds and of a build on the
+ *       query thread, so that only a build in rounds copies the payload). {@code SYMBOL_10M_*} join
  *       on a SYMBOL key fsym, whose SYMBOL column holds 10,000,000 texts, one per row every half second
  *       from 2024-01-01, and 3,000 more rows over the first hour of 2024-03-01, with a dimension of
  *       1,000 of its texts: {@code SYMBOL_10M_INTERVAL_D1K} reads the March hour,
@@ -117,10 +120,10 @@ import java.util.concurrent.TimeUnit;
         "--enable-native-access=ALL-UNNAMED"
 })
 public class HashJoinGroupByBenchmark {
-    private static final String DATA_VERSION = "v4";
+    private static final String DATA_VERSION = "v5";
     private static final String FUSED_NODE = "Hash Join Group By";
     private static final String SYMBOL_10M_GROUP_BY = "SELECT d.v % 10 k, count() c FROM fsym f JOIN d1k d ON f.sym = d.sym";
-    private static final String[] TABLES = {"ready", "fact", "d1", "d2", "d3", "dsym", "dreg", "dtiny", "dsparse", "fsym", "d1k"};
+    private static final String[] TABLES = {"ready", "fact", "d1", "d2", "d3", "dsym", "dreg", "dtiny", "dsparse", "dsparse100", "fsym", "d1k"};
 
     @Param({"10000000"})
     public long factRows;
@@ -138,7 +141,7 @@ public class HashJoinGroupByBenchmark {
     public String poolMode;
 
     @Param({"INT_SMALL", "INT_LARGE", "LEFT", "PROBE_FILTER", "SYMBOL", "STAGED", "COUNT", "BUILD_REGEX", "BUILD_LIKE_TINY",
-            "BUILD_LIKE_SPARSE", "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL"})
+            "BUILD_LIKE_SPARSE", "BUILD_LIKE_SPARSE_SHORT", "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL"})
     public String shape;
 
     @Param({"8"})
@@ -230,8 +233,8 @@ public class HashJoinGroupByBenchmark {
                 "FROM long_sequence(56))", ctx);
         // Builds of fewer rows than parallel.min.rows, over many daily partitions, with VARCHAR texts
         // that a regex or a LIKE filters: 250,000 rows of 400 to 600 characters over 25 days, 500
-        // rows of 8 to 16 characters over 50 days, and 1,000 such rows over 1,000 days, one a day.
-        // The seeded generator gives every revision's tables the same texts.
+        // rows of 8 to 16 characters over 50 days, and 1,000 and then 100 such rows, one a day, the
+        // 100 keyed by a LONG. The seeded generator gives every revision's tables the same texts.
         ctx.setRandom(new Rnd(42, 4242));
         engine.execute("CREATE TABLE dreg AS (SELECT ((x - 1) * 4)::INT k, (x * 7 % 1_000) / 1000.0 w, rnd_str(400, 600, 0)::VARCHAR s, " +
                 "timestamp_sequence(0, 8_640_000) ts FROM long_sequence(250_000)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
@@ -239,6 +242,8 @@ public class HashJoinGroupByBenchmark {
                 "timestamp_sequence(0, 8_640_000_000) ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
         engine.execute("CREATE TABLE dsparse AS (SELECT ((x - 1) * 16)::INT k, (x * 7 % 1_000) / 1000.0 w, rnd_str(8, 16, 0)::VARCHAR s, " +
                 "timestamp_sequence(0, 86_400_000_000) ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+        engine.execute("CREATE TABLE dsparse100 AS (SELECT (x - 1) * 16 kl, (x * 7 % 1_000) / 1000.0 w, rnd_str(8, 16, 0)::VARCHAR s, " +
+                "timestamp_sequence(0, 86_400_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
         engine.execute("CREATE TABLE fsym (sym SYMBOL CAPACITY 16777216 NOCACHE, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
         engine.execute("INSERT INTO fsym SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 500_000) FROM long_sequence(10_000_000)", ctx);
         engine.execute("INSERT INTO fsym SELECT 'k' || ((x - 1) % 1_000 + 1), x, timestamp_sequence('2024-03-01', 1_200_000) FROM long_sequence(3_000)", ctx);
@@ -348,6 +353,9 @@ public class HashJoinGroupByBenchmark {
             case "BUILD_LIKE_SPARSE" ->
                     "SELECT f.sym, count(*) c, sum(d.w) sw FROM fact f LEFT JOIN (SELECT * FROM dsparse WHERE s LIKE '%B%') d ON f.k1 = d.k " +
                             "WHERE f.ts IN '1970-01-01T00:00:00;10s' GROUP BY f.sym";
+            case "BUILD_LIKE_SPARSE_SHORT" ->
+                    "SELECT f.sym, count(*) c, sum(d.w) sw FROM fact f LEFT JOIN (SELECT * FROM dsparse100 WHERE s LIKE '%B%') d ON f.k2l = d.kl " +
+                            "WHERE f.ts IN '1970-01-01T00:00:00;36T' GROUP BY f.sym";
             // fsym's timestamps step by half a second, so ceil(10,000,000 / 256) = 39,063 rows end at 05:25:31.5.
             case "SYMBOL_10M_INTERVAL_D1K" -> SYMBOL_10M_GROUP_BY + " WHERE f.ts IN '2024-03-01T00' GROUP BY k";
             case "SYMBOL_10M_BOUNDARY_BELOW" ->
