@@ -856,8 +856,8 @@ public class CairoEngineTest extends AbstractCairoTest {
         try (CairoEngine testEngine = new CairoEngine(testConfig) {
             @Override
             public void verifyTableToken(TableToken tableToken) {
-                // counts the calls that throw too, so that an extra call after the rename fails the
-                // count below instead of failing the open before it reads the table's files
+                // counts the calls that throw too: a call after the pause throws once the table is
+                // renamed, and must still fail the count check below
                 final boolean isPauseCall = Thread.currentThread() == armedThread.get()
                         && tableToken.getTableName().equals("t")
                         && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen;
