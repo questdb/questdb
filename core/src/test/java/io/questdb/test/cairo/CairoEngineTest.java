@@ -900,8 +900,9 @@ public class CairoEngineTest extends AbstractCairoTest {
                     testEngine.execute("RENAME TABLE t TO t_tmp");
                 } finally {
                     renamed.countDown();
+                    // join on the failure paths too, so the engine does not close while the open runs
+                    openThread.join(30_000);
                 }
-                openThread.join(30_000);
                 Assert.assertFalse("the open thread did not finish", openThread.isAlive());
             });
             Assert.assertEquals("verifyTableToken() calls of " + open, open.verifyCallsBeforeFileOpen, verifyCalls.get());
