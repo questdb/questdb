@@ -411,7 +411,8 @@ public class JsonExtractVarcharFunctionFactoryTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 30);
             assertQuery("select json_extract('{\"v\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}'::varchar, '$.v') v")
                     .noLeakCheck()
-                    .returnsOnce("""
+                    .expectSize()
+                    .returns("""
                             v
                             abcdefghijklmnopqrstuvwxyz012345
                             """);
