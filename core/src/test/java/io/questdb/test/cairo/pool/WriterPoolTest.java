@@ -1229,32 +1229,7 @@ public class WriterPoolTest extends AbstractCairoTest {
         // A failed open of the writer reaches the pool listener as EV_CREATE_EX with the thread that
         // opened it, as a successful open reaches it as EV_CREATE. Each failure takes a different
         // catch in WriterPool.createWriter().
-        final ObjList<Throwable> failures = new ObjList<>();
-        // the lock file does not open, and the writer throws a CairoException
-        failures.add(null);
-        failures.add(new CairoError("injected CairoError"));
-        failures.add(new Error("injected Error"));
-        final AtomicBoolean isFailurePending = new AtomicBoolean();
-        final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public long openRWNoCache(LPSZ name, int opts) {
-                if (Utf8s.endsWithAscii(name, zTableToken.getDirName() + ".lock") && isFailurePending.compareAndSet(true, false)) {
-                    final Throwable th = failure.get();
-                    if (th instanceof Error e) {
-                        throw e;
-                    }
-                    return -1;
-                }
-                return super.openRWNoCache(name, opts);
-            }
-        };
-        final DefaultCairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
-            @Override
-            public @NotNull FilesFacade getFilesFacade() {
-                return ff;
-            }
-        };
+        final WriterOpenFailingFacade ff = new WriterOpenFailingFacade(zTableToken);
         assertWithPool(pool -> {
             final long testThread = Thread.currentThread().threadId();
             final LongList createExThreads = new LongList();
@@ -1263,24 +1238,31 @@ public class WriterPoolTest extends AbstractCairoTest {
                     createExThreads.add(thread);
                 }
             });
-            for (int i = 0, n = failures.size(); i < n; i++) {
-                failure.set(failures.getQuick(i));
-                isFailurePending.set(true);
+            // the lock file does not open, and the writer throws a CairoException
+            failWriterOpen(pool, ff);
+            Assert.assertEquals(1, createExThreads.size());
+            Assert.assertEquals("thread of EV_CREATE_EX after a CairoException", testThread, createExThreads.getQuick(0));
+
+            final ObjList<Error> errors = new ObjList<>();
+            errors.add(new CairoError("injected CairoError"));
+            errors.add(new Error("injected Error"));
+            for (int i = 0, n = errors.size(); i < n; i++) {
+                final Error error = errors.getQuick(i);
+                ff.lockOpenFailureListener = () -> {
+                    throw error;
+                };
+                ff.isLockOpenFailureArmed = true;
                 Throwable thrown = null;
                 try {
                     pool.get(zTableToken, "testing").close();
                 } catch (Throwable th) {
                     thrown = th;
                 }
-                if (failure.get() == null) {
-                    Assert.assertTrue("expected CairoException, got: " + thrown, thrown instanceof CairoException);
-                } else {
-                    Assert.assertSame(failure.get(), thrown);
-                }
-                Assert.assertEquals(i + 1, createExThreads.size());
-                Assert.assertEquals("thread of EV_CREATE_EX after " + failure.get(), testThread, createExThreads.getQuick(i));
+                Assert.assertSame(error, thrown);
+                Assert.assertEquals(i + 2, createExThreads.size());
+                Assert.assertEquals("thread of EV_CREATE_EX after " + error, testThread, createExThreads.getQuick(i + 1));
             }
-        }, configuration);
+        }, productionTtlConfiguration(ff));
     }
 
     @Test

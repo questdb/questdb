@@ -914,7 +914,11 @@ public class CairoEngineTest extends AbstractCairoTest {
             testEngine.execute("RENAME TABLE t_tmp TO t");
             testEngine.execute("INSERT INTO t VALUES (2)");
             try (TableReader reader = testEngine.getReader("t")) {
-                TestUtils.assertReader("a\n1\n2\n", reader, new StringSink());
+                TestUtils.assertReader("""
+                        a
+                        1
+                        2
+                        """, reader, new StringSink());
             }
         }
     }
