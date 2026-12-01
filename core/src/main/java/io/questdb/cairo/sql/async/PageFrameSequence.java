@@ -1389,9 +1389,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
                 continue;
             }
-            workStealingStrategy.onBeforeDirectSteal();
-            if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
-                continue;
+            // While tasks remain to publish, the owner leaves the published ones to the workers as long as the strategy
+            // finds enough of them in flight, as dispatch0() does when the shard is full. Once it published every task,
+            // or stopped publishing, it joins the workers.
+            final boolean hasTasksToPublish = isActive() && dispatchStartTaskIndex < taskCount;
+            if (!hasTasksToPublish || workStealingStrategy.shouldSteal(reduceFinishedCounter.get())) {
+                workStealingStrategy.onBeforeDirectSteal();
+                if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                    continue;
+                }
             }
             if (canPark) {
                 awaitProgress(dispatcher, observedProgress, false);
