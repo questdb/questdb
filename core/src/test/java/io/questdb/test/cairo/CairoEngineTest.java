@@ -455,20 +455,20 @@ public class CairoEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (a INT)");
             execute("INSERT INTO t VALUES (1)");
-            final AtomicBoolean tableMetadataUnlocked = new AtomicBoolean();
-            final AtomicBoolean readerUnlocked = new AtomicBoolean();
-            final AtomicBoolean oldTokenStillRegisteredOnUnlock = new AtomicBoolean();
+            final AtomicBoolean isTableMetadataUnlocked = new AtomicBoolean();
+            final AtomicBoolean isReaderUnlocked = new AtomicBoolean();
+            final AtomicBoolean isOldNameRegisteredOnUnlock = new AtomicBoolean();
             engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
                 if (event == PoolListener.EV_UNLOCKED
                         && tableToken != null
                         && tableToken.getTableName().equals("t")) {
                     if (factoryType == PoolListener.SRC_TABLE_METADATA) {
-                        tableMetadataUnlocked.set(true);
+                        isTableMetadataUnlocked.set(true);
                     } else if (factoryType == PoolListener.SRC_READER) {
-                        readerUnlocked.set(true);
+                        isReaderUnlocked.set(true);
                     }
                     if (engine.getTableTokenIfExists("t") != null) {
-                        oldTokenStillRegisteredOnUnlock.set(true);
+                        isOldNameRegisteredOnUnlock.set(true);
                     }
                 }
             });
@@ -477,11 +477,11 @@ public class CairoEngineTest extends AbstractCairoTest {
             } finally {
                 engine.setPoolListener(null);
             }
-            Assert.assertTrue("expected table metadata pool to unlock", tableMetadataUnlocked.get());
-            Assert.assertTrue("expected reader pool to unlock", readerUnlocked.get());
+            Assert.assertTrue("expected table metadata pool to unlock", isTableMetadataUnlocked.get());
+            Assert.assertTrue("expected reader pool to unlock", isReaderUnlocked.get());
             Assert.assertFalse(
                     "old table name was still registered when renameTable unlocked pools",
-                    oldTokenStillRegisteredOnUnlock.get()
+                    isOldNameRegisteredOnUnlock.get()
             );
             execute("RENAME TABLE t_tmp TO t");
             execute("INSERT INTO t VALUES (2)");
@@ -856,10 +856,13 @@ public class CairoEngineTest extends AbstractCairoTest {
         try (CairoEngine testEngine = new CairoEngine(testConfig) {
             @Override
             public void verifyTableToken(TableToken tableToken) {
-                super.verifyTableToken(tableToken);
-                if (Thread.currentThread() == armedThread.get()
+                // counts the calls that throw too, so that an extra call after the rename fails the
+                // count below instead of failing the open before it reads the table's files
+                final boolean isPauseCall = Thread.currentThread() == armedThread.get()
                         && tableToken.getTableName().equals("t")
-                        && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen) {
+                        && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen;
+                super.verifyTableToken(tableToken);
+                if (isPauseCall) {
                     verified.countDown();
                     try {
                         Assert.assertTrue("timed out waiting for rename", renamed.await(30, TimeUnit.SECONDS));
@@ -883,6 +886,8 @@ public class CairoEngineTest extends AbstractCairoTest {
                 } catch (Throwable th) {
                     openError.set(th);
                 } finally {
+                    // an open that never pauses must not leave the test thread waiting
+                    verified.countDown();
                     Path.clearThreadLocals();
                 }
             }, "renamed-away-open");
@@ -899,10 +904,12 @@ public class CairoEngineTest extends AbstractCairoTest {
                 openThread.join(30_000);
                 Assert.assertFalse("the open thread did not finish", openThread.isAlive());
             });
+            Assert.assertEquals("verifyTableToken() calls of " + open, open.verifyCallsBeforeFileOpen, verifyCalls.get());
             if (!(openError.get() instanceof CairoException e)) {
                 throw new AssertionError("expected a missing table, got: " + openError.get(), openError.get());
             }
-            Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+            TestUtils.assertEquals("table does not exist [table=t]", e.getFlyweightMessage());
+            Assert.assertTrue(e.isTableDoesNotExist());
 
             testEngine.execute("RENAME TABLE t_tmp TO t");
             testEngine.execute("INSERT INTO t VALUES (2)");
@@ -996,14 +1003,14 @@ public class CairoEngineTest extends AbstractCairoTest {
         engine.releaseInactive();
 
         final long testThread = Thread.currentThread().threadId();
-        final AtomicBoolean injectMissingOnce = new AtomicBoolean(true);
+        final AtomicBoolean isMissingDirectoryPending = new AtomicBoolean(true);
         final FilesFacade prevFf = AbstractCairoTest.ff;
         AbstractCairoTest.ff = new TestFilesFacadeImpl() {
             @Override
             public boolean exists(LPSZ path) {
                 if (Thread.currentThread().threadId() == testThread
                         && Utf8s.containsAscii(path, tt.getDirName())
-                        && injectMissingOnce.compareAndSet(true, false)) {
+                        && isMissingDirectoryPending.compareAndSet(true, false)) {
                     return false;
                 }
                 return super.exists(path);
@@ -1012,7 +1019,7 @@ public class CairoEngineTest extends AbstractCairoTest {
             @Override
             public long openRO(LPSZ name) {
                 if (Thread.currentThread().threadId() == testThread
-                        && injectMissingOnce.get()
+                        && isMissingDirectoryPending.get()
                         && Utf8s.containsAscii(name, tt.getDirName())
                         && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)) {
                     return -1;
@@ -1026,7 +1033,8 @@ public class CairoEngineTest extends AbstractCairoTest {
                     final String columns = open.readColumns(engine, tt);
                     Assert.fail(open + " read the columns of the table with no directory: " + columns);
                 } catch (CairoException e) {
-                    Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+                    TestUtils.assertEquals("table does not exist [table=t]", e.getFlyweightMessage());
+                    Assert.assertTrue(e.isTableDoesNotExist());
                 }
             });
         } finally {

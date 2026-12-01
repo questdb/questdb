@@ -3893,9 +3893,10 @@ public class CairoEngine implements Closeable, WriterSource {
                                 configuration.getFilesFacade(),
                                 toTableToken.getTableName()
                         );
-                        // Drop the old name from the registry right before unlocking the pools so
-                        // no concurrent lookup can pass verifyTableToken() and observe the missing
-                        // directory on an unlocked pool, without holding the name free across disk I/O.
+                        // Drop the old name before unlocking the pools, so a lookup that starts after
+                        // the unlock fails in verifyTableToken(). A lookup that verified the token
+                        // earlier still meets the missing directory; getTableMetadata() and
+                        // getReaderWithRepair() rethrow that without a repair.
                         tableNameRegistry.dropTable(fromTableToken);
                     } finally {
                         unlockTableUnsafe(fromTableToken, null, false);
