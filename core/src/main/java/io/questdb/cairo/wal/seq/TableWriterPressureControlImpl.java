@@ -26,15 +26,12 @@ package io.questdb.cairo.wal.seq;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.wal.TableWriterPressureControl;
-import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
 // Implements TableWriterPressureControl interface and regulates number of transactions and partitions
 // TableWriter uses when applying wal transactions.
 // See TableWriterPressureControl interface for more information.
 public class TableWriterPressureControlImpl implements TableWriterPressureControl {
-    // To be used in multiple threads, safe and values will still be random
-    private static final Rnd MEM_PRESSURE_RND = new Rnd();
     private static final int PARTITION_COUNT_SCALE_DOWN_FACTOR = 4;
     private static final int PARTITION_COUNT_SCALE_UP_FACTOR = 4;
     private static final int TXN_COUNT_SCALE_DOWN_FACTOR = 4;
@@ -100,7 +97,7 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
             memoryPressureRegulationValue = 1;
             return true;
         }
-        if (MEM_PRESSURE_RND.nextInt(4) == 0) {
+        if (configuration.getRandom().nextInt(4) == 0) {
             memoryPressureRegulationValue = (int) Math.min(
                     Integer.MAX_VALUE,
                     (long) memoryPressureRegulationValue * PARTITION_COUNT_SCALE_UP_FACTOR
@@ -133,7 +130,7 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
                 // Increase backoff counter
                 memoryPressureRegulationValue--;
             }
-            long delayMillis = 1 + MEM_PRESSURE_RND.nextLong(configuration.getWriteBackOffTimeoutOnMemPressureMs() - 1);
+            long delayMillis = 1 + configuration.getRandom().nextLong(configuration.getWriteBackOffTimeoutOnMemPressureMs() - 1);
             walBackoffUntilEpochMs = getTicks() + delayMillis;
             return;
         }
