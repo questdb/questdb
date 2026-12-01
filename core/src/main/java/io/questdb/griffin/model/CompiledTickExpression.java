@@ -43,6 +43,8 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * A Function that represents a pre-parsed tick expression containing date variables
  * ($now, $today, $yesterday, $tomorrow). The entire expression is pre-parsed into
@@ -132,6 +134,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private static final int SATURDAY = 6;
     private static final long TAG_MASK = 0xC000_0000_0000_0000L;
     private static final int SUNDAY = 7;
+    // Test-only observability counters read as deltas around a compile or cursor open, see
+    // getValidateCallCountForTesting() and getEvaluateCallCountForTesting().
+    private static final AtomicLong evaluateCallCount = new AtomicLong();
+    private static final AtomicLong validateCallCount = new AtomicLong();
 
     // the interval limits, and the parser for an expression without IR
     private final CairoConfiguration configuration;
@@ -254,6 +260,26 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.elemOff = 0;
     }
 
+    /**
+     * Returns the cumulative number of {@link #evaluate(LongList)} invocations since class load.
+     * Tests capture the count before an operation and assert on the delta afterwards. Only calls
+     * with assertions enabled are counted.
+     */
+    @TestOnly
+    public static long getEvaluateCallCountForTesting() {
+        return evaluateCallCount.get();
+    }
+
+    /**
+     * Returns the cumulative number of {@link #validate(long, LongList)} invocations since class
+     * load. Tests capture the count before a compile and assert on the delta afterwards. Only
+     * calls with assertions enabled are counted.
+     */
+    @TestOnly
+    public static long getValidateCallCountForTesting() {
+        return validateCallCount.get();
+    }
+
     static long encodeDuration(char unit, int value) {
         return ((long) (unit & 0xFFFF) << 32) | (value & 0xFFFFFFFFL);
     }
@@ -318,6 +344,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * expression without IR does.
      */
     public void evaluate(LongList outIntervals) {
+        assert recordEvaluateCallForTesting();
         if (ir == null || isBoundOnly) {
             parse(outIntervals);
             return;
@@ -625,6 +652,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * evaluates to at the given "now" to outIntervals.
      */
     public void validate(long now, LongList outIntervals) throws SqlException {
+        assert recordValidateCallForTesting();
         this.now = now;
         isLenient = false;
         checks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT;
@@ -635,6 +663,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } finally {
             checks = IntervalUtils.TICK_CHECK_ALL;
         }
+    }
+
+    private static boolean recordEvaluateCallForTesting() {
+        evaluateCallCount.incrementAndGet();
+        return true;
+    }
+
+    private static boolean recordValidateCallForTesting() {
+        validateCallCount.incrementAndGet();
+        return true;
     }
 
     private long addBusinessDays(long timestamp, int businessDays) {

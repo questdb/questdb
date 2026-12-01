@@ -346,6 +346,20 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return false;
     }
 
+    /**
+     * Returns true while {@link SqlCodeGenerator} is re-parsing an expression to produce
+     * per-worker clones of an already-compiled primary function (filters, group-by inner
+     * projections, or window functions). Any compile-time validation that ran when the primary
+     * function compiled has already succeeded on the identical AST, so factories may skip
+     * repeating it on worker clones.
+     * <p>
+     * Callers raise the flag in a {@code try/finally} block that restores the prior value, and
+     * {@link SqlExecutionContextImpl#reset()} clears it defensively.
+     */
+    default boolean isCompilingWorkerClone() {
+        return false;
+    }
+
     // Returns false only for materialized view refresh contexts when the
     // cairo.mat.view.covering.index.enabled property is set to false.
     // All other contexts always return true.
@@ -623,6 +637,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void setCloneSymbolTables(boolean cloneSymbolTables);
 
     default void setCompileProbe(boolean value) {
+    }
+
+    default void setCompilingWorkerClone(boolean value) {
     }
 
     // A context without per-table read policies ignores this and reads every table under

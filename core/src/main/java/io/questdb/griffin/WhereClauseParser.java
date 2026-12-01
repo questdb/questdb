@@ -350,7 +350,7 @@ public final class WhereClauseParser implements Mutable {
                 timestampType,
                 partitionByOf(reader),
                 executionContext.getCairoEngine().getConfiguration(),
-                !executionContext.isBackgroundJob(),
+                !executionContext.isBackgroundJob() && !executionContext.isCompilingWorkerClone(),
                 executionContext.allowNonDeterministicFunctions(),
                 executionContext.isLiveViewCompile()
         );
@@ -809,7 +809,7 @@ public final class WhereClauseParser implements Mutable {
                 timestampType,
                 partitionByOf(reader),
                 executionContext.getCairoEngine().getConfiguration(),
-                !executionContext.isBackgroundJob(),
+                !executionContext.isBackgroundJob() && !executionContext.isCompilingWorkerClone(),
                 executionContext.allowNonDeterministicFunctions(),
                 executionContext.isLiveViewCompile()
         );

@@ -48,6 +48,14 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompilingWorkerCloneDefaultIsNoOp() {
+        final SqlExecutionContextStub context = new SqlExecutionContextStub(engine);
+        Assert.assertFalse(context.isCompilingWorkerClone());
+        context.setCompilingWorkerClone(true);
+        Assert.assertFalse(context.isCompilingWorkerClone());
+    }
+
+    @Test
     public void testRejectedWithDoesNotPartiallyMutateMountedContext() throws Exception {
         assertMemoryLeak(() -> {
             final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
@@ -107,6 +115,25 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
                 Assert.assertTrue(context.isCompileProbe());
                 context.with(securityContext, bindVariableService, null);
                 Assert.assertFalse(context.isCompileProbe());
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsCompilingWorkerClone() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompilingWorkerClone());
+                context.setCompilingWorkerClone(true);
+                Assert.assertTrue(context.isCompilingWorkerClone());
+                context.reset();
+                Assert.assertFalse(context.isCompilingWorkerClone());
+
+                context.setCompilingWorkerClone(true);
+                Assert.assertTrue(context.isCompilingWorkerClone());
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompilingWorkerClone());
             }
         });
     }

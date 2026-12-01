@@ -33,6 +33,8 @@ import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
@@ -518,6 +520,216 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
                 setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testCompiledTickExprParallelFilterSharedStateAdvancesWithClock() throws Exception {
+        // Verifies both shared read-only execution (standalone thread-safe tick filter) and
+        // offerStateTo() state sharing (compound filter with a non-thread-safe regex sibling)
+        // on a started multi-worker pool across clock changes on the same compiled factory.
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, context) -> {
+                        engine.execute("CREATE TABLE t (x LONG, sym SYMBOL INDEX, s STRING, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                        engine.execute("""
+                                INSERT INTO t
+                                SELECT x,
+                                       CASE WHEN x % 2 = 0 THEN 'alpha' ELSE 'beta' END::SYMBOL,
+                                       CASE WHEN x % 2 = 0 THEN 'alpha' ELSE 'beta' END::STRING,
+                                       timestamp_sequence('2025-01-20T00:00:00.000000Z', 3_600_000_000L),
+                                       timestamp_sequence('2025-01-20T00:00:00.000000Z', 3_600_000_000L)
+                                FROM long_sequence(120)
+                                """, context);
+                        final long day1 = MicrosFormatUtils.parseTimestamp("2025-01-21T12:00:00.000000Z");
+                        final long day2 = MicrosFormatUtils.parseTimestamp("2025-01-23T12:00:00.000000Z");
+                        final int savedJitMode = context.getJitMode();
+                        try {
+                            final String[][] queries = {
+                                    // standalone contiguous (JIT-eligible)
+                                    {
+                                            "SELECT count(), min(ts2), max(ts2) FROM t WHERE ts2 IN '$today'",
+                                            "count\tmin\tmax\n24\t2025-01-21T00:00:00.000000Z\t2025-01-21T23:00:00.000000Z\n",
+                                            "count\tmin\tmax\n24\t2025-01-23T00:00:00.000000Z\t2025-01-23T23:00:00.000000Z\n"
+                                    },
+                                    // standalone range with time override (Java parallel filter, no per-worker clones)
+                                    {
+                                            "SELECT count(), min(ts2), max(ts2) FROM t WHERE ts2 IN '[$today-1d..$today]T09:00;1h'",
+                                            "count\tmin\tmax\n2\t2025-01-20T09:00:00.000000Z\t2025-01-21T09:00:00.000000Z\n",
+                                            "count\tmin\tmax\n2\t2025-01-22T09:00:00.000000Z\t2025-01-23T09:00:00.000000Z\n"
+                                    },
+                                    // indexed symbol pattern + thread-safe tick residual (exercises AdaptiveSymbolPattern)
+                                    {
+                                            "SELECT count(), min(ts2), max(ts2) FROM t WHERE sym ~ '^a.*' AND ts2 IN '$today'",
+                                            "count\tmin\tmax\n12\t2025-01-21T01:00:00.000000Z\t2025-01-21T23:00:00.000000Z\n",
+                                            "count\tmin\tmax\n12\t2025-01-23T01:00:00.000000Z\t2025-01-23T23:00:00.000000Z\n"
+                                    },
+                                    // compound with non-thread-safe regex sibling (forces per-worker clones + offerStateTo)
+                                    {
+                                            "SELECT count(), min(ts2), max(ts2) FROM t WHERE s ~ '^a.*' AND ts2 IN '$today'",
+                                            "count\tmin\tmax\n12\t2025-01-21T01:00:00.000000Z\t2025-01-21T23:00:00.000000Z\n",
+                                            "count\tmin\tmax\n12\t2025-01-23T01:00:00.000000Z\t2025-01-23T23:00:00.000000Z\n"
+                                    },
+                                    // compound range with time override + regex sibling
+                                    {
+                                            "SELECT count(), min(ts2), max(ts2) FROM t WHERE s ~ '^a.*' AND ts2 IN '[$today-1d..$today]T09:00;2h'",
+                                            "count\tmin\tmax\n2\t2025-01-20T09:00:00.000000Z\t2025-01-21T09:00:00.000000Z\n",
+                                            "count\tmin\tmax\n2\t2025-01-22T09:00:00.000000Z\t2025-01-23T09:00:00.000000Z\n"
+                                    }
+                            };
+                            final StringSink out = new StringSink();
+                            for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                                context.setJitMode(mode);
+                                for (String[] q : queries) {
+                                    setCurrentMicros(day1);
+                                    context.initNow();
+                                    try (RecordCursorFactory factory = compiler.compile(q[0], context).getRecordCursorFactory()) {
+                                        final long expectedOpenEvals = factory.usesCompiledFilter() ? 2 : 1;
+
+                                        long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                        try (RecordCursor cursor = factory.getCursor(context)) {
+                                            CursorPrinter.println(cursor, factory.getMetadata(), out);
+                                        }
+                                        Assert.assertEquals(
+                                                "day1 open evals for " + q[0] + " [jitMode=" + mode + ']',
+                                                expectedOpenEvals,
+                                                CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore
+                                        );
+                                        TestUtils.assertEquals(q[1], out);
+                                        assertFactory(factory)
+                                                .withContext(context)
+                                                .noLeakCheck()
+                                                .noRandomAccess()
+                                                .expectSize()
+                                                .returns(q[1]);
+
+                                        // Re-execute the same compiled factory on a later day to confirm worker
+                                        // clones refresh their inherited intervals rather than keeping stale state.
+                                        setCurrentMicros(day2);
+                                        context.initNow();
+                                        evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                        try (RecordCursor cursor = factory.getCursor(context)) {
+                                            CursorPrinter.println(cursor, factory.getMetadata(), out);
+                                        }
+                                        Assert.assertEquals(
+                                                "day2 open evals for " + q[0] + " [jitMode=" + mode + ']',
+                                                expectedOpenEvals,
+                                                CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore
+                                        );
+                                        TestUtils.assertEquals(q[2], out);
+                                        assertFactory(factory)
+                                                .withContext(context)
+                                                .noLeakCheck()
+                                                .noRandomAccess()
+                                                .expectSize()
+                                                .returns(q[2]);
+                                    }
+                                }
+                            }
+                        } finally {
+                            context.setJitMode(savedJitMode);
+                            setCurrentMicros(-1);
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    @Test
+    public void testCompiledTickExprValidatedAndEvaluatedOnceAcrossParallelWorkers() throws Exception {
+        // Compiling a parallel filter, filter-stealing aggregate/TopK, parallel group-by inner
+        // projection, or compound filter with a non-thread-safe sibling must validate each
+        // compiled tick expression once rather than (W + 1) or (2W + 1) times, and cursor open
+        // must evaluate it once per filter tree rather than once per worker clone.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x,
+                               rnd_symbol('a', 'b', 'c') sym,
+                               rnd_str('aa', 'bb') s,
+                               timestamp_sequence('2025-01-20T00:00:00.000000Z', 60_000_000L) ts2,
+                               timestamp_sequence('2025-01-20T00:00:00.000000Z', 60_000_000L) ts
+                        FROM long_sequence(100)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] queries = {
+                    // standalone range row filter (Java parallel filter)
+                    "SELECT * FROM t WHERE ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                    // standalone contiguous range row filter (JIT-eligible)
+                    "SELECT * FROM t WHERE ts2 IN '$today-10000d..$today'",
+                    // filter-stealing parallel unkeyed aggregates
+                    "SELECT sum(x) FROM t WHERE ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                    "SELECT sum(x) FROM t WHERE ts2 IN '$today-10000d..$today'",
+                    // filter-stealing parallel keyed aggregate
+                    "SELECT sym, sum(x) FROM t WHERE ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                    // filter-stealing parallel TopK
+                    "SELECT * FROM t WHERE ts2 IN '[$today-1000d..$today]T09:00;1h' ORDER BY x LIMIT 10",
+                    // parallel group-by inner projection
+                    "SELECT sum(CASE WHEN ts2 IN '[$today-1000d..$today]T09:00;1h' THEN x ELSE 0 END) FROM t",
+                    // compound filter with non-thread-safe regex sibling (forces per-worker filter cloning)
+                    "SELECT * FROM t WHERE s ~ 'a.*' AND ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                    "SELECT sum(x) FROM t WHERE s ~ 'a.*' AND ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                    "SELECT sum(CASE WHEN s ~ 'a.*' AND ts2 IN '[$today-1000d..$today]T09:00;1h' THEN x ELSE 0 END) FROM t",
+                    // subqueries inside non-thread-safe cloned filter (exercises WhereClauseParser guard)
+                    "SELECT * FROM t WHERE s ~ '^a.*' AND x = (SELECT max(x) FROM t WHERE ts IN '[$today-1000d..$today]T09:00;1h')",
+                    // non-designated timestamp expression inside non-thread-safe cloned filter
+                    "SELECT * FROM t WHERE s ~ '^a.*' AND dateadd('h', 1, ts2) IN '[$today-1000d..$today]T09:00;1h'"
+            };
+            final String[] invalidQueries = {
+                    "SELECT * FROM t WHERE ts2 IN '[$today-2000d..$today]T09:00;1h'",
+                    "SELECT sum(x) FROM t WHERE ts2 IN '[$today-2000d..$today]T09:00;1h'",
+                    "SELECT sum(CASE WHEN ts2 IN '[$today-2000d..$today]T09:00;1h' THEN x ELSE 0 END) FROM t",
+                    "SELECT * FROM t WHERE s ~ 'a.*' AND ts2 IN '[$today-2000d..$today]T09:00;1h'",
+                    "SELECT * FROM t WHERE s ~ 'a.*' AND x = (SELECT max(x) FROM t WHERE ts IN '[$today-2000d..$today]T09:00;1h')"
+            };
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 8)) {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    ctx.setJitMode(mode);
+                    for (String sql : queries) {
+                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                        try (RecordCursorFactory factory = select(sql, ctx)) {
+                            Assert.assertFalse(ctx.isCompilingWorkerClone());
+                            Assert.assertEquals(
+                                    "compile validate() count for " + sql + " [jitMode=" + mode + ']',
+                                    1,
+                                    CompiledTickExpression.getValidateCallCountForTesting() - valBefore
+                            );
+                            final long expectedOpenEvals = factory.usesCompiledFilter() ? 2 : 1;
+                            final long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                    // drain
+                                }
+                            }
+                            Assert.assertEquals(
+                                    "cursor open evaluate() count for " + sql + " [jitMode=" + mode + ']',
+                                    expectedOpenEvals,
+                                    CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore
+                            );
+                        }
+                    }
+
+                    for (String badSql : invalidQueries) {
+                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                        try (RecordCursorFactory ignored = select(badSql, ctx)) {
+                            Assert.fail("expected SqlException for " + badSql);
+                        } catch (SqlException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+                            Assert.assertFalse(ctx.isCompilingWorkerClone());
+                            Assert.assertEquals(
+                                    "error-path validate() count for " + badSql,
+                                    1,
+                                    CompiledTickExpression.getValidateCallCountForTesting() - valBefore
+                            );
+                        }
+                    }
+                }
             }
         });
     }

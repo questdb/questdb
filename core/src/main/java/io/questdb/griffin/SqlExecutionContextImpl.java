@@ -107,6 +107,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGeneration;
     private long intervalPlanGenerationCounter;
     private boolean isCompileProbe;
+    private boolean isCompilingWorkerClone;
     private boolean isMetadataProbe;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
@@ -484,6 +485,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isCompilingWorkerClone() {
+        return isCompilingWorkerClone;
+    }
+
+    @Override
     public boolean isExpiryReadFilterEnabled() {
         return expiryReadPolicy == ExpiryReadPolicy.FILTER;
     }
@@ -729,6 +735,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setCompileProbe(boolean value) {
         this.isCompileProbe = value;
+    }
+
+    @Override
+    public void setCompilingWorkerClone(boolean value) {
+        this.isCompilingWorkerClone = value;
     }
 
     @Override
@@ -1005,6 +1016,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         setLiveViewCompile(false);
         this.tableFunctionView = null;
         isCompileProbe = false;
+        isCompilingWorkerClone = false;
         isMetadataProbe = false;
         isViewCompile = false;
         isViewMetadataSubquery = false;

@@ -2972,6 +2972,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // only when its flag occurs; with no shared workers both views stay empty.
         final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions = groupByFunctionCount > 0 ? new ObjList<>(workerCount) : null;
         final ObjList<ObjList<Function>> perWorkerKeyFunctions = keyFunctionCount > 0 ? new ObjList<>(workerCount) : null;
+        final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+        if (executionContext != null && workerCount > 0) {
+            executionContext.setCompilingWorkerClone(true);
+        }
         try {
             for (int i = 0; i < workerCount; i++) {
                 PerWorkerFunctionList<GroupByFunction> workerGroupByFunctions = null;
@@ -3029,6 +3033,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             throw th;
+        } finally {
+            if (executionContext != null && workerCount > 0) {
+                executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+            }
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -3049,6 +3057,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ObjList<Function> workerFilters = new ObjList<>();
         Function workerProvider = null;
         Function workerResidual = null;
+        final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+        if (executionContext != null) {
+            executionContext.setCompilingWorkerClone(true);
+        }
         try {
             for (int i = 0; i < sharedQueryWorkerCount; i++) {
                 restoreWhereClause(providerExpression);
@@ -3077,6 +3089,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(workerResidual, th);
             Misc.freeObjList(workerFilters, th);
             throw th;
+        } finally {
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+            }
         }
         return workerFilters;
     }
@@ -3106,6 +3122,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (filter != null && !filter.isThreadSafe() && sharedQueryWorkerCount > 0) {
             assert filterExpr != null;
             ObjList<Function> workerFilters = new ObjList<>();
+            final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(true);
+            }
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     restoreWhereClause(filterExpr); // restore original filters in node query models
@@ -3116,6 +3136,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } catch (Throwable th) {
                 Misc.freeObjList(workerFilters);
                 throw th;
+            } finally {
+                if (executionContext != null) {
+                    executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+                }
             }
             return workerFilters;
         }
@@ -3132,6 +3156,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (func != null && !func.isThreadSafe() && sharedQueryWorkerCount > 0) {
             assert funcExpr != null;
             ObjList<Function> workerFunctions = new ObjList<>();
+            final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(true);
+            }
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     Function workerFunc = functionParser.parseFunction(funcExpr, metadata, executionContext);
@@ -3140,6 +3168,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } catch (Throwable th) {
                 Misc.freeObjList(workerFunctions);
                 throw th;
+            } finally {
+                if (executionContext != null) {
+                    executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+                }
             }
             return workerFunctions;
         }

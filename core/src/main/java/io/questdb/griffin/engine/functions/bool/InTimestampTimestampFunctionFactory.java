@@ -113,8 +113,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
                     CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                             driver, configuration, right, 0, right.length(), argPositions.getQuick(1));
-                    if (!sqlExecutionContext.isBackgroundJob()) {
-                        // the SQL that the engine runs on its own was validated when its user compiled it
+                    if (!sqlExecutionContext.isBackgroundJob() && !sqlExecutionContext.isCompilingWorkerClone()) {
+                        // the SQL that the engine runs on its own was validated when its user compiled it,
+                        // and per-worker clones re-parse an AST that the primary compile already validated
                         try {
                             compiled.validate(driver.getTicks());
                         } catch (Throwable th) {
@@ -246,6 +247,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private final CompiledTickExpression compiledExpr;
         private final LongList intervals = new LongList();
         private final Function left;
+        private boolean isStateInherited;
 
         public EqTimestampCompiledTickExprFunction(Function left, CompiledTickExpression compiledExpr) {
             this.left = left;
@@ -264,10 +266,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            final boolean inherited = isStateInherited;
+            isStateInherited = false;
             UnaryFunction.super.init(symbolTableSource, executionContext);
-            intervals.clear();
-            compiledExpr.init(symbolTableSource, executionContext);
-            compiledExpr.evaluate(intervals);
+            if (!inherited) {
+                intervals.clear();
+                compiledExpr.init(symbolTableSource, executionContext);
+                compiledExpr.evaluate(intervals);
+            }
         }
 
         @Override
@@ -276,8 +282,13 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isThreadSafe() {
-            return false;
+        public void offerStateTo(Function that) {
+            if (that instanceof EqTimestampCompiledTickExprFunction target) {
+                target.intervals.clear();
+                target.intervals.addAll(intervals);
+                target.isStateInherited = true;
+            }
+            UnaryFunction.super.offerStateTo(that);
         }
 
         @Override
