@@ -1138,6 +1138,92 @@ public class BitmapIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentReaderDoesNotReadClockOnSuccess() throws Exception {
+        assertMemoryLeak(() -> {
+            create(configuration, path.trimTo(plen), "x", 1024);
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                writer.add(0, 10);
+            }
+            CairoConfiguration testConfiguration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public MillisecondClock getMillisecondClock() {
+                    return () -> {
+                        throw new AssertionError("consistent index read must not read the clock");
+                    };
+                }
+            };
+            try (ConcurrentBitmapIndexFwdReader reader = new ConcurrentBitmapIndexFwdReader(testConfiguration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                reader.updateKeyCount();
+                RowCursor cursor = reader.initCursor(null, 0, 0, Long.MAX_VALUE);
+                assertTrue(cursor.hasNext());
+                Assert.assertEquals(10, cursor.next());
+                Assert.assertFalse(cursor.hasNext());
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentReaderStartsTimeoutOnRetry() throws Exception {
+        for (int phase = 0; phase < 3; phase++) {
+            for (boolean isRepair : new boolean[]{false, true}) {
+                final int testPhase = phase;
+                assertMemoryLeak(() -> {
+                    create(configuration, path.trimTo(plen), "x", 1024);
+                    try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                        writer.add(0, 10);
+                    }
+                    try (
+                            Path indexPath = new Path().of(root).concat("x.k");
+                            MemoryCMARW mem = Vm.getSmallCMARWInstance(configuration.getFilesFacade(), indexPath.$(), MemoryTag.MMAP_DEFAULT, configuration.getWriterFileOpenOpts())
+                    ) {
+                        long offset = testPhase == 2
+                                ? BitmapIndexUtils.getKeyEntryOffset(0) + BitmapIndexUtils.KEY_ENTRY_OFFSET_COUNT_CHECK
+                                : BitmapIndexUtils.KEY_RESERVED_OFFSET_SEQUENCE_CHECK;
+                        long original = mem.getLong(offset);
+                        AtomicInteger clockReads = new AtomicInteger();
+                        CairoConfiguration testConfiguration = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public MillisecondClock getMillisecondClock() {
+                                return () -> {
+                                    int call = clockReads.getAndIncrement();
+                                    if (isRepair && call == 0) {
+                                        mem.putLong(offset, original);
+                                    }
+                                    return call * 2L;
+                                };
+                            }
+
+                            @Override
+                            public long getSpinLockTimeout() {
+                                return 0;
+                            }
+                        };
+                        if (testPhase == 0) {
+                            mem.putLong(offset, original + 1);
+                        }
+                        try (ConcurrentBitmapIndexFwdReader reader = new ConcurrentBitmapIndexFwdReader(testConfiguration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                            if (testPhase != 0) {
+                                mem.putLong(offset, original + 1);
+                            }
+                            reader.updateKeyCount();
+                            RowCursor cursor = reader.initCursor(null, 0, 0, Long.MAX_VALUE);
+                            assertTrue(cursor.hasNext());
+                            Assert.assertEquals(10, cursor.next());
+                            Assert.assertFalse(cursor.hasNext());
+                            assertTrue(isRepair);
+                            Assert.assertEquals(1, clockReads.get());
+                        } catch (CairoException e) {
+                            Assert.assertFalse(isRepair);
+                            assertTrue(Chars.contains(e.getMessage(), "could not consistently"));
+                            Assert.assertEquals(2, clockReads.get());
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
     public void testFarNewKeyKeyFileExtensionFails() throws Exception {
         // A new key past the key file grows the file when it writes its entry. When the file cannot grow, add() fails
         // before it writes the entry or the key count, and the same add succeeds once the file can grow.
@@ -1846,17 +1932,8 @@ public class BitmapIndexTest extends AbstractCairoTest {
             BitmapIndexWriter.isScannedKeyBytesCounterEnabled = true;
             try {
                 for (boolean isOpenByFd : new boolean[]{false, true}) {
-                    removeIndexFiles();
-                    create(configuration, path.trimTo(plen), "x", 64);
-                    try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
-                        for (int key = 0; key < 1_000; key++) {
-                            writer.add(key, key);
-                        }
-                        writer.setMaxValue(999);
-                        writer.closeNoTruncate();
-                    }
+                    writeRollbackSlack();
                     final long length = keyFileLength();
-                    Assert.assertEquals(512 * 1024, length);
                     final int farKey = (int) (length / BitmapIndexUtils.KEY_ENTRY_SIZE);
                     // the entries end at 32_064, in the 8th 4 KiB page
                     ff.reset(0, 32_768);
@@ -1907,17 +1984,8 @@ public class BitmapIndexTest extends AbstractCairoTest {
             BitmapIndexWriter.isScannedKeyBytesCounterEnabled = true;
             try {
                 for (boolean isOpenByFd : new boolean[]{false, true}) {
-                    removeIndexFiles();
-                    create(configuration, path.trimTo(plen), "x", 64);
-                    try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
-                        for (int key = 0; key < 1_000; key++) {
-                            writer.add(key, key);
-                        }
-                        writer.setMaxValue(999);
-                        writer.closeNoTruncate();
-                    }
+                    writeRollbackSlack();
                     final long length = keyFileLength();
-                    Assert.assertEquals(512 * 1024, length);
                     // its entry lies past the length the writer maps
                     final int farKey = (int) (length / BitmapIndexUtils.KEY_ENTRY_SIZE);
 
@@ -3854,6 +3922,20 @@ public class BitmapIndexTest extends AbstractCairoTest {
             }
             writer.setMaxValue(999);
             writer.closeNoTruncate();
+        }
+        // The writer extends the key file to the next multiple of the key append page once the keys outgrow the page
+        // the file starts with. They outgrow a page of 4 KiB or 16 KiB and fit in the 64 KiB page of Windows, where
+        // the file stays a page long: only there, extend it to the length the rollback leaves it elsewhere.
+        if (Files.PAGE_SIZE >= BitmapIndexUtils.getKeyEntryOffset(1_000)) {
+            Assert.assertEquals(Files.PAGE_SIZE, keyFileLength());
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long fd = TableUtils.openRW(ff, BitmapIndexUtils.keyFileName(path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE), LOG, configuration.getWriterFileOpenOpts());
+            path.trimTo(plen);
+            try {
+                Assert.assertTrue(ff.truncate(fd, 512 * 1024));
+            } finally {
+                ff.close(fd);
+            }
         }
         Assert.assertEquals(512 * 1024, keyFileLength());
     }

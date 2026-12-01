@@ -238,7 +238,6 @@ public class BitmapIndexWriter implements IndexWriter {
         return keyMem.getLong(MAX_VALUE_OFFSET);
     }
 
-    @TestOnly
     public long getValueMemSize() {
         return valueMemSize;
     }
@@ -476,53 +475,42 @@ public class BitmapIndexWriter implements IndexWriter {
      * @param maxValue maximum value allowed in index.
      */
     public void rollbackValues(long maxValue) {
-
         long maxValueBlockOffset = 0;
         for (int k = 0; k < keyCount; k++) {
-            long offset = BitmapIndexUtils.getKeyEntryOffset(k);
-            long valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
-
-            // do we have anything for the key?
-            if (valueCount > 0) {
-                long blockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET);
-                // The header guards at open time only validate the key file as a whole; a torn or corrupt
-                // per-key entry can point past the mapped value extent. The seek below dereferences the
-                // offset without a bounds check, so on a production build that is a wild read, not an
-                // exception. Refuse it here, by name, so recovery fails cleanly instead of crashing.
-                if (blockOffset < 0 || blockOffset + blockCapacity > valueMemSize) {
-                    throw CairoException.critical(0)
-                            .put("bitmap index value block offset is out of bounds [key=").put(k)
-                            .put(", valueBlockOffset=").put(blockOffset)
-                            .put(", blockCapacity=").put(blockCapacity)
-                            .put(", valueMemSize=").put(valueMemSize)
-                            .put(", fd=").put(valueMem.getFd()).put(']');
-                }
-                BitmapIndexUtils.seekValueBlockRTL(valueCount, blockOffset, valueMem, maxValue, blockValueCountMod, SEEKER);
-
-                if (valueCount != seekValueCount || blockOffset != seekValueBlockOffset) {
-                    // set new value count
-                    keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT, seekValueCount);
-
-                    if (blockOffset != seekValueBlockOffset) {
-                        Unsafe.storeFence();
-                        keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET, seekValueBlockOffset);
-                        Unsafe.storeFence();
-                    }
-                    keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_COUNT_CHECK, seekValueCount);
-                }
-
-                if (seekValueBlockOffset > maxValueBlockOffset) {
-                    maxValueBlockOffset = seekValueBlockOffset;
-                }
+            long blockOffset = rollbackKeyValues(k, maxValue);
+            if (blockOffset > maxValueBlockOffset) {
+                maxValueBlockOffset = blockOffset;
             }
         }
         final long newValueMemSize = maxValueBlockOffset + blockCapacity;
+        Unsafe.storeFence();
         // Grow the value file to the size before publishing it, as allocateValueBlockAndStore() does: readers and
         // the next writer open take the published size as covered by the file. With no keys left this publishes
         // one block that nothing has written yet, past the file a new writer maps when the block is large.
         valueMem.jumpTo(newValueMemSize);
         valueMemSize = newValueMemSize;
         updateValueMemSize();
+        setMaxValue(maxValue);
+    }
+
+    /**
+     * Rolls back values strictly greater than {@code maxValue} for {@code key} alone, after a single
+     * {@link #add(int, long)} call whose caller recorded {@code prevValueMemSize} right before it.
+     */
+    public void rollbackValues(int key, long maxValue, long prevValueMemSize) {
+        if (!keyMem.isOpen() || !valueMem.isOpen()) {
+            throw CairoException.critical(0).put("bitmap index writer is closed");
+        }
+        if (key < keyCount) {
+            rollbackKeyValues(key, maxValue);
+        }
+        final long newValueMemSize = keyCount > 0 ? Math.max(prevValueMemSize, blockCapacity) : prevValueMemSize;
+        if (valueMemSize != newValueMemSize) {
+            Unsafe.storeFence();
+            valueMem.jumpTo(newValueMemSize);
+            valueMemSize = newValueMemSize;
+            updateValueMemSize();
+        }
         setMaxValue(maxValue);
     }
 
@@ -707,6 +695,44 @@ public class BitmapIndexWriter implements IndexWriter {
 
     private long keyMemSize() {
         return this.keyCount * BitmapIndexUtils.KEY_ENTRY_SIZE + BitmapIndexUtils.KEY_FILE_RESERVED;
+    }
+
+    private long rollbackKeyValues(int k, long maxValue) {
+        long offset = BitmapIndexUtils.getKeyEntryOffset(k);
+        long valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
+
+        // do we have anything for the key?
+        if (valueCount > 0) {
+            long blockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET);
+            // The header guards at open time only validate the key file as a whole; a torn or corrupt
+            // per-key entry can point past the mapped value extent. The seek below dereferences the
+            // offset without a bounds check, so on a production build that is a wild read, not an
+            // exception. Refuse it here, by name, so recovery fails cleanly instead of crashing.
+            if (blockOffset < 0 || blockOffset + blockCapacity > valueMemSize) {
+                throw CairoException.critical(0)
+                        .put("bitmap index value block offset is out of bounds [key=").put(k)
+                        .put(", valueBlockOffset=").put(blockOffset)
+                        .put(", blockCapacity=").put(blockCapacity)
+                        .put(", valueMemSize=").put(valueMemSize)
+                        .put(", fd=").put(valueMem.getFd()).put(']');
+            }
+            BitmapIndexUtils.seekValueBlockRTL(valueCount, blockOffset, valueMem, maxValue, blockValueCountMod, SEEKER);
+
+            if (valueCount != seekValueCount || blockOffset != seekValueBlockOffset) {
+                // set new value count
+                keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT, seekValueCount);
+
+                if (blockOffset != seekValueBlockOffset) {
+                    Unsafe.storeFence();
+                    keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET, seekValueBlockOffset);
+                    Unsafe.storeFence();
+                }
+                keyMem.putLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_COUNT_CHECK, seekValueCount);
+            }
+
+            return seekValueBlockOffset;
+        }
+        return 0;
     }
 
     private void seek(long count, long offset) {
