@@ -81,10 +81,96 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS);
         Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP);
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
         Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_ERROR_POSITION);
         Assert.assertEquals(QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED);
+    }
+
+    @Test
+    public void testDesignatedTimestampMatchesExec() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                createWindowTable(serverMain, 10);
+                // the designated timestamp between other columns, at nanosecond precision
+                serverMain.execute("CREATE TABLE qd_ns (s SYMBOL, ts TIMESTAMP_NS, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_ns SELECT (x % 3)::SYMBOL, (x * 1_000)::TIMESTAMP_NS, x * 1.5 FROM long_sequence(10)");
+                serverMain.awaitTable("qd_ns");
+                final String[] queries = {
+                        "SELECT * FROM qd_window",
+                        "SELECT ts, x FROM qd_window",
+                        "SELECT x FROM qd_window",
+                        "SELECT x FROM long_sequence(3)",
+                        "SELECT * FROM qd_ns",
+                        "SELECT * FROM qd_ns WHERE s = '1' ORDER BY ts DESC",
+                        "SELECT ts, count() FROM qd_window SAMPLE BY 1s",
+                        "SELECT * FROM qd_window a ASOF JOIN qd_window b",
+                        // an empty result
+                        "SELECT * FROM qd_window WHERE x < 0",
+                };
+                final QwpQueryOptions[] optionSets = {
+                        new QwpQueryOptions().designatedTimestamp(true),
+                        new QwpQueryOptions().designatedTimestamp(true).countRows(true).stats(true).skipRows(1).maxRows(2),
+                };
+                for (String sql : queries) {
+                    final int expected = execDesignatedTimestamp(sql);
+                    for (QwpQueryOptions options : optionSets) {
+                        final SchemaCollector c = new SchemaCollector();
+                        client.execute(sql, c, options);
+                        final String msg = sql + ", " + options;
+                        Assert.assertEquals(msg, 1, c.endCount);
+                        Assert.assertTrue(msg, c.hasDesignatedTimestampIndex);
+                        Assert.assertEquals(msg, expected, c.designatedTimestampIndex);
+                        Assert.assertEquals(msg, options.isRowCountRequested(), c.hasRowCount);
+                        if (expected != QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP && c.wireTypes != null) {
+                            // the index names a timestamp column of the schema the client decoded
+                            final byte wireType = c.wireTypes[expected];
+                            Assert.assertTrue(msg + ", column " + c.names[expected],
+                                    wireType == QwpConstants.TYPE_TIMESTAMP || wireType == QwpConstants.TYPE_TIMESTAMP_NANOS);
+                        }
+                    }
+                }
+                // a query that does not ask, a statement and an error report none
+                final SchemaCollector plain = new SchemaCollector();
+                client.execute("SELECT * FROM qd_window", plain, new QwpQueryOptions().stats(true));
+                Assert.assertEquals(1, plain.endCount);
+                Assert.assertTrue(plain.hasStats);
+                Assert.assertFalse(plain.hasDesignatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, plain.designatedTimestampIndex);
+
+                final SchemaCollector insert = new SchemaCollector();
+                client.execute("INSERT INTO qd_window VALUES (10, 10::TIMESTAMP)", insert,
+                        new QwpQueryOptions().designatedTimestamp(true));
+                Assert.assertEquals(1, insert.execDoneCount);
+                Assert.assertFalse(insert.hasDesignatedTimestampIndex);
+
+                final SchemaCollector failed = new SchemaCollector();
+                client.execute("SELECT x FROM qd_missing", failed, new QwpQueryOptions().designatedTimestamp(true));
+                Assert.assertEquals(1, failed.errorCount);
+                Assert.assertFalse(failed.hasDesignatedTimestampIndex);
+
+                // through the pooled facade, which copies the options
+                try (QuestDB db = QuestDB.connect("ws::addr=127.0.0.1:" + HTTP_PORT
+                        + ";sender_pool_min=0;query_pool_min=1;query_pool_max=1;");
+                     Query q = db.borrowQuery()) {
+                    final SchemaCollector viaFacade = new SchemaCollector();
+                    q.sql("SELECT * FROM qd_ns")
+                            .options(new QwpQueryOptions().designatedTimestamp(true))
+                            .handler(viaFacade)
+                            .submit()
+                            .await();
+                    Assert.assertTrue(viaFacade.hasDesignatedTimestampIndex);
+                    Assert.assertEquals(execDesignatedTimestamp("SELECT * FROM qd_ns"), viaFacade.designatedTimestampIndex);
+                    Assert.assertEquals("ts", viaFacade.names[viaFacade.designatedTimestampIndex]);
+                }
+            }
+        });
     }
 
     @Test
@@ -496,6 +582,70 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
             countNanos = details.getCountNanos();
             clientWaitNanos = details.getClientWaitNanos();
             isJitCompiled = details.isJitCompiled();
+        }
+    }
+
+    /**
+     * Collects the column names and wire types of the first batch, which any
+     * result shape carries, and what the detailed terminal callbacks receive,
+     * without reading the rows.
+     */
+    private static final class SchemaCollector implements QwpColumnBatchHandler {
+        int designatedTimestampIndex = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
+        int endCount;
+        int errorCount;
+        int execDoneCount;
+        boolean hasDesignatedTimestampIndex;
+        boolean hasRowCount;
+        boolean hasStats;
+        String[] names;
+        byte[] wireTypes;
+
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+            if (names == null) {
+                final int columnCount = batch.getColumnCount();
+                names = new String[columnCount];
+                wireTypes = new byte[columnCount];
+                for (int c = 0; c < columnCount; c++) {
+                    names[c] = batch.getColumnName(c);
+                    wireTypes[c] = batch.getColumnWireType(c);
+                }
+            }
+        }
+
+        @Override
+        public void onEnd(long totalRows) {
+            Assert.fail("the client must call onEnd(requestId, totalRows, details)");
+        }
+
+        @Override
+        public void onEnd(long requestId, long totalRows, QwpQueryDetails details) {
+            endCount++;
+            copy(details);
+        }
+
+        @Override
+        public void onError(byte status, String message) {
+            Assert.fail("the client must call onError(requestId, status, message, position)");
+        }
+
+        @Override
+        public void onError(long requestId, byte status, String message, int position) {
+            errorCount++;
+        }
+
+        @Override
+        public void onExecDone(long requestId, short opType, long rowsAffected, QwpQueryDetails details) {
+            execDoneCount++;
+            copy(details);
+        }
+
+        private void copy(QwpQueryDetails details) {
+            designatedTimestampIndex = details.getDesignatedTimestampIndex();
+            hasDesignatedTimestampIndex = details.hasDesignatedTimestampIndex();
+            hasRowCount = details.hasRowCount();
+            hasStats = details.hasStats();
         }
     }
 }

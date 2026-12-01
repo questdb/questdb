@@ -592,13 +592,17 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      * verifier. The verifier receives the row's position in the whole ordered
      * result, past the rows the window skipped, and returns the running
      * position; we assert the rows the window streamed against
-     * {@code expected} after RESULT_END, and the row count and statistics the
-     * options asked for. Per-cell assertions live inside the verifier; this
-     * helper only handles transport, error mapping, and the final checks.
+     * {@code expected} after RESULT_END, and the row count, statistics and
+     * designated timestamp the options asked for, the designated timestamp
+     * against /exec. Per-cell assertions live inside the verifier; this helper
+     * only handles transport, error mapping, and the final checks.
      */
     private void assertRows(QwpQueryClient client, String sql, long expected, BatchVerifier verifier) {
         final QwpQueryOptions options = randomQueryOptions(expected);
         final String msg = "[" + sql + ", " + options + ']';
+        final int designatedTimestampIndex = options.isDesignatedTimestampRequested()
+                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(sql))
+                : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         final long skipped = Math.min(options.getSkipRows(), expected);
         final long[] seen = {skipped};
         final long[] streamed = {-1};
@@ -616,7 +620,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             @Override
             public void onEnd(long requestId, long totalRows, QwpQueryDetails reported) {
                 streamed[0] = totalRows;
-                assertDetails(msg, options, expected, reported);
+                assertDetails(msg, options, expected, designatedTimestampIndex, reported);
             }
 
             @Override
@@ -630,10 +634,17 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
 
     /**
      * Asserts the details a query reported against the {@code options} it ran
-     * with: the row count of the whole result, {@code resultRows}, and the
-     * statistics, each when asked for.
+     * with: the row count of the whole result, {@code resultRows}, the
+     * statistics, and the index of the designated timestamp column,
+     * {@code designatedTimestampIndex}, each when asked for.
      */
-    private static void assertDetails(String msg, QwpQueryOptions options, long resultRows, QwpQueryDetails details) {
+    private static void assertDetails(
+            String msg,
+            QwpQueryOptions options,
+            long resultRows,
+            int designatedTimestampIndex,
+            QwpQueryDetails details
+    ) {
         Assert.assertEquals("row count requested " + msg, options.isRowCountRequested(), details.hasRowCount());
         if (options.isRowCountRequested()) {
             Assert.assertEquals("row count " + msg, resultRows, details.getRowCount());
@@ -645,15 +656,18 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             Assert.assertTrue("count_ns " + msg, details.getCountNanos() >= 0);
             Assert.assertTrue("client_wait_ns " + msg, details.getClientWaitNanos() >= 0);
         }
+        Assert.assertEquals("designated timestamp requested " + msg,
+                options.isDesignatedTimestampRequested(), details.hasDesignatedTimestampIndex());
+        Assert.assertEquals("designated timestamp " + msg, designatedTimestampIndex, details.getDesignatedTimestampIndex());
     }
 
     /**
      * Per-query options for a query whose result has {@code resultRows} rows in
      * a known order: half of the time a row window -- a skip inside, at or past
      * the end of the result, and a max of 0, inside the result or past its end
-     * -- and each of the row count, the statistics and the error position a
-     * third of the time. The error position must leave a query that succeeds
-     * alone.
+     * -- and each of the row count, the statistics, the designated timestamp
+     * and the error position a third of the time. The error position must
+     * leave a query that succeeds alone.
      */
     private QwpQueryOptions randomQueryOptions(long resultRows) {
         final QwpQueryOptions options = new QwpQueryOptions();
@@ -674,7 +688,8 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         }
         return options.countRows(random.nextInt(3) == 0)
                 .stats(random.nextInt(3) == 0)
-                .errorPosition(random.nextInt(3) == 0);
+                .errorPosition(random.nextInt(3) == 0)
+                .designatedTimestamp(random.nextInt(3) == 0);
     }
 
     /**
@@ -987,7 +1002,10 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         // Run query + verify per row-per col, through a random row window and
         // with random details requested.
         final QwpQueryOptions options = randomQueryOptions(plan.lastRow - plan.firstRow + 1);
-        AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options);
+        final int designatedTimestampIndex = options.isDesignatedTimestampRequested()
+                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(plan.sql))
+                : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
+        AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options, designatedTimestampIndex);
         client.execute(plan.sql, new QwpColumnBatchHandler() {
             @Override
             public void onBatch(QwpColumnBatch batch) {
@@ -1042,6 +1060,8 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      */
     private static final class AssertionState {
         final ColumnGenerator[] cols;
+        // what /exec reports for the plan's SQL, when the options ask for it
+        final int designatedTimestampIndex;
         final long[][] expected;
         final boolean[][] expectedNull;
         final QwpQueryOptions options;
@@ -1052,10 +1072,11 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         final int windowRows;
         int observedLogicalRows = 0;
 
-        AssertionState(QueryPlan plan, ColumnGenerator[] cols,
-                       long[][] expected, boolean[][] expectedNull, QwpQueryOptions options) {
+        AssertionState(QueryPlan plan, ColumnGenerator[] cols, long[][] expected, boolean[][] expectedNull,
+                       QwpQueryOptions options, int designatedTimestampIndex) {
             this.plan = plan;
             this.cols = cols;
+            this.designatedTimestampIndex = designatedTimestampIndex;
             this.expected = expected;
             this.expectedNull = expectedNull;
             this.options = options;
@@ -1070,7 +1091,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                     windowRows, totalRows);
             Assert.assertEquals("row count (observed) for " + msg,
                     windowRows, observedLogicalRows);
-            assertDetails(msg, options, resultRows, details);
+            assertDetails(msg, options, resultRows, designatedTimestampIndex, details);
         }
 
         void observe(QwpColumnBatch batch) {
