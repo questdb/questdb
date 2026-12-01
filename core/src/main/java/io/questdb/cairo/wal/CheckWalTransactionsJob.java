@@ -68,7 +68,7 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         dbRoot = engine.getConfiguration().getDbRoot();
         millisecondClock = engine.getConfiguration().getMillisecondClock();
         spinLockTimeout = engine.getConfiguration().getSpinLockTimeout();
-        checkNotifyOutstandingTxnInWalRef = (tableId, token, txn) -> checkNotifyOutstandingTxnInWal(token, txn);
+        checkNotifyOutstandingTxnInWalRef = (tableId, token, txn, packStartTxn) -> checkNotifyOutstandingTxnInWal(token, txn, packStartTxn);
         checkInterval = engine.getConfiguration().getSequencerCheckInterval();
         minScanInterval = engine.getConfiguration().getSequencerCheckMinInterval();
         lastRunMs = millisecondClock.getTicks();
@@ -85,7 +85,7 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         engine.getTableSequencerAPI().forAllWalTables(tableTokenBucket, true, checkNotifyOutstandingTxnInWalRef);
     }
 
-    protected void checkNotifyOutstandingTxnInWal(@NotNull TableToken tableToken, long seqTxn) {
+    protected void checkNotifyOutstandingTxnInWal(@NotNull TableToken tableToken, long seqTxn, long packStartTxn) {
         if (notificationQueueIsFull) {
             return;
         }
@@ -102,7 +102,7 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
         } else {
             if (engine.getTableSequencerAPI().isTxnTrackerInitialised(tableToken)) {
-                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)) {
+                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn) || isOpenDeltaTableSwitchPending(tableToken, seqTxn)) {
                     notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                 }
             } else {
@@ -111,7 +111,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                     // only seqTxn is read, so _meta is not needed: it may be missing until the writer repairs it
                     try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
                         TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
-                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)) {
+                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)
+                                || isInterruptedDeltaTableSwitch(tableToken, seqTxn, packStartTxn)) {
                             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                         }
                     } catch (CairoException e) {
@@ -149,6 +150,28 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         return !notificationQueueIsFull;
     }
 
+    /**
+     * The first scan after a restart finds a Delta switch interrupted after the table committed it but before the
+     * table became Delta. An open sequencer knows its switch; of the closed ones, only a non-Delta table whose
+     * header carries a pack boundary had a SWITCH accepted, so only its sequencer is opened.
+     */
+    private boolean isInterruptedDeltaTableSwitch(TableToken tableToken, long seqTxn, long packStartTxn) {
+        final TableSequencerAPI sequencerAPI = engine.getTableSequencerAPI();
+        return seqTxn > 0 && !tableToken.isDelta() && !sequencerAPI.isSuspended(tableToken)
+                && (sequencerAPI.isDeltaTableSwitchPendingIfOpen(tableToken)
+                || packStartTxn != 0 && sequencerAPI.getPendingDeltaTableSwitch(tableToken) > 0);
+    }
+
+    /**
+     * Later scans read an open sequencer's switch flag without I/O: in-process, the apply job finishes a switch
+     * itself, through suspension and RESUME WAL, or a retry that resets the tracker.
+     */
+    private boolean isOpenDeltaTableSwitchPending(TableToken tableToken, long seqTxn) {
+        final TableSequencerAPI sequencerAPI = engine.getTableSequencerAPI();
+        return seqTxn > 0 && !tableToken.isDelta() && !sequencerAPI.isSuspended(tableToken)
+                && sequencerAPI.isDeltaTableSwitchPendingIfOpen(tableToken);
+    }
+
     private boolean republishNotificationsFromTrackers() {
         engine.getTableTokens(tableTokenBucket, false);
         for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
@@ -159,7 +182,7 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
             SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
             if (!tracker.isSuspended() && (tracker.getWriterTxn() < tracker.getSeqTxn()
                     || tableToken.isWal() && !tableToken.isDelta()
-                    && engine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken) > 0)) {
+                    && engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tableToken))) {
                 if (!engine.notifyWalTxnCommitted(tableToken)) {
                     return false;
                 }

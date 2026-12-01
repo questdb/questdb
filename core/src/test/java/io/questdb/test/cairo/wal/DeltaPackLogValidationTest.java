@@ -130,7 +130,7 @@ public class DeltaPackLogValidationTest extends AbstractCairoTest {
                         }
                     }
                     if (partCount == 0) {
-                        Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 1, 1, true));
+                        Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 1, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                     }
                     CairoException cursorError = Assert.assertThrows(CairoException.class, () -> {
                         try (TransactionLogCursor ignored = log.getCursor(0, path)) {
@@ -165,7 +165,7 @@ public class DeltaPackLogValidationTest extends AbstractCairoTest {
                     log.fdatasyncTxnLog();
                     log.close();
                     header.smallFile(configuration.getFilesFacade(), path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                    Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, true));
+                    Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                     long record = TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE;
                     if (corruption < 4) {
                         // 8-byte offset units 0..3 point into the local event-file header.
@@ -175,7 +175,7 @@ public class DeltaPackLogValidationTest extends AbstractCairoTest {
                         header.putLong(record + TableTransactionLogFile.TX_LOG_STRUCTURE_VERSION_OFFSET, 0x2_0000_0000L);
                     }
                     header.putLong(TableTransactionLogV1.UNSYNCED_FROM_TXN_OFFSET_64, 1);
-                    Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, true));
+                    Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                     header.close(false);
                     path.trimTo(dirLen);
                     Assert.assertEquals(0xffff_ffffL, log.open(path));
@@ -205,10 +205,10 @@ public class DeltaPackLogValidationTest extends AbstractCairoTest {
                 log.fdatasyncTxnLog();
                 log.close();
                 header.smallFile(configuration.getFilesFacade(), path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, true));
+                Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                 header.putInt(TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE + TableTransactionLogFile.TX_LOG_WAL_ID_OFFSET, 0);
                 header.putLong(TableTransactionLogV1.UNSYNCED_FROM_TXN_OFFSET_64, 1);
-                Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, true));
+                Assert.assertFalse(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 2, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                 header.close(false);
                 path.trimTo(dirLen);
                 Assert.assertEquals(0, log.open(path));

@@ -617,7 +617,7 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                     engine.getTableSequencerAPI().forAllWalTables(
                             new ObjHashSet<>(),
                             false,
-                            (tableId, tableToken, txn) -> {
+                            (tableId, tableToken, txn, packStartTxn) -> {
                                 if (tableToken.equals(token)) {
                                     scannedTxn.set(txn);
                                 }

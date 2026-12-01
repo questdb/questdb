@@ -129,15 +129,15 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
      * @param fd            the log, open for reading
      * @param maxTxn        the header's max txn
      * @param unsyncedFrom  the header's {@link #UNSYNCED_FROM_TXN_OFFSET_64}
+     * @param packStartTxn  the header's {@link #PACK_START_TXN_OFFSET_64}, read with it
      * @param isDurableMode whether the open would run in ADAPTIVE or SYNC
      * @return false when the open would cut a record, or when a record cannot be read
      */
-    public static boolean isTailIntact(FilesFacade ff, long fd, long maxTxn, long unsyncedFrom, boolean isDurableMode) {
+    public static boolean isTailIntact(FilesFacade ff, long fd, long maxTxn, long unsyncedFrom, long packStartTxn, boolean isDurableMode) {
         long txn = scanFrom(unsyncedFrom, maxTxn, isDurableMode);
         if (txn > maxTxn) {
             return true;
         }
-        final long packStartTxn = ff.readNonNegativeLong(fd, PACK_START_TXN_OFFSET_64);
         if (packStartTxn < 0) {
             return false;
         }
@@ -574,7 +574,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         final boolean isCut = tail != publishedTxn;
         // A reader that does not open the log trusts a header the predicate certifies. The predicate reads the
         // scanned records with its own reads, so this checks that the two agree.
-        assert !isCut || !isTailIntact(ff, txnMem.getFd(), publishedTxn, unsyncedFrom, isDurableMode);
+        assert !isCut || !isTailIntact(ff, txnMem.getFd(), publishedTxn, unsyncedFrom, txnMem.getLong(PACK_START_TXN_OFFSET_64), isDurableMode);
         if (isCut) {
             LOG.info().$("dropping torn sequencer txnlog tail [path=").$(path)
                     .$(", publishedTxn=").$(publishedTxn)

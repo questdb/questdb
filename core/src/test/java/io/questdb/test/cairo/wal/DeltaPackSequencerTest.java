@@ -370,7 +370,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                 log.close();
                 header.smallFile(configuration.getFilesFacade(), path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
                 header.putLong(40, 1);
-                Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 3, 1, true));
+                Assert.assertTrue(TableTransactionLogV1.isTailIntact(configuration.getFilesFacade(), header.getFd(), 3, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                 // A short read of the final record must not certify the retained packed tail.
                 FilesFacadeImpl shortReader = new FilesFacadeImpl() {
                     @Override
@@ -378,7 +378,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                         return super.read(fd, address, len - 1, offset);
                     }
                 };
-                Assert.assertFalse(TableTransactionLogV1.isTailIntact(shortReader, header.getFd(), 3, 1, true));
+                Assert.assertFalse(TableTransactionLogV1.isTailIntact(shortReader, header.getFd(), 3, 1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64), true));
                 header.close(false);
                 path.trimTo(dirLen);
                 Assert.assertEquals(0x1_0000_0000L, log.open(path));

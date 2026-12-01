@@ -240,7 +240,7 @@ public class FuzzRunner {
     private double vacuumProb = 0.001;
 
     public FuzzRunner() {
-        checkNoSuspendedTablesRef = this::checkNoSuspendedTables;
+        checkNoSuspendedTablesRef = (tableId, tableName, lastTxn, packStartTxn) -> checkNoSuspendedTables(tableId, tableName, lastTxn);
     }
 
     public static int getCheckedFormatChanges() {

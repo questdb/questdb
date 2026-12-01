@@ -542,6 +542,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                         || writer.getTxWriter().getLagRowCount() != 0) {
                                     throw CairoException.critical(0).put("Delta switch requires a fully committed WAL prefix");
                                 }
+                                engine.getTableSequencerAPI().ensureDeltaTableSwitchBoundary(tableToken, seqTxn);
                                 engine.getWalTxnTypeHandler().applyDeltaTableSwitch(writer, seqTxn);
                                 // Ownership passes to the Delta writer. Do not run legacy queued commands.
                                 return;

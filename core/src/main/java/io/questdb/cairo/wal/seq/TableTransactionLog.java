@@ -102,6 +102,7 @@ public class TableTransactionLog implements Closeable {
      * @param formatVersion the header's format version
      * @param maxTxn        the header's max txn
      * @param unsyncedFrom  the header's flushed-through txn, at the same offset in both formats
+     * @param packStartTxn  the header's pack boundary, at the same offset in both formats
      * @param commitMode    the configured commit mode
      * @param policy        the engine's current local durability policy
      */
@@ -111,6 +112,7 @@ public class TableTransactionLog implements Closeable {
             int formatVersion,
             long maxTxn,
             long unsyncedFrom,
+            long packStartTxn,
             int commitMode,
             LocalDurabilityPolicy policy
     ) {
@@ -121,6 +123,7 @@ public class TableTransactionLog implements Closeable {
                     fd,
                     maxTxn,
                     unsyncedFrom,
+                    packStartTxn,
                     mode == CommitMode.ADAPTIVE || mode == CommitMode.SYNC
             );
             case WAL_SEQUENCER_FORMAT_VERSION_V2 -> TableTransactionLogV2.isTailCertain(

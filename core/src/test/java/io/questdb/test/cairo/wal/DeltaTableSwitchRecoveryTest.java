@@ -38,7 +38,9 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.wal.UnsupportedWalTxnTypeHandler;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.mp.MCSequence;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
@@ -65,6 +67,15 @@ import static io.questdb.cairo.wal.WalUtils.TXNLOG_PARTS_DIR;
 public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
     private static final FilesFacade FAULT_FF = new TestFilesFacadeImpl() {
         @Override
+        public void fdatasync(long fd) {
+            if (failNextFdatasync) {
+                failNextFdatasync = false;
+                throw CairoException.critical(0).put("injected fdatasync failure");
+            }
+            super.fdatasync(fd);
+        }
+
+        @Override
         public void msync(long addr, long len, boolean async) {
             if (snapshotSyncArmed) {
                 snapshotSyncArmed = false;
@@ -82,10 +93,12 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             return super.rename(from, to);
         }
     };
+    private static boolean failNextFdatasync;
     private static boolean failProvider;
     private static boolean failSnapshotSync;
     private static String failurePath;
     private static boolean snapshotSyncArmed;
+    private static long switchCommitPackStartTxn;
     private static int hookCalls;
 
     @BeforeClass
@@ -104,6 +117,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
                     public void applyDeltaTableSwitch(TableWriter writer, long seqTxn) {
                         Assert.assertEquals(0, writer.getTxWriter().getPartitionCount());
                         hookCalls++;
+                        switchCommitPackStartTxn = getTableSequencerAPI().getPackStartTxn(writer.getTableToken());
                         writer.completeDeltaTableSwitch(seqTxn);
                     }
 
@@ -141,10 +155,12 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
 
     @Before
     public void setUp() {
+        failNextFdatasync = false;
         failProvider = false;
         failSnapshotSync = false;
         failurePath = null;
         snapshotSyncArmed = false;
+        switchCommitPackStartTxn = -1;
         hookCalls = 0;
         super.setUp();
     }
@@ -157,6 +173,16 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
     @Test
     public void testAppliedSwitchWithWalModeIsFoundAfterTrackerReopenV2() throws Exception {
         testAppliedSwitch(2);
+    }
+
+    @Test
+    public void testFailedBoundaryFlushIsRestoredBeforeSwitchV1() throws Exception {
+        testFailedBoundaryFlush(0);
+    }
+
+    @Test
+    public void testFailedBoundaryFlushIsRestoredBeforeSwitchV2() throws Exception {
+        testFailedBoundaryFlush(2);
     }
 
     @Test
@@ -258,6 +284,19 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
         Assert.assertThrows(CairoException.class, () -> engine.getTableWriterAPI(token, "refused"));
     }
 
+    // A restart loses the queued notifications.
+    private static void dropWalTxnNotifications() {
+        final MCSequence subSeq = engine.getMessageBus().getWalTxnNotificationSubSequence();
+        while (true) {
+            final long cursor = subSeq.next();
+            if (cursor > -1) {
+                subSeq.done(cursor);
+            } else if (cursor == -1) {
+                break;
+            }
+        }
+    }
+
     private TableToken createTable() throws Exception {
         execute("CREATE TABLE x (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         TableToken token = engine.verifyTableName("x");
@@ -278,11 +317,36 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
                 writer.commitSeqTxn(seqTxn);
             }
             engine.releaseAllWriters();
+            // As after a restart: no queued notification, no open sequencer and an uninitialised tracker. The table
+            // looks fully applied; the scan in drainWalQueue() finds the switch through the log header's pack boundary.
+            dropWalTxnNotifications();
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
-            Assert.assertTrue(engine.getTableSequencerAPI().initTxnTracker(token, seqTxn, seqTxn));
+            engine.getTableSequencerAPI().updateWriterTxns(token, SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
             drainWalQueue();
             assertCompleted(token, seqTxn);
             Assert.assertEquals(1, hookCalls);
+        });
+    }
+
+    private void testFailedBoundaryFlush(int journalPartSize) throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, journalPartSize);
+            TableToken token = createTable();
+            // The SWITCH record is flushed, then its boundary flush fails and leaves the boundary unset.
+            failNextFdatasync = true;
+            try {
+                engine.getTableSequencerAPI().beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token));
+                Assert.fail("the boundary flush must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected fdatasync failure");
+            }
+            final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
+            Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().getPendingDeltaTableSwitch(token));
+            Assert.assertEquals(0, engine.getTableSequencerAPI().getPackStartTxn(token));
+            drainWalQueue();
+            assertCompleted(token, seqTxn);
+            Assert.assertEquals("the boundary must be set before the table commits the switch", seqTxn + 1, switchCommitPackStartTxn);
+            Assert.assertEquals(seqTxn + 1, engine.getTableSequencerAPI().getPackStartTxn(token));
         });
     }
 
