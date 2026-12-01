@@ -129,6 +129,33 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentCallDoesNotWaitForUncachedWalks() throws Exception {
+        // A call holds the lock of the table only while it reads and updates the sizes the cache keeps. It
+        // walks the directories _txn does not list and the last partition after releasing it, so another
+        // call on the table does not wait for those walks.
+        final InterleavingFilesFacade ff = new InterleavingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", true);
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            final AtomicInteger concurrentCalls = new AtomicInteger();
+            for (String dir : new String[]{WalUtils.SEQ_DIR, PARTITIONS[PARTITIONS.length - 1]}) {
+                // the hook waits for a call on another thread while this call walks the directory
+                ff.onDirSize(Files.SEPARATOR + dir, () -> {
+                    try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                        assertDiskSize(engine, executionContext);
+                    }
+                    concurrentCalls.incrementAndGet();
+                });
+                assertDiskSize("x");
+                ff.assertFired();
+            }
+            Assert.assertEquals(2, concurrentCalls.get());
+        });
+    }
+
+    @Test
     public void testConcurrentMeasurementsAndDdlLeaveNoDroppedTables() throws Exception {
         assertMemoryLeak(() -> {
             createSystemTables();

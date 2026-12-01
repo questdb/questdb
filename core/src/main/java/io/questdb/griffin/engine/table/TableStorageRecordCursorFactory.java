@@ -51,6 +51,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -89,6 +90,8 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
+    // scratch list of the table cache, allocated by the first query that reads a disk size
+    private DirectUtf8StringList dirNames;
     private Path path;
     private TxReader txReader;
 
@@ -112,6 +115,8 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
         this.txReader = null;
         failure = Misc.freeBestEffort(failure, path);
         this.path = null;
+        failure = Misc.freeBestEffort(failure, dirNames);
+        this.dirNames = null;
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -317,6 +322,9 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 loadTxn();
                 if ((loaded & LOADED_DISK_SIZE) == 0) {
                     loaded |= LOADED_DISK_SIZE;
+                    if (dirNames == null) {
+                        dirNames = new DirectUtf8StringList(64, 8);
+                    }
                     // uses the _txn snapshot that loadTxn() left in txReader
                     diskSize = engine.getTableDiskSizeCache().getDiskSize(
                             token,
@@ -324,6 +332,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                             timestampType,
                             partitionBy,
                             path,
+                            dirNames,
                             circuitBreaker
                     );
                 }

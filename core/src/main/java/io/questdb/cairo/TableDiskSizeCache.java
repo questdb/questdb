@@ -33,6 +33,8 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.std.str.DirectUtf8StringList;
+import io.questdb.std.str.DirectUtf8StringZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -129,8 +131,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * behind: after a server start, an eviction of the table or a TTL of 0. Any other partition
  * measured for the first time is kept at once, unless the rule above applies to it.
  * <p>
- * Callers measuring the same table serialize on a per-table lock; different tables proceed in
- * parallel.
+ * Callers measuring the same table serialize on a per-table lock while they read and update the
+ * sizes the cache keeps. They walk the last partition and the directories {@code _txn} does not
+ * list after releasing it, so that they do not wait for each other's walks of what the cache does
+ * not keep. Different tables proceed in parallel.
  * <p>
  * The table name registry evicts a table when it retires the table's directory, see
  * {@link #evict(TableToken)}, and re-validates the cache after it reloads, see
@@ -191,6 +195,7 @@ public class TableDiskSizeCache {
      * @param timestampType  type of the designated timestamp, to derive partition directory names
      * @param partitionBy    partitioning of the table, to derive partition directory names
      * @param path           scratch path, left in an undefined state
+     * @param dirNames       scratch list, left in an undefined state
      * @param circuitBreaker circuit breaker of the calling query
      */
     public long getDiskSize(
@@ -199,6 +204,7 @@ public class TableDiskSizeCache {
             int timestampType,
             int partitionBy,
             @NotNull Path path,
+            @NotNull DirectUtf8StringList dirNames,
             @NotNull SqlExecutionCircuitBreaker circuitBreaker
     ) {
         final CairoConfiguration configuration = engine.getConfiguration();
@@ -214,14 +220,18 @@ public class TableDiskSizeCache {
         }
 
         final TableEntry entry = getOrCreateEntry(tableToken.getDirName());
+        final int rootLen = path.size();
+        dirNames.clear();
+        long size;
         lock(entry, tableToken, circuitBreaker);
         try {
-            return entry.measure(
+            size = entry.measure(
                     tableToken,
                     txReader,
                     timestampType,
                     partitionBy,
                     path,
+                    dirNames,
                     ff,
                     configuration.getMillisecondClock(),
                     ttl,
@@ -230,6 +240,12 @@ public class TableDiskSizeCache {
         } finally {
             entry.lock.unlock();
         }
+        // the cache keeps nothing of these directories, so their walks need no lock
+        for (int i = 0, n = dirNames.size(); i < n; i++) {
+            size += ff.getDirSize(path.trimTo(rootLen).concat(dirNames.getQuick(i)));
+            circuitBreaker.statefulThrowExceptionIfTripped();
+        }
+        return size;
     }
 
     @TestOnly
@@ -300,6 +316,8 @@ public class TableDiskSizeCache {
     }
 
     private static class TableEntry {
+        // name of the directory entry being listed
+        private final DirectUtf8StringZ listedDirName = new DirectUtf8StringZ();
         private final ReentrantLock lock = new ReentrantLock();
         private final StringSink nameSink = new StringSink();
         // partition directory name -> partition entry
@@ -331,6 +349,7 @@ public class TableDiskSizeCache {
                 int timestampType,
                 int partitionBy,
                 Path path,
+                DirectUtf8StringList dirNames,
                 FilesFacade ff,
                 MillisecondClock clock,
                 long ttl,
@@ -411,7 +430,8 @@ public class TableDiskSizeCache {
                     ? txReader.getPartitionTimestampByIndex(partitionCount - 1)
                     : Numbers.LONG_NULL;
 
-            // Walk the table root, sizing the partitions of the snapshot through the cache.
+            // List the table root: size the partitions of the snapshot through the cache, and leave the
+            // last partition and the other directories to the caller, which walks them without the lock.
             final int rootLen = path.size();
             long total = 0;
             final long pFind = ff.findFirst(path.$());
@@ -440,9 +460,16 @@ public class TableDiskSizeCache {
                                 }
                             }
                         }
-                        total += partition != null
-                                ? measurePartition(partition, partitionCount, txReader, path, ff, clock, ttl)
-                                : ff.getDirSize(path);
+                        if (partition != null && partition.txnIndex < partitionCount - 1) {
+                            total += measurePartition(partition, txReader, path, ff, clock, ttl);
+                        } else {
+                            if (partition != null) {
+                                // appends land in the last partition and grow its files in place
+                                partition.size = -1;
+                            }
+                            // the name, as listed, so that a name that is not UTF-8 resolves too
+                            dirNames.put(listedDirName.of(pName));
+                        }
                         circuitBreaker.statefulThrowExceptionIfTripped();
                     } while (ff.findNext(pFind) > 0);
                 } finally {
@@ -458,7 +485,6 @@ public class TableDiskSizeCache {
 
         private long measurePartition(
                 PartitionEntry partition,
-                int partitionCount,
                 TxReader txReader,
                 Path path,
                 FilesFacade ff,
@@ -466,12 +492,6 @@ public class TableDiskSizeCache {
                 long ttl
         ) {
             final int index = partition.txnIndex;
-            if (index == partitionCount - 1) {
-                // appends land in the last partition and grow its files in place
-                partition.size = -1;
-                return ff.getDirSize(path);
-            }
-
             final long rowCount = txReader.getPartitionSize(index);
             final long versionWord = txReader.getPartitionVersionWord(index);
             long dirMtime = ff.getLastModified(path.$());
