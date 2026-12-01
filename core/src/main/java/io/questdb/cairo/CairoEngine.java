@@ -3338,6 +3338,22 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Whether something can make a partition of the given materialized view read-only through the view's WAL, as
+     * the seal of a storage policy does. Such partitions are final: the WAL apply skips the rows of a replace commit
+     * that fall into them, and the refresh job neither recomputes their buckets nor truncates the view on a full
+     * refresh, see {@code MatViewRefreshJob}. The refresh job also does not truncate a view whose applied {@code _txn}
+     * has a read-only partition, and the WAL apply of a view's truncate keeps the read-only partitions, see
+     * {@link TableWriter#removeWritablePartitions()}. This hook keeps a full refresh from truncating a view before it
+     * has one: a seal that applies while the refresh rebuilds the view would otherwise make final a partition that
+     * the truncate emptied and the refresh has filled only in part.
+     * <p>
+     * Nothing seals a partition in OSS. Enterprise overrides this for the views whose storage policy can seal.
+     */
+    public boolean isMatViewSealable(@NotNull TableToken matViewToken) {
+        return false;
+    }
+
+    /**
      * Whether the partition purge job may remove a table's superseded partition versions under SYNC or ADAPTIVE.
      * After a failed flush and a restart, the page cache may hold a {@code _txn} (SYNC) or a save point header
      * (ADAPTIVE) the device never got, so a version it no longer names may be the one the device still names. A

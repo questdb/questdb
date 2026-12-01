@@ -32,6 +32,7 @@ import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.ShowCreateTableRecordCursorFactory;
 import io.questdb.griffin.model.CreateTableColumnModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
@@ -316,6 +317,7 @@ public class CreateMatViewOperationBuilderImpl implements CreateMatViewOperation
         }
 
         createTableOperationBuilder.ttlToSink(sink);
+        ShowCreateTableRecordCursorFactory.tableFormatToSink(createTableOperationBuilder.getTableFormat(), sink);
 
         final CharSequence volumeAlias = createTableOperationBuilder.getVolumeAlias();
         if (volumeAlias != null) {

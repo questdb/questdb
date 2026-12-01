@@ -127,11 +127,10 @@ public class TableFormatTest extends AbstractCairoTest {
     @Test
     public void testAlterTableSetFormatParquetRejectedOnMatView() throws Exception {
         // compileAlterTable runs checkViewModification before dispatching to
-        // alterTableSetFormat, so ALTER TABLE on a matview never reaches the
-        // FORMAT-specific "not supported on materialized views" branch in
-        // SqlCompilerImpl.alterTableSetFormat or in TableWriter.setMetaTableFormat.
-        // The user-visible rejection comes from the generic guard. Lock that in
-        // so anyone removing the generic check is forced to look at this test.
+        // alterTableSetFormat, so ALTER TABLE on a matview fails with the generic
+        // guard. A matview takes the format through ALTER MATERIALIZED VIEW ...
+        // SET FORMAT instead, see MatViewParquetTest. Lock that in so anyone
+        // removing the generic check is forced to look at this test.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();

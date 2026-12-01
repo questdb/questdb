@@ -78,7 +78,9 @@ import org.junit.Test;
  *     job run, which stands for its EVERY firing, and at the view check after every sixth operation, and a FULL, a
  *     TRUNCATE and a base replacement drop the range too. A view without a period draws no firing. A firing, then the
  *     refresh job while a definition event waits in the view's WAL, which the firing's range refresh waits for, and
- *     RESUME WAL while such an event waits.</li>
+ *     RESUME WAL while such an event waits;</li>
+ *     <li>in a sealing round, the seals of view partitions and the operations around them, see
+ *     {@link #testSealShapes()}; a round that does not seal draws none, and draws as before seals.</li>
  * </ul>
  * The rounds start with the initial rows the generator draws, as the fuzz test's do. The generator draws without an
  * engine; the seed is fixed, so a failure reproduces.
@@ -616,7 +618,7 @@ public class MatViewFuzzOpGeneratorCoverageTest {
             }
         }
 
-        assertKindShares(kindCounts, false);
+        assertKindShares(kindCounts, false, false);
         assertShare("refresh job after the apply of the base's WAL alone while a definition event waits", refreshJobAfterBaseOnlyApply, DEFINITION_WINDOW_SHAPE_MIN);
         assertShare("second refresh job on one pending definition event", secondRefreshJobOnOneDefinition, DEFINITION_WINDOW_SHAPE_MIN);
         assertShare("refresh job while the view's WAL is suspended short of a definition event", refreshJobWhileSuspended, DEFINITION_WINDOW_SHAPE_MIN);
@@ -801,7 +803,7 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                 Assert.assertTrue(generator.getCompleteDays() <= DAY_COUNT);
             }
         }
-        assertKindShares(periodKindCounts, true);
+        assertKindShares(periodKindCounts, true, false);
         assertShare("gap day", gapDayCount, ROUNDS);
         assertShare("period timer firing over a gap day", gapDayFirings, ROUNDS);
         assertShare("late row into a gap day whose period ended", lateRowsIntoGapDay, scaledMin(200));
@@ -1291,6 +1293,12 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                     continue;
                 }
                 Assert.assertTrue("a SQL that copies by position without ts: " + op.sqlColumns, op.sqlColumns.indexOf(MatViewFuzzOpGenerator.TS) > -1);
+                // the statement refuses a SAMPLE BY without an aggregate before the checks whose refusal the fuzz expects
+                boolean hasAggregate = false;
+                for (int i = 0, n = op.sqlColumns.size(); i < n; i++) {
+                    hasAggregate |= MatViewFuzzOpGenerator.isCatalogueName(op.sqlColumns.getQuick(i));
+                }
+                Assert.assertTrue("a SQL that copies by position without an aggregate: " + op.sqlColumns, hasAggregate);
                 boolean isEveryColumnInView = true;
                 for (int i = 0, n = op.sqlColumns.size(); i < n; i++) {
                     isEveryColumnInView &= viewColumns.indexOf(op.sqlColumns.getQuick(i)) > -1;
@@ -1334,16 +1342,168 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         Assert.assertFalse(MatViewFuzzOpGenerator.isRefusedBySamePositionRule(view, new ObjList<>("ts", "sym", "qty", "cnt")));
     }
 
+    @Test
+    public void testSealShapes() {
+        // The seals of view partitions, see MatViewFuzzOpGenerator.Kind.VIEW_SEAL_PARTITION, over the rounds of a view
+        // without a period and of a period view: each refresh a seal races, with and without the conversion to Parquet;
+        // a seal while the view's WAL is suspended, which races no refresh and which RESUME WAL lets apply, and one while
+        // a definition event waits. While a seal waits in the view's WAL, before an operation or a view check applies
+        // it: a view DROP PARTITION, which the WAL applies after the seal, so that it removes the sealed partition or
+        // voids the seal; an accepted view ADD COLUMN or ALTER ... AS; a RESTART or boot load above the seal. Once the
+        // round sealed a partition: an accepted view ADD and DROP COLUMN and ALTER ... AS, which leave the sealed rows as
+        // they are, a FULL and a RANGE refresh, which keep them, a view DROP PARTITION, which removes them, a base
+        // replacement, and, for a period view, the period timer's firing. As in the other counts of this class, the
+        // fuzz's random drains are left out.
+        final Rnd rnd = new Rnd(42, 42);
+        // by race and by conversion to Parquet
+        final int[][] seals = new int[3][2];
+        // the counts below by view: without a period, then of a period view
+        final int[] sealWhileSuspended = new int[2];
+        final int[] sealWhileDefinitionPending = new int[2];
+        final int[] resumeWalAbovePendingSeal = new int[2];
+        final int[] dropPartitionAbovePendingSeal = new int[2];
+        final int[] viewChangeAbovePendingSeal = new int[2];
+        final int[] restartAbovePendingSeal = new int[2];
+        final int[] addColumnAfterSeal = new int[2];
+        final int[] dropColumnAfterSeal = new int[2];
+        final int[] alterAfterSeal = new int[2];
+        final int[] fullAfterSeal = new int[2];
+        final int[] rangeAfterSeal = new int[2];
+        final int[] dropPartitionAfterSeal = new int[2];
+        final int[] replaceAfterSeal = new int[2];
+        int periodRefreshAfterSeal = 0;
+        final int[][] kindCounts = new int[2][MatViewFuzzOpGenerator.Kind.values().length];
+        final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
+        for (int round = 0; round < 2 * ROUNDS; round++) {
+            final int v = round < ROUNDS ? 0 : 1;
+            final MatViewFuzzOpGenerator generator = MatViewFuzzOpGenerator.forSealingRound(DAY_COUNT, v == 1);
+            Assert.assertTrue(generator.isSealing());
+            Assert.assertEquals(v == 1, generator.isPeriodView());
+            generator.initView(rnd);
+            for (int day = 0; day < DAY_COUNT; day++) {
+                generator.initRows(rnd, day, op);
+            }
+            boolean isViewColumnAdded = false;
+            // a seal waits in the view's WAL: no operation that applies the WAL and no view check came since
+            boolean isSealPending = false;
+            // the round drew a seal
+            boolean hasSealed = false;
+            for (int step = 0; step < STEPS_PER_ROUND; step++) {
+                final boolean wasDefinitionPending = generator.isDefinitionPending();
+                final boolean wasViewWalSuspended = generator.isViewWalSuspended();
+                generator.next(rnd, op);
+                kindCounts[v][op.kind.ordinal()]++;
+                final boolean isViewWalApplied = isViewWalApplied(op, wasDefinitionPending, wasViewWalSuspended, isViewColumnAdded);
+                if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_SEAL_PARTITION) {
+                    Assert.assertTrue("seal of a day out of range: " + op.day, op.day > -1 && op.day < DAY_COUNT);
+                    if (wasViewWalSuspended) {
+                        Assert.assertEquals("a seal races no refresh on a suspended view WAL", MatViewFuzzOpGenerator.SEAL_RACE_NONE, op.sealRace);
+                        sealWhileSuspended[v]++;
+                    }
+                    if (wasDefinitionPending) {
+                        sealWhileDefinitionPending[v]++;
+                    }
+                    seals[op.sealRace][op.isConvertedToParquet ? 1 : 0]++;
+                } else {
+                    Assert.assertEquals(MatViewFuzzOpGenerator.SEAL_RACE_NONE, op.sealRace);
+                    Assert.assertFalse(op.isConvertedToParquet);
+                }
+                if (isSealPending) {
+                    switch (op.kind) {
+                        case VIEW_RESUME_WAL -> resumeWalAbovePendingSeal[v]++;
+                        case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE -> {
+                            if (!isViewWalApplied) {
+                                dropPartitionAbovePendingSeal[v]++;
+                            }
+                        }
+                        case VIEW_ADD_COLUMN, VIEW_ALTER_AS -> {
+                            if (!op.isRefused && !isViewWalApplied) {
+                                viewChangeAbovePendingSeal[v]++;
+                            }
+                        }
+                        case RESTART, BOOT_LOAD -> {
+                            if (!isViewWalApplied) {
+                                restartAbovePendingSeal[v]++;
+                            }
+                        }
+                        default -> {
+                        }
+                    }
+                }
+                if (hasSealed) {
+                    switch (op.kind) {
+                        case VIEW_ADD_COLUMN -> addColumnAfterSeal[v] += op.isRefused ? 0 : 1;
+                        case VIEW_DROP_COLUMN -> dropColumnAfterSeal[v] += op.isRefused ? 0 : 1;
+                        case VIEW_ALTER_AS -> alterAfterSeal[v] += op.isRefused ? 0 : 1;
+                        case VIEW_FULL -> fullAfterSeal[v]++;
+                        case VIEW_RANGE -> rangeAfterSeal[v]++;
+                        case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE -> dropPartitionAfterSeal[v]++;
+                        case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> replaceAfterSeal[v]++;
+                        case VIEW_PERIOD_REFRESH -> periodRefreshAfterSeal++;
+                        default -> {
+                        }
+                    }
+                }
+                if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_SEAL_PARTITION) {
+                    // a seal that races a refresh applies the view's WAL before it puts the seal there
+                    isSealPending = true;
+                    hasSealed = true;
+                } else if (isViewWalApplied) {
+                    isSealPending = false;
+                }
+                if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_RESUME_WAL && op.isSkipDefinition) {
+                    generator.onDefinitionSkipped();
+                }
+                trackDefinitionPending(rnd, generator, op, wasDefinitionPending, wasViewWalSuspended, isViewColumnAdded, step);
+                isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && !op.isRefused;
+                if (step % CHECK_STEPS == CHECK_STEPS - 1) {
+                    // the view check applies the view's WAL
+                    isSealPending = false;
+                }
+            }
+        }
+        // a sealing round draws every kind of its view, the seal included
+        assertKindShares(kindCounts[0], false, true);
+        assertKindShares(kindCounts[1], true, true);
+        // a round of the constructor draws no seal
+        Assert.assertFalse(new MatViewFuzzOpGenerator(DAY_COUNT, false).isSealing());
+        Assert.assertEquals(0, MatViewFuzzOpGenerator.weight(MatViewFuzzOpGenerator.Kind.VIEW_SEAL_PARTITION, false, false));
+        Assert.assertEquals(0, MatViewFuzzOpGenerator.weight(MatViewFuzzOpGenerator.Kind.VIEW_SEAL_PARTITION, true, false));
+        final String[] races = {"no refresh", "a RANGE refresh", "a FULL refresh"};
+        for (int race = 0; race < 3; race++) {
+            assertShare("seal racing " + races[race] + ", of a native partition", seals[race][0], 250);
+            assertShare("seal racing " + races[race] + ", of a partition converted to Parquet", seals[race][1], 250);
+        }
+        final String[] views = {", view without a period", ", period view"};
+        for (int v = 0; v < 2; v++) {
+            assertShare("seal while the view's WAL is suspended" + views[v], sealWhileSuspended[v], 30);
+            assertShare("seal while a definition event waits" + views[v], sealWhileDefinitionPending[v], 25);
+            // a seal while the view's WAL is suspended, then RESUME WAL before the view check resumes it
+            assertShare("RESUME WAL with a seal in the suspended view WAL" + views[v], resumeWalAbovePendingSeal[v], 2);
+            assertShare("view DROP PARTITION above a seal in the view's WAL" + views[v], dropPartitionAbovePendingSeal[v], 25);
+            assertShare("view ADD COLUMN or ALTER ... AS above a seal in the view's WAL" + views[v], viewChangeAbovePendingSeal[v], 70);
+            assertShare("RESTART or boot load above a seal in the view's WAL" + views[v], restartAbovePendingSeal[v], 30);
+            assertShare("view ADD COLUMN after a seal" + views[v], addColumnAfterSeal[v], 200);
+            assertShare("view DROP COLUMN after a seal" + views[v], dropColumnAfterSeal[v], 200);
+            assertShare("ALTER ... AS after a seal" + views[v], alterAfterSeal[v], 200);
+            assertShare("FULL after a seal" + views[v], fullAfterSeal[v], 200);
+            assertShare("RANGE after a seal" + views[v], rangeAfterSeal[v], 200);
+            assertShare("view DROP PARTITION after a seal" + views[v], dropPartitionAfterSeal[v], 200);
+            assertShare("base replacement after a seal" + views[v], replaceAfterSeal[v], 200);
+        }
+        assertShare("period timer firing after a seal", periodRefreshAfterSeal, 900);
+    }
+
     // Asserts that every kind a view of the round's kind has is drawn at least a quarter of the share its weight asks
-    // for, and that a kind it does not have is never drawn.
-    private static void assertKindShares(int[] kindCounts, boolean isPeriodView) {
+    // for, and that a kind it does not have is never drawn: a round that does not seal draws no seal.
+    private static void assertKindShares(int[] kindCounts, boolean isPeriodView, boolean isSealing) {
         final int total = ROUNDS * STEPS_PER_ROUND;
         int totalWeight = 0;
         for (MatViewFuzzOpGenerator.Kind kind : MatViewFuzzOpGenerator.Kind.values()) {
-            totalWeight += MatViewFuzzOpGenerator.weight(kind, isPeriodView);
+            totalWeight += MatViewFuzzOpGenerator.weight(kind, isPeriodView, isSealing);
         }
         for (MatViewFuzzOpGenerator.Kind kind : MatViewFuzzOpGenerator.Kind.values()) {
-            final int weight = MatViewFuzzOpGenerator.weight(kind, isPeriodView);
+            final int weight = MatViewFuzzOpGenerator.weight(kind, isPeriodView, isSealing);
             if (weight == 0) {
                 Assert.assertEquals(kind + " drawn for a view that does not have it", 0, kindCounts[kind.ordinal()]);
                 continue;
@@ -1366,10 +1526,11 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         Assert.assertTrue(shape + " drawn " + count + " times, expected at least " + min, count >= min);
     }
 
-    // A view operation that writes a transaction without view state to the view's WAL.
+    // A view operation that writes a transaction without view state to the view's WAL. A seal writes its event when the
+    // view has a partition, as it has but for the first days of a period view's round.
     private static boolean isViewOperationWithoutState(MatViewFuzzOpGenerator.Op op) {
         return switch (op.kind) {
-            case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE, VIEW_DROP_EXPIRE -> true;
+            case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE, VIEW_DROP_EXPIRE, VIEW_SEAL_PARTITION -> true;
             case VIEW_SET_EXPIRE -> !op.isRefused;
             default -> false;
         };
@@ -1378,9 +1539,9 @@ public class MatViewFuzzOpGeneratorCoverageTest {
     // Whether MatViewFuzzTest applies the view's WAL while it runs the operation, see runOperationsFuzzOp(): the
     // operations that wait for the view's WAL or drain the queues, a view DROP PARTITION once the round added a view
     // column, a view ADD COLUMN or ALTER ... AS that waits for the definition event of an earlier ALTER ... AS, accepted
-    // or refused, and a RESTART while such an event waits, which the fuzz applies first. A view DROP COLUMN and a SET
-    // EXPIRE whose policy has a read probe apply it while a policy or column change waits in the view's WAL, which this
-    // takes as always.
+    // or refused, a RESTART while such an event waits, which the fuzz applies first, and a seal that races a refresh,
+    // which applies the view's WAL before it puts the seal there. A view DROP COLUMN and a SET EXPIRE whose policy has a
+    // read probe apply it while a policy or column change waits in the view's WAL, which this takes as always.
     private static boolean isViewWalApplied(MatViewFuzzOpGenerator.Op op, boolean wasDefinitionPending, boolean wasViewWalSuspended, boolean isViewColumnAdded) {
         if (wasViewWalSuspended) {
             // the WAL apply skips a suspended view's WAL, and an ALTER ... AS that waits for a definition event there
@@ -1392,6 +1553,7 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                  BASE_REPLACE_RESUME_RESTART, VIEW_DROP_COLUMN, VIEW_RANGE, VIEW_FULL, VIEW_RESUME -> true;
             case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE -> isViewColumnAdded;
             case VIEW_SET_EXPIRE -> op.isProbed;
+            case VIEW_SEAL_PARTITION -> op.sealRace != MatViewFuzzOpGenerator.SEAL_RACE_NONE;
             case VIEW_ADD_COLUMN, VIEW_ALTER_AS, RESTART -> wasDefinitionPending;
             // an invalidation that publishes the marker first applies the WAL before
             case BASE_UPDATE, BASE_ATTACH_PARTITION -> op.invalidationShape != MatViewFuzzOpGenerator.INVALIDATE_NONE;

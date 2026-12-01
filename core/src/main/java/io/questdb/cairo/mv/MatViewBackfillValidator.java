@@ -26,9 +26,11 @@ package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalPreCommitValidator;
 import io.questdb.cairo.wal.WalTxnType;
@@ -74,7 +76,11 @@ import org.jetbrains.annotations.Nullable;
  * {@code ALTER ... SET REFRESH LIMIT 0}, and only this check sees the view
  * definition its commit lands under.
  * <p>
- * Both refusals repeat when the client sends the same rows again, so they carry
+ * A backfill that the frozen zone accepts is refused when its rows can fall into
+ * a read-only partition of the view, which the WAL apply would skip, see
+ * {@code checkReadOnlyPartitions()}.
+ * <p>
+ * All refusals repeat when the client sends the same rows again, so they carry
  * the {@link CairoException#schemaMismatch()} marker, which tells the ingestion
  * protocols to answer them as client errors that the client must not retry.
  */
@@ -434,6 +440,8 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
                     .put("]; backfill bucket end must be at-or-before the boundary bucket floor");
         }
 
+        checkReadOnlyPartitions(txnMinTs, txnMaxTs);
+
         // Accepted: this backfill sits in the frozen zone. The backfill-frontier high-water
         // mark that pins the refresh boundary at-or-above this row is NOT advanced here:
         // this is a pre-commit hook (see WalPreCommitValidator), so the txn is not yet
@@ -528,6 +536,49 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             logBaseReaderFallback(matViewToken, baseTableToken, e);
             invalidateBaseCache();
             return Long.MIN_VALUE;
+        }
+    }
+
+    /**
+     * Refuses a backfill whose rows can fall into a read-only partition of the view, such as one that a storage
+     * policy sealed. The WAL apply skips the rows of a read-only partition, so the commit would report rows that the
+     * view never takes. Only the transaction's timestamp range is known here, so a range that spans a read-only
+     * partition is refused even when no row falls into it. The check reads the view's applied {@code _txn}: a seal
+     * that the view's WAL holds but has not applied yet, or that it sequences after this commit, still drops the
+     * rows at apply.
+     */
+    private void checkReadOnlyPartitions(long txnMinTs, long txnMaxTs) {
+        try (TableReader viewReader = engine.getReader(matViewToken)) {
+            final TxReader txFile = viewReader.getTxFile();
+            final int timestampType = viewReader.getMetadata().getTimestampType();
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final TimestampDriver.TimestampCeilMethod partitionCeilMethod = driver.getPartitionCeilMethod(viewReader.getPartitionedBy());
+            // A view is a WAL table, which is always partitioned by time.
+            assert partitionCeilMethod != null;
+            // The partition with the greatest start at or before txnMinTs, or the first one when txnMinTs lies
+            // before it, then each partition, or part of a split partition, that starts at or before txnMaxTs.
+            for (int i = Math.max(0, viewReader.getPartitionIndexByTimestamp(txnMinTs)), n = txFile.getPartitionCount(); i < n; i++) {
+                final long partitionTs = txFile.getPartitionTimestampByIndex(i);
+                if (partitionTs > txnMaxTs) {
+                    break;
+                }
+                if (!txFile.isPartitionReadOnly(i)) {
+                    continue;
+                }
+                long partitionHi = partitionCeilMethod.ceil(partitionTs);
+                if (i + 1 < n) {
+                    partitionHi = Math.min(partitionHi, txFile.getPartitionTimestampByIndex(i + 1));
+                }
+                if (partitionHi > txnMinTs) {
+                    throw CairoException.schemaMismatch()
+                            .put("backfill rows fall into a read-only partition of materialized view [view=")
+                            .put(matViewToken.getTableName())
+                            .put(", minRowTs=").ts(driver, txnMinTs)
+                            .put(", maxRowTs=").ts(driver, txnMaxTs)
+                            .put(", partitionTs=").ts(driver, partitionTs)
+                            .put(']');
+                }
+            }
         }
     }
 

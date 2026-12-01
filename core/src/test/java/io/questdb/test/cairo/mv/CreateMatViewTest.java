@@ -178,6 +178,19 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 "), index(k capacity 1024) partition by DAY TTL 3 DAYS" +
                                 (Os.isWindows() ? "" : " in volume 'vol1'")
                 ),
+                // FORMAT PARQUET after TTL, and FORMAT NATIVE, the default, left out
+                new DdlSerializationTest(
+                        "create materialized view test as (" + query + ") partition by day ttl 3 days format parquet",
+                        "create materialized view test with base " + TABLE1 + " refresh immediate as (" +
+                                "select-choose ts, k, avg(v) avg from (table1 sample by 45s align to calendar with offset '00:00')" +
+                                ") partition by DAY TTL 3 DAYS FORMAT PARQUET"
+                ),
+                new DdlSerializationTest(
+                        "create materialized view test as (" + query + ") partition by day format native",
+                        "create materialized view test with base " + TABLE1 + " refresh immediate as (" +
+                                "select-choose ts, k, avg(v) avg from (table1 sample by 45s align to calendar with offset '00:00')" +
+                                ") partition by DAY"
+                ),
         };
         testModelToSink(tests);
     }

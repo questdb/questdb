@@ -2717,8 +2717,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // SQL does not check that a WAL table's partition exists, the WAL apply does: it skips the statement, as
+            // it skips a DROP PARTITION of a missing partition, instead of suspending the table.
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink).put(']');
         }
 
@@ -2883,8 +2885,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         partitionTimestamp = txWriter.getLogicalPartitionTimestamp(partitionTimestamp);
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // as in convertPartitionNativeToParquet()
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
         }
@@ -2896,9 +2899,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // logical partition and sits at the floor.
         assert txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
 
+        // SQL refuses a read-only partition before WAL. A seal sequenced between the statement's compile and its apply
+        // makes the partition read-only too late for that check; WAL apply tolerates it and skips the statement, as
+        // every node that applies the seal first does.
         if (txWriter.isPartitionReadOnly(partitionIndex)) {
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert read-only partition to native [table=")
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert read-only partition to native [table=")
                     .put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
@@ -5080,6 +5086,68 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         LOG.info().$("removed all partitions (soft truncated) [name=").$(tableToken).I$();
     }
 
+    /**
+     * Removes the partitions as {@link #removeAllPartitions()} does, but keeps every logical partition that has a
+     * read-only part, with all its parts and rows. The WAL apply of a materialized view's TRUNCATE calls it: the
+     * TRUNCATE is the first half of a full refresh, and a read-only view partition is final, see
+     * {@link CairoEngine#isMatViewSealable(TableToken)}. A writable part of a logical partition that has a read-only
+     * one stays too, so that the refresh's replace commit of the partition can replace its rows: once the part is
+     * gone, the commit's rows for it would land in the read-only part, which skips them.
+     */
+    public void removeWritablePartitions() {
+        boolean hasReadOnlyPartition = false;
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n && !hasReadOnlyPartition; i++) {
+            hasReadOnlyPartition = txWriter.isPartitionReadOnly(i);
+        }
+        if (!hasReadOnlyPartition) {
+            removeAllPartitions();
+            return;
+        }
+
+        partitionRemoveCandidates.clear();
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        // Removing a partition shifts the ones after it down, so partitionIndex stays on the next part to look at.
+        // Removing from the front reads the next partition's min timestamp, removing the last partition reads the
+        // max timestamp of the one before; a partition in the middle needs no read.
+        boolean isRemoved = false;
+        int keptCount = 0;
+        int partitionIndex = 0;
+        while (partitionIndex < txWriter.getPartitionCount()) {
+            final long logicalPartitionTimestamp = txWriter.getLogicalPartitionTimestamp(
+                    txWriter.getPartitionTimestampByIndex(partitionIndex)
+            );
+            int partCount = 0;
+            boolean isReadOnly = false;
+            for (int i = partitionIndex, n = txWriter.getPartitionCount(); i < n; i++) {
+                if (txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) != logicalPartitionTimestamp) {
+                    break;
+                }
+                isReadOnly |= txWriter.isPartitionReadOnly(i);
+                partCount++;
+            }
+            if (isReadOnly) {
+                keptCount += partCount;
+                partitionIndex += partCount;
+                continue;
+            }
+            for (int i = 0; i < partCount; i++) {
+                final boolean isPartRemoved = dropPartitionByExactTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex));
+                // the drop finds the part by the timestamp the partition table lists for it
+                assert isPartRemoved;
+            }
+            isRemoved = true;
+        }
+        if (isRemoved) {
+            commitRemovePartitionOperation(false);
+        }
+
+        LOG.info().$("removed partitions that are not read-only (soft truncated) [name=").$(tableToken)
+                .$(", keptPartitions=").$(keptCount)
+                .I$();
+    }
+
     @Override
     public void removeColumn(@NotNull CharSequence name, SecurityContext securityContext) {
         assert txWriter.getLagRowCount() == 0;
@@ -5765,9 +5833,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (tableFormat == TableUtils.TABLE_FORMAT_PARQUET) {
             if (!metadata.isWalEnabled()) {
                 throw CairoException.nonCritical().put("FORMAT PARQUET is only supported on WAL tables");
-            }
-            if (tableToken.isMatView()) {
-                throw CairoException.nonCritical().put("FORMAT PARQUET is not supported on materialized views");
             }
         }
         commit();
@@ -16195,9 +16260,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                                     .put(", rowCount=").put(srcOooBatchRowSize)
                                     .put(']');
                         }
-                        // move over read-only partitions
-                        LOG.critical()
-                                .$("o3 ignoring write on read-only partition [table=").$(tableToken)
+                        // Move over read-only partitions. A materialized view's refresh leaves the read-only
+                        // partitions out of its replace commits, but a seal sequenced after the refresh read the
+                        // view's partitions still applies before the commit, so for a view's replace commit the skip
+                        // is an expected race rather than an incident. Everything else keeps the alarm.
+                        final LogRecord log = isCommitReplaceMode() && tableToken.isMatView() ? LOG.info() : LOG.critical();
+                        log.$("o3 ignoring write on read-only partition [table=").$(tableToken)
                                 .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                                 .$(", numRows=").$(srcOooBatchRowSize)
                                 .$();

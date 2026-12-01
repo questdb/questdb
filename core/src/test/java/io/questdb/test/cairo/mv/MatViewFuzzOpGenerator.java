@@ -36,7 +36,9 @@ import io.questdb.std.datetime.microtime.Micros;
  * {@code ALTER MATERIALIZED VIEW ... AS}, the view's EXPIRE ROWS policy, the REFRESH statements, invalidations, some of
  * which publish their marker first, as an apply-time invalidation does, see {@link #INVALIDATE_MARKER_FIRST}, restarts
  * of the view states and the job runs that interleave them. For a period view of one day, it also draws the period
- * timer's firings, which complete the days one at a time from the first.
+ * timer's firings, which complete the days one at a time from the first. In a sealing round, see
+ * {@link #forSealingRound(int, boolean)}, it draws seals of view partitions too, as an Enterprise storage policy seals
+ * the partitions it moved to cold storage, see {@link Kind#VIEW_SEAL_PARTITION}.
  * <p>
  * It also draws a reload of the base: a TRUNCATE, the ATTACH of a detached partition and an UPDATE of the attached
  * day, which one WAL apply run applies, and whose range task the refresh job takes before the apply job moves the
@@ -149,6 +151,15 @@ public final class MatViewFuzzOpGenerator {
     public static final int RESUME_REFUSED_COMPILE = 1;
     // a switch of the bare count stands, which no FULL covers
     public static final int RESUME_REFUSED_SWITCH = 2;
+    // The refresh that a VIEW_SEAL_PARTITION races, see Op.sealRace: none, so the seal applies with the view's WAL
+    // whenever that comes; a RANGE refresh of the sealed day, or a FULL refresh, which the statement queues before the
+    // seal goes into the view's WAL and the refresh job runs before the WAL applies it, after an UPDATE of the day's base
+    // rows. The refresh does not see the seal, so its replace commit of the day's new values, or the TRUNCATE of a FULL
+    // on a view with no read-only partition, follows the seal in the view's WAL, and the WAL apply has to keep the sealed
+    // partition as it is.
+    public static final int SEAL_RACE_FULL = 2;
+    public static final int SEAL_RACE_NONE = 0;
+    public static final int SEAL_RACE_RANGE = 1;
     public static final String SYM = "sym";
     public static final String TS = "ts";
     // The operations that meet a definition event that waits in the view's WAL, which a third of the draws take while one
@@ -195,6 +206,8 @@ public final class MatViewFuzzOpGenerator {
     private final boolean[] gapDays;
     private final boolean isBareNameRound;
     private final boolean isPeriodView;
+    // the round draws seals of view partitions, see forSealingRound()
+    private final boolean isSealing;
     // the columns the view's last accepted SET EXPIRE reads, none without a policy
     private final ObjList<String> policyColumns = new ObjList<>();
     private final ObjList<String> sqlColumns = new ObjList<>();
@@ -241,18 +254,19 @@ public final class MatViewFuzzOpGenerator {
     private int totalWeight;
 
     public MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView) {
-        this(dayCount, isPeriodView, false);
+        this(dayCount, isPeriodView, false, false);
     }
 
-    private MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView, boolean isBareNameRound) {
+    private MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView, boolean isBareNameRound, boolean isSealing) {
         this.dayCount = dayCount;
         this.isPeriodView = isPeriodView;
         this.isBareNameRound = isBareNameRound;
+        this.isSealing = isSealing;
         this.attachableDays = new boolean[dayCount];
         this.baseDays = new boolean[dayCount];
         this.gapDays = new boolean[dayCount];
         for (Kind kind : Kind.values()) {
-            totalWeight += isBareNameRound ? bareNameRoundWeight(kind) : weight(kind, isPeriodView);
+            totalWeight += isBareNameRound ? bareNameRoundWeight(kind) : weight(kind, isPeriodView, isSealing);
         }
     }
 
@@ -284,9 +298,16 @@ public final class MatViewFuzzOpGenerator {
     // IMMEDIATE DEFERRED, so it completes no refresh until the round's first operation builds it, see
     // isBareNameViewBuilt().
     public static MatViewFuzzOpGenerator forBareNameRound(int dayCount, boolean isViewDeferred) {
-        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true);
+        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true, false);
         generator.isBareNameViewBuilt = !isViewDeferred;
         return generator;
+    }
+
+    // A generator of a round that also draws seals of view partitions, see Kind.VIEW_SEAL_PARTITION. A generator of
+    // the constructor draws none, and its draws are those of the versions before seals, which
+    // MatViewFuzzOpGeneratorCoverageTest pins.
+    public static MatViewFuzzOpGenerator forSealingRound(int dayCount, boolean isPeriodView) {
+        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, true);
     }
 
     public static String catalogueExpression(String name) {
@@ -371,20 +392,21 @@ public final class MatViewFuzzOpGenerator {
     }
 
     // The operations drawn while the view's WAL is suspended: those that touch the base alone, run the jobs, reset the
-    // view's tracker, load the view as a boot does, or that a pending definition decides, ALTER ... AS, and RESUME WAL.
-    // The others fall back to INSERT there: their outcome on a suspended view WAL is not the one the generator predicts.
+    // view's tracker, load the view as a boot does, or that a pending definition decides, ALTER ... AS, RESUME WAL, and a
+    // seal, which waits in the view's WAL until RESUME WAL applies it. The others fall back to INSERT there: their
+    // outcome on a suspended view WAL is not the one the generator predicts.
     public static boolean isAllowedWhileViewWalSuspended(Kind kind) {
         return switch (kind) {
             case INSERT, APPLY_WAL, APPLY_BASE_WAL, RUN_REFRESH_JOB, RESET_VIEW_TRACKER, VIEW_ALTER_AS, VIEW_RESUME_WAL,
-                 BOOT_LOAD -> true;
+                 BOOT_LOAD, VIEW_SEAL_PARTITION -> true;
             default -> false;
         };
     }
 
     // How often each operation comes up: ingestion most, the operations that reset most of the oracle's checks least.
     // A period view's round draws the period timer's firings, and more UPDATEs, so that the range of an UPDATE often
-    // waits in the view's cache when a firing comes.
-    public static int weight(Kind kind, boolean isPeriodView) {
+    // waits in the view's cache when a firing comes. Only a sealing round draws seals.
+    public static int weight(Kind kind, boolean isPeriodView, boolean isSealing) {
         return switch (kind) {
             // the period timer's firing, which only a period view has; once every day is complete, it falls back to
             // INSERT
@@ -398,6 +420,9 @@ public final class MatViewFuzzOpGenerator {
             case BASE_DROP_PARTITION_LIST, BASE_DETACH_PARTITION, VIEW_DROP_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_RANGE, VIEW_RESUME -> 3;
             case BASE_DROP_PARTITION_WHERE, VIEW_DROP_PARTITION_WHERE, VIEW_FULL, BACKLOG_UPDATE, PURGE_WAL -> 2;
+            // a seal is final until a view DROP PARTITION removes the partition, so a few per round, which leave most
+            // days to the other operations
+            case VIEW_SEAL_PARTITION -> isSealing ? 4 : 0;
             case BASE_TRUNCATE, BASE_SET_TTL, BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> 1;
             case VIEW_ADD_COLUMN, VIEW_INVALIDATE, RESTART, APPLY_WAL, RUN_REFRESH_JOB, VIEW_SET_EXPIRE -> 4;
             case VIEW_DROP_EXPIRE -> 2;
@@ -587,6 +612,11 @@ public final class MatViewFuzzOpGenerator {
         return isPeriodView;
     }
 
+    // Whether the round draws seals of view partitions, see forSealingRound().
+    public boolean isSealing() {
+        return isSealing;
+    }
+
     // Whether the view's WAL may hold a SET or DROP EXPIRE, which a view DROP COLUMN does not see: it checks the policy
     // the view has applied. A DROP COLUMN behind a pending SET EXPIRE that reads the column is a known limitation
     // (questdb-enterprise#1479, #1480), so the test applies the view's WAL first.
@@ -616,7 +646,7 @@ public final class MatViewFuzzOpGenerator {
         } else {
             int pick = rnd.nextInt(totalWeight);
             for (Kind k : Kind.values()) {
-                pick -= isBareNameRound ? bareNameRoundWeight(k) : weight(k, isPeriodView);
+                pick -= isBareNameRound ? bareNameRoundWeight(k) : weight(k, isPeriodView, isSealing);
                 if (pick < 0) {
                     kind = k;
                     break;
@@ -742,7 +772,10 @@ public final class MatViewFuzzOpGenerator {
                 // slot. So a SQL that copies by position comes only while the view never dropped a column. Remove the
                 // steering with the fix.
                 op.isPositional = !hasDroppedViewColumn && rnd.nextInt(3) == 0;
-                if (op.isPositional && isEveryViewColumnProducible()) {
+                // A view created with a column list can lack every catalogue column, and a SQL of the view's columns
+                // would then have no aggregate, which the statement refuses before the checks whose refusal the
+                // generator predicts. Such a view takes a random SQL, as below.
+                if (op.isPositional && isEveryViewColumnProducible() && hasCatalogueViewColumn()) {
                     // the view's columns in their order, which the statement takes, or with two of them swapped, or
                     // with one replaced by a column the view lacks; a random column list, as below, would rarely be
                     // the view's
@@ -813,6 +846,14 @@ public final class MatViewFuzzOpGenerator {
                     return insteadInsert(rnd, op);
                 }
                 op.day = completeDays;
+            }
+            // the day whose view partition the seal takes, or the nearest one the view has; half of the seals convert
+            // the partition to Parquet first, and two in three race a refresh, which RANGE and FULL statements queue,
+            // so none does on a suspended view WAL
+            case VIEW_SEAL_PARTITION -> {
+                op.day = rnd.nextInt(dayCount);
+                op.isConvertedToParquet = rnd.nextBoolean();
+                op.sealRace = isViewWalSuspended ? SEAL_RACE_NONE : rnd.nextInt(3);
             }
             default -> {
                 // no parameters
@@ -1255,6 +1296,16 @@ public final class MatViewFuzzOpGenerator {
         return op;
     }
 
+    // Whether the view has a catalogue column, one that an aggregate of the SQL produces.
+    private boolean hasCatalogueViewColumn() {
+        for (int i = 0, n = viewColumns.size(); i < n; i++) {
+            if (isCatalogueName(viewColumns.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Whether a SQL can produce every view column: ts, sym and the catalogue columns, but none of EXTRA_NAMES.
     private boolean isEveryViewColumnProducible() {
         for (int i = 0, n = viewColumns.size(); i < n; i++) {
@@ -1335,6 +1386,12 @@ public final class MatViewFuzzOpGenerator {
         VIEW_DROP_COLUMN,
         VIEW_DROP_PARTITION_LIST,
         VIEW_DROP_PARTITION_WHERE,
+        // a seal of the view's partition of Op.day, or of the nearest one the view has, as an Enterprise storage policy
+        // seals a partition it moved to cold storage: an event in the view's WAL whose apply makes the partition
+        // read-only, after ALTER MATERIALIZED VIEW ... CONVERT PARTITION TO PARQUET when Op.isConvertedToParquet, and
+        // ahead of the commits of the refresh that Op.sealRace runs. The partition is final from then on: every
+        // refresh leaves its rows as the seal's apply found them, until a view DROP PARTITION removes it
+        VIEW_SEAL_PARTITION,
         VIEW_ALTER_AS,
         // a SET EXPIRE of a policy that hides no row, see the class comment
         VIEW_SET_EXPIRE,
@@ -1393,6 +1450,8 @@ public final class MatViewFuzzOpGenerator {
         public int invalidationShape;
         // a BASE_RACED_BARE_NAME_COLUMN_CHANGE adds the column count, rather than drops it
         public boolean isColumnAdded;
+        // a VIEW_SEAL_PARTITION converts the partition to Parquet before it seals it
+        public boolean isConvertedToParquet;
         // the SQL of an ALTER ... AS copies by position, see viewSql(ObjList, boolean)
         public boolean isPositional;
         public boolean isProbed;
@@ -1410,12 +1469,15 @@ public final class MatViewFuzzOpGenerator {
         public int racedViewOutcome;
         // the outcome of a RESUME of the bare-name round, one of RESUME_*
         public int resumeOutcome;
+        // the refresh that a VIEW_SEAL_PARTITION races, one of SEAL_RACE_*
+        public int sealRace;
 
         public void clear() {
             kind = null;
             bareNameSql = BARE_NAME_SQL_BARE;
             racedViewOutcome = RACED_VIEW_NONE;
             resumeOutcome = RESUME_ACCEPTED;
+            sealRace = SEAL_RACE_NONE;
             day = -1;
             dayHi = -1;
             column = null;
@@ -1423,6 +1485,7 @@ public final class MatViewFuzzOpGenerator {
             expireClause = null;
             invalidationShape = INVALIDATE_NONE;
             isColumnAdded = false;
+            isConvertedToParquet = false;
             isPositional = false;
             isProbed = false;
             isRefused = false;

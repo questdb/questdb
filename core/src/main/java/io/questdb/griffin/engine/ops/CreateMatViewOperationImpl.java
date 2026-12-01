@@ -425,6 +425,13 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return createTableOperation.getTableNamePosition();
     }
 
+    // As for the row-expiry policy above: CairoEngine.createMatView() writes the _meta from this TableStructure, so
+    // without the delegation CREATE MATERIALIZED VIEW ... FORMAT PARQUET would create a native view.
+    @Override
+    public int getTableFormat() {
+        return createTableOperation.getTableFormat();
+    }
+
     @Override
     public int getTimestampIndex() {
         return createTableOperation.getTimestampIndex();

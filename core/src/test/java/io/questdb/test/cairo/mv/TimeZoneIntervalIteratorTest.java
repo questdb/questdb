@@ -100,6 +100,54 @@ public class TimeZoneIntervalIteratorTest extends AbstractIntervalIteratorTest {
     }
 
     @Test
+    public void testBucketCeil() throws Exception {
+        // Daily buckets WITH OFFSET '02:30' in Europe/Berlin, which moves its clocks forward at 2023-03-26T01:00:00Z,
+        // local 02:00 CET (+1h) to 03:00 CEST (+2h). The bucket of 2023-03-25 would end at local 02:30 on 2023-03-26,
+        // inside the gap, so the iterator merges it with the bucket of 2023-03-26 into one step-group, which ends at
+        // local 02:30 CEST on 2023-03-27, 00:30Z: bucketCeil() of a timestamp in the bucket of 2023-03-25 returns that
+        // end, and is not exact. The buckets of 2023-03-26 and later end at local 02:30 CEST, 00:30Z.
+        final TimeZoneIntervalIterator iterator = new TimeZoneIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
+        iterator.of(
+                timestampDriver,
+                sampler,
+                timestampDriver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/Berlin"),
+                timestampDriver.fromMinutes(150),
+                null,
+                timestampDriver.parseFloorLiteral("2023-03-25T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2023-03-28T12:00:00.000000Z"),
+                1
+        );
+        final String[][] ceils = {
+                {"2023-03-25T12:00:00.000000Z", "2023-03-27T00:30:00.000000Z", "false"},
+                {"2023-03-26T00:59:59.999999Z", "2023-03-27T00:30:00.000000Z", "false"},
+                {"2023-03-26T01:00:00.000000Z", "2023-03-27T00:30:00.000000Z", "true"},
+                {"2023-03-26T12:00:00.000000Z", "2023-03-27T00:30:00.000000Z", "true"},
+                {"2023-03-27T00:29:59.999999Z", "2023-03-27T00:30:00.000000Z", "true"},
+                {"2023-03-27T00:30:00.000000Z", "2023-03-28T00:30:00.000000Z", "true"},
+                {"2023-03-28T12:00:00.000000Z", "2023-03-29T00:30:00.000000Z", "true"}
+        };
+        for (String[] ceil : ceils) {
+            final long timestamp = timestampDriver.parseFloorLiteral(ceil[0]);
+            Assert.assertEquals(ceil[0], timestampDriver.parseFloorLiteral(ceil[1]), iterator.bucketCeil(timestamp));
+            Assert.assertEquals(ceil[0], Boolean.parseBoolean(ceil[2]), iterator.isBucketCeilExact(timestamp));
+        }
+
+        // bucketCeil() of every timestamp of a step-group is the step-group's end
+        iterator.toTop(1);
+        int stepCount = 0;
+        while (iterator.next()) {
+            final long lo = iterator.getTimestampLo();
+            final long hi = iterator.getTimestampHi();
+            for (long timestamp : new long[]{lo, lo + 1, lo + (hi - lo) / 2, hi - 1}) {
+                Assert.assertEquals(hi, iterator.bucketCeil(timestamp));
+            }
+            stepCount++;
+        }
+        Assert.assertEquals(3, stepCount);
+    }
+
+    @Test
     public void testBucketFloor() throws Exception {
         // Daily buckets WITH OFFSET '02:30' in Europe/Berlin, which moves its clocks forward at 2023-03-26T01:00:00Z, local
         // 02:00 CET (+1h) to 03:00 CEST (+2h). The bucket of 2023-03-25 starts at local 02:30 CET, 01:30Z. The bucket of

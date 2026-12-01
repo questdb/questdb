@@ -61,6 +61,16 @@ public abstract class SampleByIntervalIterator {
     private int txnIntervalLoIndex;
 
     /**
+     * Returns the end of the SAMPLE BY bucket that holds the given timestamp, which is the start of the next
+     * bucket, where the iterator ends the step-group of an interval whose high boundary is that timestamp. It is
+     * the first bucket boundary after the timestamp, so {@code bucketCeil(ts - 1)} is the first one at or after
+     * {@code ts}, unless the iterator merges the bucket with the next one, see {@link #isBucketCeilExact(long)}.
+     * Valid once the iterator is set up, for a timestamp between the minimum and the maximum timestamps it was set
+     * up with.
+     */
+    public abstract long bucketCeil(long timestamp);
+
+    /**
      * Returns the start of the SAMPLE BY bucket that holds the given timestamp, where the iterator starts the
      * step-group of an interval whose low boundary is that timestamp. Valid once the iterator is set up, for a
      * timestamp no later than the maximum timestamp it was set up with.
@@ -95,6 +105,16 @@ public abstract class SampleByIntervalIterator {
      * Meant to be used as an inclusive boundary when querying.
      */
     public abstract long getTimestampLo();
+
+    /**
+     * Whether {@link #bucketCeil(long)} returns the end of the bucket that holds the given timestamp. A time zone
+     * iterator merges a bucket that ends inside a clock shift with the next bucket into one step-group, and
+     * {@code bucketCeil()} then returns the end of the next bucket. Valid for the timestamps that
+     * {@code bucketCeil()} takes.
+     */
+    public boolean isBucketCeilExact(long timestamp) {
+        return true;
+    }
 
     /**
      * Returns true if the current interval is the last interval.

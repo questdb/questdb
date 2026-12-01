@@ -37,6 +37,11 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     private long timestampLo;
 
     @Override
+    public long bucketCeil(long timestamp) {
+        return sampler.nextTimestamp(sampler.round(timestamp));
+    }
+
+    @Override
     public long bucketFloor(long timestamp) {
         return sampler.round(timestamp);
     }
@@ -102,7 +107,7 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
         }
         // The step-group starts inside the interval's buckets. Cap its high boundary to
         // the ceiling of the interval's last bucket so it does not run past the interval.
-        final long ceil = sampler.nextTimestamp(sampler.round(intervalHi));
+        final long ceil = bucketCeil(intervalHi);
         if (timestampHi > ceil) {
             timestampHi = ceil;
         }

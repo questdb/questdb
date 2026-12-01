@@ -257,7 +257,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // divergence; WalWriterReplaceRangeTest's testMatViewPermittedColumnAltersStayNonStructural
                     // pins which alters are structural, and testReplaceRangeSkipsInsertAcrossViewColumnChanges
                     // that a skip across view ADD and DROP COLUMN leaves the rows a full apply leaves.
-                    if (isMatView && futureType != SQL) {
+                    //
+                    // A downstream event (WalTxnType.isDownstreamType()) stays a hard barrier for a mat view too.
+                    // Its handler is opaque here, and one can change how the transactions after it apply:
+                    // Enterprise's partition seal makes a partition read-only, so a REPLACE_RANGE before the seal
+                    // writes into the partition and a covering one after it skips the partition. Skipping the first
+                    // would leave the partition with the rows from before both, and only on an instance that
+                    // applies the three in one batch, so a replica could diverge from its primary.
+                    // MatViewSealedZoneTest's testSealBetweenCoveringReplaceCommitsAppliesAlikeInOneOrManyPasses
+                    // pins it.
+                    if (isMatView && futureType != SQL && !isDownstreamType(futureType)) {
                         firstNonSkippableTxn = Math.min(firstNonSkippableTxn, futureSeqTxn);
                         continue;
                     }
@@ -1135,7 +1144,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 clearChangedRange();
                 long txn = writer.getTxn();
                 writer.setSeqTxn(seqTxn);
-                writer.removeAllPartitions();
+                if (writer.getTableToken().isMatView()) {
+                    // A mat view's TRUNCATE comes from a full refresh alone, which recomputes the rows after it.
+                    // The view's read-only partitions are final, see CairoEngine.isMatViewSealable(), and the
+                    // refresh's replace commits skip them, so the TRUNCATE keeps them. A full refresh does not
+                    // truncate a view whose applied _txn has one, but a seal that the view's WAL sequences after that
+                    // check and before the TRUNCATE applies first. The seal is in the view's WAL, so every instance
+                    // keeps the same partitions.
+                    writer.removeWritablePartitions();
+                } else {
+                    writer.removeAllPartitions();
+                }
                 if (writer.getTxn() == txn) {
                     // force mark the transaction as applied
                     writer.markSeqTxnCommitted(seqTxn);
