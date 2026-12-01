@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
@@ -42,6 +43,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -281,6 +283,39 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnDiskSizeKeepsRowOfTableDroppedBeforeReaderOpens() throws Exception {
+        // The filter reads the disk size of the WAL table x, which holds Delta data. The projection then reads the
+        // counts, which open a table reader, and a DROP of x completes first: the row keeps the size the filter read.
+        final ReaderFaultFilesFacade ff = new ReaderFaultFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", true);
+            markDeltaData("x");
+            final long diskSize = getDirSize("x");
+            ff.failNextReaderOpen(
+                    sqlExecutionContext.getTableToken("x").getDirName(),
+                    () -> executeOnOtherThread("DROP TABLE x")
+            );
+            assertRowsReadTwice(
+                    "SELECT * FROM table_storage() WHERE diskSize > 0",
+                    "tableName\twalEnabled\tpartitionBy\tpartitionCount\trowCount\tdiskSize\n"
+                            + "x\ttrue\tDAY\tnull\tnull\t" + diskSize + "\n"
+                            + "x\ttrue\tDAY\tnull\tnull\t" + diskSize + "\n"
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("x"));
+        });
+    }
+
+    @Test
+    public void testFilterOnPartitionByKeepsRowOfTableDroppedMidRow() throws Exception {
+        assertFilteredRowOfVanishingTable("DROP TABLE x");
+    }
+
+    @Test
+    public void testFilterOnPartitionByKeepsRowOfTableRenamedMidRow() throws Exception {
+        assertFilteredRowOfVanishingTable("RENAME TABLE x TO y");
+    }
+
+    @Test
     public void testFilterOnTableNameWalksOnlyMatchingTable() throws Exception {
         final DirListingRecordingFilesFacade ff = new DirListingRecordingFilesFacade();
         assertMemoryLeak(ff, () -> {
@@ -503,7 +538,8 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                 ));
                 Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
                 TestUtils.assertEquals("x", record.getStrA(0));
-                Assert.assertNull(record.getStrA(2));
+                // the query read the partitioning before the drop, and the row keeps it
+                TestUtils.assertEquals("DAY", record.getStrA(2));
                 Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
                 Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
                 Assert.assertFalse(cursor.hasNext());
@@ -658,6 +694,32 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         });
     }
 
+    // Runs a query whose filter reads the partitioning of the non-WAL table x and whose projection then reads its
+    // row count, while a DROP or RENAME of x starts when the query opens _txn of x, after the filter passed the
+    // row. The DDL deletes or moves the table directory and parks before the engine retires the name x.
+    private static void assertFilteredRowOfVanishingTable(String ddl) throws Exception {
+        final DdlParkingFilesFacade ff = new DdlParkingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", false);
+            ff.of(sqlExecutionContext.getTableToken("x").getDirName(), ddl);
+            ff.startDdlOnTxnOpen();
+            try {
+                assertRowsReadTwice(
+                        "SELECT rowCount, partitionBy FROM table_storage() WHERE partitionBy = 'DAY'",
+                        """
+                                rowCount\tpartitionBy
+                                null\tDAY
+                                null\tDAY
+                                """
+                );
+            } finally {
+                ff.releaseDdl();
+            }
+            ff.assertDdlCompleted();
+            Assert.assertNull(engine.getTableTokenIfExists("x"));
+        });
+    }
+
     // Lists the tables a and b, applies the DDL statements to the table listed second, then reads
     // its row.
     private static void assertRowOfVanishedTable(String... ddlTemplates) throws SqlException {
@@ -695,7 +757,8 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             ) {
                 final Record record = cursor.getRecord();
                 Assert.assertTrue(cursor.hasNext());
-                Assert.assertTrue(record.getLong(5) > 0);
+                final long diskSize = record.getLong(5);
+                Assert.assertTrue(diskSize > 0);
                 ff.failNextReaderOpen(
                         sqlExecutionContext.getTableToken("x").getDirName(),
                         isDropped ? () -> executeOnOtherThread("DROP TABLE x") : () -> {
@@ -704,7 +767,9 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                 if (isDropped) {
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
-                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                    // the row keeps the values the query loaded before the drop
+                    Assert.assertEquals(diskSize, record.getLong(5));
+                    TestUtils.assertEquals("DAY", record.getStrA(2));
                 } else {
                     try {
                         record.getLong(4);
@@ -744,7 +809,12 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
                     TestUtils.assertEquals("x", record.getStrA(0));
-                    Assert.assertNull(record.getStrA(2));
+                    // a value the query read before the DDL stays, one it had not read is NULL
+                    if (isMetadataRead) {
+                        TestUtils.assertEquals("DAY", record.getStrA(2));
+                    } else {
+                        Assert.assertNull(record.getStrA(2));
+                    }
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
                     Assert.assertFalse(cursor.hasNext());
@@ -756,6 +826,24 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             Assert.assertNull(engine.getTableTokenIfExists("x"));
             Assert.assertEquals(0, engine.getTableDiskSizeCache().getTableCount());
         });
+    }
+
+    // Runs the query and prints each row twice: every read of a column within a row must return the same value.
+    private static void assertRowsReadTwice(String sql, String expected) throws SqlException {
+        final StringSink rows = new StringSink();
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final RecordMetadata metadata = factory.getMetadata();
+            CursorPrinter.println(metadata, rows);
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                TestUtils.println(record, metadata, rows);
+                TestUtils.println(record, metadata, rows);
+            }
+        }
+        TestUtils.assertEquals(expected, rows);
     }
 
     // Reads the row of the live table x while the files facade fails the read of its _txn: the

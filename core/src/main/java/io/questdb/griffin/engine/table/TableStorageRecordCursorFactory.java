@@ -69,7 +69,9 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * The cursor lists only the tables whose names resolve: a table that CREATE or RENAME has not
  * finished registering shows up on the next call. A table dropped or renamed after the cursor
- * listed it keeps its row, with NULL in the columns derived from its files.
+ * listed it keeps its row. The columns derived from its files that the row had not loaded before
+ * the table vanished read NULL, and those it had loaded keep their values, so that a row that
+ * passed a filter still matches it.
  */
 public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final int DISK_SIZE = 5;
@@ -210,7 +212,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
 
         private class TableStorageRecord implements Record {
             private long diskSize;
-            private boolean isTableGone;
+            private boolean isPartitionByNull;
             // bit set of LOADED_* flags for the current row
             private int loaded;
             private int partitionBy;
@@ -252,7 +254,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                     case TABLE_NAME -> token.getTableName();
                     case PARTITION_BY -> {
                         loadMetadata();
-                        yield isTableGone ? null : PartitionBy.toString(partitionBy);
+                        yield isPartitionByNull ? null : PartitionBy.toString(partitionBy);
                     }
                     default -> throw new UnsupportedOperationException();
                 };
@@ -305,7 +307,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                             if (!hasTableVanished()) {
                                 throw e;
                             }
-                            setTableGone();
+                            setTableGone(LOADED_COUNTS);
                         }
                     }
                 }
@@ -337,7 +339,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                         if (!hasTableVanished()) {
                             throw e;
                         }
-                        setTableGone();
+                        setTableGone(LOADED_METADATA);
                     }
                 }
             }
@@ -356,7 +358,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                         if (!hasTableVanished()) {
                             throw e;
                         }
-                        setTableGone();
+                        setTableGone(LOADED_TXN);
                     }
                 }
             }
@@ -364,14 +366,20 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             private void of(@NotNull TableToken token) {
                 this.token = token;
                 this.loaded = 0;
-                this.isTableGone = false;
+                this.isPartitionByNull = false;
             }
 
-            private void setTableGone() {
-                isTableGone = true;
+            // Called by the load that found the table gone. NULLs the values of that load and of the loads that
+            // have not run, and keeps the values of the loads that completed: the query may have read them
+            // already, in its filter for one. No load but the disk size runs after the counts, and it never finds
+            // the table gone, so the counts always turn NULL.
+            private void setTableGone(int failedLoad) {
+                isPartitionByNull = failedLoad == LOADED_METADATA;
                 partitionCount = Numbers.LONG_NULL;
                 rowCount = Numbers.LONG_NULL;
-                diskSize = Numbers.LONG_NULL;
+                if ((loaded & LOADED_DISK_SIZE) == 0) {
+                    diskSize = Numbers.LONG_NULL;
+                }
                 loaded = LOADED_ALL;
             }
         }
