@@ -35,6 +35,7 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NativeTimestampFinder;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TimestampFinder;
@@ -326,12 +327,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * view that reports itself valid and holds garbage. A view whose SQL names its columns maps them by name
      * instead, see {@link MatViewColumnMapping}.
      * <p>
-     * The column count must always match. Column names are compared only when the query has a wildcard in
-     * its top-level select list, for example {@code SELECT * FROM v} over a regular view that ALTER VIEW can
-     * reorder: the expansion then decides which column lands at each position. Without a wildcard the stored
-     * query text fixes what every column computes; versions before the explicit column name rules stored a
-     * passthrough view's query with its wildcard expanded for that reason. CREATE now stores the query as
-     * written, and a top-level wildcard over named columns names the view's columns, which refresh maps by name.
+     * The column count must always match. On a view that dropped no column, column names are compared only when
+     * the query has a wildcard in its top-level select list, for example {@code SELECT * FROM v} over a regular
+     * view that ALTER VIEW can reorder: the expansion then decides which column lands at each position. Without a
+     * wildcard the stored query text fixes what every column computes; versions before the explicit column name
+     * rules stored a passthrough view's query with its wildcard expanded for that reason. CREATE now stores the
+     * query as written, and a top-level wildcard over named columns names the view's columns, which refresh maps
+     * by name.
      * <p>
      * The names can also differ in how the alias rules in effect name columns. QuestDB 8.x and
      * {@code cairo.sql.column.alias.expression.enabled=false} name {@code avg(price)} "avg" and a repeated
@@ -346,6 +348,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * exactly would invalidate healthy views after an upgrade or a configuration change, and neither
      * REFRESH ... FULL nor any ALTER could repair them.
      * <p>
+     * A view that dropped a column keeps the column's slot in its table: the check counts the view's columns, not
+     * its slots, and the copier writes the query's i-th column into the view's i-th column, past the dropped slots,
+     * see {@link MatViewColumnMapping}. There every query column must carry the name of the view column at its
+     * position, under a wildcard or not. A SQL that ALTER ... AS checked follows the view's columns, but one that
+     * CREATE stored follows the view's slots, which keep the dropped column and put a column added since last, and
+     * a smaller {@code cairo.sql.column.alias.generated.max.size} at a restart can make such a SQL copy by
+     * position. The counts cannot tell the two apart, and copied onto the view's columns, the latter would shift
+     * every value past the dropped slot into the neighbouring column.
+     * <p>
      * Column types are left to the copier, which converts between them.
      *
      * @throws CairoException if the query no longer matches the view schema
@@ -357,7 +368,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             boolean hasTopLevelProjectionWildcard
     ) {
         final int queryColumnCount = queryMetadata.getColumnCount();
-        final int viewColumnCount = viewMetadata.getColumnCount();
+        final int viewColumnCount = TableUtils.compressColumnCount(viewMetadata);
         if (queryColumnCount != viewColumnCount) {
             throw CairoException.nonCritical()
                     .put("materialized view query does not match view schema [view=").put(viewToken.getTableName())
@@ -365,16 +376,18 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     .put(", viewColumnCount=").put(viewColumnCount)
                     .put(']');
         }
-        if (!hasTopLevelProjectionWildcard) {
+        final boolean hasDroppedColumn = viewColumnCount != viewMetadata.getColumnCount();
+        if (!hasTopLevelProjectionWildcard && !hasDroppedColumn) {
             return;
         }
-        for (int i = 0; i < viewColumnCount; i++) {
+        for (int i = 0, viewColumnIndex = -1; i < viewColumnCount; i++) {
+            viewColumnIndex = MatViewColumnMapping.nextViewColumnIndex(viewMetadata, viewColumnIndex);
             final CharSequence queryColumnName = queryMetadata.getColumnName(i);
-            final CharSequence viewColumnName = viewMetadata.getColumnName(i);
+            final CharSequence viewColumnName = viewMetadata.getColumnName(viewColumnIndex);
             if (Chars.equalsIgnoreCase(queryColumnName, viewColumnName)) {
                 continue;
             }
-            if (viewMetadata.getColumnIndexQuiet(queryColumnName) > -1) {
+            if (hasDroppedColumn || viewMetadata.getColumnIndexQuiet(queryColumnName) > -1) {
                 throw CairoException.nonCritical()
                         .put("materialized view query does not match view schema [view=").put(viewToken.getTableName())
                         .put(", columnIndex=").put(i)
@@ -2731,7 +2744,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             // name. One that relies on generated names copies by position, where a query
                             // whose columns moved would copy values into the wrong columns and leave the view
                             // full of garbage while reporting itself valid, so validateViewSchema() refuses
-                            // a changed column count, and under a top-level wildcard a moved column.
+                            // a changed column count, under a top-level wildcard a moved column, and on a view
+                            // that dropped a column any column out of its place.
                             isPositional = refreshSqlExecutionContext.hasViewSqlGeneratedColumnNames();
                             // A new factory can expose different result types even when the view schema is unchanged.
                             copier = getRecordToRowCopier(
@@ -2774,7 +2788,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         // Only a positional copy gets here, since a name mapping requires the timestamp's name.
                         // validateViewSchema() accepts a column whose name changed in place, so the alias rules
                         // in effect may name the timestamp differently from the view. The copier maps columns by
-                        // position, and so does this lookup then.
+                        // position, and so does this lookup then. It takes the timestamp's slot for its position,
+                        // which the slot of a column dropped before the timestamp would shift; but on a view that
+                        // dropped a column, validateViewSchema() requires the timestamp's name at its position, so
+                        // the copy never gets here.
                         cursorTimestampIndex = viewTimestampIndex;
                         final int cursorTimestampType = factory.getMetadata().getColumnType(cursorTimestampIndex);
                         if (cursorTimestampType != walWriter.getMetadata().getColumnType(viewTimestampIndex)) {
@@ -4136,7 +4153,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 .I$();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             // The compile checked a top-level wildcard's column names against the view's; a view column never
-            // moves, so only the column count of a positional copy needs the check again.
+            // moves, so only the column count of a positional copy needs the check again, and on a view that
+            // dropped a column the names, which validateViewSchema() compares there whatever the wildcard.
             return getRecordToRowCopier(viewState, viewToken, walWriter, factory, compiler.getAsm(), isPositional, false);
         }
     }

@@ -32,6 +32,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -70,7 +71,9 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * A view whose SQL relies on generated column names copies by position: generated names change with the
  * server version and the {@code cairo.sql.column.alias.*} settings, so a view created under other rules has
- * column names its SQL no longer produces.
+ * column names its SQL no longer produces. Query column i goes to the view's i-th column. A column the view dropped
+ * keeps its slot in the view's table, with a negative type, so past such a slot a view column's slot is not its
+ * position, and the copy projects the query's columns as a name mapping does.
  * <p>
  * Every mapped pair must have a copier conversion, {@link RecordToRowCopierUtils#isCopierConvertible(int, int)};
  * a pair without one fails with the {@code inconvertible types} error, which names both columns and both types.
@@ -135,7 +138,8 @@ public final class MatViewColumnMapping {
 
     /**
      * Returns the projection that the copier reads the query's record through, or null when the copier reads the
-     * record as it is, for an identity or positional mapping.
+     * record as it is, for an identity mapping, which a positional copy is unless a view column sits in a slot past a
+     * dropped column's.
      */
     @TestOnly
     public static @Nullable SelectedRecord getRecordProjection(@Nullable RecordToRowCopier copier) {
@@ -154,8 +158,8 @@ public final class MatViewColumnMapping {
 
     /**
      * Returns the copier that writes the query's records into the view's rows. With {@code isPositional} set, query
-     * column i goes to view column i, and the caller has already checked that the query has as many columns as the
-     * view. Otherwise the columns map by name.
+     * column i goes to the view's i-th column, past the slots of the columns the view dropped, and the caller has
+     * already checked that the query has as many columns as the view. Otherwise the columns map by name.
      *
      * @throws CairoException when a mapped pair has no copier conversion, or the query does not produce the view's
      *                        designated timestamp under its name
@@ -168,18 +172,16 @@ public final class MatViewColumnMapping {
             CairoConfiguration configuration
     ) {
         final int queryColumnCount = queryMetadata.getColumnCount();
-        if (isPositional) {
-            for (int i = 0; i < queryColumnCount; i++) {
-                checkConvertible(queryMetadata, i, viewMetadata, i);
-            }
-            return newIdentityCopier(asm, queryMetadata, viewMetadata, configuration);
-        }
-
+        assert !isPositional || queryColumnCount == TableUtils.compressColumnCount(viewMetadata);
         final IntList queryColumnIndexes = new IntList(queryColumnCount);
         final ListColumnFilter viewColumnFilter = new ListColumnFilter(queryColumnCount);
-        boolean isIdentity = queryColumnCount == viewMetadata.getColumnCount();
+        // a positional copy writes every view column, so the slots past the last one it writes are dropped columns'
+        boolean isIdentity = isPositional || queryColumnCount == viewMetadata.getColumnCount();
+        int viewColumnIndex = -1;
         for (int i = 0; i < queryColumnCount; i++) {
-            final int viewColumnIndex = viewMetadata.getColumnIndexQuiet(queryMetadata.getColumnName(i));
+            viewColumnIndex = isPositional
+                    ? nextViewColumnIndex(viewMetadata, viewColumnIndex)
+                    : viewMetadata.getColumnIndexQuiet(queryMetadata.getColumnName(i));
             if (viewColumnIndex < 0) {
                 // the view has no column of this name, the copier skips the query column
                 isIdentity = false;
@@ -261,6 +263,18 @@ public final class MatViewColumnMapping {
         return summarize(summary.queryColumnNames, viewMetadata, null, droppedViewColumnName);
     }
 
+    /**
+     * Returns the slot of the view column after the given slot, past the slots that the view's dropped columns keep
+     * with a negative type. From slot -1 on, the calls visit the view's columns in their order. The caller knows that
+     * the view has a column after the slot.
+     */
+    static int nextViewColumnIndex(RecordMetadata viewMetadata, int viewColumnIndex) {
+        do {
+            viewColumnIndex++;
+        } while (viewMetadata.getColumnType(viewColumnIndex) < 0);
+        return viewColumnIndex;
+    }
+
     private static void checkConvertible(RecordMetadata queryMetadata, int queryColumnIndex, RecordMetadata viewMetadata, int viewColumnIndex) {
         final int fromType = queryMetadata.getColumnType(queryColumnIndex);
         final int toType = viewMetadata.getColumnType(viewColumnIndex);
@@ -278,7 +292,7 @@ public final class MatViewColumnMapping {
         return name != null && Chars.equalsIgnoreCase(name, columnName);
     }
 
-    // Query column i goes to view column i: the copier positional copy has always used.
+    // Query column i goes to the view column of slot i: the copier positional copy has always used.
     private static RecordToRowCopier newIdentityCopier(
             BytecodeAssembler asm,
             RecordMetadata queryMetadata,
@@ -448,7 +462,7 @@ public final class MatViewColumnMapping {
         }
     }
 
-    // Copies the query columns a name mapping matched, projected in query order, into the view columns the filter names.
+    // Copies the query columns a mapping matched, projected in query order, into the view columns the filter names.
     private static final class MappedRecordToRowCopier implements RecordToRowCopier {
         private final RecordToRowCopier copier;
         private final ArrayColumnTypes fromTypes;

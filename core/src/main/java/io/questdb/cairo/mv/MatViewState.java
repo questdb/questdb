@@ -1047,7 +1047,8 @@ public class MatViewState implements QuietCloseable {
     }
 
     // Returns the projection that the cached copier reads the query's record through, or null when the copier
-    // reads it as it is, for an identity or positional column mapping.
+    // reads it as it is, for an identity column mapping, which a positional copy is unless a view column sits in a
+    // slot past a dropped column's.
     @TestOnly
     public @Nullable SelectedRecord getRecordProjectionForTesting() {
         return MatViewColumnMapping.getRecordProjection(recordToRowCopier);

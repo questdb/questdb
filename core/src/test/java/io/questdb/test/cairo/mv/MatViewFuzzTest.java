@@ -1278,7 +1278,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     public void testViewAndBaseOperations() throws Exception {
         // Ingestion mixed with base partition operations (DROP, DETACH and ATTACH PARTITION), TRUNCATE, UPDATE, TTL,
         // base replacements, view ADD and DROP COLUMN, view DROP PARTITION, ALTER MATERIALIZED VIEW ... AS, with SQL
-        // that maps by name or copies by position, SET and
+        // that maps by name or copies by position, in half of the rounds also on a view that dropped a column, see
+        // MatViewFuzzOpGenerator.forPositionalAfterDropRound(), SET and
         // DROP EXPIRE of policies that hide no row, RANGE, FULL and RESUME, invalidations, some of which publish their
         // marker before the range tasks queued ahead of them run, as an apply-time invalidation does, see
         // invalidateOperationsFuzzView(), backlog updates, WAL
@@ -2987,7 +2988,16 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final boolean isPeriodView = viewRefresh != null;
         final boolean isTimerView = "EVERY 1h".equals(viewRefresh);
         currentMicros = isPeriodView ? OPS_DAY_LO : -1;
-        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(OPS_DAY_COUNT, isPeriodView);
+        // Half of the rounds also draw an ALTER ... AS whose SQL copies by position on a view that dropped a column, see
+        // MatViewFuzzOpGenerator.forPositionalAfterDropRound(); the others draw as
+        // MatViewFuzzOpGeneratorCoverageTest#testEveryOperationAndShape pins them. The flag draws from a copy of the
+        // round's Rnd, as pickSeqPartTxnCount() does, so the round's own draws, and the seeds that reproduce a round,
+        // stay as they were.
+        final boolean isPositionalAfterDropRound = new Rnd(rnd.getSeed1(), rnd.getSeed0()).nextBoolean();
+        LOG.info().$("fuzz: positional SQL after a view DROP COLUMN ").$(isPositionalAfterDropRound).$();
+        final MatViewFuzzOpGenerator generator = isPositionalAfterDropRound
+                ? MatViewFuzzOpGenerator.forPositionalAfterDropRound(OPS_DAY_COUNT, isPeriodView)
+                : new MatViewFuzzOpGenerator(OPS_DAY_COUNT, isPeriodView);
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
         createOperationsFuzzBase(timestampType);
         // a third of the views take their columns from a column list that differs from the SQL's

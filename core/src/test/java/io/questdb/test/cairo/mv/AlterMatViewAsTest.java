@@ -3404,6 +3404,128 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDroppedViewColumnPositionalCopyAfterGeneratedNameSizeChange() throws Exception {
+        // A SQL that names its columns copies by position once a smaller generated name size at a restart cuts the
+        // unaliased 20-character reference of its subquery, whose column never reaches the output. The view dropped a
+        // column before ALTER ... AS gave it that SQL, so refresh copies a past the dropped slot of b.
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            final String c20 = "c".repeat(20);
+            execute("CREATE TABLE base2 (ts TIMESTAMP, " + c20 + " SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base2 VALUES ('2024-01-01T00:10:00.000000Z', 'a', 1.0), ('2024-01-01T00:20:00.000000Z', 'a', 9.0)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, max(price) AS b, avg(price) AS a FROM (SELECT ts, " + c20
+                    + ", price FROM base2) SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute(ALTER_PREFIX + "DROP COLUMN b");
+            drainWalAndMatViewQueues();
+            execute(ALTER_PREFIX + "AS (SELECT ts, avg(price) AS a FROM (SELECT ts, " + c20 + ", price FROM base2) SAMPLE BY 1h)");
+            drainWalQueue();
+            execute("INSERT INTO base2 VALUES ('2024-01-01T01:10:00.000000Z', 'a', 2.0)");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            Assert.assertFalse(viewState().isRecordCopyPositional());
+
+            setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_GENERATED_MAX_SIZE, 16);
+            restartEngine((restarted, context) -> {
+                restarted.execute("INSERT INTO base2 VALUES ('2024-01-01T02:10:00.000000Z', 'a', 3.0), ('2024-01-01T02:20:00.000000Z', 'a', 5.0)", context);
+                drainWalAndMatViewQueues(restarted);
+                assertViewStatus(restarted, context, "valid", "");
+                Assert.assertTrue(viewState(restarted).isRecordCopyPositional());
+                Assert.assertNotNull(viewState(restarted).getRecordProjectionForTesting());
+                assertQuery("price_1h ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns("""
+                        ts\ta
+                        2024-01-01T00:00:00.000000Z\t5.0
+                        2024-01-01T01:00:00.000000Z\t2.0
+                        2024-01-01T02:00:00.000000Z\t4.0
+                        """);
+            });
+        });
+    }
+
+    @Test
+    public void testDroppedViewColumnRefusesPositionalCopyWithNameOutOfPlace() throws Exception {
+        // A smaller generated name size at a restart makes the SQLs of two views that dropped a column copy by position.
+        // price_1h keeps the SQL CREATE stored, which still produces the dropped b, so its query columns follow the view's
+        // slots: copied onto the view's columns, b would land in a, a in m and m in z. v1's SQL names its 20-character
+        // column without an alias, which the new size cuts to 16 characters. Neither query has the view column's name at
+        // each position, so refresh refuses both copies: the views go invalid with their rows, RESUME refuses price_1h,
+        // and ALTER ... AS with the column aliased recovers each view.
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            final String c20 = "c".repeat(20);
+            final String c16 = c20.substring(0, 16);
+            execute("CREATE TABLE base2 (ts TIMESTAMP, " + c20 + " SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base2 VALUES ('2024-01-01T00:10:00.000000Z', 'a', 1.0), ('2024-01-01T00:20:00.000000Z', 'a', 9.0)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, max(price) AS b, avg(price) AS a, min(price) AS m FROM (SELECT ts, "
+                    + c20 + ", price FROM base2) SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW v1 AS (SELECT ts, " + c20 + ", avg(price) AS a, max(price) AS b FROM base2 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute(ALTER_PREFIX + "DROP COLUMN b");
+            execute(ALTER_PREFIX + "ADD COLUMN z DOUBLE");
+            execute("ALTER MATERIALIZED VIEW v1 DROP COLUMN b");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v1 AS (SELECT ts, " + c20 + ", avg(price) AS a FROM base2 SAMPLE BY 1h)");
+            drainWalQueue();
+            execute("INSERT INTO base2 VALUES ('2024-01-01T01:10:00.000000Z', 'a', 2.0)");
+            drainWalAndMatViewQueues();
+            final String rows = """
+                    ts\ta\tm\tz
+                    2024-01-01T00:00:00.000000Z\t5.0\t1.0\tnull
+                    2024-01-01T01:00:00.000000Z\t2.0\t2.0\tnull
+                    """;
+            final String v1Rows = "ts\t" + c20 + "\ta\n"
+                    + "2024-01-01T00:00:00.000000Z\ta\t5.0\n"
+                    + "2024-01-01T01:00:00.000000Z\ta\t2.0\n";
+            assertViewStatus("valid", "");
+            assertViewStatus("v1", "valid", "");
+            assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(rows);
+            assertQuery("v1 ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(v1Rows);
+
+            setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_GENERATED_MAX_SIZE, 16);
+            restartEngine((restarted, context) -> {
+                restarted.execute("INSERT INTO base2 VALUES ('2024-01-01T02:10:00.000000Z', 'a', 3.0), ('2024-01-01T02:20:00.000000Z', 'a', 5.0)", context);
+                drainWalAndMatViewQueues(restarted);
+                final String mismatch = "materialized view query does not match view schema [view=price_1h, columnIndex=1, queryColumn=b, viewColumn=a]";
+                assertViewStatus(restarted, context, "invalid", "[-1]: " + mismatch);
+                assertViewStatus(restarted, context, "v1", "invalid", "[-1]: materialized view query does not match view schema [view=v1, columnIndex=1, queryColumn="
+                        + c16 + ", viewColumn=" + c20 + ']');
+                assertQuery("price_1h ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(rows);
+                assertQuery("v1 ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(v1Rows);
+                assertRefused(
+                        restarted,
+                        context,
+                        RESUME_SQL,
+                        REFRESH_VIEW_NAME_POSITION,
+                        "materialized view SQL does not match the view's columns, fix it with ALTER MATERIALIZED VIEW ... AS first [view=price_1h, error="
+                                + mismatch + ']'
+                );
+
+                restarted.execute(ALTER_PREFIX + "AS (SELECT ts, avg(price) AS a, min(price) AS m FROM (SELECT ts, " + c20 + " AS " + c20
+                        + ", price FROM base2) SAMPLE BY 1h)", context);
+                restarted.execute("ALTER MATERIALIZED VIEW v1 AS (SELECT ts, " + c20 + " AS " + c20 + ", avg(price) AS a FROM base2 SAMPLE BY 1h)", context);
+                drainWalQueue(restarted);
+                restarted.execute(RESUME_SQL, context);
+                restarted.execute("REFRESH MATERIALIZED VIEW v1 RESUME", context);
+                drainWalAndMatViewQueues(restarted);
+                assertViewStatus(restarted, context, "valid", "");
+                assertViewStatus(restarted, context, "v1", "valid", "");
+                Assert.assertFalse(viewState(restarted).isRecordCopyPositional());
+                assertQuery("price_1h ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(
+                        rows + "2024-01-01T02:00:00.000000Z\t4.0\t3.0\tnull\n"
+                );
+                restarted.execute("REFRESH MATERIALIZED VIEW v1 FULL", context);
+                drainWalAndMatViewQueues(restarted);
+                assertViewStatus(restarted, context, "v1", "valid", "");
+                assertQuery("v1 ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(
+                        v1Rows + "2024-01-01T02:00:00.000000Z\ta\t4.0\n"
+                );
+            });
+        });
+    }
+
+    @Test
     public void testFullRefreshJobRefusesViewOnLoop() throws Exception {
         // A FULL refresh that reaches the refresh job for a view on a loop, as one requested before the loop closed,
         // keeps the view's rows and leaves it invalid with the loop's reason.
@@ -3766,6 +3888,260 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPositionalAlterAfterViewDropAndAddColumn() throws Exception {
+        // A view column added after another one was dropped takes a slot past the dropped one's, which a SQL that copies
+        // by position reaches at its own position; the rows computed before the column was added read NULL there.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + " AS " + L65 + ", avg(price) AS av, max(price) AS mx FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv DROP COLUMN av");
+            execute("ALTER MATERIALIZED VIEW pv ADD COLUMN mn DOUBLE");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h)");
+            assertMappingColumns("pv", "", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("pv", "valid", "");
+            Assert.assertNotNull(viewState("pv").getRecordProjectionForTesting());
+            assertMinMaxRows("pv", """
+                    2024-01-01T00:00:00.000000Z\t9.0\tnull
+                    2024-01-01T01:00:00.000000Z\t6.0\t2.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropAndReAddColumnOfSameName() throws Exception {
+        // A view column dropped and added back under the same name, in another letter case, leaves a dropped slot with
+        // the name of a live column before that column's new slot. A SQL that copies by position and names the column
+        // in place goes to the new slot: the rows computed before the column was added back read NULL there until FULL
+        // recomputes them.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + " AS " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv DROP COLUMN mx");
+            execute("ALTER MATERIALIZED VIEW pv ADD COLUMN MX DOUBLE");
+            drainWalAndMatViewQueues();
+            assertViewColumns("pv", "ts", L65, "mn", "MX");
+            execute("ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", min(price) AS mn, max(price) AS mx FROM base SAMPLE BY 1h)");
+            assertMappingColumns("pv", "", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("pv", "valid", "");
+            Assert.assertTrue(viewState("pv").isRecordCopyPositional());
+            assertQuery("pv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(
+                    "ts\t" + L65 + "\tmn\tMX\n"
+                            + "2024-01-01T00:00:00.000000Z\ta\t1.0\tnull\n"
+                            + "2024-01-01T01:00:00.000000Z\ta\t2.0\t6.0\n"
+            );
+            execute("REFRESH MATERIALIZED VIEW pv FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("pv", "valid", "");
+            assertQuery("pv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(
+                    "ts\t" + L65 + "\tmn\tMX\n"
+                            + "2024-01-01T00:00:00.000000Z\ta\t1.0\t9.0\n"
+                            + "2024-01-01T01:00:00.000000Z\ta\t2.0\t6.0\n"
+            );
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropColumn() throws Exception {
+        // A view that dropped a column keeps the column's slot in its table, so its later columns no longer sit at the
+        // slots of their positions. ALTER ... AS takes a SQL that copies by position with the view's columns in their
+        // order, and every refresh copies the query's i-th column into the view's i-th column past the dropped slot, a
+        // SYMBOL column included: the incremental refresh, RANGE, FULL, the refreshes after RESUME and RESUME SKIP
+        // BACKLOG, and the refresh after a restart. The hour that no refresh recomputed after the ALTER keeps the rows
+        // of the SQL before it until RANGE recomputes it.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, avg(price) AS av, " + L65 + " AS " + L65
+                    + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute(ALTER_PREFIX + "DROP COLUMN av");
+            drainWalAndMatViewQueues();
+            execute(ALTER_PREFIX + "AS (SELECT ts, " + L65 + ", max(price) * 2 AS mx, min(price) AS mn FROM base SAMPLE BY 1h)");
+            assertMappingColumns("", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("valid", "");
+            Assert.assertTrue(viewState().isRecordCopyPositional());
+            Assert.assertNotNull(viewState().getRecordProjectionForTesting());
+            final String header = "ts\t" + L65 + "\tmx\tmn\n";
+            assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(
+                    header
+                            + "2024-01-01T00:00:00.000000Z\ta\t9.0\t1.0\n"
+                            + "2024-01-01T01:00:00.000000Z\ta\t12.0\t2.0\n"
+            );
+
+            final String rows = header
+                    + "2024-01-01T00:00:00.000000Z\ta\t18.0\t1.0\n"
+                    + "2024-01-01T01:00:00.000000Z\ta\t12.0\t2.0\n";
+            // a RANGE reports no view status of its own until the next refresh, but its error, if any
+            execute(RANGE_SQL);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT invalidation_reason, last_refresh_error FROM materialized_views() WHERE view_name = 'price_1h'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("invalidation_reason\tlast_refresh_error\n\t\n");
+            assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(rows);
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(rows);
+
+            for (String resume : new String[]{RESUME_SQL, RESUME_SKIP_SQL}) {
+                invalidate("test invalidation");
+                execute(resume);
+                drainWalAndMatViewQueues();
+                assertViewStatus("valid", "");
+                assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(rows);
+            }
+
+            restartEngine((restarted, context) -> {
+                restarted.execute("INSERT INTO base VALUES " + """
+                        ('2024-01-01T02:10:00.000000Z', 'a', 'b', 'c', 3.0, 300.0, true),
+                        ('2024-01-01T02:20:00.000000Z', 'a', 'b', 'c', 5.0, 500.0, false)
+                        """, context);
+                drainWalAndMatViewQueues(restarted);
+                assertViewStatus(restarted, context, "valid", "");
+                Assert.assertTrue(viewState(restarted).isRecordCopyPositional());
+                assertQuery("price_1h ORDER BY ts").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(
+                        rows + "2024-01-01T02:00:00.000000Z\ta\t10.0\t3.0\n"
+                );
+            });
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropColumnRefusesMovedOrExtraColumn() throws Exception {
+        // On a view that dropped a column, ALTER ... AS compares a SQL that copies by position with the view's columns,
+        // which leave the dropped one out: a moved column fails the same-position check, and a SQL that still produces
+        // the dropped column fails on the column count. Neither writes to the view's WAL. The SQL with the view's
+        // columns in their order is taken, and the next refresh copies it past the dropped slot.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, avg(price) AS av, " + L65 + " AS " + L65
+                    + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv DROP COLUMN av");
+            drainWalAndMatViewQueues();
+            final String moved = "ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", min(price) AS mn, max(price) AS mx FROM base SAMPLE BY 1h)";
+            assertPositionalAlterRefused("pv", moved, "min(price)", "mx", "mn");
+            final String extra = "ALTER MATERIALIZED VIEW pv AS (SELECT ts, avg(price) AS av, " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h)";
+            assertAlterRefused(
+                    "pv",
+                    extra,
+                    extra.indexOf("SELECT"),
+                    "materialized view query does not match view schema [view=pv, queryColumnCount=5, viewColumnCount=4]"
+            );
+            assertMinMaxRows("pv", """
+                    2024-01-01T00:00:00.000000Z\t9.0\t1.0
+                    """);
+
+            execute("ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h)");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("pv", "valid", "");
+            assertMinMaxRows("pv", """
+                    2024-01-01T00:00:00.000000Z\t9.0\t1.0
+                    2024-01-01T01:00:00.000000Z\t6.0\t2.0
+                    """);
+            assertSqlCursors(MIN_MAX_SQL, "SELECT ts, mx, mn FROM pv");
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropColumnUnderServerDefaultAliasRules() throws Exception {
+        // The form of the SQL under the default alias rules: a 65-character column referenced without an alias in a
+        // subquery or a CTE, whose column never reaches the output, makes the SQL copy by position. The views dropped
+        // the column before their designated timestamp, so ts and mn go past the dropped slot.
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            final String[] views = {"sv", "cv"};
+            for (String view : views) {
+                execute("CREATE MATERIALIZED VIEW " + view + " AS (SELECT max(price) AS mx, ts, min(price) AS mn FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                execute("ALTER MATERIALIZED VIEW " + view + " DROP COLUMN mx");
+            }
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW sv AS (SELECT ts, min(price) AS mn FROM (SELECT ts, " + L65 + ", price FROM base) SAMPLE BY 1h)");
+            execute("ALTER MATERIALIZED VIEW cv AS (WITH q AS (SELECT ts, " + L65 + ", price FROM base) SELECT ts, min(price) AS mn FROM q SAMPLE BY 1h)");
+            drainWalQueue();
+            insertSecondHour("base");
+            for (String view : views) {
+                assertViewStatus(view, "valid", "");
+                Assert.assertTrue(viewState(view).isRecordCopyPositional());
+                Assert.assertNotNull(viewState(view).getRecordProjectionForTesting());
+                assertQuery("SELECT ts, mn FROM " + view + " ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                        ts\tmn
+                        2024-01-01T00:00:00.000000Z\t1.0
+                        2024-01-01T01:00:00.000000Z\t2.0
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropColumnWithNonAsciiNamesInOtherCase() throws Exception {
+        // ALTER ... AS and refresh compare the names of a SQL that copies by position with the view's columns without
+        // regard to case, non-ASCII letters included: the SQL names the view's columns Ärger and Ωmega in another
+        // letter case, ALTER ... AS takes it, and refresh copies it past the dropped slot.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, avg(price) AS av, " + L65 + " AS " + L65
+                    + ", max(price) AS \"Ärger\", min(price) AS \"Ωmega\" FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv DROP COLUMN av");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", max(price) AS \"äRGER\", min(price) AS \"ωMEGA\" FROM base SAMPLE BY 1h)");
+            assertMappingColumns("pv", "", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("pv", "valid", "");
+            Assert.assertTrue(viewState("pv").isRecordCopyPositional());
+            Assert.assertNotNull(viewState("pv").getRecordProjectionForTesting());
+            assertQuery("pv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(
+                    "ts\t" + L65 + "\tÄrger\tΩmega\n"
+                            + "2024-01-01T00:00:00.000000Z\ta\t9.0\t1.0\n"
+                            + "2024-01-01T01:00:00.000000Z\ta\t6.0\t2.0\n"
+            );
+        });
+    }
+
+    @Test
+    public void testPositionalAlterAfterViewDropLastColumn() throws Exception {
+        // A dropped last column leaves every other view column at the slot of its position, so the SQL that copies by
+        // position keeps the copier that writes each query column to the view column of its index, with no projection.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + " AS " + L65
+                    + ", max(price) AS mx, min(price) AS mn, avg(price) AS av FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv DROP COLUMN av");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW pv AS (SELECT ts, " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h)");
+            assertMappingColumns("pv", "", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("pv", "valid", "");
+            Assert.assertTrue(viewState("pv").isRecordCopyPositional());
+            Assert.assertNull(viewState("pv").getRecordProjectionForTesting());
+            assertMinMaxRows("pv", """
+                    2024-01-01T00:00:00.000000Z\t9.0\t1.0
+                    2024-01-01T01:00:00.000000Z\t6.0\t2.0
+                    """);
+            assertSqlCursors(MIN_MAX_SQL, "SELECT ts, mx, mn FROM pv");
+        });
+    }
+
+    @Test
     public void testPositionalAlterChecksNamesBeforeCasts() throws Exception {
         // A moved column fails on its name before its type meets the view column at its position; with the names in
         // place, a type that does not cast to the view column's still fails with the cast error.
@@ -4121,6 +4497,32 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     2024-01-01T01:10:00.000000Z\t4.0\t200.0
                     2024-01-01T01:20:00.000000Z\t12.0\t600.0
                     """);
+        });
+    }
+
+    @Test
+    public void testPositionalWildcardAlterAfterViewDropColumn() throws Exception {
+        // Under a top-level wildcard, refresh compares each query column's name with the view column's at its position.
+        // On a view that dropped a column it compares them with the view's columns past the dropped slot, which hold
+        // the names in place, so the SQL copies by position and the view stays valid.
+        assertMemoryLeak(() -> {
+            createLongNameBase("base");
+            execute("CREATE MATERIALIZED VIEW wv AS (SELECT ts, avg(price) AS av, " + L65 + " AS " + L65
+                    + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW wv DROP COLUMN av");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW wv AS (SELECT * FROM (SELECT ts, " + L65 + ", max(price) AS mx, min(price) AS mn FROM base SAMPLE BY 1h))");
+            assertMappingColumns("wv", "", "");
+            drainWalQueue();
+            insertSecondHour("base");
+            assertViewStatus("wv", "valid", "");
+            Assert.assertTrue(viewState("wv").isRecordCopyPositional());
+            assertMinMaxRows("wv", """
+                    2024-01-01T00:00:00.000000Z\t9.0\t1.0
+                    2024-01-01T01:00:00.000000Z\t6.0\t2.0
+                    """);
+            assertSqlCursors(MIN_MAX_SQL, "SELECT ts, mx, mn FROM wv");
         });
     }
 
@@ -5438,8 +5840,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     // Fails an ALTER ... AS whose SQL copies by position, see assertAlterRefused(), with the query column at the view
-    // column's position, at the token. No positional test drops a view column first: the view's table keeps a dropped
-    // column's slot, which positional copy meets at refresh.
+    // column's position, at the token.
     private void assertPositionalAlterRefused(String viewName, String sql, String token, String viewColumn, String queryColumn) throws Exception {
         assertAlterRefused(
                 viewName,
@@ -5600,12 +6001,17 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     private void assertViewStatus(CairoEngine e, SqlExecutionContext context, String status, String reason) throws Exception {
-        assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'price_1h'")
+        assertViewStatus(e, context, "price_1h", status, reason);
+    }
+
+    // The query names its columns, which a small cairo.sql.column.alias.generated.max.size would cut otherwise.
+    private void assertViewStatus(CairoEngine e, SqlExecutionContext context, String viewName, String status, String reason) throws Exception {
+        assertQuery("SELECT view_status status, invalidation_reason reason FROM materialized_views() WHERE view_name = '" + viewName + "'")
                 .withEngine(e)
                 .withContext(context)
                 .noLeakCheck()
                 .noRandomAccess()
-                .returns("view_status\tinvalidation_reason\n" + status + "\t" + reason + "\n");
+                .returns("status\treason\n" + status + "\t" + reason + "\n");
     }
 
     private void assertViewColumns(String viewName, String... expected) throws Exception {
@@ -5835,6 +6241,10 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
 
     private MatViewState viewState() {
         return engine.getMatViewStateStore().getViewState(viewToken());
+    }
+
+    private MatViewState viewState(String viewName) {
+        return engine.getMatViewStateStore().getViewState(engine.verifyTableName(viewName));
     }
 
     private TableToken viewToken() {

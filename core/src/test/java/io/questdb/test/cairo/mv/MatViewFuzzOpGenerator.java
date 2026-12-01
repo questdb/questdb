@@ -77,6 +77,12 @@ import io.questdb.std.datetime.microtime.Micros;
  * name stands for, see {@link #CATALOGUE_NAMES}. The view's own columns can take another type with an implicit cast,
  * and the view can have columns no SQL produces.
  * <p>
+ * A round of {@link #forPositionalAfterDropRound(int, boolean)} also draws an ALTER ... AS whose SQL copies by
+ * position on a view that dropped a column, whose table keeps the column's slot, so that refresh copies onto the view's
+ * columns past the slot. The other rounds draw such a SQL only while the view never dropped a column, so that their
+ * draws stay those that {@link MatViewFuzzOpGeneratorCoverageTest} pins. A SQL that copies by position takes the view's
+ * columns only when one of them is a catalogue column, whose aggregate SAMPLE BY needs.
+ * <p>
  * A bare-name round, see {@link #forBareNameRound(int, boolean)}, drives
  * {@link MatViewFuzzTest#testBareNameSwitchResume()} instead: a view as the versions before the explicit-name rule
  * store it, whose SQL calls count without parentheses, over a base that gains and drops a column named count, which
@@ -195,6 +201,9 @@ public final class MatViewFuzzOpGenerator {
     private final boolean[] gapDays;
     private final boolean isBareNameRound;
     private final boolean isPeriodView;
+    // the round also draws an ALTER ... AS whose SQL copies by position on a view that dropped a column, see
+    // forPositionalAfterDropRound()
+    private final boolean isPositionalAfterDropRound;
     // the columns the view's last accepted SET EXPIRE reads, none without a policy
     private final ObjList<String> policyColumns = new ObjList<>();
     private final ObjList<String> sqlColumns = new ObjList<>();
@@ -241,13 +250,14 @@ public final class MatViewFuzzOpGenerator {
     private int totalWeight;
 
     public MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView) {
-        this(dayCount, isPeriodView, false);
+        this(dayCount, isPeriodView, false, false);
     }
 
-    private MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView, boolean isBareNameRound) {
+    private MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView, boolean isBareNameRound, boolean isPositionalAfterDropRound) {
         this.dayCount = dayCount;
         this.isPeriodView = isPeriodView;
         this.isBareNameRound = isBareNameRound;
+        this.isPositionalAfterDropRound = isPositionalAfterDropRound;
         this.attachableDays = new boolean[dayCount];
         this.baseDays = new boolean[dayCount];
         this.gapDays = new boolean[dayCount];
@@ -284,9 +294,15 @@ public final class MatViewFuzzOpGenerator {
     // IMMEDIATE DEFERRED, so it completes no refresh until the round's first operation builds it, see
     // isBareNameViewBuilt().
     public static MatViewFuzzOpGenerator forBareNameRound(int dayCount, boolean isViewDeferred) {
-        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true);
+        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true, false);
         generator.isBareNameViewBuilt = !isViewDeferred;
         return generator;
+    }
+
+    // A generator of a round that also draws an ALTER ... AS whose SQL copies by position on a view that dropped a
+    // column, whose table keeps the column's slot, so that refresh copies onto the view's columns past the slot.
+    public static MatViewFuzzOpGenerator forPositionalAfterDropRound(int dayCount, boolean isPeriodView) {
+        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, true);
     }
 
     public static String catalogueExpression(String name) {
@@ -737,12 +753,16 @@ public final class MatViewFuzzOpGenerator {
             case VIEW_SET_EXPIRE -> generatePolicy(rnd, op);
             case VIEW_ALTER_AS -> {
                 op.sqlColumns.clear();
-                // Steers clear of a known bug until it is fixed: ALTER ... AS takes a SQL that copies by position on a
-                // view that dropped a column, whose slot the view's table keeps, and every refresh then fails on the
-                // slot. So a SQL that copies by position comes only while the view never dropped a column. Remove the
-                // steering with the fix.
-                op.isPositional = !hasDroppedViewColumn && rnd.nextInt(3) == 0;
-                if (op.isPositional && isEveryViewColumnProducible()) {
+                // The rounds of forPositionalAfterDropRound() also draw a SQL that copies by position on a view that
+                // dropped a column. The other rounds draw one only while the view never dropped a column, so that their
+                // draws, which MatViewFuzzOpGeneratorCoverageTest#testEveryOperationAndShape and
+                // #testRestartShapesOverViewWal pin, stay as they were.
+                op.isPositional = (isPositionalAfterDropRound || !hasDroppedViewColumn) && rnd.nextInt(3) == 0;
+                // A SQL of the view's columns needs a catalogue column, whose aggregate SAMPLE BY needs: a SQL of ts and
+                // sym alone has none, and the statement refuses it. So a view without one, of a column list or one that
+                // dropped its catalogue columns, takes the random columns of the else branch, which the statement
+                // refuses on the column count, or at the same position, as isRefusedByPositionalCopy() predicts.
+                if (op.isPositional && isEveryViewColumnProducible() && hasCatalogueViewColumn()) {
                     // the view's columns in their order, which the statement takes, or with two of them swapped, or
                     // with one replaced by a column the view lacks; a random column list, as below, would rarely be
                     // the view's
@@ -1244,6 +1264,16 @@ public final class MatViewFuzzOpGenerator {
             op.rowPrices.add(rnd.nextInt(1000));
             op.rowQtys.add(rnd.nextInt(100));
         }
+    }
+
+    // Whether a view column is a catalogue column, which an aggregate produces.
+    private boolean hasCatalogueViewColumn() {
+        for (int i = 0, n = viewColumns.size(); i < n; i++) {
+            if (isCatalogueName(viewColumns.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Op insteadInsert(Rnd rnd, Op op) {

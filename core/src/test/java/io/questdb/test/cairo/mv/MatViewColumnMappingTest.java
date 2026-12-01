@@ -268,6 +268,16 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
                     "a",
                     "first"
             );
+            // Past a dropped view column, it names the view column the query column at the failing position goes to.
+            execute("CREATE TABLE positional_gap (ts TIMESTAMP, first INT, gone INT, second INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE positional_gap DROP COLUMN gone");
+            assertFailingColumn(
+                    "positional_gap",
+                    "SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, '7'::VARCHAR AS a, CASE WHEN x = 1 THEN '8' ELSE 'abc' END::VARCHAR AS b FROM long_sequence(2)",
+                    true,
+                    "b",
+                    "second"
+            );
         });
     }
 
@@ -298,6 +308,15 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
                     "inconvertible types: SYMBOL -> LONG [from=n, to=n]"
             );
             // A positional copy checks the pairs at each position.
+            assertMappingFails(
+                    "SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1L AS a, 'a'::SYMBOL AS b FROM long_sequence(1)",
+                    true,
+                    "inconvertible types: SYMBOL -> LONG [from=b, to=other]"
+            );
+            // Past a dropped view column, a positional copy checks each query column with the view column it goes to.
+            execute("DROP TABLE v");
+            execute("CREATE TABLE v (ts TIMESTAMP, n LONG, gone INT, other LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE v DROP COLUMN gone");
             assertMappingFails(
                     "SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1L AS a, 'a'::SYMBOL AS b FROM long_sequence(1)",
                     true,
@@ -419,6 +438,137 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
                         """,
                 false
         ));
+    }
+
+    @Test
+    public void testPositionalCopyPastDroppedViewColumns() throws Exception {
+        // A positional copy writes the query's i-th column into the view's i-th column, past the slots that dropped
+        // columns keep in the view's table before, between and after the view's columns, whatever the names. The INT
+        // column casts to the view's LONG, its NULL to LONG NULL and its extremes as they are, and the copy reads the
+        // query's record through a projection.
+        assertMemoryLeak(() -> {
+            for (int copierType : COPIER_TYPES) {
+                execute("CREATE TABLE v (ts TIMESTAMP, gone1 INT, a LONG, gone2 VARCHAR, s VARCHAR, sym SYMBOL, d DOUBLE, gone3 LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("ALTER TABLE v DROP COLUMN gone1");
+                execute("ALTER TABLE v DROP COLUMN gone2");
+                execute("ALTER TABLE v DROP COLUMN gone3");
+                copyInto(
+                        """
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 3_600_000_000) AS ts,
+                                    CASE WHEN x = 1 THEN NULL WHEN x = 2 THEN -2147483647 ELSE 2147483647 END::INT AS q1,
+                                    CASE WHEN x = 1 THEN NULL ELSE 's' || x END::VARCHAR AS q2,
+                                    CASE WHEN x = 1 THEN NULL ELSE 'sym' || x END::VARCHAR AS q3,
+                                    CASE WHEN x = 1 THEN NULL ELSE x * 1.5 END AS q4
+                                FROM long_sequence(3)
+                                """,
+                        true,
+                        copierType,
+                        true
+                );
+                assertQuery("v").timestamp("ts").noLeakCheck().expectSize().returns("""
+                        ts\ta\ts\tsym\td
+                        2024-01-01T00:00:00.000000Z\tnull\t\t\tnull
+                        2024-01-01T01:00:00.000000Z\t-2147483647\ts2\tsym2\t3.0
+                        2024-01-01T02:00:00.000000Z\t2147483647\ts3\tsym3\t4.5
+                        """);
+                execute("DROP TABLE v");
+            }
+        });
+    }
+
+    @Test
+    public void testPositionalCopyPastTrailingDroppedViewColumn() throws Exception {
+        // A view whose only dropped column is its last keeps each of its columns at the slot of its position: the schema
+        // check takes a query with a column for each of them, and the copy writes each query column to the view column
+        // of its index, with no projection.
+        assertMemoryLeak(() -> {
+            final String query = "SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, x::INT AS a FROM long_sequence(2)";
+            for (int copierType : COPIER_TYPES) {
+                execute("CREATE TABLE v (ts TIMESTAMP, a INT, gone INT) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("ALTER TABLE v DROP COLUMN gone");
+                try (
+                        RecordCursorFactory factory = select(query);
+                        TableWriter writer = getWriter("v")
+                ) {
+                    MatViewRefreshJob.validateViewSchema(writer.getTableToken(), factory.getMetadata(), writer.getMetadata(), false);
+                }
+                copyInto(query, true, copierType, false);
+                assertQuery("v").timestamp("ts").noLeakCheck().expectSize().returns("""
+                        ts\ta
+                        2024-01-01T00:00:00.000000Z\t1
+                        2024-01-01T01:00:00.000000Z\t2
+                        """);
+                execute("DROP TABLE v");
+            }
+        });
+    }
+
+    @Test
+    public void testPositionalCopyRefusedAfterViewColumnDroppedBetweenBatchCommits() throws Exception {
+        // A view that dropped a column copies its positional SQL past the dropped slot. Between two batch commits of a
+        // refresh, the view loses another column through its WAL writer, as no statement drops a column of a view whose
+        // SQL copies by position. The copier rebuilt for the rows after the commit meets a query with a column more than
+        // the view has: the refresh fails, and the view goes invalid with the rows of the batches committed before, each
+        // in its bucket.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 10);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 2);
+        assertMemoryLeak(() -> {
+            final String sym = "sym_" + "s".repeat(61);
+            execute("CREATE TABLE base (" + sym + " VARCHAR, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH WAL");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT " + sym + " AS " + sym
+                    + ", last(price) AS price, max(price) AS hi, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h DROP COLUMN price");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT " + sym + ", max(price) AS hi, ts FROM base SAMPLE BY 1h)");
+            drainWalQueue();
+            execute("INSERT INTO base SELECT concat('sym', x), x, timestamp_sequence('2022-02-24', 1000000L*60*60*2) FROM long_sequence(30)");
+            drainWalQueue();
+
+            final AtomicInteger batchCommits = new AtomicInteger();
+            final LogCapture logCapture = new LogCapture();
+            try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                job.setOnBatchCommittedForTesting(() -> {
+                    if (batchCommits.getAndIncrement() == 0) {
+                        dropViewColumn("price_1h", "hi");
+                    }
+                });
+                logCapture.start();
+                drainMatViewQueue(job);
+                logCapture.drain();
+            } finally {
+                logCapture.stop();
+            }
+            drainWalQueue();
+            Assert.assertTrue("batch commits: " + batchCommits.get(), batchCommits.get() > 1);
+            logCapture.assertOnlyOnce("view schema changed during refresh, rebuilding record copier \\[view=price_1h~\\d+");
+            assertQuery("SELECT view_status, invalidation_reason FROM materialized_views")
+                    .noRandomAccess().noLeakCheck().returns("""
+                            view_status\tinvalidation_reason
+                            invalid\t[-1]: materialized view query does not match view schema [view=price_1h, queryColumnCount=3, viewColumnCount=2]
+                            """);
+
+            // One base row every 2 hours from 2022-02-24, one view bucket each: the committed batches hold the first
+            // buckets, and no later one.
+            final long rowCount;
+            try (
+                    RecordCursorFactory factory = select("SELECT count() FROM price_1h");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                rowCount = cursor.getRecord().getLong(0);
+            }
+            Assert.assertTrue("rows of the first batch: " + rowCount, rowCount > 0);
+            Assert.assertTrue("rows after the failed rebuild: " + rowCount, rowCount < 30);
+            final StringBuilder expected = new StringBuilder(sym).append("\tts\n");
+            final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'");
+            for (int i = 1; i <= rowCount; i++) {
+                expected.append("sym").append(i).append('\t')
+                        .append(LocalDateTime.of(2022, 2, 24, 0, 0).plusHours(2L * (i - 1)).format(formatter)).append('\n');
+            }
+            assertQuery("price_1h ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(expected.toString());
+        });
     }
 
     @Test
@@ -939,6 +1089,40 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidateViewSchemaOnViewWithDroppedColumn() throws Exception {
+        // A view that dropped a column keeps the column's slot, and a positional copy goes to the view's columns past
+        // it. The check counts the view's columns, not its slots, and compares each query column's name with the view
+        // column's at its position, under a top-level wildcard or not: a SQL that CREATE stored still follows the slots,
+        // one that ALTER ... AS took follows the columns, and only the names tell them apart. A view without a dropped
+        // column compares the names under a wildcard only, and refuses there only a name that another view column has.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE v (ts TIMESTAMP, a INT, gone INT, b INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE v DROP COLUMN gone");
+            execute("CREATE TABLE w (ts TIMESTAMP, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    RecordCursorFactory inPlace = select("SELECT timestamp_sequence(0, 1) AS ts, 1 AS A, 2 AS b FROM long_sequence(1)");
+                    RecordCursorFactory fewer = select("SELECT timestamp_sequence(0, 1) AS ts, 1 AS a FROM long_sequence(1)");
+                    RecordCursorFactory renamed = select("SELECT timestamp_sequence(0, 1) AS ts, 1 AS x, 2 AS b FROM long_sequence(1)");
+                    RecordCursorFactory moved = select("SELECT timestamp_sequence(0, 1) AS ts, 1 AS b, 2 AS a FROM long_sequence(1)");
+                    TableWriter dropped = getWriter("v");
+                    TableWriter kept = getWriter("w")
+            ) {
+                for (boolean hasWildcard : new boolean[]{false, true}) {
+                    MatViewRefreshJob.validateViewSchema(dropped.getTableToken(), inPlace.getMetadata(), dropped.getMetadata(), hasWildcard);
+                    assertViewSchemaRefused(dropped, fewer, hasWildcard, "materialized view query does not match view schema [view=v, queryColumnCount=2, viewColumnCount=3]");
+                    assertViewSchemaRefused(dropped, renamed, hasWildcard, "materialized view query does not match view schema [view=v, columnIndex=1, queryColumn=x, viewColumn=a]");
+                    assertViewSchemaRefused(dropped, moved, hasWildcard, "materialized view query does not match view schema [view=v, columnIndex=1, queryColumn=b, viewColumn=a]");
+                    MatViewRefreshJob.validateViewSchema(kept.getTableToken(), inPlace.getMetadata(), kept.getMetadata(), hasWildcard);
+                    MatViewRefreshJob.validateViewSchema(kept.getTableToken(), renamed.getMetadata(), kept.getMetadata(), hasWildcard);
+                    assertViewSchemaRefused(kept, fewer, hasWildcard, "materialized view query does not match view schema [view=w, queryColumnCount=2, viewColumnCount=3]");
+                }
+                MatViewRefreshJob.validateViewSchema(kept.getTableToken(), moved.getMetadata(), kept.getMetadata(), false);
+                assertViewSchemaRefused(kept, moved, true, "materialized view query does not match view schema [view=w, columnIndex=1, queryColumn=b, viewColumn=a]");
+            }
+        });
+    }
+
+    @Test
     public void testViewSqlCompileModeDefaults() throws Exception {
         assertMemoryLeak(() -> {
             // A context that does not implement the mode never enters it, and reads as positional copy.
@@ -1076,6 +1260,16 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
         Assert.assertNotNull(summary);
         Assert.assertEquals(unmappedViewColumns, summary.getUnmappedViewColumns());
         Assert.assertEquals(ignoredQueryColumns, summary.getIgnoredQueryColumns());
+    }
+
+    // Fails the schema check of a positional copy of the query into the view with the message.
+    private static void assertViewSchemaRefused(TableWriter view, RecordCursorFactory query, boolean hasWildcard, String expectedMessage) {
+        try {
+            MatViewRefreshJob.validateViewSchema(view.getTableToken(), query.getMetadata(), view.getMetadata(), hasWildcard);
+            Assert.fail("the schema check must fail: " + expectedMessage);
+        } catch (CairoException e) {
+            TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
+        }
     }
 
     private static void assertViewSqlGeneratedColumnNames(String sql, boolean expected) throws SqlException {

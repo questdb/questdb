@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.mv;
 
+import io.questdb.std.BoolList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
@@ -42,7 +43,11 @@ import org.junit.Test;
  *     their place;</li>
  *     <li>an ALTER ... AS whose SQL copies by position: refused for a moved column, for a renamed one and for another
  *     column count, and accepted with the view's columns in their order, after which view ADD and DROP COLUMN are
- *     refused; and none on a view that dropped a column;</li>
+ *     refused; none without a catalogue column, whose aggregate SAMPLE BY needs; and, only in the rounds of
+ *     {@link MatViewFuzzOpGenerator#forPositionalAfterDropRound(int, boolean)}, one on a view that dropped a column,
+ *     whose table keeps the column's slot: refused, and accepted with a view column in a slot past a dropped one's,
+ *     with a dropped slot before the designated timestamp's and on a view that added a dropped column's name again,
+ *     then a RESTART and an invalidation that the view check recovers while the SQL copies past a dropped slot;</li>
  *     <li>a view ADD COLUMN, DROP COLUMN and ALTER ... AS, accepted and refused, while the definition event of an
  *     earlier ALTER ... AS waits in the view's WAL, which the statement waits for;</li>
  *     <li>the refresh job while such an event waits: after the apply of the base's WAL alone, twice for one event, and
@@ -387,7 +392,11 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                             Assert.assertEquals(op.isPositional, generator.isSqlPositional());
                         }
                         if (op.isPositional) {
-                            Assert.assertFalse("a SQL that copies by position on a view that dropped a column", hasDroppedViewColumn);
+                            Assert.assertFalse(
+                                    "a SQL that copies by position on a view that dropped a column, outside a round of forPositionalAfterDropRound()",
+                                    hasDroppedViewColumn
+                            );
+                            Assert.assertTrue("a SQL that copies by position without an aggregate: " + op.sqlColumns, hasCatalogueColumn(op.sqlColumns));
                             final ObjList<String> viewColumns = generator.getViewColumns();
                             if (!op.isRefused) {
                                 positionalAlterAccepted++;
@@ -1270,10 +1279,149 @@ public class MatViewFuzzOpGeneratorCoverageTest {
     }
 
     @Test
+    public void testPositionalAlterAsAfterViewDropColumn() {
+        // The rounds of MatViewFuzzOpGenerator.forPositionalAfterDropRound(), which half of the rounds of
+        // MatViewFuzzTest#testViewAndBaseOperations() run: their ALTER ... AS also draws a SQL that copies by position on
+        // a view that dropped a column, whose table keeps the column's slot, so that refresh copies onto the view's
+        // columns past the slot. The rounds of a view without a period, from initView() and then from a column list,
+        // which can put ts past a dropped slot. A model of the view table's slots follows the accepted view DROP and ADD
+        // COLUMN, and gives the generator's view columns after every operation. The shapes are counted as in
+        // testEveryOperationAndShape(), an ALTER ... AS only when the suspension of the view's WAL did not refuse it.
+        // Each floor is at most half the shape's minimum count over 20 seeds, so a change of the draws keeps it.
+        final Rnd rnd = new Rnd(42, 42);
+        int acceptedAfterViewDrop = 0;
+        int acceptedPastDroppedSlot = 0;
+        int acceptedDroppedSlotBeforeTimestamp = 0;
+        int acceptedDroppedColumnAddedAgain = 0;
+        int refusedAfterViewDrop = 0;
+        int refusedOnCountWithoutCatalogueColumn = 0;
+        int restartPastDroppedSlot = 0;
+        int invalidationCheckedPastDroppedSlot = 0;
+        final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
+        for (int pass = 0; pass < 2; pass++) {
+            for (int round = 0; round < ROUNDS; round++) {
+                final MatViewFuzzOpGenerator generator = MatViewFuzzOpGenerator.forPositionalAfterDropRound(DAY_COUNT, false);
+                if (pass == 0) {
+                    generator.initView(rnd);
+                } else {
+                    generator.initViewWithColumnList(rnd);
+                }
+                for (int day = 0; day < DAY_COUNT; day++) {
+                    generator.initRows(rnd, day, op);
+                }
+                final ViewSlots slots = new ViewSlots(generator.getViewColumns());
+                boolean isViewColumnAdded = false;
+                // an invalidation left the view invalid since the last view check: no FULL, RESUME or accepted ALTER ...
+                // AS came after it
+                boolean isInvalidatedSinceCheck = false;
+                for (int step = 0; step < STEPS_PER_ROUND; step++) {
+                    final ObjList<String> sqlBefore = new ObjList<>();
+                    sqlBefore.addAll(generator.getSqlColumns());
+                    final ObjList<String> viewColumnsBefore = new ObjList<>();
+                    viewColumnsBefore.addAll(generator.getViewColumns());
+                    final boolean wasSqlPositional = generator.isSqlPositional();
+                    final boolean wasDefinitionPending = generator.isDefinitionPending();
+                    final boolean wasViewWalSuspended = generator.isViewWalSuspended();
+                    generator.next(rnd, op);
+                    if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ALTER_AS && op.isPositional) {
+                        Assert.assertTrue("a SQL that copies by position without an aggregate: " + op.sqlColumns, hasCatalogueColumn(op.sqlColumns));
+                        if (op.isRefused) {
+                            Assert.assertEquals("a refused ALTER ... AS must keep the SQL", sqlBefore, generator.getSqlColumns());
+                            Assert.assertEquals(wasSqlPositional, generator.isSqlPositional());
+                        } else {
+                            Assert.assertEquals("an accepted SQL that copies by position has the view's columns", viewColumnsBefore, op.sqlColumns);
+                            Assert.assertEquals(op.sqlColumns, generator.getSqlColumns());
+                            Assert.assertTrue(generator.isSqlPositional());
+                        }
+                        if (!op.isRefusedBySuspension) {
+                            if (op.isRefused && !hasCatalogueColumn(viewColumnsBefore) && op.sqlColumns.size() != viewColumnsBefore.size()) {
+                                refusedOnCountWithoutCatalogueColumn++;
+                            }
+                            if (slots.hasDroppedColumn()) {
+                                if (op.isRefused) {
+                                    refusedAfterViewDrop++;
+                                } else {
+                                    acceptedAfterViewDrop++;
+                                    if (slots.hasColumnPastDroppedSlot()) {
+                                        acceptedPastDroppedSlot++;
+                                    }
+                                    if (slots.hasDroppedSlotBefore(MatViewFuzzOpGenerator.TS)) {
+                                        acceptedDroppedSlotBeforeTimestamp++;
+                                    }
+                                    if (slots.hasDroppedColumnAddedAgain()) {
+                                        acceptedDroppedColumnAddedAgain++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    slots.apply(op);
+                    Assert.assertEquals("the view's columns are the slots of the columns it did not drop", slots.getColumns(), generator.getViewColumns());
+                    if (op.kind == MatViewFuzzOpGenerator.Kind.RESTART && generator.isSqlPositional() && slots.hasColumnPastDroppedSlot()) {
+                        restartPastDroppedSlot++;
+                    }
+                    switch (op.kind) {
+                        // a forced invalidation, of a VIEW_INVALIDATE or after an UPDATE or ATTACH, and a base
+                        // replacement; the bare-name guard's marker leaves the view valid when the last FULL refresh
+                        // covers it, which this does not follow, so it counts for none
+                        case VIEW_INVALIDATE ->
+                                isInvalidatedSinceCheck |= op.invalidationShape != MatViewFuzzOpGenerator.INVALIDATE_GUARD_MARKER;
+                        case BASE_UPDATE, BASE_ATTACH_PARTITION ->
+                                isInvalidatedSinceCheck |= op.invalidationShape == MatViewFuzzOpGenerator.INVALIDATE_MARKER_FIRST;
+                        case BASE_REPLACE -> isInvalidatedSinceCheck = true;
+                        case VIEW_FULL, VIEW_RESUME -> isInvalidatedSinceCheck = false;
+                        case VIEW_ALTER_AS -> isInvalidatedSinceCheck &= op.isRefused;
+                        default -> {
+                        }
+                    }
+                    if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_RESUME_WAL && op.isSkipDefinition) {
+                        generator.onDefinitionSkipped();
+                    }
+                    trackDefinitionPending(rnd, generator, op, wasDefinitionPending, wasViewWalSuspended, isViewColumnAdded, step);
+                    isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && !op.isRefused;
+                    if (step % CHECK_STEPS == CHECK_STEPS - 1) {
+                        // the view check recovers the invalid view with RESUME or FULL, whose refresh copies by position
+                        if (isInvalidatedSinceCheck && generator.isSqlPositional() && slots.hasColumnPastDroppedSlot()) {
+                            invalidationCheckedPastDroppedSlot++;
+                        }
+                        isInvalidatedSinceCheck = false;
+                    }
+                }
+            }
+        }
+        assertShare("ALTER ... AS copying by position accepted on a view that dropped a column", acceptedAfterViewDrop, 50);
+        assertShare("ALTER ... AS copying by position accepted with a view column in a slot past a dropped one's", acceptedPastDroppedSlot, 40);
+        assertShare(
+                "ALTER ... AS copying by position accepted with a dropped slot before the designated timestamp's",
+                acceptedDroppedSlotBeforeTimestamp,
+                10
+        );
+        assertShare(
+                "ALTER ... AS copying by position accepted on a view that added a dropped column's name again",
+                acceptedDroppedColumnAddedAgain,
+                5
+        );
+        assertShare("ALTER ... AS copying by position refused on a view that dropped a column", refusedAfterViewDrop, 200);
+        assertShare(
+                "ALTER ... AS copying by position refused on the column count on a view without a catalogue column",
+                refusedOnCountWithoutCatalogueColumn,
+                25
+        );
+        assertShare("RESTART while the SQL copies by position past a dropped slot", restartPastDroppedSlot, 12);
+        assertShare(
+                "an invalidation, then the view check, while the SQL copies by position past a dropped slot",
+                invalidationCheckedPastDroppedSlot,
+                5
+        );
+    }
+
+    @Test
     public void testPositionalAlterAsOnListViewKeepsTimestamp() {
         // A view created with a column list may hold ts anywhere. ALTER ... AS draws a SQL that copies by position with
         // one of the view's columns replaced by a column the view lacks, and keeps ts: the statement refuses a SQL
-        // without the view's designated timestamp before the same-position check whose refusal the fuzz expects.
+        // without the view's designated timestamp before the same-position check whose refusal the fuzz expects. Every
+        // such SQL has a catalogue column, whose aggregate SAMPLE BY needs: a list of ts and sym alone gets the random
+        // catalogue columns, which the statement refuses on the column count.
         final Rnd rnd = new Rnd(42, 42);
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
         int replacedPastTimestamp = 0;
@@ -1291,6 +1439,7 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                     continue;
                 }
                 Assert.assertTrue("a SQL that copies by position without ts: " + op.sqlColumns, op.sqlColumns.indexOf(MatViewFuzzOpGenerator.TS) > -1);
+                Assert.assertTrue("a SQL that copies by position without an aggregate: " + op.sqlColumns, hasCatalogueColumn(op.sqlColumns));
                 boolean isEveryColumnInView = true;
                 for (int i = 0, n = op.sqlColumns.size(); i < n; i++) {
                     isEveryColumnInView &= viewColumns.indexOf(op.sqlColumns.getQuick(i)) > -1;
@@ -1366,6 +1515,16 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         Assert.assertTrue(shape + " drawn " + count + " times, expected at least " + min, count >= min);
     }
 
+    // Whether one of the columns is a catalogue column, which an aggregate produces.
+    private static boolean hasCatalogueColumn(ObjList<String> columns) {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (MatViewFuzzOpGenerator.isCatalogueName(columns.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // A view operation that writes a transaction without view state to the view's WAL.
     private static boolean isViewOperationWithoutState(MatViewFuzzOpGenerator.Op op) {
         return switch (op.kind) {
@@ -1434,6 +1593,96 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                 }
             }
             generator.onViewWalApplied();
+        }
+    }
+
+    // The slots of the view's table, in their order: a column the view dropped keeps its slot, and a column it adds
+    // takes a new slot after the others, under a name that a dropped slot may have.
+    private static final class ViewSlots {
+        private final BoolList isDropped = new BoolList();
+        private final ObjList<String> names = new ObjList<>();
+
+        private ViewSlots(ObjList<String> viewColumns) {
+            for (int i = 0, n = viewColumns.size(); i < n; i++) {
+                names.add(viewColumns.getQuick(i));
+                isDropped.add(false);
+            }
+        }
+
+        // An accepted view DROP COLUMN drops the slot of the view's column, an accepted ADD COLUMN takes a new slot.
+        private void apply(MatViewFuzzOpGenerator.Op op) {
+            if (op.isRefused) {
+                return;
+            }
+            switch (op.kind) {
+                case VIEW_DROP_COLUMN -> {
+                    for (int i = 0, n = names.size(); i < n; i++) {
+                        if (!isDropped.get(i) && names.getQuick(i).equals(op.column)) {
+                            isDropped.set(i, true);
+                            return;
+                        }
+                    }
+                    Assert.fail("DROP COLUMN of a column the view does not have: " + op.column);
+                }
+                case VIEW_ADD_COLUMN -> {
+                    names.add(op.column);
+                    isDropped.add(false);
+                }
+                default -> {
+                }
+            }
+        }
+
+        // The view's columns, in their order.
+        private ObjList<String> getColumns() {
+            final ObjList<String> columns = new ObjList<>();
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (!isDropped.get(i)) {
+                    columns.add(names.getQuick(i));
+                }
+            }
+            return columns;
+        }
+
+        // A view column sits in a slot past a dropped one's, so that a copy by position projects the query's columns.
+        private boolean hasColumnPastDroppedSlot() {
+            boolean hasDroppedSlotBefore = false;
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (isDropped.get(i)) {
+                    hasDroppedSlotBefore = true;
+                } else if (hasDroppedSlotBefore) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // The view added a column under the name of a column it dropped, whose slot keeps the name.
+        private boolean hasDroppedColumnAddedAgain() {
+            final ObjList<String> columns = getColumns();
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (isDropped.get(i) && columns.indexOf(names.getQuick(i)) > -1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean hasDroppedColumn() {
+            return isDropped.getTrueCount() > 0;
+        }
+
+        // A dropped slot comes before the slot of the view's column.
+        private boolean hasDroppedSlotBefore(String column) {
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (isDropped.get(i)) {
+                    return true;
+                }
+                if (names.getQuick(i).equals(column)) {
+                    return false;
+                }
+            }
+            return false;
         }
     }
 }
