@@ -53,26 +53,15 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Backs {@code table_storage()}: one row per user table with its partitioning, partition count,
- * row count and on-disk size.
- * <p>
- * The record loads each value on first access, so a query reads only the files its projection
- * and filter need: the table name and the WAL flag come from the table token, the partitioning
- * from the table metadata, the counts from {@code _txn} (from a table reader when the table holds
- * Delta data), and the disk size from the engine's
- * {@link TableDiskSizeCache}. {@code SELECT tableName, rowCount FROM table_storage()} never walks
- * a table directory, a filter on the table name walks only the directories of the tables
- * that pass it, and only a query that reads a count opens a table reader.
- * <p>
- * The cursor lists only the tables whose names resolve: a table that CREATE or RENAME has not
- * finished registering shows up on the next call. A table dropped or renamed after the cursor
- * listed it keeps its row. The columns derived from its files that the row had not loaded before
- * the table vanished read NULL, and those it had loaded keep their values, so that a row that
- * passed a filter still matches it.
+ * Backs {@code table_storage()}: one row per user table with its partitioning, partition count, row count and on-disk
+ * size, the last from {@link TableDiskSizeCache}. Each value loads on first access, so a query reads only the files
+ * its projection and filter need. A table dropped or renamed after the cursor listed it keeps its row, with NULL in
+ * the values it had not loaded yet.
  */
 public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final int DISK_SIZE = 5;
@@ -89,8 +78,9 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private static final int WAL_ENABLED = 1;
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
+    private final StringSink nameSink = new StringSink();
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
-    // scratch list of the table cache, allocated by the first query that reads a disk size
+    // allocated by the first query that reads a disk size
     private DirectUtf8StringList dirNames;
     private Path path;
     private TxReader txReader;
@@ -194,12 +184,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             circuitBreaker = executionContext.getCircuitBreaker();
             securityContext = executionContext.getSecurityContext();
             engine.getTableTokens(tableBucket, false);
-            // Drops system tables and the tables the principal may not see up front, so that size()
-            // matches the rows hasNext() returns. Drops also every table whose name does not resolve
-            // to the listed token: CREATE and RENAME publish a table to the listing before its name
-            // resolves (see TableNameRegistryRW.registerName()), and the record verifies the table
-            // through its name. Once the listing and the name agree on a table, only a DROP or RENAME can
-            // change that, and the record turns either into NULLs.
+            // CREATE and RENAME list a table before its name resolves, see TableNameRegistryRW.registerName()
             tables.clear();
             for (int i = 0, n = tableBucket.size(); i < n; i++) {
                 final TableToken token = tableBucket.get(i);
@@ -218,7 +203,6 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
         private class TableStorageRecord implements Record {
             private long diskSize;
             private boolean isPartitionByNull;
-            // bit set of LOADED_* flags for the current row
             private int loaded;
             private int partitionBy;
             private long partitionCount;
@@ -275,10 +259,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 return TableUtils.lengthOf(getStrA(col));
             }
 
-            // Checks whether the table was dropped or renamed after the cursor listed it. A non-WAL
-            // DROP or RENAME deletes or moves the table directory before it retires the table name,
-            // so the token of such a table stays current for a while after its files are gone. A
-            // live non-WAL table always has its _txn file, so a missing one means the table is gone.
+            // A non-WAL DROP or RENAME removes the table directory before it retires the table name.
             private boolean hasTableVanished() {
                 if (isTokenStale()) {
                     return true;
@@ -297,8 +278,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 return current == null || !current.equals(token);
             }
 
-            // Replaces the counts of _txn with those of a table reader when the table holds Delta data,
-            // whose rows _txn does not count. Only the count columns pay for the reader.
+            // _txn does not count the rows of Delta data
             private void loadCounts() {
                 loadTxn();
                 if ((loaded & LOADED_COUNTS) == 0) {
@@ -325,13 +305,13 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                     if (dirNames == null) {
                         dirNames = new DirectUtf8StringList(64, 8);
                     }
-                    // uses the _txn snapshot that loadTxn() left in txReader
                     diskSize = engine.getTableDiskSizeCache().getDiskSize(
                             token,
                             txReader,
                             timestampType,
                             partitionBy,
                             path,
+                            nameSink,
                             dirNames,
                             circuitBreaker
                     );
@@ -378,10 +358,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 this.isPartitionByNull = false;
             }
 
-            // Called by the load that found the table gone. NULLs the values of that load and of the loads that
-            // have not run, and keeps the values of the loads that completed: the query may have read them
-            // already, in its filter for one. No load but the disk size runs after the counts, and it never finds
-            // the table gone, so the counts always turn NULL.
+            // keeps the values of the completed loads: the query may have read them already, in its filter for one
             private void setTableGone(int failedLoad) {
                 isPartitionByNull = failedLoad == LOADED_METADATA;
                 partitionCount = Numbers.LONG_NULL;
