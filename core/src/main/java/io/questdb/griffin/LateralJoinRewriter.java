@@ -720,6 +720,21 @@ class LateralJoinRewriter implements Mutable {
         return false;
     }
 
+    // True when layer has a RIGHT, FULL or SPLICE join at or after jm in its FROM clause.
+    private static boolean hasMasterNullingJoinAtOrAfter(IQueryModel layer, IQueryModel jm) {
+        final ObjList<IQueryModel> joinModels = layer.getJoinModels();
+        final int lastNulling = lastMasterNullingJoin(joinModels);
+        if (lastNulling < 1) {
+            return false;
+        }
+        for (int i = 0; i <= lastNulling; i++) {
+            if (joinModels.getQuick(i) == jm) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasZeroOnEmptyAggregate(ExpressionNode node) {
         if (node == null) {
             return false;
@@ -1651,6 +1666,89 @@ class LateralJoinRewriter implements Mutable {
         }
     }
 
+    // Wraps a decorrelated scalar-aggregate sub-query sInnerTop in a self-compensated sub-query:
+    //
+    //   SELECT __qdb_rel__K.*, __qdb_outer_ref__D.<cols>[, 1 AS __qdb_tag_present__M]
+    //   FROM <driverCopy>
+    //   LEFT OUTER JOIN (<sInnerTop>) __qdb_rel__K
+    //     ON __qdb_rel__K.<clone_col> = __qdb_outer_ref__D.<driver_col>
+    //   [WHERE <branchGuard> [AND <liftedFilter>]]
+    //
+    // Materializing coalesce(cnt, 0) on this wrapper keeps compensation strictly below any
+    // subsequent RIGHT, FULL or SPLICE join in the enclosing FROM clause, so matched and
+    // left-only rows keep 0 while rows that a later outer join NULL-extends preserve NULL.
+    // The two-layer wrapper/from shape matches wrapWithOuterRefCopy(), so an outer lateral pass
+    // can append its own copy onto from via outerRefCopyWrappers without losing driverCopy's
+    // hidden tag columns.
+    private IQueryModel buildSelfCompensatedScalarWrapper(
+            IQueryModel sInnerTop,
+            IQueryModel driverCopy,
+            ExpressionNode sInnerAlias,
+            ExpressionNode sInnerCriteria,
+            LowerCaseCharSequenceObjHashMap<CharSequence> outerToInnerAlias,
+            CharSequence jmAlias,
+            boolean needsMarker,
+            int scalarBodyKind,
+            int templateBase,
+            ExpressionNode branchGuard,
+            ExpressionNode liftedFilter,
+            int depth,
+            int modelPosition
+    ) throws SqlException {
+        excludeGeneratedColumnsFromWildcard(sInnerTop);
+        sInnerTop.setOuterRefWildcardExcluded(true);
+
+        final IQueryModel sInnerJoin = queryModelPool.next();
+        sInnerJoin.setAlias(sInnerAlias);
+        sInnerJoin.addModelAliasIndex(sInnerAlias, 0);
+        sInnerJoin.setJoinType(IQueryModel.JOIN_LEFT_OUTER);
+        sInnerJoin.setJoinCriteria(sInnerCriteria);
+        sInnerJoin.setNestedModel(sInnerTop);
+        sInnerJoin.setNestedModelIsSubQuery(true);
+
+        final IQueryModel from = queryModelPool.next();
+        from.setNestedModel(driverCopy.getNestedModel());
+        from.setNestedModelIsSubQuery(true);
+        from.setAlias(driverCopy.getAlias());
+        from.addModelAliasIndex(driverCopy.getAlias(), 0);
+        from.getJoinModels().add(sInnerJoin);
+        registerDataSourceAlias(from, sInnerJoin, 1);
+
+        final IQueryModel wrapper = queryModelPool.next();
+        wrapper.setNestedModel(from);
+        final CharacterStoreEntry wildcard = characterStore.newEntry();
+        wildcard.put(sInnerAlias.token).put(".*");
+        wrapper.addBottomUpColumn(queryColumnPool.next().of(
+                "*", expressionNodePool.next().of(ExpressionNode.LITERAL, wildcard.toImmutable(), 0, modelPosition)
+        ));
+        addCopyColumns(wrapper, driverCopy.getAlias().token, outerToInnerAlias);
+        if (needsMarker) {
+            branchMarker = addTagPresentColumn(wrapper, jmAlias);
+        }
+        wrapper.setOuterRefWildcardExcluded(true);
+
+        if (scalarBodyKind == SCALAR_BODY_ZERO_ON_EMPTY && templateBuffer.size() > templateBase) {
+            rewriteTemplateOuterRefs(templateBuffer, templateBase, tagAliasMap, depth);
+            wrapper.setLateralCountCoalesceRequired(true);
+            wrapper.setLateralCountCoalesceGuard(branchGuard);
+            transferCountTemplates(wrapper, sInnerAlias, templateBase);
+        } else {
+            templateBuffer.setPos(templateBase);
+        }
+
+        ExpressionNode where = null;
+        if (branchGuard != null) {
+            where = ExpressionNode.deepClone(expressionNodePool, branchGuard);
+        }
+        if (liftedFilter != null) {
+            where = where == null ? liftedFilter : createBinaryOp("and", where, liftedFilter);
+        }
+        if (where != null) {
+            from.setWhereClause(where);
+        }
+        return wrapper;
+    }
+
     // In validation mode (isBuilding == false) the traversal is side-effect free apart from
     // hasZeroOnEmptyLeaf and returns the input node as a non-null acceptance marker; the
     // build mode reuses the exact same decision points, so it cannot fail after validation.
@@ -1773,7 +1871,7 @@ class LateralJoinRewriter implements Mutable {
     //     scalar-count guard would never be built (compensateLimit is not
     //     reached for chain layers on this path). The general path partitions
     //     the LIMIT per outer row and guards the count compensation.
-    private boolean canPerSidePush(IQueryModel model, int depth) {
+    private boolean canPerSidePush(IQueryModel model, int depth) throws SqlException {
         IQueryModel m = model;
         while (m != null) {
             if (m.getLimitLo() != null || m.getLimitHi() != null) {
@@ -1784,9 +1882,12 @@ class LateralJoinRewriter implements Mutable {
             }
             IQueryModel nested = m.getNestedModel();
             if (nested == null || !nested.isCorrelatedAtDepth(depth)) {
+                final ObjList<IQueryModel> joinModels = m.getJoinModels();
+                final int lastNulling = lastMasterNullingJoin(joinModels);
                 boolean hasCorrelatedBranch = false;
-                for (int i = 1, n = m.getJoinModels().size(); i < n; i++) {
-                    IQueryModel branch = m.getJoinModels().getQuick(i);
+                boolean hasScalarAggBranch = false;
+                for (int i = 1, n = joinModels.size(); i < n; i++) {
+                    IQueryModel branch = joinModels.getQuick(i);
                     int jt = branch.getJoinType();
                     if (jt != IQueryModel.JOIN_INNER && jt != IQueryModel.JOIN_CROSS
                             && jt != IQueryModel.JOIN_RIGHT_OUTER) {
@@ -1797,12 +1898,20 @@ class LateralJoinRewriter implements Mutable {
                     if (hasCorrelatedOn && branch.getNestedModel() == null) {
                         return false;
                     }
-                    if (jt == IQueryModel.JOIN_RIGHT_OUTER
-                            && (branch.getNestedModel() == null || !branch.getNestedModel().isCorrelatedAtDepth(depth))) {
+                    final boolean isNestedCorrelated = branch.getNestedModel() != null
+                            && branch.getNestedModel().isCorrelatedAtDepth(depth);
+                    if (jt == IQueryModel.JOIN_RIGHT_OUTER && !isNestedCorrelated) {
                         return false;
                     }
-                    if (hasCorrelatedOn || (branch.getNestedModel() != null
-                            && branch.getNestedModel().isCorrelatedAtDepth(depth))) {
+                    if (lastNulling >= i
+                            && isNestedCorrelated
+                            && scalarAggregateBodyKind(branch.getNestedModel(), false) != SCALAR_BODY_NONE) {
+                        hasScalarAggBranch = true;
+                    }
+                    if (jt == IQueryModel.JOIN_RIGHT_OUTER && hasScalarAggBranch) {
+                        return false;
+                    }
+                    if (hasCorrelatedOn || isNestedCorrelated) {
                         hasCorrelatedBranch = true;
                     }
                 }
@@ -2813,13 +2922,17 @@ class LateralJoinRewriter implements Mutable {
                                 && scalarCountFilterLiftable
                                 ? liftNonTotalFilters(topInner)
                                 : null;
+                final CharSequence liftedCountColAlias = liftedScalarCountFilters != null
+                        ? topInner.getBottomUpColumns().getQuick(0).getAlias()
+                        : null;
+                final boolean hasLaterNullingJoin = lastMasterNullingJoin(model.getJoinModels()) > i;
                 scalarCountGuard = null;
                 scalarCountGuardBlocker = null;
                 scalarCountGuardDisarmed = false;
                 int templateBase = templateBuffer.size();
                 if (scalarBodyKind != SCALAR_BODY_NONE) {
                     final int outputColumnCount = buildCountTemplates(topInner, depth);
-                    if (isLeft && !isTrivialOnCondition) {
+                    if (isLeft && !isTrivialOnCondition && !hasLaterNullingJoin) {
                         retainBaseCompatibleCountTemplates(templateBase, outputColumnCount);
                     }
                 }
@@ -2840,77 +2953,178 @@ class LateralJoinRewriter implements Mutable {
                 topInner = joinModel.getNestedModel();
                 CharSequence lateralAlias = joinModel.getAlias() != null
                         ? joinModel.getAlias().token : null;
-                ExpressionNode joinCriteria = null;
-                for (int j = 0, m = outerCols.size(); j < m; j++) {
-                    ExpressionNode outerCol = outerCols.getQuick(j);
-                    CharSequence outerRefColAlias = outerToInnerAlias.get(outerCol.token);
-                    CharSequence selectAlias;
-                    if (perSideCloneAlias != null) {
-                        // pushDownPerSidePush already chained the key through
-                        // every projection layer and recorded the topInner-visible
-                        // alias; re-resolving the bare name here could capture a
-                        // same-named user column
-                        selectAlias = outerRefColAlias;
-                    } else {
-                        ExpressionNode outerRefNode = expressionNodePool.next().of(
-                                ExpressionNode.LITERAL, outerRefColAlias, 0, 0
-                        );
-                        selectAlias = ensureColumnInSelect(topInner, outerRefNode, outerRefColAlias);
-                    }
-                    CharSequence qualifiedInnerCol;
-                    if (lateralAlias != null) {
-                        characterStore.newEntry();
-                        characterStore.put(lateralAlias).put('.').put(selectAlias);
-                        qualifiedInnerCol = characterStore.toImmutable();
-                    } else {
-                        qualifiedInnerCol = selectAlias;
-                    }
-                    ExpressionNode innerRef = expressionNodePool.next().of(
-                            ExpressionNode.LITERAL, qualifiedInnerCol, 0, 0
-                    );
-                    ExpressionNode outerRef = ExpressionNode.deepClone(expressionNodePool, outerCol);
-                    ExpressionNode eq = createBinaryOp("=", innerRef, outerRef);
-                    joinCriteria = joinCriteria == null ? eq : createBinaryOp("and", joinCriteria, eq);
-                }
-
-                if (originalOnCondition != null
-                        && !(isPromotedScalarBody && !isLeft && isTrivialOnCondition)) {
-                    if (hasCorrelatedExprAtDepth(originalOnCondition, depth)) {
-                        originalOnCondition = rewriteOuterRefs(originalOnCondition, outerToInnerAlias, depth);
-                    }
-                    joinCriteria = joinCriteria == null
-                            ? originalOnCondition
-                            : createBinaryOp("and", joinCriteria, originalOnCondition);
-                }
-                joinModel.setJoinCriteria(joinCriteria);
-
-                // Degrade join type
-                joinModel.setJoinType(toDegradedJoinType(joinModel.getJoinType()));
-
-                excludeGeneratedColumnsFromWildcard(topInner);
-                topInner.setOuterRefWildcardExcluded(true);
-
-                if (isPromotedScalarBody) {
-                    promoteToLeftOuterJoin(joinModel);
-                }
-                if ((isLeft || isPromotedScalarBody) && templateBuffer.size() > templateBase) {
-                    IQueryModel selectModel = (model.getBottomUpColumns().size() > 0 || parent == null)
-                            ? model : parent;
+                final boolean isSelfCompensatedOuter = hasLaterNullingJoin
+                        && (isLeft || isPromotedScalarBody)
+                        && scalarBodyKind == SCALAR_BODY_ZERO_ON_EMPTY
+                        && templateBuffer.size() > templateBase;
+                if (isSelfCompensatedOuter) {
                     rejectCorrelatedScalarCountLimit();
-                    if (!isLeft && scalarCountGuard != null) {
-                        ExpressionNode guardFilter = ExpressionNode.deepClone(expressionNodePool, scalarCountGuard);
-                        ExpressionNode where = model.getWhereClause();
-                        model.setWhereClause(where == null
-                                ? guardFilter
-                                : createBinaryOp("and", where, guardFilter));
+                    if (outerRefJoinModel.getNestedModel() instanceof QueryModel subquery) {
+                        sharedModels.add(subquery);
                     }
-                    selectModel.setLateralCountCoalesceRequired(true);
-                    selectModel.setLateralCountCoalesceGuard(
-                            andScalarCountGuard(liftedScalarCountFilters)
+                    final IQueryModel driverCopy = cloneOuterRef(outerRefJoinModel);
+                    final CharSequence driverAlias = driverCopy.getAlias().token;
+                    final CharacterStoreEntry innerAliasEntry = characterStore.newEntry();
+                    innerAliasEntry.put(RELATION_ALIAS_PREFIX).put(outerRefId++);
+                    final ExpressionNode sInnerAlias = expressionNodePool.next().of(
+                            ExpressionNode.LITERAL, innerAliasEntry.toImmutable(), 0, joinModel.getModelPosition()
                     );
-                    transferCountTemplates(selectModel, joinModel.getAlias(), templateBase);
+
+                    ExpressionNode sInnerCriteria = null;
+                    ExpressionNode joinCriteria = null;
+                    tagAliasMap.clear();
+                    for (int j = 0, m = outerCols.size(); j < m; j++) {
+                        ExpressionNode outerCol = outerCols.getQuick(j);
+                        CharSequence outerRefColAlias = outerToInnerAlias.get(outerCol.token);
+                        CharSequence selectAlias;
+                        if (perSideCloneAlias != null) {
+                            selectAlias = outerRefColAlias;
+                        } else {
+                            ExpressionNode outerRefNode = expressionNodePool.next().of(
+                                    ExpressionNode.LITERAL, outerRefColAlias, 0, 0
+                            );
+                            selectAlias = ensureColumnInSelect(topInner, outerRefNode, outerRefColAlias);
+                        }
+                        characterStore.newEntry();
+                        characterStore.put(driverAlias).put('_').put(unqualify(outerCol.token));
+                        final CharSequence driverColName = characterStore.toImmutable();
+                        final CharSequence qualifiedDriverCol = qualifyWithAlias(driverAlias, driverColName);
+                        tagAliasMap.put(outerCol.token, qualifiedDriverCol);
+
+                        final ExpressionNode innerEq = createBinaryOp(
+                                "=",
+                                expressionNodePool.next().of(
+                                        ExpressionNode.LITERAL,
+                                        qualifyWithAlias(sInnerAlias.token, selectAlias),
+                                        0,
+                                        0
+                                ),
+                                expressionNodePool.next().of(ExpressionNode.LITERAL, qualifiedDriverCol, 0, 0)
+                        );
+                        sInnerCriteria = sInnerCriteria == null ? innerEq : createBinaryOp("and", sInnerCriteria, innerEq);
+
+                        final ExpressionNode outerEq = createBinaryOp(
+                                "=",
+                                expressionNodePool.next().of(
+                                        ExpressionNode.LITERAL,
+                                        qualifyWithAlias(lateralAlias, driverColName),
+                                        0,
+                                        0
+                                ),
+                                ExpressionNode.deepClone(expressionNodePool, outerCol)
+                        );
+                        joinCriteria = joinCriteria == null ? outerEq : createBinaryOp("and", joinCriteria, outerEq);
+                    }
+
+                    final ExpressionNode liftedFilter = liftedScalarCountFilters != null
+                            ? replaceLateralCountPlaceholder(
+                            liftedScalarCountFilters,
+                            qualifyWithAlias(sInnerAlias.token, liftedCountColAlias)
+                    )
+                            : null;
+                    final IQueryModel wrapper = buildSelfCompensatedScalarWrapper(
+                            topInner,
+                            driverCopy,
+                            sInnerAlias,
+                            sInnerCriteria,
+                            outerToInnerAlias,
+                            lateralAlias,
+                            false,
+                            scalarBodyKind,
+                            templateBase,
+                            scalarCountGuard,
+                            liftedFilter,
+                            depth,
+                            joinModel.getModelPosition()
+                    );
+                    joinModel.setNestedModel(wrapper);
+                    joinModel.setNestedModelIsSubQuery(true);
+                    outerRefCopyWrappers.add(joinModel);
+
+                    if (originalOnCondition != null
+                            && !(isPromotedScalarBody && !isLeft && isTrivialOnCondition)) {
+                        if (hasCorrelatedExprAtDepth(originalOnCondition, depth)) {
+                            originalOnCondition = rewriteOuterRefs(originalOnCondition, outerToInnerAlias, depth);
+                        }
+                        joinCriteria = joinCriteria == null
+                                ? originalOnCondition
+                                : createBinaryOp("and", joinCriteria, originalOnCondition);
+                    }
+                    joinModel.setJoinCriteria(joinCriteria);
+                    joinModel.setJoinType(toDegradedJoinType(joinModel.getJoinType()));
                 } else {
-                    templateBuffer.setPos(templateBase);
+                    ExpressionNode joinCriteria = null;
+                    for (int j = 0, m = outerCols.size(); j < m; j++) {
+                        ExpressionNode outerCol = outerCols.getQuick(j);
+                        CharSequence outerRefColAlias = outerToInnerAlias.get(outerCol.token);
+                        CharSequence selectAlias;
+                        if (perSideCloneAlias != null) {
+                            // pushDownPerSidePush already chained the key through
+                            // every projection layer and recorded the topInner-visible
+                            // alias; re-resolving the bare name here could capture a
+                            // same-named user column
+                            selectAlias = outerRefColAlias;
+                        } else {
+                            ExpressionNode outerRefNode = expressionNodePool.next().of(
+                                    ExpressionNode.LITERAL, outerRefColAlias, 0, 0
+                            );
+                            selectAlias = ensureColumnInSelect(topInner, outerRefNode, outerRefColAlias);
+                        }
+                        CharSequence qualifiedInnerCol;
+                        if (lateralAlias != null) {
+                            characterStore.newEntry();
+                            characterStore.put(lateralAlias).put('.').put(selectAlias);
+                            qualifiedInnerCol = characterStore.toImmutable();
+                        } else {
+                            qualifiedInnerCol = selectAlias;
+                        }
+                        ExpressionNode innerRef = expressionNodePool.next().of(
+                                ExpressionNode.LITERAL, qualifiedInnerCol, 0, 0
+                        );
+                        ExpressionNode outerRef = ExpressionNode.deepClone(expressionNodePool, outerCol);
+                        ExpressionNode eq = createBinaryOp("=", innerRef, outerRef);
+                        joinCriteria = joinCriteria == null ? eq : createBinaryOp("and", joinCriteria, eq);
+                    }
+
+                    if (originalOnCondition != null
+                            && !(isPromotedScalarBody && !isLeft && isTrivialOnCondition)) {
+                        if (hasCorrelatedExprAtDepth(originalOnCondition, depth)) {
+                            originalOnCondition = rewriteOuterRefs(originalOnCondition, outerToInnerAlias, depth);
+                        }
+                        joinCriteria = joinCriteria == null
+                                ? originalOnCondition
+                                : createBinaryOp("and", joinCriteria, originalOnCondition);
+                    }
+                    joinModel.setJoinCriteria(joinCriteria);
+
+                    // Degrade join type
+                    joinModel.setJoinType(toDegradedJoinType(joinModel.getJoinType()));
+
+                    excludeGeneratedColumnsFromWildcard(topInner);
+                    topInner.setOuterRefWildcardExcluded(true);
+
+                    if (isPromotedScalarBody) {
+                        promoteToLeftOuterJoin(joinModel);
+                    }
+                    if ((isLeft || isPromotedScalarBody) && templateBuffer.size() > templateBase) {
+                        IQueryModel selectModel = (model.getBottomUpColumns().size() > 0 || parent == null)
+                                ? model : parent;
+                        rejectCorrelatedScalarCountLimit();
+                        if (!isLeft && scalarCountGuard != null) {
+                            ExpressionNode guardFilter = ExpressionNode.deepClone(expressionNodePool, scalarCountGuard);
+                            ExpressionNode where = model.getWhereClause();
+                            model.setWhereClause(where == null
+                                    ? guardFilter
+                                    : createBinaryOp("and", where, guardFilter));
+                        }
+                        selectModel.setLateralCountCoalesceRequired(true);
+                        selectModel.setLateralCountCoalesceGuard(
+                                andScalarCountGuard(liftedScalarCountFilters)
+                        );
+                        transferCountTemplates(selectModel, joinModel.getAlias(), templateBase);
+                    } else {
+                        templateBuffer.setPos(templateBase);
+                    }
                 }
             } else if (joinModel.getNestedModel() != null) {
                 decorrelate(joinModel.getNestedModel(), lateralDepth, null);
@@ -4780,19 +4994,23 @@ class LateralJoinRewriter implements Mutable {
         }
 
         int scalarBodyKind = scalarAggregateBodyKind(jmNested, false);
+        final boolean isSelfCompensated = scalarBodyKind != SCALAR_BODY_NONE
+                && (alignTo != null || hasMasterNullingJoinAtOrAfter(current, jm));
         int templateBase = templateBuffer.size();
         if (scalarBodyKind == SCALAR_BODY_ZERO_ON_EMPTY) {
             final int outputColumnCount = buildCountTemplates(jmNested, depth);
-            retainBaseCompatibleBranchCountTemplates(
-                    isLeftJoin, isTrivialOnCondition, templateBase, outputColumnCount
-            );
-            rewriteTemplateOuterRefs(templateBuffer, templateBase, outerToInnerAlias, depth);
+            if (!isSelfCompensated) {
+                retainBaseCompatibleBranchCountTemplates(
+                        isLeftJoin, isTrivialOnCondition, templateBase, outputColumnCount
+                );
+                rewriteTemplateOuterRefs(templateBuffer, templateBase, outerToInnerAlias, depth);
+            }
         }
 
         IQueryModel clonedOuterRef = cloneOuterRef(outerRefJoinModel);
         CharSequence cloneAlias = clonedOuterRef.getAlias().token;
         int aliasSaveBase = saveAndRemapOuterToInnerAlias(cloneAlias);
-        if (alignTo != null) {
+        if (alignTo != null && !isSelfCompensated) {
             tagSourceOuterRefJoins.add(clonedOuterRef);
         }
 
@@ -4810,6 +5028,129 @@ class LateralJoinRewriter implements Mutable {
                 null, jmNested, outerToInnerAlias, isLeftJoin,
                 clonedOuterRef, jm, depth
         );
+        if (isSelfCompensated) {
+            // isTaggedPrefixApplicable() rejects a scalar-aggregate FROM sub-query (jm == current),
+            // and the non-tagged paths only invoke pushDownOuterRefsForJoinBranch() for ji > 0.
+            assert jm != current;
+            final ExpressionNode branchGuard = scalarCountGuard;
+            if (scalarBodyKind == SCALAR_BODY_ZERO_ON_EMPTY && templateBuffer.size() > templateBase) {
+                rejectCorrelatedScalarCountLimit();
+            }
+            scalarCountGuard = savedScalarCountGuard;
+            scalarCountGuardBlocker = savedScalarCountGuardBlocker;
+            scalarCountGuardDisarmed = savedScalarCountGuardDisarmed;
+
+            final IQueryModel sInnerTop = jm.getNestedModel();
+            final CharSequence jmAlias = jm.getAlias() != null ? jm.getAlias().token : null;
+            final IQueryModel driverCopy = cloneOuterRef(outerRefJoinModel);
+            final CharSequence driverAlias = driverCopy.getAlias().token;
+            final CharacterStoreEntry innerAliasEntry = characterStore.newEntry();
+            innerAliasEntry.put(RELATION_ALIAS_PREFIX).put(outerRefId++);
+            final ExpressionNode sInnerAlias = expressionNodePool.next().of(
+                    ExpressionNode.LITERAL, innerAliasEntry.toImmutable(), 0, jm.getModelPosition()
+            );
+
+            ExpressionNode sInnerCriteria = null;
+            tagAliasMap.clear();
+            final ObjList<CharSequence> oKeys = outerToInnerAlias.keys();
+            for (int ok = 0, okn = oKeys.size(); ok < okn; ok++) {
+                final CharSequence key = oKeys.getQuick(ok);
+                if (key == null) {
+                    continue;
+                }
+                final CharSequence cloneColAlias = outerToInnerAlias.get(key);
+                final ExpressionNode cloneColNode = expressionNodePool.next().of(
+                        ExpressionNode.LITERAL, cloneColAlias, 0, 0
+                );
+                final CharSequence subAlias = ensureColumnInSelect(sInnerTop, cloneColNode, cloneColAlias);
+                characterStore.newEntry();
+                characterStore.put(driverAlias).put('_').put(unqualify(key));
+                final CharSequence driverColName = characterStore.toImmutable();
+                final CharSequence qualifiedDriverCol = qualifyWithAlias(driverAlias, driverColName);
+                tagAliasMap.put(key, qualifiedDriverCol);
+
+                final ExpressionNode eq = createBinaryOp(
+                        "=",
+                        expressionNodePool.next().of(
+                                ExpressionNode.LITERAL,
+                                qualifyWithAlias(sInnerAlias.token, subAlias),
+                                0,
+                                0
+                        ),
+                        expressionNodePool.next().of(ExpressionNode.LITERAL, qualifiedDriverCol, 0, 0)
+                );
+                sInnerCriteria = sInnerCriteria == null ? eq : createBinaryOp("and", sInnerCriteria, eq);
+            }
+
+            // the nested push-down above may have left the tag of a deeper branch here
+            branchTag.clear();
+            branchMarker = null;
+            final IQueryModel wrapper = buildSelfCompensatedScalarWrapper(
+                    sInnerTop,
+                    driverCopy,
+                    sInnerAlias,
+                    sInnerCriteria,
+                    outerToInnerAlias,
+                    jmAlias,
+                    needsMarker,
+                    scalarBodyKind,
+                    templateBase,
+                    branchGuard,
+                    null,
+                    depth,
+                    jm.getModelPosition()
+            );
+            jm.setNestedModel(wrapper);
+            jm.setNestedModelIsSubQuery(true);
+            outerRefCopyWrappers.add(jm);
+
+            ExpressionNode alignCriteria = isTrivialOnCondition
+                    && (originalJoinType == IQueryModel.JOIN_CROSS
+                    || originalJoinType == IQueryModel.JOIN_INNER)
+                    ? null
+                    : jm.getJoinCriteria();
+            int savedIdx = aliasSaveBase;
+            for (int ok = 0, okn = oKeys.size(); ok < okn; ok++) {
+                final CharSequence key = oKeys.getQuick(ok);
+                if (key == null) {
+                    continue;
+                }
+                characterStore.newEntry();
+                characterStore.put(driverAlias).put('_').put(unqualify(key));
+                final CharSequence driverColName = characterStore.toImmutable();
+                final CharSequence qualifiedDriverCol = qualifyWithAlias(jmAlias, driverColName);
+                branchTag.add(expressionNodePool.next().of(ExpressionNode.LITERAL, qualifiedDriverCol, 0, 0));
+                if (alignTo == null) {
+                    final CharSequence mainColAlias = outerAliasSaveStack.getQuick(savedIdx);
+                    final ExpressionNode mainColNode = expressionNodePool.next().of(
+                            ExpressionNode.LITERAL, mainColAlias, 0, 0
+                    );
+                    final CharSequence mainAlias = ensureColumnInSelect(current, mainColNode, mainColAlias);
+                    final ExpressionNode eq = createBinaryOp(
+                            "=",
+                            expressionNodePool.next().of(ExpressionNode.LITERAL, qualifiedDriverCol, 0, 0),
+                            expressionNodePool.next().of(ExpressionNode.LITERAL, mainAlias, 0, 0)
+                    );
+                    alignCriteria = alignCriteria == null ? eq : createBinaryOp("and", alignCriteria, eq);
+                }
+                savedIdx++;
+            }
+            if (alignTo != null) {
+                final ExpressionNode tagAlign = alignToTaggedPrefix(branchTag, alignTo);
+                if (tagAlign != null) {
+                    alignCriteria = alignCriteria == null ? tagAlign : createBinaryOp("and", alignCriteria, tagAlign);
+                }
+            }
+            jm.setJoinCriteria(alignCriteria);
+            if (jm.getJoinType() == IQueryModel.JOIN_CROSS && alignCriteria != null) {
+                jm.setJoinType(IQueryModel.JOIN_INNER);
+            } else if (jm.getJoinType() == IQueryModel.JOIN_INNER && alignCriteria == null) {
+                jm.setJoinType(IQueryModel.JOIN_CROSS);
+            }
+
+            restoreOuterToInnerAlias(aliasSaveBase);
+            return;
+        }
         final boolean isPromotedScalarBody = scalarBodyKind != SCALAR_BODY_NONE
                 && (originalJoinType == IQueryModel.JOIN_LEFT_OUTER
                 || isTrivialOnCondition
@@ -5612,6 +5953,22 @@ class LateralJoinRewriter implements Mutable {
                 orderBy.setQuick(i, rewritten);
             }
         }
+    }
+
+    private ExpressionNode replaceLateralCountPlaceholder(ExpressionNode node, CharSequence columnRef) {
+        if (node == null) {
+            return null;
+        }
+        if (node.type == ExpressionNode.LITERAL && Chars.equals(node.token, LATERAL_COUNT_PLACEHOLDER)) {
+            node.token = columnRef;
+            return node;
+        }
+        replaceLateralCountPlaceholder(node.lhs, columnRef);
+        replaceLateralCountPlaceholder(node.rhs, columnRef);
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            replaceLateralCountPlaceholder(node.args.getQuick(i), columnRef);
+        }
+        return node;
     }
 
     private void reserveWildcardAliases(ExpressionNode wildcard, IQueryModel baseModel) {
@@ -6658,10 +7015,10 @@ class LateralJoinRewriter implements Mutable {
             }
             final boolean isMasterTagRequired = switch (joinType) {
                 case IQueryModel.JOIN_RIGHT_OUTER -> false;
-                // a correlated scalar-count INNER/CROSS branch is promoted to LEFT OUTER JOIN inside
-                // pushDownOuterRefsForJoinBranch(), so it can be NULL-extended and cannot serve as master tag
-                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS ->
-                        !isNestedCorrelated || scalarAggregateBodyKind(nested, false) != SCALAR_BODY_NONE;
+                // a correlated scalar-aggregate INNER/CROSS branch self-compensates inside its own
+                // wrapper (driverCopy LEFT OUTER JOIN s_inner) and keeps its INNER/CROSS join type,
+                // so it is never NULL-extended before later joins and can serve as master tag
+                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS -> !isNestedCorrelated;
                 default -> true;
             };
             if (isMasterTagRequired && prefixTag.isEmpty()) {

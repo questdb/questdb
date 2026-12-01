@@ -1143,4 +1143,1059 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                             """);
         });
     }
+
+    @Test
+    public void testOuterRightAndFullJoinAfterDirectScalarCountLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE l (k INT, lv INT)");
+            execute("INSERT INTO l VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE r (k INT, rv INT)");
+            execute("INSERT INTO r VALUES (1, 100), (1, 100), (3, 300)");
+            execute("CREATE TABLE r2 (k INT, r2v INT)");
+            execute("INSERT INTO r2 VALUES (1, 1000), (99, 9900)");
+
+            // Unfiltered RIGHT JOIN and FULL JOIN after direct scalar-count CROSS JOIN LATERAL
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub
+                    RIGHT JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t2\t1000
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t2\t1000
+                            2\t0\tnull
+                            3\t1\tnull
+                            """);
+
+            // Filtering cnt = 0 and cnt IS NULL above outer FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    WHERE sub.cnt = 0
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            2\t0\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    WHERE sub.cnt IS NULL
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            """);
+
+            // Outer-ref expression inside count template (count() + o.k) before outer FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.val, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() + o.k AS val FROM r WHERE r.k = o.k) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tval\tr2v
+                            null\tnull\t9900
+                            1\t3\t1000
+                            2\t2\tnull
+                            3\t4\tnull
+                            """);
+
+            // LEFT JOIN LATERAL with non-trivial ON condition before outer FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub ON o.k = 1
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t2\t1000
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            """);
+
+            // LEFT JOIN LATERAL with lifted non-total count filter (WHERE cnt = 0) before outer FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT cnt FROM (SELECT count() AS cnt FROM r WHERE r.k = o.k) WHERE cnt = 0
+                    ) sub ON true
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\tnull\t1000
+                            2\t0\tnull
+                            3\tnull\tnull
+                            """);
+
+            // Non-equality correlation (r.k < o.k) before outer FULL JOIN (shared DISTINCT o cursor)
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k < o.k) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t0\t1000
+                            2\t2\tnull
+                            3\t2\tnull
+                            """);
+
+            // Per-side push body inside LEFT JOIN LATERAL before outer FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count() AS cnt
+                        FROM l
+                        JOIN (SELECT k FROM r WHERE r.k = o.k) s ON s.k = l.k
+                    ) sub ON true
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t2\t1000
+                            2\t0\tnull
+                            3\t0\tnull
+                            """);
+
+            // Runtime LIMIT :m on CROSS JOIN LATERAL and LEFT JOIN LATERAL before outer FULL JOIN
+            bindVariableService.setLong("m", 1);
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\t2\t1000
+                            2\t0\tnull
+                            3\t1\tnull
+                            """);
+
+            bindVariableService.setLong("m", 0);
+            // When :m = 0 short-circuits the wrapper before either vectorized GroupBy executes,
+            // both factories retain their constructor-allocated Rosti tables (2 * 32.1 KiB > 64 KiB)
+            // until factory close; outer assertMemoryLeak() still verifies zero leak on close.
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) sub
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .noMemoryUsageCheck()
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t1000
+                            null\tnull\t9900
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) sub ON true
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .noMemoryUsageCheck()
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\tnull\t1000
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            """);
+
+            // Runtime LIMIT :m combined with lifted WHERE cnt = 0 before outer FULL JOIN
+            bindVariableService.setLong("m", 1);
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT cnt FROM (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) WHERE cnt = 0
+                    ) sub ON true
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\tnull\t1000
+                            2\t0\tnull
+                            3\tnull\tnull
+                            """);
+
+            bindVariableService.setLong("m", 0);
+            assertQuery("""
+                    SELECT o.k, sub.cnt, r2.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT cnt FROM (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) WHERE cnt = 0
+                    ) sub ON true
+                    FULL JOIN r2 ON o.k = r2.k
+                    ORDER BY o.k, r2.r2v
+                    """)
+                    .noMemoryUsageCheck()
+                    .returns("""
+                            k\tcnt\tr2v
+                            null\tnull\t9900
+                            1\tnull\t1000
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            """);
+
+            // Multiple outer correlation columns before outer FULL JOIN
+            execute("CREATE TABLE om (k1 INT, k2 INT)");
+            execute("INSERT INTO om VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE rm (k1 INT, k2 INT)");
+            execute("INSERT INTO rm VALUES (1, 10), (1, 10)");
+            assertQuery("""
+                    SELECT om.k1, om.k2, sub.cnt, r2.r2v
+                    FROM om
+                    CROSS JOIN LATERAL (
+                        SELECT count() AS cnt FROM rm WHERE rm.k1 = om.k1 AND rm.k2 = om.k2
+                    ) sub
+                    FULL JOIN r2 ON om.k1 = r2.k
+                    ORDER BY om.k1, r2.r2v
+                    """)
+                    .returns("""
+                            k1\tk2\tcnt\tr2v
+                            null\tnull\tnull\t9900
+                            1\t10\t2\t1000
+                            2\t20\t0\tnull
+                            """);
+
+            // Regression guard: direct scalar-count LATERAL with no subsequent RIGHT/FULL join keeps
+            // Pass 3 outer-ref elimination (single scan of o, Hash Left Outer Join Light, no Shared)
+            assertQuery("""
+                    SELECT o.k, sub.cnt
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM r WHERE r.k = o.k) sub
+                    ORDER BY o.k
+                    """)
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .withPlanNotContaining("(Shared)")
+                    .returns("""
+                            k\tcnt
+                            1\t2
+                            2\t0
+                            3\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testScalarCountBranchBeforeRightAndFullJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE l (k INT, lv INT)");
+            execute("INSERT INTO l VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE r (k INT, rv INT)");
+            execute("INSERT INTO r VALUES (1, 100), (1, 100), (3, 300)");
+            execute("CREATE TABLE r2 (k INT, r2v INT)");
+            execute("INSERT INTO r2 VALUES (1, 1000), (99, 9900)");
+
+            // Unfiltered RIGHT JOIN: matched empty-r row gets 0, unmatched right rows preserve NULL
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t2\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            // Outer WHERE sub.cnt = 0 and sub.cnt IS NULL on RIGHT JOIN
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    WHERE sub.cnt = 0
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            2\t10\t0\t1000
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    WHERE sub.cnt IS NULL
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            2\tnull\tnull\t9900
+                            3\tnull\tnull\t9900
+                            """);
+
+            // Inner WHERE s.cnt = 0 and s.cnt IS NULL inside LATERAL body
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                        WHERE s.cnt = 0
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            2\t10\t0\t1000
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                        WHERE s.cnt IS NULL
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            2\tnull\tnull\t9900
+                            3\tnull\tnull\t9900
+                            """);
+
+            // Unfiltered FULL JOIN, WHERE sub.cnt = 0 (with and without empty-r rows), WHERE sub.cnt IS NULL
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            1\t10\t2\t1000
+                            1\t20\t2\tnull
+                            2\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\t20\t0\tnull
+                            3\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\t20\t1\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    WHERE sub.cnt = 0
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            2\t10\t0\t1000
+                            2\t20\t0\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM (SELECT k FROM o WHERE k <> 2) o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    WHERE sub.cnt = 0
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    WHERE sub.cnt IS NULL
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            2\tnull\tnull\t9900
+                            3\tnull\tnull\t9900
+                            """);
+
+            // count_distinct() + RIGHT JOIN and FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count_distinct(r.rv) AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t1\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            // LEFT JOIN LATERAL + RIGHT JOIN and JOIN ... ON true + FULL JOIN
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub ON true
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t2\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s ON true
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub ON true
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            1\t10\t2\t1000
+                            1\t20\t2\tnull
+                            2\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\t20\t0\tnull
+                            3\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\t20\t1\tnull
+                            """);
+
+            // RIGHT JOIN and FULL JOIN ON clauses reading s.cnt = 0 must see coalesced 0
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k AND s.cnt = 0
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\tnull\tnull\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k AND s.cnt = 0
+                    ) sub
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9900
+                            1\t10\t2\tnull
+                            1\t20\t2\tnull
+                            2\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\t20\t0\tnull
+                            3\tnull\tnull\t1000
+                            3\tnull\tnull\t9900
+                            3\t10\t1\tnull
+                            3\t20\t1\tnull
+                            """);
+
+            // Two scalar-count branches straddling RIGHT JOIN: s1 becomes NULL, s2 stays 0
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.c1, sub.r2v, sub.c2
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s1.cnt AS c1, r2.r2v, s2.cnt AS c2
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s1
+                        RIGHT JOIN r2 ON l.k = r2.k
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s2
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tc1\tr2v\tc2
+                            1\t10\t2\t1000\t2
+                            1\tnull\tnull\t9900\t2
+                            2\t10\t0\t1000\t0
+                            2\tnull\tnull\t9900\t0
+                            3\t10\t1\t1000\t1
+                            3\tnull\tnull\t9900\t1
+                            """);
+
+            // Control: RIGHT JOIN before scalar-count subquery keeps 0 on unmatched right rows
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        RIGHT JOIN r2 ON l.k = r2.k
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t2\t1000
+                            1\tnull\t2\t9900
+                            2\t10\t0\t1000
+                            2\tnull\t0\t9900
+                            3\t10\t1\t1000
+                            3\tnull\t1\t9900
+                            """);
+        });
+    }
+
+    @Test
+    public void testScalarCountBranchBeforeRightFullJoinExpressionsAndEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE l (k INT, lv INT)");
+            execute("INSERT INTO l VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE r (k INT, rv INT)");
+            execute("INSERT INTO r VALUES (1, 100), (1, 100), (3, 300)");
+            execute("CREATE TABLE r2 (k INT, r2v INT)");
+            execute("INSERT INTO r2 VALUES (1, 1000), (99, 9900)");
+
+            // Outer-ref expression inside count template (count() + o.k) and multi-layer count() + 1
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.val, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.val, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() + o.k AS val FROM r WHERE r.k = o.k) s
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tval\tr2v
+                            1\tnull\tnull\t9900
+                            1\t10\t3\t1000
+                            1\t20\t3\tnull
+                            2\tnull\tnull\t9900
+                            2\t10\t2\t1000
+                            2\t20\t2\tnull
+                            3\tnull\tnull\t9900
+                            3\t10\t4\t1000
+                            3\t20\t4\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.c, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.c, r2.r2v
+                        FROM l
+                        CROSS JOIN (
+                            SELECT cnt + 1 AS c
+                            FROM (SELECT count() AS cnt FROM r WHERE r.k = o.k)
+                        ) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tc\tr2v
+                            1\t10\t3\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t1\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t2\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            // Wildcard s.* with mixed non-count and count aggregates (no hidden tag/marker leak)
+            assertQuery("""
+                    SELECT o.k, sub.*
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.*, r2.r2v
+                        FROM l
+                        CROSS JOIN (
+                            SELECT min(r.rv) AS mn, count(*) AS cnt, count(r.rv) AS cnt_v
+                            FROM r
+                            WHERE r.k = o.k
+                        ) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tmn\tcnt\tcnt_v\tr2v
+                            1\t10\t100\t2\t2\t1000
+                            1\tnull\tnull\tnull\tnull\t9900
+                            2\t10\tnull\t0\t0\t1000
+                            2\tnull\tnull\tnull\tnull\t9900
+                            3\t10\t300\t1\t1\t1000
+                            3\tnull\tnull\tnull\tnull\t9900
+                            """);
+
+            // LEFT JOIN with non-trivial ON on s itself before FULL JOIN r2
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        LEFT JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s ON l.k = 1
+                        FULL JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.lv, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t9900
+                            1\t10\t2\t1000
+                            1\t20\tnull\tnull
+                            2\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\t20\tnull\tnull
+                            3\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\t20\tnull\tnull
+                            """);
+
+            // Direct FULL JOIN onto scalar-count subquery
+            execute("CREATE TABLE l_long (k LONG, lv INT)");
+            execute("INSERT INTO l_long VALUES (0, 0), (1, 10)");
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l_long.lv, s.cnt
+                        FROM l_long
+                        FULL JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s ON l_long.k = s.cnt
+                    ) sub
+                    ORDER BY o.k, sub.lv, sub.cnt
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt
+                            1\tnull\t2
+                            1\t0\tnull
+                            1\t10\tnull
+                            2\t0\t0
+                            2\t10\tnull
+                            3\t0\tnull
+                            3\t10\t1
+                            """);
+
+            // Non-equality correlation inside s (r.k < o.k) before RIGHT JOIN
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k < o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t0\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t2\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t2\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            // Correlated RIGHT JOIN after scalar-count branch (bypasses canPerSidePush for both CROSS and LEFT)
+            execute("CREATE TABLE r2_c (k INT, r2v INT)");
+            execute("INSERT INTO r2_c VALUES (1, 1000), (2, 2000), (99, 9900)");
+            final String expectedCorrelatedRight = """
+                    k\tlv\tcnt\tr2v
+                    1\t10\t2\t1000
+                    1\t20\t2\t2000
+                    1\tnull\tnull\t9900
+                    2\t20\t0\t2000
+                    2\tnull\tnull\t9900
+                    3\tnull\tnull\t9900
+                    """;
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, rr.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN (SELECT k, r2v FROM r2_c WHERE r2_c.k >= o.k) rr ON l.k = rr.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns(expectedCorrelatedRight);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT l.lv, s.cnt, rr.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN (SELECT k, r2v FROM r2_c WHERE r2_c.k >= o.k) rr ON l.k = rr.k
+                    ) sub ON true
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .returns(expectedCorrelatedRight);
+
+            // Runtime LIMIT :m (:m = 1 and :m = 0), compile-time LIMIT 0, and rejected LIMIT o.k
+            final String limitQuery = """
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT :m) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """;
+            bindVariableService.setLong("m", 1);
+            assertQuery(limitQuery)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t2\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            bindVariableService.setLong("m", 0);
+            final String allUnmatchedRight = """
+                    k\tlv\tcnt\tr2v
+                    1\tnull\tnull\t1000
+                    1\tnull\tnull\t9900
+                    2\tnull\tnull\t1000
+                    2\tnull\tnull\t9900
+                    3\tnull\tnull\t1000
+                    3\tnull\tnull\t9900
+                    """;
+            assertQuery(limitQuery)
+                    .expectSize()
+                    .returns(allUnmatchedRight);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT 0) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns(allUnmatchedRight);
+
+            final String outerColLimit = "SELECT o.k, sub.cnt FROM o CROSS JOIN LATERAL ("
+                    + "SELECT s.cnt FROM l "
+                    + "CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT o.k) s "
+                    + "RIGHT JOIN r2 ON l.k = r2.k) sub";
+            assertException(
+                    outerColLimit,
+                    outerColLimit.indexOf("o.k)"),
+                    "LIMIT referencing an outer column is not supported over a scalar count in a correlated lateral sub-query; use a constant or bind variable"
+            );
+
+            // Empty tables (o empty, l empty, r empty) and NULL outer key
+            execute("CREATE TABLE o_empty (k INT)");
+            execute("CREATE TABLE l_empty (k INT, lv INT)");
+            execute("CREATE TABLE r_empty (k INT, rv INT)");
+            execute("CREATE TABLE o_null (k INT)");
+            execute("INSERT INTO o_null VALUES (1), (NULL)");
+
+            assertQuery("""
+                    SELECT o_empty.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o_empty
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o_empty.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    """)
+                    .noRandomAccess()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l_empty.lv, s.cnt, r2.r2v
+                        FROM l_empty
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k) s
+                        RIGHT JOIN r2 ON l_empty.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns(allUnmatchedRight);
+
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r_empty WHERE r_empty.k = o.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\t10\t0\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t0\t1000
+                            3\tnull\tnull\t9900
+                            """);
+
+            assertQuery("""
+                    SELECT o_null.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o_null
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o_null.k) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o_null.k, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            null\t10\t0\t1000
+                            null\tnull\tnull\t9900
+                            1\t10\t2\t1000
+                            1\tnull\tnull\t9900
+                            """);
+
+            // Multiple outer correlation columns inside scalar-count branch before RIGHT JOIN
+            execute("CREATE TABLE om2 (k1 INT, k2 INT)");
+            execute("INSERT INTO om2 VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE rm2 (k1 INT, k2 INT)");
+            execute("INSERT INTO rm2 VALUES (1, 10), (1, 10)");
+            assertQuery("""
+                    SELECT om2.k1, om2.k2, sub.lv, sub.cnt, sub.r2v
+                    FROM om2
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (
+                            SELECT count() AS cnt FROM rm2 WHERE rm2.k1 = om2.k1 AND rm2.k2 = om2.k2
+                        ) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY om2.k1, sub.r2v, sub.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k1\tk2\tlv\tcnt\tr2v
+                            1\t10\t10\t2\t1000
+                            1\t10\tnull\tnull\t9900
+                            2\t20\t10\t0\t1000
+                            2\t20\tnull\tnull\t9900
+                            """);
+
+            // Two-level nested LATERAL with dual-depth correlation inside scalar-count branch before RIGHT JOIN
+            execute("CREATE TABLE o1 (k INT)");
+            execute("INSERT INTO o1 VALUES (1), (2)");
+            execute("CREATE TABLE o2 (k INT)");
+            execute("INSERT INTO o2 VALUES (1), (2)");
+            execute("CREATE TABLE r_nested (k1 INT, k2 INT)");
+            execute("INSERT INTO r_nested VALUES (1, 1)");
+            assertQuery("""
+                    SELECT o1.k AS k1, mid.k2, mid.lv, mid.cnt, mid.r2v
+                    FROM o1
+                    CROSS JOIN LATERAL (
+                        SELECT o2.k AS k2, inner_sub.lv, inner_sub.cnt, inner_sub.r2v
+                        FROM o2
+                        CROSS JOIN LATERAL (
+                            SELECT l.lv, s.cnt, r2.r2v
+                            FROM l
+                            CROSS JOIN (SELECT count() AS cnt FROM r_nested WHERE k1 = o1.k AND k2 = o2.k) s
+                            RIGHT JOIN r2 ON l.k = r2.k
+                        ) inner_sub
+                    ) mid
+                    ORDER BY k1, mid.k2, mid.r2v, mid.lv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k1\tk2\tlv\tcnt\tr2v
+                            1\t1\t10\t1\t1000
+                            1\t1\tnull\tnull\t9900
+                            1\t2\t10\t0\t1000
+                            1\t2\tnull\tnull\t9900
+                            2\t1\t10\t0\t1000
+                            2\t1\tnull\tnull\t9900
+                            2\t2\t10\t0\t1000
+                            2\t2\tnull\tnull\t9900
+                            """);
+        });
+    }
 }
