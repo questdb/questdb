@@ -50,7 +50,8 @@ public interface TimeZoneRules {
      * Computes UTC epoch time for the next Daylight Saving Transition.
      *
      * @param utcEpoch arbitrary point in time, UTC epoch time
-     * @return UTC epoch
+     * @return UTC epoch of the next representable transition strictly after {@code utcEpoch},
+     * or {@code Long.MAX_VALUE} when no further representable transition exists
      */
     long getNextDST(long utcEpoch);
 

@@ -36,16 +36,24 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
+import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class TimeZoneRulesNanosTest {
     private static final Log LOG = LogFactory.getLog(TimeZoneRulesNanosTest.class);
@@ -121,6 +129,250 @@ public class TimeZoneRulesNanosTest {
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T01:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T02:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T03:01:00.000Z")));
+    }
+
+    @Test
+    public void testMaxYearBoundariesMatchJavaTime() {
+        final Set<String> allZones = ZoneId.getAvailableZoneIds();
+        final List<String> zoneList = new ArrayList<>(allZones);
+        Collections.sort(zoneList);
+
+        final long maxNanosSec = Long.MAX_VALUE / Nanos.SECOND_NANOS;
+        final long[] sampleTimestamps = {
+                Nanos.toNanos(2261, false, 10, 28, 0, 0),
+                Nanos.toNanos(2261, false, 11, 1, 0, 0),
+                Nanos.toNanos(2261, false, 12, 31, 23, 59),
+                Nanos.toNanos(2262, false, 1, 1, 0, 0),
+                Nanos.toNanos(2262, false, 3, 9, 0, 0),
+                Nanos.toNanos(2262, false, 3, 30, 0, 30),
+                Nanos.toNanos(2262, false, 3, 30, 1, 30),
+                Nanos.toNanos(2262, false, 4, 6, 2, 30),
+                Nanos.toNanos(2262, false, 4, 11, 0, 0),
+                Long.MAX_VALUE
+        };
+
+        for (int i = 0, n = zoneList.size(); i < n; i++) {
+            final String tz = zoneList.get(i);
+            final ZoneRules zr = ZoneId.of(tz).getRules();
+            final TimeZoneRulesNanos rules = new TimeZoneRulesNanos(zr);
+
+            for (long ts : sampleTimestamps) {
+                final Instant inst = Instant.ofEpochSecond(
+                        Math.floorDiv(ts, Nanos.SECOND_NANOS),
+                        Math.floorMod(ts, Nanos.SECOND_NANOS)
+                );
+                final long expectedOffset = zr.getOffset(inst).getTotalSeconds() * Nanos.SECOND_NANOS;
+                Assert.assertEquals(tz + " getOffset at " + inst, expectedOffset, rules.getOffset(ts));
+
+                final ZoneOffsetTransition nextTr = zr.nextTransition(inst);
+                final long expectedNextDst = (nextTr == null || nextTr.toEpochSecond() > maxNanosSec)
+                        ? Long.MAX_VALUE
+                        : nextTr.toEpochSecond() * Nanos.SECOND_NANOS;
+                Assert.assertEquals(tz + " getNextDST at " + inst, expectedNextDst, rules.getNextDST(ts));
+
+                final LocalDateTime ldt = LocalDateTime.ofInstant(inst, ZoneOffset.UTC);
+                final ZoneOffsetTransition localTr = zr.getTransition(ldt);
+                final long expectedLocalOffset = (localTr != null
+                        ? localTr.getOffsetBefore().getTotalSeconds()
+                        : zr.getOffset(ldt).getTotalSeconds()) * Nanos.SECOND_NANOS;
+                Assert.assertEquals(tz + " getLocalOffset at " + ldt, expectedLocalOffset, rules.getLocalOffset(ts));
+
+                final long expectedGap = (localTr != null && localTr.isGap())
+                        ? Duration.between(localTr.getDateTimeBefore(), ldt).toNanos()
+                        : 0L;
+                Assert.assertEquals(tz + " getDstGapOffset at " + ldt, expectedGap, rules.getDstGapOffset(ts));
+            }
+
+            // Year past maxYear must not overflow or pollute L2 cache.
+            Assert.assertEquals(tz + " getNextDST year > maxYear", Long.MAX_VALUE, rules.getNextDST(Long.MAX_VALUE, 2263));
+        }
+    }
+
+    @Test
+    public void testMaxYearBoundaryConcurrentAccess() throws Exception {
+        final ZoneRules londonRules = ZoneId.of("Europe/London").getRules();
+        final ZoneRules cairoRules = ZoneId.of("Africa/Cairo").getRules();
+        final long t2262 = Nanos.toNanos(2262, false, 4, 6, 12, 0);
+        final long t2261 = Nanos.toNanos(2261, false, 12, 1, 12, 0);
+        final int threadCount = 4;
+
+        for (int round = 0; round < 10; round++) {
+            final TimeZoneRulesNanos london = new TimeZoneRulesNanos(londonRules);
+            final TimeZoneRulesNanos cairo = new TimeZoneRulesNanos(cairoRules);
+            final CyclicBarrier barrier = new CyclicBarrier(threadCount);
+            final AtomicInteger mismatches = new AtomicInteger();
+            final AtomicInteger failures = new AtomicInteger();
+            final Thread[] threads = new Thread[threadCount];
+
+            for (int i = 0; i < threadCount; i++) {
+                threads[i] = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        for (int j = 0; j < 2_000; j++) {
+                            if (london.getOffset(t2262) != Nanos.HOUR_NANOS
+                                    || london.getLocalOffset(t2262) != Nanos.HOUR_NANOS
+                                    || london.getNextDST(t2262) != Long.MAX_VALUE
+                                    || cairo.getOffset(t2261) != 2 * Nanos.HOUR_NANOS
+                                    || cairo.getNextDST(t2261) != Long.MAX_VALUE
+                                    || cairo.getOffset(t2262) != 2 * Nanos.HOUR_NANOS
+                                    || cairo.getNextDST(t2262) != Long.MAX_VALUE) {
+                                mismatches.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable e) {
+                        LOG.error().$(e).$();
+                        failures.incrementAndGet();
+                    }
+                });
+                threads[i].start();
+            }
+            for (Thread thread : threads) {
+                thread.join();
+            }
+            Assert.assertEquals("round " + round, 0, failures.get());
+            Assert.assertEquals("round " + round, 0, mismatches.get());
+        }
+    }
+
+    @Test
+    public void testMaxYearSyntheticBoundaryRules() {
+        final ZoneOffset off0 = ZoneOffset.UTC;
+        final ZoneOffset off1 = ZoneOffset.ofHours(1);
+        final ZoneOffset off2 = ZoneOffset.ofHours(2);
+        final ZoneOffset off3 = ZoneOffset.ofHours(3);
+        final ZoneOffset offM2 = ZoneOffset.ofHours(-2);
+        final ZoneOffset offM1 = ZoneOffset.ofHours(-1);
+        final ZoneOffset off12 = ZoneOffset.ofHours(12);
+        final ZoneOffset off13 = ZoneOffset.ofHours(13);
+
+        // (a) UTC transition fits (2262-04-11T22:30Z), while localBefore (2262-04-12T00:30) overflows Long.MAX_VALUE.
+        final ZoneRules utcFitsLocalOverflows = ZoneRules.of(
+                off2,
+                off2,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 4, 12, 0, 30), off2, off3),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 10, 12, 1, 30), off3, off2)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.APRIL, 11, null, LocalTime.of(22, 30), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off2, off2, off3),
+                        ZoneOffsetTransitionRule.of(Month.OCTOBER, 11, null, LocalTime.of(22, 30), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off2, off3, off2)
+                )
+        );
+        final TimeZoneRulesNanos rulesA = new TimeZoneRulesNanos(utcFitsLocalOverflows);
+        final long t2200 = Nanos.toNanos(2262, false, 4, 11, 22, 0);
+        final long t2230 = Nanos.toNanos(2262, false, 4, 11, 22, 30);
+        final long t2330 = Nanos.toNanos(2262, false, 4, 11, 23, 30);
+        Assert.assertEquals(2 * Nanos.HOUR_NANOS, rulesA.getOffset(t2200));
+        Assert.assertEquals(3 * Nanos.HOUR_NANOS, rulesA.getOffset(t2230));
+        Assert.assertEquals(3 * Nanos.HOUR_NANOS, rulesA.getOffset(t2330));
+        Assert.assertEquals(t2230, rulesA.getNextDST(t2200));
+        Assert.assertEquals(Long.MAX_VALUE, rulesA.getNextDST(t2230));
+        Assert.assertEquals(2 * Nanos.HOUR_NANOS, rulesA.getLocalOffset(t2330));
+        Assert.assertEquals(0L, rulesA.getDstGapOffset(t2330));
+
+        // (b) Spring-forward gap straddles Long.MAX_VALUE: 2262-04-11T23:00Z, 0 -> +1h.
+        final ZoneRules springStraddles = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 4, 11, 23, 0), off0, off1),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 10, 12, 0, 0), off1, off0)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.APRIL, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off0, off1),
+                        ZoneOffsetTransitionRule.of(Month.OCTOBER, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off1, off0)
+                )
+        );
+        final TimeZoneRulesNanos rulesB = new TimeZoneRulesNanos(springStraddles);
+        Assert.assertEquals(0L, rulesB.getLocalOffset(t2230));
+        Assert.assertEquals(0L, rulesB.getLocalOffset(t2330));
+        Assert.assertEquals(0L, rulesB.getDstGapOffset(t2230));
+        Assert.assertEquals(30 * Nanos.MINUTE_NANOS, rulesB.getDstGapOffset(t2330));
+
+        // (c) Fall-back straddles Long.MAX_VALUE: 2262-04-11T23:00Z, +1h -> 0.
+        final ZoneRules fallStraddles = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 4, 12, 0, 0), off1, off0),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 10, 11, 23, 0), off0, off1)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.APRIL, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off1, off0),
+                        ZoneOffsetTransitionRule.of(Month.OCTOBER, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off0, off1)
+                )
+        );
+        final TimeZoneRulesNanos rulesC = new TimeZoneRulesNanos(fallStraddles);
+        Assert.assertEquals(Nanos.HOUR_NANOS, rulesC.getOffset(t2230));
+        Assert.assertEquals(0L, rulesC.getOffset(t2330));
+        Assert.assertEquals(Nanos.HOUR_NANOS, rulesC.getLocalOffset(t2330));
+        Assert.assertEquals(0L, rulesC.getDstGapOffset(t2330));
+
+        // (d) First rule in maxYear is 10 minutes past Long.MAX_VALUE (2262-04-11T23:57Z): count == 0.
+        final ZoneRules pastMaxValue = ZoneRules.of(
+                offM2,
+                offM2,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 4, 11, 21, 57), offM2, offM1),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 10, 11, 22, 57), offM1, offM2)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.APRIL, 11, null, LocalTime.of(23, 57), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, offM2, offM2, offM1),
+                        ZoneOffsetTransitionRule.of(Month.OCTOBER, 11, null, LocalTime.of(23, 57), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, offM2, offM1, offM2)
+                )
+        );
+        final TimeZoneRulesNanos rulesD = new TimeZoneRulesNanos(pastMaxValue);
+        Assert.assertEquals(-2 * Nanos.HOUR_NANOS, rulesD.getOffset(Long.MAX_VALUE));
+        Assert.assertEquals(-2 * Nanos.HOUR_NANOS, rulesD.getLocalOffset(Long.MAX_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE, rulesD.getNextDST(Nanos.toNanos(2262, false, 4, 11, 0, 0)));
+
+        // (e) Both rules fit inside maxYear (Jan 15 and Feb 15, 2262): count == ruleCount.
+        final ZoneRules bothFit = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 1, 15, 1, 0), off0, off1),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 2, 15, 2, 0), off1, off0)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.JANUARY, 15, null, LocalTime.of(1, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off0, off1),
+                        ZoneOffsetTransitionRule.of(Month.FEBRUARY, 15, null, LocalTime.of(1, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off1, off0)
+                )
+        );
+        final TimeZoneRulesNanos rulesE = new TimeZoneRulesNanos(bothFit);
+        final long jan20 = Nanos.toNanos(2262, false, 1, 20, 0, 0);
+        final long feb15 = Nanos.toNanos(2262, false, 2, 15, 1, 0);
+        final long mar01 = Nanos.toNanos(2262, false, 3, 1, 0, 0);
+        Assert.assertEquals(Nanos.HOUR_NANOS, rulesE.getOffset(jan20));
+        Assert.assertEquals(feb15, rulesE.getNextDST(jan20));
+        Assert.assertEquals(0L, rulesE.getOffset(mar01));
+        Assert.assertEquals(Long.MAX_VALUE, rulesE.getNextDST(mar01));
+
+        // (f) Jan 1 02:00 WALL at UTC+12 puts year+1 rule 0 on Dec 31 14:00Z of the prior year;
+        // getNextDST(Dec 31 15:00Z) must skip that earlier transition and return the next one.
+        final ZoneRules crossYearBoundary = ZoneRules.of(
+                off12,
+                off12,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 1, 1, 2, 0), off12, off13),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 7, 1, 2, 0), off13, off12)
+                ),
+                List.of(
+                        ZoneOffsetTransitionRule.of(Month.JANUARY, 1, null, LocalTime.of(2, 0), false, ZoneOffsetTransitionRule.TimeDefinition.WALL, off12, off12, off13),
+                        ZoneOffsetTransitionRule.of(Month.JULY, 1, null, LocalTime.of(2, 0), false, ZoneOffsetTransitionRule.TimeDefinition.WALL, off12, off13, off12)
+                )
+        );
+        final TimeZoneRulesNanos rulesF = new TimeZoneRulesNanos(crossYearBoundary);
+        final long dec31_15z = Nanos.toNanos(2025, false, 12, 31, 15, 0);
+        final long jul1_2026_utc = Nanos.toNanos(2026, false, 6, 30, 13, 0);
+        Assert.assertEquals(jul1_2026_utc, rulesF.getNextDST(dec31_15z));
+        Assert.assertEquals(Long.MAX_VALUE, rulesF.getNextDST(Nanos.toNanos(2261, false, 12, 31, 15, 0)));
     }
 
     @Test

@@ -37,12 +37,15 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -140,6 +143,55 @@ public class TimeZoneRulesMicrosTest {
         Assert.assertTrue(next > beforeFirst);
         // the offset genuinely changes at that transition
         Assert.assertNotEquals(rules.getOffset(beforeFirst), rules.getOffset(next));
+    }
+
+    @Test
+    public void testMaxYearBoundariesMatchJavaTime() {
+        final Set<String> allZones = ZoneId.getAvailableZoneIds();
+        final List<String> zoneList = new ArrayList<>(allZones);
+        Collections.sort(zoneList);
+
+        final long maxMicrosSec = Long.MAX_VALUE / Micros.SECOND_MICROS;
+        final long[] sampleTimestamps = {
+                Micros.toMicros(294_246, false, 11, 1, 0, 0),
+                Micros.toMicros(294_246, false, 12, 31, 23, 59),
+                Micros.toMicros(294_247, false, 1, 1, 0, 0),
+                Micros.toMicros(294_247, false, 1, 10, 0, 0),
+                Long.MAX_VALUE
+        };
+
+        for (int i = 0, n = zoneList.size(); i < n; i++) {
+            final String tz = zoneList.get(i);
+            final ZoneRules zr = ZoneId.of(tz).getRules();
+            final TimeZoneRulesMicros rules = new TimeZoneRulesMicros(zr);
+
+            for (long ts : sampleTimestamps) {
+                final Instant inst = Instant.ofEpochSecond(
+                        Math.floorDiv(ts, Micros.SECOND_MICROS),
+                        Math.floorMod(ts, Micros.SECOND_MICROS) * 1_000L
+                );
+                final long expectedOffset = zr.getOffset(inst).getTotalSeconds() * Micros.SECOND_MICROS;
+                Assert.assertEquals(tz + " getOffset at " + inst, expectedOffset, rules.getOffset(ts));
+
+                final ZoneOffsetTransition nextTr = zr.nextTransition(inst);
+                final long expectedNextDst = (nextTr == null || nextTr.toEpochSecond() > maxMicrosSec)
+                        ? Long.MAX_VALUE
+                        : nextTr.toEpochSecond() * Micros.SECOND_MICROS;
+                Assert.assertEquals(tz + " getNextDST at " + inst, expectedNextDst, rules.getNextDST(ts));
+
+                final LocalDateTime ldt = LocalDateTime.ofInstant(inst, ZoneOffset.UTC);
+                final ZoneOffsetTransition localTr = zr.getTransition(ldt);
+                final long expectedLocalOffset = (localTr != null
+                        ? localTr.getOffsetBefore().getTotalSeconds()
+                        : zr.getOffset(ldt).getTotalSeconds()) * Micros.SECOND_MICROS;
+                Assert.assertEquals(tz + " getLocalOffset at " + ldt, expectedLocalOffset, rules.getLocalOffset(ts));
+
+                final long expectedGap = (localTr != null && localTr.isGap())
+                        ? Duration.between(localTr.getDateTimeBefore(), ldt).toNanos() / 1_000L
+                        : 0L;
+                Assert.assertEquals(tz + " getDstGapOffset at " + ldt, expectedGap, rules.getDstGapOffset(ts));
+            }
+        }
     }
 
     @Test

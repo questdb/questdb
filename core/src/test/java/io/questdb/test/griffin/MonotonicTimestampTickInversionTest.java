@@ -816,6 +816,55 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNamedZoneAtMaxYearAnd2261BoundaryNanos() throws Exception {
+        // getNextDST() must return Long.MAX_VALUE rather than wrapping to 1677/1678 near the
+        // TIMESTAMP_NS ceiling, so to_timezone(), to_utc(), dateadd() and timestamp_floor() invert
+        // exact intervals without emitting inverted bounds or looping forever (including in 2261).
+        assertMemoryLeak(() -> {
+            createTable("TIMESTAMP_NS", "2024-06-01T00:00:00.000000Z", 24, 3_600_000_000L);
+            try {
+                setCurrentMicros(parseMicros("2026-04-06T12:00:00.000000Z"));
+                assertQuery("SELECT count() FROM t WHERE to_timezone(ts, 'Europe/London') IN '$today + 236y'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("intervals: [(\"2262-04-05T23:00:00.000000000Z\",\"2262-04-06T22:59:59.999999999Z\")]")
+                        .returns("count\n0\n");
+
+                setCurrentMicros(parseMicros("2262-04-06T12:00:00.000000Z"));
+                assertQuery("SELECT count() FROM t WHERE to_utc(ts, 'Europe/London') IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("intervals: [(\"2262-04-06T01:00:00.000000000Z\",\"2262-04-07T00:59:59.999999999Z\")]")
+                        .returns("count\n0\n");
+
+                setCurrentMicros(parseMicros("2261-12-01T12:00:00.000000Z"));
+                assertQuery("SELECT count() FROM t WHERE to_utc(ts, 'Africa/Cairo') IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("intervals: [(\"2261-12-01T02:00:00.000000000Z\",\"2261-12-02T01:59:59.999999999Z\")]")
+                        .returns("count\n0\n");
+                assertQuery("SELECT count() FROM t WHERE dateadd('h', 1, ts, 'Africa/Cairo') IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("intervals: [(\"2261-11-30T23:00:00.000000000Z\",\"2261-12-01T22:59:59.999999999Z\")]")
+                        .returns("count\n0\n");
+                assertQuery("SELECT count() FROM t WHERE timestamp_floor('h', ts, null, '00:00', 'Africa/Cairo') IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("intervals: [(\"2261-11-30T22:00:00.000000000Z\",\"2261-12-01T21:59:59.999999999Z\")]")
+                        .returns("count\n0\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testNamedZoneNearRangeEndKeepsRowFilter() throws Exception {
         // The conversions of a zone, and the walk over its changes of the clocks, would overflow
         // near the ends of the range of a nanosecond timestamp, from 1677-09-21T00:12Z to

@@ -35,6 +35,8 @@ import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
+import io.questdb.std.datetime.nanotime.Nanos;
+import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -518,6 +520,90 @@ public class IntervalUtilsTest {
         Assert.assertEquals(2, intervals.size());
         Assert.assertEquals(day + 5 * hour, intervals.getQuick(0));
         Assert.assertEquals(day + 6 * hour - 1, intervals.getQuick(1));
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcMaxYearNanos() {
+        final LongList intervals = new LongList();
+
+        // Every IANA zone across 2262-03-09..2262-04-10 must yield non-empty, non-inverted intervals.
+        final long bandStart = Nanos.toNanos(2262, false, 3, 9, 0, 0);
+        for (String tz : ZoneId.getAvailableZoneIds()) {
+            final TimeZoneRules rules = new TimeZoneRulesNanos(ZoneId.of(tz).getRules());
+            if (rules.hasFixedOffset()) {
+                continue;
+            }
+            for (int d = 0; d < 33; d++) {
+                final long lo = bandStart + d * Nanos.DAY_NANOS;
+                final long hi = lo + Nanos.DAY_NANOS - 1;
+                intervals.clear();
+                intervals.add(lo, hi);
+                IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+                Assert.assertTrue(tz + " day " + d, intervals.size() >= 2);
+                for (int i = 0, n = intervals.size(); i < n; i += 2) {
+                    Assert.assertTrue(
+                            tz + " inverted on day " + d + ": [" + intervals.getQuick(i) + ", " + intervals.getQuick(i + 1) + "]",
+                            intervals.getQuick(i) <= intervals.getQuick(i + 1)
+                    );
+                }
+            }
+        }
+
+        // Europe/London 2262-04-06 is in BST (+1h): single UTC interval [2262-04-05T23:00Z, 2262-04-06T22:59:59.999999999Z].
+        final TimeZoneRules london = new TimeZoneRulesNanos(ZoneId.of("Europe/London").getRules());
+        intervals.clear();
+        intervals.add(Nanos.toNanos(2262, false, 4, 6, 0, 0), Nanos.toNanos(2262, false, 4, 6, 23, 59) + 59_999_999_999L);
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 23, 0), intervals.getQuick(0));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 6, 22, 59) + 59_999_999_999L, intervals.getQuick(1));
+
+        // Europe/London 2262-03-30T01:30..01:45 falls entirely inside the spring-forward gap -> dropped.
+        intervals.clear();
+        intervals.add(Nanos.toNanos(2262, false, 3, 30, 1, 30), Nanos.toNanos(2262, false, 3, 30, 1, 45));
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Africa/Ceuta 2262-04-06 is in CEST (+2h): single UTC interval [2262-04-05T22:00Z, 2262-04-06T21:59:59.999999999Z].
+        final TimeZoneRules ceuta = new TimeZoneRulesNanos(ZoneId.of("Africa/Ceuta").getRules());
+        intervals.clear();
+        intervals.add(Nanos.toNanos(2262, false, 4, 6, 0, 0), Nanos.toNanos(2262, false, 4, 6, 23, 59) + 59_999_999_999L);
+        IntervalUtils.localIntervalsToUtc(ceuta, intervals, 0);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 22, 0), intervals.getQuick(0));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 6, 21, 59) + 59_999_999_999L, intervals.getQuick(1));
+
+        // Australia/Sydney 2262-04-06T02:30..02:45 repeats across the fall-back (AEDT +11h -> AEST +10h).
+        final TimeZoneRules sydney = new TimeZoneRulesNanos(ZoneId.of("Australia/Sydney").getRules());
+        intervals.clear();
+        intervals.add(Nanos.toNanos(2262, false, 4, 6, 2, 30), Nanos.toNanos(2262, false, 4, 6, 2, 45));
+        IntervalUtils.localIntervalsToUtc(sydney, intervals, 0);
+        Assert.assertEquals(4, intervals.size());
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 15, 30), intervals.getQuick(0));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 15, 45), intervals.getQuick(1));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 16, 30), intervals.getQuick(2));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 5, 16, 45), intervals.getQuick(3));
+
+        // utcIntervalsToLocal must terminate cleanly (no wrap-around loop) in 2262 and 2261.
+        final long margin = 48 * Nanos.HOUR_NANOS;
+        final long apr6Lo = Nanos.toNanos(2262, false, 4, 6, 0, 0);
+        final long apr6Hi = apr6Lo + Nanos.DAY_NANOS - 1;
+        intervals.clear();
+        intervals.add(apr6Lo, apr6Hi);
+        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(apr6Lo + Nanos.HOUR_NANOS, intervals.getQuick(0));
+        Assert.assertEquals(apr6Hi + Nanos.HOUR_NANOS, intervals.getQuick(1));
+
+        final TimeZoneRules cairo = new TimeZoneRulesNanos(ZoneId.of("Africa/Cairo").getRules());
+        final long dec1Lo = Nanos.toNanos(2261, false, 12, 1, 0, 0);
+        final long dec1Hi = dec1Lo + Nanos.DAY_NANOS - 1;
+        intervals.clear();
+        intervals.add(dec1Lo, dec1Hi);
+        IntervalUtils.utcIntervalsToLocal(cairo, intervals, 0, margin);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(dec1Lo + 2 * Nanos.HOUR_NANOS, intervals.getQuick(0));
+        Assert.assertEquals(dec1Hi + 2 * Nanos.HOUR_NANOS, intervals.getQuick(1));
     }
 
     @Test

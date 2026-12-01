@@ -6457,6 +6457,7 @@ public final class IntervalUtils {
                     } else {
                         nextTransitionFrom = start;
                         nextTransition = tzRules.getNextDST(start);
+                        assert nextTransition > start || nextTransition == Long.MAX_VALUE;
                         cachedOffset = offset;
                         offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
                         if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
@@ -6492,6 +6493,7 @@ public final class IntervalUtils {
                     } else {
                         nextTransitionFrom = end;
                         nextTransition = tzRules.getNextDST(end);
+                        assert nextTransition > end || nextTransition == Long.MAX_VALUE;
                         cachedOffset = offset;
                         offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
                         if (offsetAfterNextTransition < offset && hi - offsetAfterNextTransition >= nextTransition) {

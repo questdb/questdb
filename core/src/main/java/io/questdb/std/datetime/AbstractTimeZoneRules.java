@@ -31,12 +31,15 @@ import io.questdb.std.Vect;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.zone.ZoneOffsetTransition;
 import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
+import java.util.Arrays;
 import java.util.function.IntFunction;
 
 public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private static final long DAY_SECONDS = 86_400L;
+    private static final Transition[] EMPTY_TRANSITIONS = new Transition[0];
     private static final int L1_CACHE_YEAR_HI = 2051; // exclusive
     private static final int L1_CACHE_YEAR_LO = 2000; // inclusive
     private static final long LAST_RULES_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "lastRules");
@@ -50,11 +53,14 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private final long baseStandardOffset;
     private final IntFunction<Transition[]> computeTransitionsRef;
     private final long cutoffTransition;
+    private final long firstRuleOffsetBefore;
     private final long firstWall;
     private final LongList historicTransitions = new LongList();
+    private final ZoneOffsetTransitionRule[] lastRules;
     private final long lastWall;
     private final long localCutoffTransition;
     private final LongList localHistoricTransitions = new LongList();
+    private final int maxYear;
     private final long multiplier;
     private final int ruleCount;
     private final TransitionRule[] rules;
@@ -86,6 +92,7 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         cutoffTransition = historicTransitions.getLast();
 
         final ZoneOffsetTransitionRule[] lastRules = (ZoneOffsetTransitionRule[]) Unsafe.getObject(rules, LAST_RULES_OFFSET);
+        this.lastRules = lastRules;
         this.rules = new TransitionRule[lastRules.length];
         for (int i = 0, n = lastRules.length; i < n; i++) {
             final ZoneOffsetTransitionRule zr = lastRules[i];
@@ -110,6 +117,8 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             this.rules[i] = tr;
         }
         this.ruleCount = lastRules.length;
+        this.firstRuleOffsetBefore = ruleCount > 0 ? this.rules[0].offsetBefore * multiplier : 0;
+        this.maxYear = getYear(Long.MAX_VALUE);
 
         final ZoneOffset[] wallOffsets = (ZoneOffset[]) Unsafe.getObject(rules, WALL_OFFSETS_OFFSET);
         this.wallOffsets = new int[wallOffsets.length];
@@ -294,6 +303,30 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         return false;
     }
 
+    // Computes representable transitions in maxYear via java.time in epoch seconds, omitting
+    // transitions past Long.MAX_VALUE instead of overflowing into negative timestamps.
+    private Transition[] computeBoundaryTransitions(int year) {
+        assert year == maxYear;
+        final long maxEpochSecond = Long.MAX_VALUE / multiplier;
+        final Transition[] transitions = new Transition[ruleCount];
+        int count = 0;
+        for (int i = 0; i < ruleCount; i++) {
+            final ZoneOffsetTransition tr = lastRules[i].createTransition(year);
+            final long epochSecond = tr.toEpochSecond();
+            if (epochSecond <= maxEpochSecond) {
+                transitions[count++] = new Transition(
+                        tr.getOffsetBefore().getTotalSeconds() * multiplier,
+                        tr.getOffsetAfter().getTotalSeconds() * multiplier,
+                        epochSecond * multiplier
+                );
+            }
+        }
+        if (count == 0) {
+            return EMPTY_TRANSITIONS;
+        }
+        return count == ruleCount ? transitions : Arrays.copyOf(transitions, count);
+    }
+
     // Walks every clock change of the zone: the historic ones, which the wall offsets either side
     // of each historic transition describe, as offsetFromHistory() reads them, and those of the
     // rules, which change the clocks at the same local times every year. The rules of three years
@@ -321,7 +354,7 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
                 final int cutoffYear = getYear(cutoffTransition);
                 for (int year = cutoffYear; year <= cutoffYear + 2; year++) {
                     final Transition[] transitions = getTransitions(year);
-                    for (int i = 0; i < ruleCount; i++) {
+                    for (int i = 0, n = transitions.length; i < n; i++) {
                         final Transition tr = transitions[i];
                         if (tr.transition > cutoffTransition) {
                             addRepeat(ranges, repeats, tr.transition, tr.transition + tr.offsetAfter, tr.transition + tr.offsetBefore, day);
@@ -351,6 +384,10 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     private Transition[] computeTransitions(int year) {
+        if (year == maxYear) {
+            return computeBoundaryTransitions(year);
+        }
+        assert year < maxYear;
         final Transition[] transitions = new Transition[ruleCount];
         final boolean leap = isLeapYear(year);
 
@@ -421,15 +458,22 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     private long dstFromRules(long utcEpoch, int year) {
-        for (int i = 0; i < ruleCount; i++) {
-            long date = getDSTFromRule(year, i);
+        final Transition[] transitions = getTransitions(year);
+        for (int i = 0, n = transitions.length; i < n; i++) {
+            final long date = transitions[i].transition;
             if (utcEpoch < date) {
                 return date;
             }
         }
 
-        if (ruleCount > 0) {
-            return getDSTFromRule(year + 1, 0);
+        if (year < maxYear) {
+            final Transition[] nextTransitions = getTransitions(year + 1);
+            for (int i = 0, n = nextTransitions.length; i < n; i++) {
+                final long date = nextTransitions[i].transition;
+                if (utcEpoch < date) {
+                    return date;
+                }
+            }
         }
 
         return Long.MAX_VALUE;
@@ -462,20 +506,25 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         final Transition[] transitions = getTransitions(year);
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
-            // check for gap transitions
+            if (tr.offsetAfter <= tr.offsetBefore) {
+                continue;
+            }
+            if (tr.offsetBefore > 0 && tr.transition > Long.MAX_VALUE - tr.offsetBefore) {
+                continue;
+            }
             final long localBefore = tr.transition + tr.offsetBefore;
+            if (localEpoch < localBefore) {
+                continue;
+            }
+            if (tr.offsetAfter > 0 && tr.transition > Long.MAX_VALUE - tr.offsetAfter) {
+                return localEpoch - localBefore;
+            }
             final long localAfter = tr.transition + tr.offsetAfter;
-            // check if the timestamp is within transition boundaries
-            if (localEpoch >= localBefore && localEpoch < localAfter) {
+            if (localEpoch < localAfter) {
                 return localEpoch - localBefore;
             }
         }
         return 0;
-    }
-
-    private long getDSTFromRule(int year, int i) {
-        final Transition[] transitions = getTransitions(year);
-        return transitions[i].transition;
     }
 
     private Repeats getRepeats() {
@@ -490,6 +539,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private Transition[] getTransitions(int year) {
         if (year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
             return transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+        }
+        if (year > maxYear) {
+            return EMPTY_TRANSITIONS;
         }
 
         final Transition[] transitions = transitionsL2Cache.get(year);
@@ -516,19 +568,21 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     private long localOffsetFromRules(long localEpoch, int year) {
         final Transition[] transitions = getTransitions(year);
-        long offsetAfterUs = 0;
+        long offsetAfter = firstRuleOffsetBefore;
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
-            final long localTransition = tr.transition + tr.offsetBefore;
             // in case of gap transition, e.g. +01:00 to +02:00, use the "before" offset
             // for non-existing local timestamps
-            final long gapDuration = Math.max(tr.offsetAfter - tr.offsetBefore, 0);
-            if (localEpoch < localTransition || localEpoch < localTransition + gapDuration) {
+            final long maxOffset = Math.max(tr.offsetBefore, tr.offsetAfter);
+            if (maxOffset > 0 && tr.transition > Long.MAX_VALUE - maxOffset) {
                 return tr.offsetBefore;
             }
-            offsetAfterUs = tr.offsetAfter;
+            if (localEpoch < tr.transition + maxOffset) {
+                return tr.offsetBefore;
+            }
+            offsetAfter = tr.offsetAfter;
         }
-        return offsetAfterUs;
+        return offsetAfter;
     }
 
     private long offsetFromHistory(long utcEpoch) {
@@ -545,15 +599,15 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     private long offsetFromRules(long utcEpoch, int year) {
         final Transition[] transitions = getTransitions(year);
-        long offsetAfterUs = 0;
+        long offsetAfter = firstRuleOffsetBefore;
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
             if (utcEpoch < tr.transition) {
                 return tr.offsetBefore;
             }
-            offsetAfterUs = tr.offsetAfter;
+            offsetAfter = tr.offsetAfter;
         }
-        return offsetAfterUs;
+        return offsetAfter;
     }
 
     protected abstract long addDays(long epoch, int days);

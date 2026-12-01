@@ -701,6 +701,94 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableAndStaticTickAtMaxYearNanos() throws Exception {
+        // On 2262-03..04 TIMESTAMP_NS, Europe/London (BST +1h) and Africa/Ceuta (CEST +2h) must
+        // neither emit inverted/LMT-shifted intervals nor exceed the JIT max=1 interval bound.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_nd (id INT, ts TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO t_nd VALUES
+                    (1, '2262-04-05T21:59:59.999999999Z'),
+                    (2, '2262-04-05T22:00:00.000000000Z'),
+                    (3, '2262-04-05T23:00:00.000000000Z'),
+                    (4, '2262-04-06T00:00:30.000000000Z'),
+                    (5, '2262-04-06T21:59:59.999999999Z'),
+                    (6, '2262-04-06T22:59:59.999999999Z'),
+                    (7, '2262-04-06T23:00:00.000000000Z'),
+                    (8, '2262-04-07T00:00:30.000000000Z')
+                    """);
+
+            final String expectedLondon = """
+                    id\tts
+                    3\t2262-04-05T23:00:00.000000000Z
+                    4\t2262-04-06T00:00:30.000000000Z
+                    5\t2262-04-06T21:59:59.999999999Z
+                    6\t2262-04-06T22:59:59.999999999Z
+                    """;
+            final String expectedCeuta = """
+                    id\tts
+                    2\t2262-04-05T22:00:00.000000000Z
+                    3\t2262-04-05T23:00:00.000000000Z
+                    4\t2262-04-06T00:00:30.000000000Z
+                    5\t2262-04-06T21:59:59.999999999Z
+                    """;
+
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '2262-04-06@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE to_timezone(ts, 'Europe/London') IN '2262-04-06'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '2262-04-06@Africa/Ceuta'")
+                            .noLeakCheck()
+                            .returns(expectedCeuta);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE to_timezone(ts, 'Africa/Ceuta') IN '2262-04-06'")
+                            .noLeakCheck()
+                            .returns(expectedCeuta);
+
+                    setCurrentMicros(Micros.toMicros(2262, 4, 6, 12, 0));
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '$today@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+
+                    setCurrentMicros(Micros.toMicros(2026, 4, 6, 12, 0));
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '$today + 236y@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                }
+
+                // Designated TIMESTAMP_NS table holding only 2024 rows: NOT IN with a 2262-04-06 date
+                // must not invert a negative hi back to 1678 and un-exclude 2024-06-01.
+                execute("CREATE TABLE t_valid (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t_valid VALUES
+                        (1, '2024-05-31T12:00:00.000000000Z'),
+                        (2, '2024-06-01T12:00:00.000000000Z'),
+                        (3, '2024-06-02T12:00:00.000000000Z')
+                        """);
+                final String expectedNotIn = """
+                        id\tts
+                        1\t2024-05-31T12:00:00.000000000Z
+                        3\t2024-06-02T12:00:00.000000000Z
+                        """;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery("SELECT id, ts FROM t_valid WHERE ts NOT IN '[2024-06-01, 2262-04-06]@Europe/London'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns(expectedNotIn);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableIntervalOnDesignatedTimestampFollowsClock() throws Exception {
         // The interval scan takes an IN on the designated timestamp from an AND chain, and has
         // resolved date variables on every run since #6780. Under OR, the IN stays in the filter,
