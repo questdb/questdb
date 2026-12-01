@@ -59,8 +59,9 @@ public class PostingSealPurgeLogBackoffTest extends AbstractCairoTest {
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
-        // a batch of one page of log rows and one more entry fits in the purge queue
-        staticOverrides.setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_QUEUE_CAPACITY, 4096);
+        // a batch of one page of log rows and one more entry fits in the purge queue: 513 entries at a page of
+        // 4 KiB, 8_193 at the 64 KiB page of Windows
+        staticOverrides.setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_QUEUE_CAPACITY, 16_384);
         AbstractCairoTest.setUpStatic();
     }
 
