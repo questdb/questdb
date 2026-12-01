@@ -283,7 +283,7 @@ public class QwpEgressQueryTimeoutTest extends AbstractReusedServerQwpEgressTest
         });
     }
 
-    private static void assertBusyWriterWaitIgnoresClientTimeout(long clientTimeoutMs) throws Exception {
+    private void assertBusyWriterWaitIgnoresClientTimeout(long clientTimeoutMs) throws Exception {
         // ALTER on a table whose writer someone else holds queues behind it.
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
