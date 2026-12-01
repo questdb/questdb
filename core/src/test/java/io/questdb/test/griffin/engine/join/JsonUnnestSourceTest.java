@@ -37,6 +37,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LimitedMemoryTracker;
@@ -45,9 +46,10 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * JsonUnnestSource.init() returns no element for a document that opens with an empty array, '[' and ']' with only
- * JSON whitespace before and between them, without a native parse: a negative LIMIT ahead of UNNEST reads back
- * through every empty array, see UnnestRecordCursorFactory.getFanOut(). Every other document goes to simdjson.
+ * JsonUnnestSource.init() and count() return no element without a native parse or memory reservation
+ * when a document has no array elements: after an optional single leading UTF-8 BOM and JSON whitespace,
+ * the document ends, does not begin with '[', or opens with '[' followed only by JSON whitespace (and
+ * optional ']'). Every other document goes to simdjson.
  */
 public class JsonUnnestSourceTest extends AbstractCairoTest {
 
@@ -215,38 +217,51 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDocumentsThatDoNotOpenWithEmptyArrayGoToSimdjson() throws Exception {
+    public void testDocumentsThatNeedNativeParseGoToSimdjson() throws Exception {
         assertMemoryLeak(() -> {
             final DocumentFunction document = new DocumentFunction();
-            try (JsonUnnestSource source = newSource(document)) {
+            try (
+                    JsonUnnestSource source = newSource(document);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document)
+            ) {
                 long parseCount = 0;
-                // JSON whitespace around the elements
-                Assert.assertEquals(2, init(source, document, "[1, 2]"));
-                Assert.assertEquals(++parseCount, source.getNativeParseCount());
-                Assert.assertEquals(2, source.getInt(0, 1));
-                Assert.assertEquals(1, init(source, document, " \t\n\r[ \t\n\r3 \t\n\r] \t\n\r"));
-                Assert.assertEquals(++parseCount, source.getNativeParseCount());
-                Assert.assertEquals(3, source.getInt(0, 0));
-                // simdjson skips a UTF-8 BOM, the check does not
-                Assert.assertEquals(3, init(source, document, "\uFEFF[4, 5, 6]"));
-                Assert.assertEquals(++parseCount, source.getNativeParseCount());
-                Assert.assertEquals(6, source.getInt(0, 2));
-                Assert.assertEquals(0, init(source, document, "\uFEFF[]"));
-                Assert.assertEquals(++parseCount, source.getNativeParseCount());
-                // JSON counts no other character as whitespace
+                long countOnlyParses = 0;
+                // JSON whitespace around the elements, including crossing the 6-byte inlined prefix boundary
+                final String[][] validArrays = {
+                        {"[1, 2]", "2", "1", "2"},
+                        {" \t\n\r[ \t\n\r3 \t\n\r] \t\n\r", "1", "0", "3"},
+                        {"      [7]", "1", "0", "7"},
+                        {"[     8]", "1", "0", "8"},
+                        {"[      9]", "1", "0", "9"},
+                        // single leading UTF-8 BOM is stripped by simdjson before JSON whitespace
+                        {"\uFEFF[4, 5, 6]", "3", "2", "6"},
+                        {"\uFEFF \t\n\r[4, 5, 6]", "3", "2", "6"},
+                        {"\uFEFF   [11]", "1", "0", "11"}
+                };
+                for (String[] tc : validArrays) {
+                    final String doc = tc[0];
+                    final int expectedLen = Integer.parseInt(tc[1]);
+                    final int checkIdx = Integer.parseInt(tc[2]);
+                    final int expectedVal = Integer.parseInt(tc[3]);
+                    Assert.assertEquals(doc, expectedLen, init(source, document, doc));
+                    Assert.assertEquals(doc, ++parseCount, source.getNativeParseCount());
+                    Assert.assertEquals(doc, expectedVal, source.getInt(0, checkIdx));
+                    Assert.assertEquals(doc, expectedLen, countOnly.count(null));
+                    Assert.assertEquals(doc, ++countOnlyParses, countOnly.getNativeParseCount());
+                }
+                // JSON counts no other character as whitespace inside an open array
                 final String[] notWhitespace = {"\u000b", "\f", "\u00a0", "\u0000", "\u2028", "x"};
                 for (String c : notWhitespace) {
                     init(source, document, "[" + c + "]");
                     Assert.assertEquals(++parseCount, source.getNativeParseCount());
-                    init(source, document, c + "[]");
-                    Assert.assertEquals(++parseCount, source.getNativeParseCount());
+                    countOnly.count(null);
+                    Assert.assertEquals(++countOnlyParses, countOnly.getNativeParseCount());
                 }
-                // documents that unnest into no element but open with no empty array
-                final String[] noElement = {"[", "[ ", "]", "   ", "{}", "null", "1", "\"[]\"", "not json"};
-                for (String doc : noElement) {
-                    Assert.assertEquals(doc, 0, init(source, document, doc));
-                    Assert.assertEquals(doc, ++parseCount, source.getNativeParseCount());
-                }
+                // Truncated non-empty array still goes to simdjson and yields 0 elements
+                Assert.assertEquals(0, init(source, document, "[1, 2"));
+                Assert.assertEquals(++parseCount, source.getNativeParseCount());
+                Assert.assertEquals(0, countOnly.count(null));
+                Assert.assertEquals(++countOnlyParses, countOnly.getNativeParseCount());
                 // more elements than the results buffer holds parse twice, the second time into a larger buffer
                 final StringBuilder sb = new StringBuilder("[");
                 for (int i = 0; i < 40; i++) {
@@ -261,16 +276,25 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDocumentsThatOpenWithEmptyArrayNeedNoParse() throws Exception {
+    public void testDocumentsWithNoArrayElementsNeedNoParse() throws Exception {
         assertMemoryLeak(() -> {
             final DocumentFunction document = new DocumentFunction();
-            try (JsonUnnestSource source = newSource(document)) {
-                // simdjson counts no element in an empty array, whatever follows it, or rejects the document
-                final String[] emptyArrays = {
+            try (
+                    JsonUnnestSource source = newSource(document);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document)
+            ) {
+                // simdjson returns 0 elements for empty arrays (whatever follows ']'), unclosed '[',
+                // non-array JSON values, BOM-prefixed empty arrays/non-arrays, whitespace before BOM,
+                // double BOM, and non-JSON leading characters.
+                final String[] noElements = {
                         "[]",
                         "[ ]",
                         " \t\n\r[ \t\n\r] \t\n\r",
                         "[" + " ".repeat(1_000) + "]",
+                        "     []",
+                        "      []",
+                        "[     ]",
+                        "[      ]",
                         "[]x",
                         "[] [1, 2]",
                         "[][1]",
@@ -280,23 +304,154 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
                         "[] \"open string",
                         "[]\uD83D\uDE00",
                         "[]" + "[".repeat(10_000),
-                        "[]" + "1".repeat(10_000)
+                        "[]" + "1".repeat(10_000),
+                        "[",
+                        "[ ",
+                        "[     ",
+                        "[      ",
+                        "]",
+                        " ",
+                        "   ",
+                        "      ",
+                        "       ",
+                        "{}",
+                        "{\"v\": 1}",
+                        " \t\n\r{\"v\": 1} ",
+                        "     {}",
+                        "      {}",
+                        "null",
+                        "true",
+                        "false",
+                        "1",
+                        "\"[]\"",
+                        "not json",
+                        "\uFEFF",
+                        "\uFEFF   ",
+                        "\uFEFF[",
+                        "\uFEFF[]",
+                        "\uFEFF \t\n\r[ \t\n\r] \t\n\r",
+                        "\uFEFF   []",
+                        "\uFEFF{}",
+                        "\uFEFF{\"v\": 1}",
+                        "\uFEFF   {}",
+                        // whitespace before BOM or duplicate BOM is rejected by simdjson (not stripped)
+                        " \uFEFF[1, 2]",
+                        "\uFEFF\uFEFF[1, 2]",
+                        // non-JSON whitespace before '[' is rejected by simdjson
+                        "\u000b[]",
+                        "\f[]",
+                        "\u00a0[]",
+                        "\u0000[]",
+                        "\u2028[]",
+                        "x[]",
+                        "\u000b[1, 2]",
+                        "\f[1, 2]",
+                        "\u00a0[1, 2]",
+                        "\u0000[1, 2]",
+                        "\u2028[1, 2]"
                 };
-                for (String doc : emptyArrays) {
-                    // a document with elements first, so that the empty array has to reset the source
+                for (String doc : noElements) {
+                    // a document with elements first, so that the skipped doc has to reset the source
                     Assert.assertEquals(1, init(source, document, "[7]"));
                     Assert.assertEquals(7, source.getInt(0, 0));
                     final long parseCount = source.getNativeParseCount();
+                    final long countOnlyParses = countOnly.getNativeParseCount();
                     Assert.assertEquals(doc, 0, init(source, document, doc));
                     Assert.assertEquals(doc, parseCount, source.getNativeParseCount());
-                    Assert.assertEquals(Numbers.INT_NULL, source.getInt(0, 0));
+                    Assert.assertEquals(doc, Numbers.INT_NULL, source.getInt(0, 0));
+                    Assert.assertEquals(doc, 0, countOnly.count(null));
+                    Assert.assertEquals(doc, countOnlyParses, countOnly.getNativeParseCount());
+                }
+                // Raw truncated UTF-8 BOM bytes (0xEF 0xBB '[') must not skip as BOM and must not parse
+                try (DirectUtf8Sink rawTruncatedBom = new DirectUtf8Sink(16)) {
+                    rawTruncatedBom.put((byte) 0xEF);
+                    rawTruncatedBom.put((byte) 0xBB);
+                    rawTruncatedBom.put('[');
+                    rawTruncatedBom.put('1');
+                    rawTruncatedBom.put(']');
+                    document.value = rawTruncatedBom;
+                    final long parseCount = source.getNativeParseCount();
+                    final long countOnlyParses = countOnly.getNativeParseCount();
+                    Assert.assertEquals(0, source.init(null));
+                    Assert.assertEquals(parseCount, source.getNativeParseCount());
+                    Assert.assertEquals(0, countOnly.count(null));
+                    Assert.assertEquals(countOnlyParses, countOnly.getNativeParseCount());
                 }
                 // NULL and an empty document take no parse either
                 final long parseCount = source.getNativeParseCount();
+                final long countOnlyParses = countOnly.getNativeParseCount();
                 document.value = null;
                 Assert.assertEquals(0, source.init(null));
+                Assert.assertEquals(0, countOnly.count(null));
                 Assert.assertEquals(0, init(source, document, ""));
+                Assert.assertEquals(0, countOnly.count(null));
                 Assert.assertEquals(parseCount, source.getNativeParseCount());
+                Assert.assertEquals(countOnlyParses, countOnly.getNativeParseCount());
+            }
+        });
+    }
+
+    @Test
+    public void testLargeNonArrayObjectSkipsNativeParseAndMemoryTracker() throws Exception {
+        assertMemoryLeak(() -> {
+            final int payloadSize = 1024 * 1024;
+            final StringBuilder obj = new StringBuilder(payloadSize);
+            obj.append("{\"k\":\"");
+            for (int i = 0, n = payloadSize - 8; i < n; i++) {
+                obj.append('a');
+            }
+            obj.append("\"}");
+
+            final DocumentFunction document = new DocumentFunction();
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 * 1024L);
+                    DirectUtf8Sink paddedObj = new DirectUtf8Sink(obj.length() + SimdJsonParser.SIMDJSON_PADDING);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                    JsonUnnestSource full = newSource(document)
+            ) {
+                paddedObj.put(obj);
+                countOnly.setMemoryTracker(tracker);
+                full.setMemoryTracker(tracker);
+
+                // Both unpadded Utf8String and padded DirectUtf8Sequence 1 MiB objects must skip
+                // simdjson and reserve 0 bytes under a 64 KiB budget (far below 5 * 1 MiB + 64).
+                for (Utf8Sequence seq : new Utf8Sequence[]{new Utf8String(obj.toString()), paddedObj}) {
+                    document.value = seq;
+                    Assert.assertEquals(0, countOnly.count(null));
+                    Assert.assertEquals(0, countOnly.getNativeParseCount());
+                    Assert.assertEquals(0, tracker.getUsed());
+
+                    Assert.assertEquals(0, full.init(null));
+                    Assert.assertEquals(0, full.getNativeParseCount());
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+
+                // Out-of-line Utf8SplitString resolves from the 6-byte inlined prefix without
+                // dereferencing dataLo (here dataLo points to a different buffer than prefixLo).
+                try (
+                        DirectUtf8Sink prefixBuf = new DirectUtf8Sink(16);
+                        DirectUtf8Sink decoyDataBuf = new DirectUtf8Sink(32)
+                ) {
+                    prefixBuf.put("{\"k\":\"ab");
+                    decoyDataBuf.put("[1,2,3,4,5,6,7,8]");
+                    final Utf8SplitString split = new Utf8SplitString();
+                    split.of(prefixBuf.ptr(), decoyDataBuf.ptr(), decoyDataBuf.ptr() + decoyDataBuf.size(), decoyDataBuf.size(), true);
+                    document.value = split;
+                    Assert.assertEquals(0, countOnly.count(null));
+                    Assert.assertEquals(0, countOnly.getNativeParseCount());
+                    Assert.assertEquals(0, full.init(null));
+                    Assert.assertEquals(0, full.getNativeParseCount());
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+
+                // A subsequent small valid array still parses normally within the 64 KiB budget.
+                document.value = new Utf8String("[42]");
+                Assert.assertEquals(1, countOnly.count(null));
+                Assert.assertEquals(1, full.init(null));
+                Assert.assertEquals(42, full.getInt(0, 0));
+                countOnly.clear();
+                full.clear();
+                Assert.assertEquals(0, tracker.getUsed());
             }
         });
     }

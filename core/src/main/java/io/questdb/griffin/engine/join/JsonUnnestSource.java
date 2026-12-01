@@ -27,6 +27,8 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlUtil;
@@ -50,7 +52,6 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
-import io.questdb.cairo.TableUtils;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -94,6 +95,8 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     static final int COLUMN_RESULT_TYPE_OFFSET = 12;
     static final int COLUMN_RESULT_VALUE_OFFSET = 0;
     private static final int INITIAL_BULK_RESULTS_CAPACITY = 16;
+    // UTF-8 BOM (0xEF, 0xBB, 0xBF) packed in little-endian byte order to match zeroPaddedSixPrefix().
+    private static final long UTF8_BOM_LE = 0xBF_BB_EFL;
     private final int columnCount;
     private final DirectUtf8Sink[] columnNameSinks;
     private final ObjList<CharSequence> columnNames;
@@ -261,7 +264,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         this.jsonSeq = null;
         this.currentElementCount = 0;
         Utf8Sequence json = function.getVarcharA(baseRecord);
-        if (json == null || json.size() == 0 || opensWithEmptyArray(json)) {
+        if (json == null || json.size() == 0 || hasNoArrayElements(json)) {
             return 0;
         }
         initPaddedJson(json);
@@ -436,7 +439,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         this.jsonSeq = null;
         this.currentElementCount = 0;
         Utf8Sequence json = function.getVarcharA(baseRecord);
-        if (json == null || json.size() == 0 || opensWithEmptyArray(json)) {
+        if (json == null || json.size() == 0 || hasNoArrayElements(json)) {
             return 0;
         }
         initPaddedJson(json);
@@ -522,27 +525,42 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         }
     }
 
-    // Returns true when the document opens with an empty array: '[' and ']' with only JSON whitespace before
-    // and between them. queryAndExtractArray() returns no element for such a document, whatever follows the
-    // ']': simdjson counts no element in the empty array, or rejects the document for its trailing content,
-    // which returns no element either. init() skips the native parse for such a document: a negative LIMIT
-    // ahead of UNNEST reads back through every empty array, see UnnestRecordCursorFactory.getFanOut(), and
-    // the parse costs many times this check. A document that opens with a UTF-8 BOM fails the check, and
-    // simdjson, which skips the BOM, parses it.
-    private static boolean opensWithEmptyArray(Utf8Sequence json) {
+    private static byte byteAt(Utf8Sequence json, long prefix, int i) {
+        return i < VarcharTypeDriver.VARCHAR_INLINED_PREFIX_BYTES
+                ? (byte) (prefix >>> (i << 3))
+                : json.byteAt(i);
+    }
+
+    // Returns true when queryAndExtractArray()/countArrayElements() is guaranteed to return no element:
+    // after an optional single leading UTF-8 BOM (0xEF 0xBB 0xBF, which simdjson removes once at byte 0)
+    // and JSON whitespace, the document either ends, does not begin with '[', or opens with '[' followed
+    // only by JSON whitespace (and optional ']', whatever follows the ']': simdjson counts no element in
+    // the empty array or rejects the document for trailing content, returning 0 either way).
+    // Both init() and count() skip the native parse and memory reservation for such documents: a negative
+    // LIMIT ahead of UNNEST scans backward through array-free stretches (see
+    // UnnestRecordCursorFactory.getFanOut()), and simdjson would otherwise reserve 5 * |doc| + 64 bytes
+    // and run Stage 1 across the entire payload before rejecting a non-array root token.
+    // Reading up to the first 6 bytes through zeroPaddedSixPrefix() resolves out-of-line native VARCHAR
+    // columns (Utf8SplitString) directly from the auxiliary vector without paging in the .d data file.
+    private static boolean hasNoArrayElements(Utf8Sequence json) {
         final int size = json.size();
-        int i = skipJsonWhitespace(json, 0, size);
-        if (i == size || json.byteAt(i) != '[') {
-            return false;
+        final long prefix = json.zeroPaddedSixPrefix();
+        int i = 0;
+        if (size >= 3 && (prefix & 0xFF_FF_FFL) == UTF8_BOM_LE) {
+            i = 3;
         }
-        i = skipJsonWhitespace(json, i + 1, size);
-        return i < size && json.byteAt(i) == ']';
+        i = skipJsonWhitespace(json, prefix, i, size);
+        if (i == size || byteAt(json, prefix, i) != '[') {
+            return true;
+        }
+        i = skipJsonWhitespace(json, prefix, i + 1, size);
+        return i == size || byteAt(json, prefix, i) == ']';
     }
 
     // the JSON whitespace that simdjson skips between tokens: space, tab, line feed and carriage return
-    private static int skipJsonWhitespace(Utf8Sequence json, int i, int size) {
+    private static int skipJsonWhitespace(Utf8Sequence json, long prefix, int i, int size) {
         for (; i < size; i++) {
-            final byte b = json.byteAt(i);
+            final byte b = byteAt(json, prefix, i);
             if (b != ' ' && b != '\n' && b != '\r' && b != '\t') {
                 break;
             }

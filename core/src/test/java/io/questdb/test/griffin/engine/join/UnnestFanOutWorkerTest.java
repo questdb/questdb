@@ -958,6 +958,119 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonNonArrayLargeObjectsUnderMemoryLimit() throws Exception {
+        withPool(context -> {
+            final Utf8String obj128KiB = new Utf8String(makeJsonObjectOfSize(128 * 1024));
+            final Utf8String obj1MiB = new Utf8String(makeJsonObjectOfSize(1024 * 1024));
+
+            execute("CREATE TABLE tobj (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("tobj");
+            final long baseDay = 1_704_067_200_000_000L;
+            try (TableWriter writer = engine.getWriter(token, "test-large-json-obj")) {
+                final TableWriter.Row r1 = writer.newRow(baseDay);
+                r1.putInt(0, 1);
+                r1.putVarchar(1, new Utf8String("[42]"));
+                r1.append();
+
+                final TableWriter.Row r2 = writer.newRow(baseDay + 1_000L);
+                r2.putInt(0, 2);
+                r2.putVarchar(1, new Utf8String("\uFEFF[99]"));
+                r2.append();
+
+                // Partitions 1..15 hold 128 KiB objects (4 workers * 5 * 128 KiB > 2 MiB if parsed);
+                // partition 15 also holds a 1 MiB object (5 * 1 MiB > 2 MiB even on 1 worker if parsed).
+                // Keeping 2 rows per partition ensures Parquet frame decode stays well under the 2 MiB limit.
+                for (int p = 1; p < 16; p++) {
+                    final long dayTs = baseDay + p * 86_400_000_000L;
+                    for (int r = 0; r < 2; r++) {
+                        final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                        row.putInt(0, p * 10 + r + 1);
+                        row.putVarchar(1, obj128KiB);
+                        row.append();
+                    }
+                    if (p == 15) {
+                        final TableWriter.Row bigRow = writer.newRow(dayTs + 100_000L);
+                        bigRow.putInt(0, 1_000);
+                        bigRow.putVarchar(1, obj1MiB);
+                        bigRow.append();
+                    }
+                }
+                writer.commit();
+            }
+
+            // Control table with a 1 MiB valid JSON array that must still trip the 2 MiB query memory limit.
+            final StringBuilder arr1MiB = new StringBuilder(1024 * 1024 + 64);
+            arr1MiB.append('[');
+            while (arr1MiB.length() < 1024 * 1024) {
+                if (arr1MiB.length() > 1) {
+                    arr1MiB.append(',');
+                }
+                arr1MiB.append('1');
+            }
+            arr1MiB.append(']');
+            execute("CREATE TABLE tarr (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("tarr"), "test-large-json-arr")) {
+                final TableWriter.Row row = writer.newRow(baseDay);
+                row.putInt(0, 1);
+                row.putVarchar(1, new Utf8String(arr1MiB.toString()));
+                row.append();
+                writer.commit();
+            }
+
+            final String plainSql = "SELECT t.x, u.v FROM tobj t, UNNEST(t.j COLUMNS(v INT)) u";
+            final String allObjPlainSql = plainSql + " WHERE t.x > 10";
+            final String negLimitSql = plainSql + " WHERE t.x > 0 LIMIT -10";
+            final String allObjNegLimitSql = plainSql + " WHERE t.x > 10 LIMIT -10";
+            final String expectedHeader = "x\tv\n";
+            final String expectedRows = expectedHeader + "1\t42\n2\t99\n";
+
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+            try {
+                // Positive control: a 1 MiB JSON array trips the active 2 MiB per-query limit.
+                try (
+                        RecordCursorFactory factory = select("SELECT t.x, u.v FROM tarr t, UNNEST(t.j COLUMNS(v INT)) u", context);
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected query memory limit exceeded for 1 MiB JSON array");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    context.setJitMode(jitMode);
+                    assertRows(context, plainSql, expectedRows);
+                    assertRows(context, allObjPlainSql, expectedHeader);
+
+                    for (String[] tc : new String[][]{{negLimitSql, expectedRows}, {allObjNegLimitSql, expectedHeader}}) {
+                        try (RecordCursorFactory factory = select(tc[0], context)) {
+                            final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                            Assert.assertNotNull(fanOut);
+                            assertGatedFactoryRows(factory, context, tc[1]);
+                            Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                            Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        }
+                    }
+                }
+
+                // Also verify Parquet partitions (VarcharSlice with tailPadding == 0): converting
+                // 4 partitions keeps total Parquet row-group decode memory (<= 768 KiB) well below
+                // the 2 MiB limit regardless of how many frames workers cache concurrently.
+                execute("ALTER TABLE tobj CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'");
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertRows(context, plainSql, expectedRows);
+                assertGatedRows(context, negLimitSql, expectedRows);
+                assertGatedRows(context, allObjNegLimitSql, expectedHeader);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
     public void testJsonRows() throws Exception {
         // Rows 1 to 5 hold an element each, and the rest of the 2_000 rows empty arrays, which the read reads
         // back through: the read counts the rows of each frame from its last row, every row of the 19 frames
@@ -1238,6 +1351,18 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
             current = current instanceof UnnestRecordCursorFactory unnest ? unnest.getUnnestBaseFactory() : current.getBaseFactory();
         }
         throw new AssertionError("no parallel filter");
+    }
+
+    private static String makeJsonObjectOfSize(int totalBytes) {
+        final String prefix = "{\"k\":\"";
+        final String suffix = "\"}";
+        final StringBuilder sb = new StringBuilder(totalBytes);
+        sb.append(prefix);
+        for (int i = 0, n = Math.max(0, totalBytes - prefix.length() - suffix.length()); i < n; i++) {
+            sb.append((char) ('a' + (i % 26)));
+        }
+        sb.append(suffix);
+        return sb.toString();
     }
 
     private static SqlExecutionContextImpl newContext() {
