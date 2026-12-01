@@ -304,6 +304,82 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropPartitionRemovesSealedRemotelyServedPartition() throws Exception {
+        // An Enterprise storage policy's DROP REMOTE removes a cold view partition, which is read-only and remotely
+        // served, with ALTER MATERIALIZED VIEW ... DROP PARTITION. The drop removes it, and the view stays valid. A
+        // view chained on it keeps its row of the dropped day, as a view keeps the rows of a dropped base partition,
+        // and stays valid. A RANGE refresh then recomputes the day from the base, late rows the seal kept out
+        // included, into a writable partition, and the chained view follows: the repair path of a sealed day.
+        assertMemoryLeak(() -> {
+            // A fixed clock keeps the views' refresh timestamps, and so their status, deterministic.
+            currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
+            createBaseAndView();
+            execute("CREATE MATERIALIZED VIEW price_1d AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+            drainParentAndChild();
+            seal("price_1h", "2024-01-01");
+            applyPartitionEvent("price_1h", REMOTE_SWITCH_TXN_TYPE, "2024-01-01");
+            assertQuery("SELECT name, readOnly, isParquet, isRemotelyServed FROM table_partitions('price_1h') ORDER BY name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            name\treadOnly\tisParquet\tisRemotelyServed
+                            2024-01-01\ttrue\ttrue\ttrue
+                            2024-01-02\tfalse\tfalse\tfalse
+                            2024-01-03\tfalse\tfalse\tfalse
+                            2024-01-04\tfalse\tfalse\tfalse
+                            """);
+            // the seal keeps the late row out of both views
+            execute("INSERT INTO base VALUES ('a', 11.0, '2024-01-01T00:20:00.000000Z')");
+            drainParentAndChild();
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertViewRows("price_1d", FOUR_DAYS);
+
+            execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-01'");
+            drainParentAndChild();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-02\tfalse
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    """);
+            assertViewRows("price_1d", FOUR_DAYS);
+            assertViewValid("price_1h");
+            assertViewValid("price_1d");
+            assertViewCaughtUp("price_1h");
+            assertViewCaughtUp("price_1d");
+
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00' TO '2024-01-01T23:59'");
+            drainParentAndChild();
+            final String repaired = """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """;
+            assertViewRows("price_1h", repaired);
+            assertQuery("SELECT name, readOnly, isParquet, isRemotelyServed FROM table_partitions('price_1h') WHERE name = '2024-01-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            name\treadOnly\tisParquet\tisRemotelyServed
+                            2024-01-01\tfalse\tfalse\tfalse
+                            """);
+            assertViewRows("price_1d", repaired);
+            assertSqlEquals("price_1d ORDER BY ts, sym", "(SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) ORDER BY ts, sym");
+            assertViewValid("price_1h");
+            assertViewValid("price_1d");
+        });
+    }
+
+    @Test
     public void testFullRefreshKeepsSealedPartition() throws Exception {
         // The base drops the days 2024-01-01 and 2024-01-02, and the view keeps their rows. The view's 2024-01-01 is
         // sealed. A full refresh does not truncate the view: it keeps the sealed day, recomputes the rest from the

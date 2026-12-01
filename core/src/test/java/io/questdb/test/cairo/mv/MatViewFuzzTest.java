@@ -36,6 +36,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
@@ -48,6 +49,8 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
+import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
@@ -66,6 +69,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
@@ -144,6 +148,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     private static final long OPS_DAY_LO = 1_704_067_200_000_000L;
     // The share of the generic fuzzers' data commits that replace a range of the base, see setFuzzParams().
     private static final double REPLACE_INSERT_PROB = 0.1;
+    // A WAL event type of a downstream distribution, see WalTxnType. The engine's handler makes the view partition at
+    // its payload read-only, as Enterprise's PARTITION_SEAL does, see applySeal().
+    private static final byte SEAL_TXN_TYPE = 64;
     // the aggregates of the ALTER ... AS SQLs of testAggregatingViewAlterAs(), see AggregatingSql.aggregate
     private static final String[] AGGREGATES = {"sum", "max", "min"};
     // the length of the hour of a timestamp as the rows print it, "2024-01-01T05"
@@ -173,6 +180,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // The real state store, with the hook that testViewAndBaseOperations' reload of the base arms, see
         // applyOperationsFuzzWalWithEarlyRangeTask().
         engineFactory = conf -> new CairoEngine(conf) {
+            @Override
+            public WalTxnTypeHandler getWalTxnTypeHandler() {
+                return MatViewFuzzTest::applySeal;
+            }
+
             @Override
             protected MatViewStateStore createMatViewStateStore() {
                 return getConfiguration().isMatViewEnabled() ? new MatViewRangeTaskSeamStateStore(this) : super.createMatViewStateStore();
@@ -214,7 +226,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
         final Rnd rnd = generateRandom(LOG);
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, true, false, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
+        testMvFuzz(rnd, ViewPartitions.PARQUET_CONVERSION, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
     }
 
     @Test
@@ -228,7 +240,21 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
         final Rnd rnd = generateRandom(LOG);
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, false, true, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
+        testMvFuzz(rnd, ViewPartitions.FORMAT_PARQUET, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
+    }
+
+    @Test
+    public void test2LevelDependencyViewSealedPartitions() throws Exception {
+        // As test2LevelDependencyView(), with partitions of both views sealed between batches, so that the child's
+        // refresh reads the parent's sealed partitions, which keep rows the base no longer gives.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final String mv2Name = testName.getMethodName() + "_mv2";
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by 1h";
+        final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
+        final Rnd rnd = generateRandom(LOG);
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, ViewPartitions.SEALED, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
     }
 
     @Test
@@ -852,7 +878,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int mins = 1 + rnd.nextInt(300);
         final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, false, true, tableName, start, start, mvName, viewSql);
+        testMvFuzz(rnd, ViewPartitions.FORMAT_PARQUET, tableName, start, start, mvName, viewSql);
     }
 
     @Test
@@ -865,7 +891,22 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int mins = 1 + rnd.nextInt(300);
         final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, true, false, tableName, start, start, mvName, viewSql);
+        testMvFuzz(rnd, ViewPartitions.PARQUET_CONVERSION, tableName, start, start, mvName, viewSql);
+    }
+
+    @Test
+    public void testOneViewSealedPartitions() throws Exception {
+        // As testOneView(), with view partitions sealed between batches, as an Enterprise storage policy seals them,
+        // so that the late rows of the later batches reach sealed partitions. The view keeps the rows of a sealed
+        // partition as they were when the seal applied, and matches its SQL everywhere else, the buckets that start
+        // before a sealed partition and reach into it included.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final Rnd rnd = generateRandom(LOG);
+        final int mins = 1 + rnd.nextInt(300);
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, ViewPartitions.SEALED, tableName, start, start, mvName, viewSql);
     }
 
     @Test
@@ -2006,6 +2047,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             LongList removedRanges,
             LongList emptiedPartitions
     ) throws SqlException {
+        assertViewMatchesBase(compiler, viewSql, viewName, removedRanges, emptiedPartitions, null);
+    }
+
+    // As above, and with sealed, the view keeps the rows of its sealed partitions as they were when the seals applied,
+    // and its SQL decides only the rows outside them.
+    private static void assertViewMatchesBase(
+            SqlCompiler compiler,
+            String viewSql,
+            String viewName,
+            LongList removedRanges,
+            LongList emptiedPartitions,
+            @Nullable SealedViewPartitions sealed
+    ) throws SqlException {
         final TreeMap<Long, String> expected = readRowsByTimestamp(compiler, viewSql);
         final TreeMap<Long, String> actual = readRowsByTimestamp(compiler, viewName);
         final TableToken viewToken = engine.verifyTableName(viewName);
@@ -2016,18 +2070,41 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final long bucketWidth = ColumnType.getTimestampDriver(timestampType).fromMicros(maxBucketWidthMicros(viewToken));
         for (Map.Entry<Long, String> e : expected.entrySet()) {
             final long ts = e.getKey();
+            if (sealed != null && sealed.contains(ts)) {
+                continue;
+            }
             final String actualRow = actual.get(ts);
             if (!e.getValue().equals(actualRow) && !isStraddlingRemovedPartition(viewToken, removedRanges, emptiedPartitions, ts, ts + bucketWidth)) {
                 Assert.fail("view " + viewName + " differs from its SQL at a bucket the base holds [ts=" + ts
                         + ", expected=" + e.getValue() + ", actual=" + actualRow + ']');
             }
         }
+        final TreeMap<Long, String> sealedActual = new TreeMap<>();
         for (Map.Entry<Long, String> e : actual.entrySet()) {
             final long ts = e.getKey();
+            if (sealed != null && sealed.contains(ts)) {
+                sealedActual.put(ts, e.getValue());
+                continue;
+            }
             if (!expected.containsKey(ts) && !intersects(removedRanges, ts, ts + bucketWidth)) {
                 Assert.fail("view " + viewName + " holds a bucket that neither the base nor a removed range explains [ts="
                         + ts + ", row=" + e.getValue() + ']');
             }
+        }
+        if (sealed != null) {
+            Assert.assertEquals("view " + viewName + " changed rows in its sealed partitions", sealed.rows, sealedActual);
+            // where late base rows reached a sealed partition, its rows differ from what the view's SQL gives now
+            int staleCount = 0;
+            for (Map.Entry<Long, String> e : sealedActual.entrySet()) {
+                if (!e.getValue().equals(expected.get(e.getKey()))) {
+                    staleCount++;
+                }
+            }
+            LOG.info().$("view sealed partitions checked [view=").$(viewName)
+                    .$(", partitions=").$(sealed.ranges.size() / 2)
+                    .$(", rows=").$(sealedActual.size())
+                    .$(", staleRows=").$(staleCount)
+                    .I$();
         }
     }
 
@@ -2039,8 +2116,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             String viewName,
             BaseRowsReplay baseRowsReplay
     ) throws SqlException {
+        assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay, null);
+    }
+
+    // As above, with the view's sealed partitions, or null for a view that has none.
+    private static void assertViewMatchesBase(
+            SqlCompiler compiler,
+            String viewSql,
+            String viewName,
+            BaseRowsReplay baseRowsReplay,
+            @Nullable SealedViewPartitions sealed
+    ) throws SqlException {
         baseRowsReplay.assertBaseRows();
-        assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay.removedRanges, baseRowsReplay.emptiedPartitions);
+        assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay.removedRanges, baseRowsReplay.emptiedPartitions, sealed);
     }
 
     // Asserts that assertViewMatchesBase() rejects the 2024-01-01T12:00 bucket of the view "mv" of
@@ -3269,6 +3357,18 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
     }
 
+    // The engine's WalTxnTypeHandler: makes the partition at the event's timestamp read-only, and commits the change
+    // with the event's seqTxn, as Enterprise's PARTITION_SEAL does.
+    private static int applySeal(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
+        Assert.assertEquals(SEAL_TXN_TYPE, walTxnType);
+        final long partitionTimestamp = Unsafe.getLong(cursor.getUnknownInfo().getPayloadAddr());
+        final TxWriter txWriter = writer.getTxWriter();
+        txWriter.setPartitionReadOnlyByTimestamp(partitionTimestamp, true);
+        txWriter.bumpPartitionTableVersion();
+        writer.commitSeqTxn(seqTxn);
+        return 0;
+    }
+
     // Converts view partitions to Parquet, as a storage policy's TO PARQUET does: the partition nearest to hotTs,
     // which the later batches write around, and a third of the others. Later refreshes then write their replace
     // commits into Parquet partitions.
@@ -3295,6 +3395,106 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         LOG.info().$("converted view partition to parquet [view=").$(mvNamesAndSqls[i])
                                 .$(", partitionTs=").$(partitionTimestamp)
                                 .I$();
+                    }
+                }
+            }
+        }
+    }
+
+    // The start of a later batch of testMvFuzz(): within a day of hotTs.
+    private static long laterBatchLo(Rnd rnd, long hotTs) {
+        return hotTs - Micros.DAY_MICROS + rnd.nextLong(2 * Micros.DAY_MICROS);
+    }
+
+    // Seals view partitions, as an Enterprise storage policy seals the partitions it moved to cold storage. In each
+    // view, it seals the partition that holds batchLo, where the next batch starts, or the day after, which the batch
+    // often crosses into, so that late rows reach a sealed partition and the bucket that starts before it and reaches
+    // into it; the partition nearest to that day when the view has none there; and a quarter of the others. It
+    // converts half of them to Parquet first, as the policy converts a partition before it uploads and seals it. A
+    // seal is an event in the view's WAL, one per part of a split partition. Once the seals apply, the view's rows in
+    // the sealed partitions go to sealedPartitions: the WAL apply skips the rows a refresh writes there, so no later
+    // refresh changes them.
+    private static void sealViewPartitions(Rnd rnd, long batchLo, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws SqlException {
+        final LongList toSeal = new LongList();
+        final long sealTs = rnd.nextBoolean() ? batchLo : batchLo + Micros.DAY_MICROS;
+        for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
+            final String mvName = mvNamesAndSqls[i];
+            final SealedViewPartitions sealed = sealedPartitions.getQuick(i / 2);
+            final TimestampDriver.TimestampFloorMethod partitionFloor;
+            final TimestampDriver.TimestampCeilMethod partitionCeil;
+            toSeal.clear();
+            try (TableReader reader = engine.getReader(mvName)) {
+                final int timestampType = reader.getMetadata().getTimestampType();
+                partitionFloor = PartitionBy.getPartitionFloorMethod(timestampType, reader.getPartitionedBy());
+                partitionCeil = PartitionBy.getPartitionCeilMethod(timestampType, reader.getPartitionedBy());
+                Assert.assertNotNull(partitionFloor);
+                Assert.assertNotNull(partitionCeil);
+                final long viewSealTs = ColumnType.getTimestampDriver(timestampType).fromMicros(sealTs);
+                final LongList partitionTimestamps = new LongList();
+                int sealIndex = -1;
+                long sealDistance = Long.MAX_VALUE;
+                for (int p = 0, m = reader.getPartitionCount(); p < m; p++) {
+                    final long partitionTimestamp = partitionFloor.floor(reader.getPartitionTimestampByIndex(p));
+                    if (partitionTimestamps.size() == 0 || partitionTimestamps.getLast() != partitionTimestamp) {
+                        partitionTimestamps.add(partitionTimestamp);
+                        final long distance = partitionTimestamp <= viewSealTs && viewSealTs < partitionCeil.ceil(partitionTimestamp)
+                                ? 0
+                                : Math.abs(partitionTimestamp - viewSealTs);
+                        if (distance < sealDistance) {
+                            sealIndex = partitionTimestamps.size() - 1;
+                            sealDistance = distance;
+                        }
+                    }
+                }
+                for (int p = 0, m = partitionTimestamps.size(); p < m; p++) {
+                    final long partitionTimestamp = partitionTimestamps.getQuick(p);
+                    if (!sealed.contains(partitionTimestamp) && (p == sealIndex || rnd.nextInt(4) == 0)) {
+                        toSeal.add(partitionTimestamp);
+                    }
+                }
+            }
+            if (toSeal.size() == 0) {
+                continue;
+            }
+
+            for (int p = 0, m = toSeal.size(); p < m; p++) {
+                if (rnd.nextBoolean()) {
+                    try (TableWriter writer = getWriter(mvName)) {
+                        Assert.assertTrue(writer.convertPartitionNativeToParquet(toSeal.getQuick(p), null, Double.NaN));
+                    }
+                }
+            }
+            try (
+                    TableReader reader = engine.getReader(mvName);
+                    WalWriter walWriter = engine.getWalWriter(engine.verifyTableName(mvName))
+            ) {
+                for (int p = 0, m = reader.getPartitionCount(); p < m; p++) {
+                    final long partTimestamp = reader.getPartitionTimestampByIndex(p);
+                    if (toSeal.indexOf(partitionFloor.floor(partTimestamp)) > -1) {
+                        walWriter.appendCustomEvent(SEAL_TXN_TYPE, mem -> mem.putLong(partTimestamp));
+                    }
+                }
+            }
+            drainWalQueue();
+            assertNotSuspended(mvName);
+
+            final int rangesLo = sealed.ranges.size();
+            for (int p = 0, m = toSeal.size(); p < m; p++) {
+                final long partitionTimestamp = toSeal.getQuick(p);
+                sealed.ranges.add(partitionTimestamp, partitionCeil.ceil(partitionTimestamp));
+                LOG.info().$("sealed view partition [view=").$(mvName).$(", partitionTs=").$(partitionTimestamp).I$();
+            }
+            try (TableReader reader = engine.getReader(mvName)) {
+                for (int p = 0, m = reader.getPartitionCount(); p < m; p++) {
+                    if (toSeal.indexOf(partitionFloor.floor(reader.getPartitionTimestampByIndex(p))) > -1) {
+                        Assert.assertTrue(reader.getTxFile().isPartitionReadOnly(p));
+                    }
+                }
+            }
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (Map.Entry<Long, String> e : readRowsByTimestamp(compiler, mvName).entrySet()) {
+                    if (sealed.indexOf(e.getKey(), rangesLo) > -1) {
+                        Assert.assertNull(sealed.rows.put(e.getKey(), e.getValue()));
                     }
                 }
             }
@@ -4149,7 +4349,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
     // A later batch of testMvFuzz(): rows over up to 2 days starting within a day of hotTs.
     private ObjList<FuzzTransaction> generateLaterBatch(Rnd rnd, String baseTableName, long hotTs) {
-        final long lo = hotTs - Micros.DAY_MICROS + rnd.nextLong(2 * Micros.DAY_MICROS);
+        return generateLaterBatchFrom(rnd, baseTableName, laterBatchLo(rnd, hotTs));
+    }
+
+    // A later batch of testMvFuzz() that starts at lo, see laterBatchLo(): rows over up to 2 days.
+    private ObjList<FuzzTransaction> generateLaterBatchFrom(Rnd rnd, String baseTableName, long lo) {
         final long hi = lo + Micros.HOUR_MICROS + rnd.nextLong(2 * Micros.DAY_MICROS);
         return fuzzer.generateTransactions(baseTableName, rnd, lo, hi);
     }
@@ -4292,32 +4496,32 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     }
 
     private void testMvFuzz(Rnd rnd, String baseTableName, long start, long hotTs, String... mvNamesAndSqls) throws Exception {
-        testMvFuzz(rnd, false, false, baseTableName, start, hotTs, mvNamesAndSqls);
+        testMvFuzz(rnd, ViewPartitions.NATIVE, baseTableName, start, hotTs, mvNamesAndSqls);
     }
 
     // The first batch of transactions writes rows over 5 to 14 days from start. Later batches write rows
     // over up to 2 days starting within a day of hotTs, so their incremental refreshes start at various
-    // points around hotTs and revisit buckets that an earlier refresh has already written. With
-    // isParquetConversion, each later batch first converts view partitions to Parquet, see
-    // convertViewPartitionsToParquet(). With isFormatParquet, the views are created with FORMAT PARQUET, and
-    // every view partition must be Parquet at the end.
+    // points around hotTs and revisit buckets that an earlier refresh has already written. viewPartitions
+    // says what the run does to the views' partitions, see ViewPartitions.
     private void testMvFuzz(
             Rnd rnd,
-            boolean isParquetConversion,
-            boolean isFormatParquet,
+            ViewPartitions viewPartitions,
             String baseTableName,
             long start,
             long hotTs,
             String... mvNamesAndSqls
     ) throws Exception {
+        final boolean isFormatParquet = viewPartitions == ViewPartitions.FORMAT_PARQUET;
         assertMemoryLeak(() -> {
             fuzzer.createInitialTableWal(baseTableName, timestampTypes[rnd.nextInt(10) % 2]);
 
+            final ObjList<SealedViewPartitions> sealedPartitions = new ObjList<>();
             for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
                 final String mvName = mvNamesAndSqls[i];
                 final String mvSql = mvNamesAndSqls[i + 1];
                 final boolean deferred = rnd.nextBoolean();
                 createMatView(mvSql, mvName, deferred, isFormatParquet);
+                sealedPartitions.add(viewPartitions == ViewPartitions.SEALED ? new SealedViewPartitions() : null);
             }
 
             AtomicBoolean stop = new AtomicBoolean();
@@ -4337,10 +4541,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     } else {
                         // Let the refresh job catch up, so that the next batch gets refreshes of its own.
                         drainWalAndMatViewQueues();
-                        if (isParquetConversion) {
-                            convertViewPartitionsToParquet(rnd, hotTs, mvNamesAndSqls);
+                        switch (viewPartitions) {
+                            case PARQUET_CONVERSION -> {
+                                convertViewPartitionsToParquet(rnd, hotTs, mvNamesAndSqls);
+                                transactions = generateLaterBatch(rnd, baseTableName, hotTs);
+                            }
+                            case SEALED -> {
+                                // seals the partition where the batch starts or the day after, which its rows reach
+                                final long lo = laterBatchLo(rnd, hotTs);
+                                transactions = generateLaterBatchFrom(rnd, baseTableName, lo);
+                                sealViewPartitions(rnd, lo, sealedPartitions, mvNamesAndSqls);
+                            }
+                            default -> transactions = generateLaterBatch(rnd, baseTableName, hotTs);
                         }
-                        transactions = generateLaterBatch(rnd, baseTableName, hotTs);
                     }
                     baseRowsReplay.replay(transactions);
                     ObjList<ObjList<FuzzTransaction>> fuzzTransactions = new ObjList<>();
@@ -4369,7 +4582,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .returns("view_name\tinvalidation_reason\n");
-                    assertViewMatchesBase(compiler, mvSql, mvName, baseRowsReplay);
+                    assertViewMatchesBase(compiler, mvSql, mvName, baseRowsReplay, sealedPartitions.getQuick(i / 2));
                     if (isFormatParquet) {
                         // the view has partitions, and all of them are Parquet
                         assertQuery("select distinct isParquet from table_partitions('" + mvName + "')")
@@ -4578,5 +4791,40 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         String topTimestampColumn;
         // the level that shifts the timestamp or takes ts2, from 0 for the innermost SELECT, or -1
         int transformLevel;
+    }
+
+    // The partitions that testMvFuzz() sealed in a view, and the view's rows in them as they were when the seals
+    // applied, which no later refresh changes, see sealViewPartitions().
+    private static final class SealedViewPartitions {
+        // [lo, hi) of the sealed logical partitions, in the view's timestamp unit
+        final LongList ranges = new LongList();
+        // the view's rows in the ranges, by timestamp, as readRowsByTimestamp() prints them
+        final TreeMap<Long, String> rows = new TreeMap<>();
+
+        boolean contains(long ts) {
+            return indexOf(ts, 0) > -1;
+        }
+
+        // The index of the range from rangeIndex on that holds ts, or -1.
+        int indexOf(long ts, int rangeIndex) {
+            for (int i = rangeIndex, n = ranges.size(); i < n; i += 2) {
+                if (ranges.getQuick(i) <= ts && ts < ranges.getQuick(i + 1)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+    }
+
+    // What testMvFuzz() does to the views' partitions.
+    private enum ViewPartitions {
+        // nothing: the views have native partitions
+        NATIVE,
+        // the views are created with FORMAT PARQUET, so that every view partition is born in Parquet
+        FORMAT_PARQUET,
+        // each later batch first converts view partitions to Parquet, see convertViewPartitionsToParquet()
+        PARQUET_CONVERSION,
+        // each later batch first seals view partitions, see sealViewPartitions()
+        SEALED
     }
 }
