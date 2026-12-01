@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -37,6 +38,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -139,35 +141,33 @@ public class TestWorkerCloneFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNonDevFoldClosesDiscardedArgumentExactlyOnce() throws Exception {
+    public void testNonDevCompilationIsRejected() throws Exception {
+        // outside dev mode the factory builds nothing, armed or not, and leaves its arguments to the caller, which
+        // frees each once
         assertMemoryLeak(() -> {
-            final TrackingDoubleFunction discarded = new TrackingDoubleFunction(null);
-            final ObjList<Function> args = args(BooleanConstant.TRUE, discarded);
-            final Function result = new TestWorkerCloneFunctionFactory().newInstance(0, args, new IntList(), nonDevConfiguration(), null);
-            Assert.assertSame(BooleanConstant.TRUE, result);
-            Assert.assertNull(args.getQuick(1));
-            Assert.assertEquals(1, discarded.closeCount);
-            Misc.freeObjList(args);
-            Assert.assertEquals(1, discarded.closeCount);
-        });
-    }
-
-    @Test
-    public void testNonDevFoldPreservesThrowingCloseAsPrimary() throws Exception {
-        assertMemoryLeak(() -> {
-            final RuntimeException closeFailure = new RuntimeException("discarded close failure");
-            final TrackingDoubleFunction discarded = new TrackingDoubleFunction(closeFailure);
-            final ObjList<Function> args = args(BooleanConstant.TRUE, discarded);
-            try {
-                new TestWorkerCloneFunctionFactory().newInstance(0, args, new IntList(), nonDevConfiguration(), null);
-                Assert.fail("discarded close must fail");
-            } catch (RuntimeException e) {
-                Assert.assertSame(closeFailure, e);
+            assertQuery("SELECT test_worker_clone(x > 1, x::DOUBLE) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(7, "test_worker_clone runs in dev mode only");
+            for (boolean isArmed : new boolean[]{false, true}) {
+                final TrackingDoubleFunction value = new TrackingDoubleFunction();
+                final ObjList<Function> args = args(BooleanConstant.TRUE, value);
+                if (isArmed) {
+                    TestWorkerCloneFunctionFactory.arm(0);
+                }
+                try {
+                    new TestWorkerCloneFunctionFactory().newInstance(3, args, new IntList(), nonDevConfiguration(), null);
+                    Assert.fail("non-dev compilation must fail");
+                } catch (SqlException e) {
+                    Assert.assertEquals(3, e.getPosition());
+                    TestUtils.assertEquals("test_worker_clone runs in dev mode only", e.getFlyweightMessage());
+                } finally {
+                    TestWorkerCloneFunctionFactory.disarm();
+                }
+                Assert.assertSame(value, args.getQuick(1));
+                Assert.assertEquals(0, value.closeCount);
+                Misc.freeObjList(args);
+                Assert.assertEquals(1, value.closeCount);
             }
-            Assert.assertNull(args.getQuick(1));
-            Assert.assertEquals(1, discarded.closeCount);
-            Misc.freeObjList(args);
-            Assert.assertEquals(1, discarded.closeCount);
         });
     }
 
@@ -312,19 +312,11 @@ public class TestWorkerCloneFunctionFactoryTest extends AbstractCairoTest {
     }
 
     private static class TrackingDoubleFunction extends DoubleFunction {
-        private final RuntimeException closeFailure;
         private int closeCount;
-
-        private TrackingDoubleFunction(RuntimeException closeFailure) {
-            this.closeFailure = closeFailure;
-        }
 
         @Override
         public void close() {
             closeCount++;
-            if (closeFailure != null) {
-                throw closeFailure;
-            }
         }
 
         @Override

@@ -136,6 +136,20 @@ public final class ComparedInstant {
     }
 
     /**
+     * Whether text spelled, as a timestamp literal, exactly {@code value} of {@code type}, a timestamp type or DATE: the
+     * one rule by which a constant of the value that a comparison reads from the text keeps the text, which a plan then
+     * shows as the user wrote it. Text that the value rounds, and text that spells no timestamp literal, see
+     * {@link #isLiteral}, do not.
+     */
+    public boolean isLiteralOf(long value, int type) {
+        if (!isLiteral) {
+            return false;
+        }
+        final TimestampDriver driver = getDriver(type);
+        return getCeil(driver) == value && getFloor(driver) == value;
+    }
+
+    /**
      * The instant a TIMESTAMP or DATE value of {@code type} holds.
      */
     public ComparedInstant of(long value, int type) {

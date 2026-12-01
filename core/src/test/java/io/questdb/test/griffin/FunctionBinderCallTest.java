@@ -261,6 +261,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             TestUtils.assertEquals("", result.failures);
             Assert.assertTrue(result.constantCount > 800);
             Assert.assertTrue(result.runtimeConstantCount > 500);
+            Assert.assertTrue(result.cursorCount > 500);
         });
     }
 

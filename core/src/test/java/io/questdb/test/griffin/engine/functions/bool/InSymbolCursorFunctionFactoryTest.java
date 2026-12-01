@@ -40,6 +40,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bool.InSymbolCursorFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -265,6 +268,47 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                             false
                             true
                             """);
+        });
+    }
+
+    @Test
+    public void testNullCursorFunctionIsAsConstantAsItsArguments() throws Exception {
+        // a sub-query of a NULL column matches the NULL value alone, so the function never reads it, yet it holds the
+        // sub-query, which it closes, and is as constant as both arguments, as the factory declares: neither beside a
+        // sub-query, and as constant as the value beside a NULL constant
+        assertMemoryLeak(() -> {
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            final Function[] values = {new SymbolConstant("a", 0), NullConstant.NULL, bindVariableService.getFunction(0)};
+            for (Function value : values) {
+                final TestCursorFactory rhs = new TestCursorFactory(ColumnType.NULL);
+                final ObjList<Function> args = new ObjList<>();
+                args.add(value);
+                args.add(new CursorFunction(rhs));
+                final Function function = new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext);
+                try {
+                    Assert.assertFalse(function.isConstant());
+                    Assert.assertFalse(function.isRuntimeConstant());
+                    Assert.assertEquals(value.isNullConstant(), function.getBool(null));
+                    Assert.assertEquals(0, rhs.closeFactoryCount);
+                } finally {
+                    function.close();
+                }
+                Assert.assertEquals(1, rhs.closeFactoryCount);
+                Assert.assertEquals(0, rhs.openCount);
+            }
+            for (Function value : values) {
+                final ObjList<Function> args = new ObjList<>();
+                args.add(value);
+                args.add(NullConstant.NULL);
+                final Function function = new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext);
+                Assert.assertEquals(value.isConstant(), function.isConstant());
+                Assert.assertEquals(value.isRuntimeConstant(), function.isRuntimeConstant());
+                Assert.assertEquals(value.isNullConstant(), function.getBool(null));
+                if (value.isNullConstant()) {
+                    Assert.assertSame(BooleanConstant.TRUE, function);
+                }
+            }
         });
     }
 
@@ -650,6 +694,7 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         private final Utf8StringSink utf8 = new Utf8StringSink();
         private final ObjList<String> values = new ObjList<>();
         private int closeCount;
+        private int closeFactoryCount;
         private int failure;
         private int initCount;
         private int openCount;
@@ -740,6 +785,11 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         @Override
         public boolean recordCursorSupportsRandomAccess() {
             return false;
+        }
+
+        @Override
+        protected void _close() {
+            closeFactoryCount++;
         }
 
         private static GenericRecordMetadata metadata(int type) {
