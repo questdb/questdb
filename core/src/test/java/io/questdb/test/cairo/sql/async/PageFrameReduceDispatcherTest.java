@@ -5072,18 +5072,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
-    private static CancellationBinding.Source newConnectionSource() {
-        return new CancellationBinding.Source() {
-            @Override
-            public void copyCancelledFlagTo(CancellationBinding target) {
-            }
-
-            @Override
-            public void statefulThrowExceptionIfTrippedNoThrottle() {
-            }
-        };
-    }
-
     private static FiberTask newCollectingTask(
             PageFrameSequence<?> frameSequence,
             AtomicInteger collectedCount,
@@ -5106,6 +5094,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     collectedCount.incrementAndGet();
                 }
                 return true;
+            }
+        };
+    }
+
+    private static CancellationBinding.Source newConnectionSource() {
+        return new CancellationBinding.Source() {
+            @Override
+            public void copyCancelledFlagTo(CancellationBinding target) {
+            }
+
+            @Override
+            public void statefulThrowExceptionIfTrippedNoThrottle() {
             }
         };
     }
