@@ -296,6 +296,179 @@ public class JoinModelNameIndexCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinOnNameQualificationBoundaryAmbiguousAtJoinIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            // 8 narrow tables (totalCols = 10 or 11 <= 64, buildThreshold = 64).
+            // The 4 preceding unqualified LEFT JOINs (t1..t3, b_prev) perform 4 * 2 * 8 = 64 probes
+            // in qualifyOuterJoinOnNamesSharedWithLaterModels(), setting built = true before joinIndex = 5 (b_curr).
+            // At joinIndex = 5: b_prev (4) and b_curr (5) both expose `w`, so firstModel (4) < secondModel (5) == joinIndex (5).
+            // findScopeModelSharedWithLater() must return -1 (strict `< secondModel`, not `<=`), leaving `w`
+            // unqualified so compilation fails with Ambiguous column instead of rewriting `w` to `b_prev.w`.
+            createUniqueTables(4);
+            execute("CREATE TABLE b_prev (k4 INT, w INT)");
+            execute("CREATE TABLE b_curr (k5 INT, w INT)");
+            execute("CREATE TABLE b_tail (k6 INT)");
+            execute("CREATE TABLE b_tail2 (k7 INT)");
+            execute("CREATE TABLE b_later (k6_w INT, w INT)");
+
+            final String prefix = "SELECT count(*) FROM t0"
+                    + " LEFT JOIN t1 ON c1 = c0"
+                    + " LEFT JOIN t2 ON c2 = c1"
+                    + " LEFT JOIN t3 ON c3 = c2"
+                    + " LEFT JOIN b_prev ON k4 = c3";
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // 2-holder boundary across LEFT, RIGHT, and FULL outer joins:
+                // b_prev (4) and b_curr (5) expose `w`; trailing joins b_tail (6) and b_tail2 (7) do not.
+                for (String jt : new String[]{"LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
+                    final String sql = prefix
+                            + ' ' + jt + " b_curr ON k5 = k4 AND w = 10"
+                            + " LEFT JOIN b_tail ON k6 = k5"
+                            + " LEFT JOIN b_tail2 ON k7 = k6";
+                    assertAmbiguousAndMeasure(compiler, sql, sql.indexOf("w = 10"), 1, 64 + 10);
+                }
+
+                // 3-holder boundary: b_prev (4), b_curr (5), and later b_later (6) all expose `w`.
+                // Even with a third later holder, `w` is ambiguous at joinIndex = 5 (secondModel == joinIndex).
+                final String sql3Holders = prefix
+                        + " LEFT JOIN b_curr ON k5 = k4 AND w = 10"
+                        + " LEFT JOIN b_later ON k6_w = k5"
+                        + " LEFT JOIN b_tail2 ON k7 = k5";
+                assertAmbiguousAndMeasure(compiler, sql3Holders, sql3Holders.indexOf("w = 10"), 1, 64 + 11);
+
+                // Unindexed parity (built == false): same firstModel (1) < secondModel (2) == joinIndex (2) boundary.
+                final String sqlUnindexed = "SELECT count(*) FROM t3"
+                        + " LEFT JOIN b_prev ON k4 = c3"
+                        + " LEFT JOIN b_curr ON k5 = k4 AND w = 10"
+                        + " LEFT JOIN b_tail ON k6 = k5";
+                assertAmbiguousAndMeasure(compiler, sqlUnindexed, sqlUnindexed.indexOf("w = 10"), 0, -1);
+
+                // Confirm index state cleaned up after SqlException and subsequent compiles succeed.
+                compileAndMeasure(compiler, prefix + " LEFT JOIN b_curr ON k5 = k4 LEFT JOIN b_tail ON k6 = k5");
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+        });
+    }
+
+    @Test
+    public void testOuterJoinOnNameQualificationBoundaryOwnedByJoinIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            // 8 narrow tables (totalCols = 10 <= 64, buildThreshold = 64).
+            // The 4 preceding unqualified LEFT JOINs (t1..t4) perform 4 * 2 * 8 = 64 probes
+            // in qualifyOuterJoinOnNamesSharedWithLaterModels(), setting built = true before joinIndex = 5 (b_curr).
+            // At joinIndex = 5: b_curr (5) and b_later (6) expose `w`, so firstModel (5) == joinIndex (5) < secondModel (6).
+            // findScopeModelSharedWithLater() must return 5 (`firstModel <= joinIndex`, not `<`) so `w`
+            // qualifies to `b_curr.w` rather than failing as ambiguous or binding to `b_later.w`.
+            createUniqueTables(5);
+            for (int i = 0; i < 5; i++) {
+                execute("INSERT INTO t" + i + " VALUES (1), (2)");
+            }
+            execute("CREATE TABLE b_curr (k5 INT, w INT)");
+            execute("INSERT INTO b_curr VALUES (1, 10), (1, -5)");
+            execute("CREATE TABLE b_later (k6 INT, w INT)");
+            execute("INSERT INTO b_later VALUES (1, -9), (2, -9)");
+            execute("CREATE TABLE b_tail (k7 INT)");
+            execute("INSERT INTO b_tail VALUES (1), (2)");
+
+            final String prefix = "SELECT t4.c4, b_curr.w AS curr_w, b_later.w AS later_w FROM t0"
+                    + " LEFT JOIN t1 ON c1 = c0"
+                    + " LEFT JOIN t2 ON c2 = c1"
+                    + " LEFT JOIN t3 ON c3 = c2"
+                    + " LEFT JOIN t4 ON c4 = c3";
+
+            final String sqlLeftMatch = prefix
+                    + " LEFT JOIN b_curr ON k5 = c4 AND w = 10"
+                    + " LEFT JOIN b_later ON k6 = c4"
+                    + " LEFT JOIN b_tail ON k7 = c4"
+                    + " ORDER BY t4.c4, curr_w";
+
+            // Predicate value -9 exists only in b_later, not in b_curr -> must not match b_curr rows.
+            final String sqlLeftNoMatch = prefix
+                    + " LEFT JOIN b_curr ON k5 = c4 AND w = -9"
+                    + " LEFT JOIN b_later ON k6 = c4"
+                    + " LEFT JOIN b_tail ON k7 = c4"
+                    + " ORDER BY t4.c4, curr_w";
+
+            final String sqlRight = prefix
+                    + " RIGHT JOIN b_curr ON k5 = c4 AND w = 10"
+                    + " LEFT JOIN b_later ON k6 = k5"
+                    + " LEFT JOIN b_tail ON k7 = k5"
+                    + " ORDER BY t4.c4, curr_w";
+
+            final String sqlFull = prefix
+                    + " FULL JOIN b_curr ON k5 = c4 AND w = 10"
+                    + " LEFT JOIN b_later ON k6 = k5"
+                    + " LEFT JOIN b_tail ON k7 = k5"
+                    + " ORDER BY t4.c4, curr_w";
+
+            final String sqlUnindexed = "SELECT t4.c4, b_curr.w AS curr_w, b_later.w AS later_w FROM t4"
+                    + " LEFT JOIN b_curr ON k5 = c4 AND w = 10"
+                    + " LEFT JOIN b_later ON k6 = c4"
+                    + " ORDER BY t4.c4, curr_w";
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String sql : new String[]{sqlLeftMatch, sqlLeftNoMatch, sqlRight, sqlFull}) {
+                    final long[] stats = compileAndMeasure(compiler, sql);
+                    Assert.assertEquals("indexed path must build once", 1, stats[0]);
+                    Assert.assertEquals(
+                            "index must build before joinIndex=5 (64 probes + 10 build cols)",
+                            64 + 10,
+                            stats[1]
+                    );
+                }
+
+                final long[] unindexedStats = compileAndMeasure(compiler, sqlUnindexed);
+                Assert.assertEquals("3-table query must stay on linear scan", 0, unindexedStats[0]);
+
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            assertQuery(sqlLeftMatch)
+                    .noLeakCheck()
+                    .returns("""
+                            c4\tcurr_w\tlater_w
+                            1\t10\t-9
+                            2\tnull\t-9
+                            """);
+
+            assertQuery(sqlLeftNoMatch)
+                    .noLeakCheck()
+                    .returns("""
+                            c4\tcurr_w\tlater_w
+                            1\tnull\t-9
+                            2\tnull\t-9
+                            """);
+
+            assertQuery(sqlRight)
+                    .noLeakCheck()
+                    .returns("""
+                            c4\tcurr_w\tlater_w
+                            null\t-5\t-9
+                            1\t10\t-9
+                            """);
+
+            assertQuery(sqlFull)
+                    .noLeakCheck()
+                    .returns("""
+                            c4\tcurr_w\tlater_w
+                            null\t-5\t-9
+                            1\t10\t-9
+                            2\tnull\tnull
+                            """);
+
+            assertQuery(sqlUnindexed)
+                    .noLeakCheck()
+                    .returns("""
+                            c4\tcurr_w\tlater_w
+                            1\t10\t-9
+                            2\tnull\t-9
+                            """);
+        });
+    }
+
+    @Test
     public void testOuterJoinOnNameQualificationSemanticsAcrossIndexedLevel() throws Exception {
         assertMemoryLeak(() -> {
             // Build an 80-table level so the name index is built BEFORE reaching the shared-name outer joins.
@@ -481,6 +654,28 @@ public class JoinModelNameIndexCompileTest extends AbstractCairoTest {
             }
         }
         return sb.toString();
+    }
+
+    private void assertAmbiguousAndMeasure(
+            SqlCompilerImpl compiler,
+            String sql,
+            int expectedPosition,
+            long expectedBuilds,
+            long expectedScans
+    ) {
+        final long buildsBefore = compiler.getJoinModelNameIndexBuildsForTesting();
+        final long scansBefore = compiler.getJoinModelNameScansForTesting();
+        try {
+            Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+            Assert.fail("expected Ambiguous column for: " + sql);
+        } catch (SqlException e) {
+            Assert.assertEquals(expectedPosition, e.getPosition());
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("Ambiguous column"));
+        }
+        Assert.assertEquals(expectedBuilds, compiler.getJoinModelNameIndexBuildsForTesting() - buildsBefore);
+        if (expectedScans >= 0) {
+            Assert.assertEquals(expectedScans, compiler.getJoinModelNameScansForTesting() - scansBefore);
+        }
     }
 
     private long[] compileAndMeasure(SqlCompilerImpl compiler, String sql) throws Exception {
