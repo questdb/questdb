@@ -342,14 +342,14 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                         completeFailedOrderedAcquisition(subSeq, cursor, reduceTask, frameSequence, th);
                         throw th;
                     }
-                    fiberTask.ofOrdered(
-                            workerId,
-                            queue,
-                            subSeq,
-                            cursor,
-                            reduceTask,
-                            frameSequence
-                    );
+                    // The fiber may wait for CPU before it runs, so a completion-tracked task gives its slot up first.
+                    final PageFrameReduceTask resultTask = frameSequence.takeQueuedTask(reduceTask, subSeq, cursor);
+                    if (resultTask != null) {
+                        signalRingProgress(frameSequence.getShard());
+                        fiberTask.ofOrdered(workerId, queue, subSeq, -1, resultTask, frameSequence);
+                    } else {
+                        fiberTask.ofOrdered(workerId, queue, subSeq, cursor, reduceTask, frameSequence);
+                    }
                     hasLaunchOwnership = false;
                     launch(fiber, reservationEpoch, fiberTask, workerId > -1);
                     return false;
@@ -749,7 +749,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             suppressCleanupFailure(failure, cleanupFailure);
         }
         try {
-            frameSequence.getDoneLatch().countDown();
+            frameSequence.onQueuedFrameDone();
         } catch (Throwable cleanupFailure) {
             suppressCleanupFailure(failure, cleanupFailure);
         }
@@ -819,7 +819,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                         LOG.info().$("cancelling in-flight query, dispatcher is quiescing [frameSequenceId=")
                                 .$(frameSequenceId).I$();
                     }
-                    frameSequence.getDoneLatch().countDown();
+                    frameSequence.onQueuedFrameDone();
                     signalProgress(frameSequence);
                 }
             } else {

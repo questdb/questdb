@@ -225,7 +225,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                 MemoryTracker.detachResourceMemoryCurrentThread();
                             } finally {
                                 try {
-                                    frameSequence.getDoneLatch().countDown();
+                                    frameSequence.onQueuedFrameDone();
                                 } finally {
                                     if (dispatcher != null) {
                                         dispatcher.signalProgress(frameSequence);

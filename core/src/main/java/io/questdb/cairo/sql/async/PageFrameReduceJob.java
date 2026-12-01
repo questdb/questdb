@@ -202,8 +202,15 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
         do {
             final long cursor = subSeq.next();
             if (cursor > -1) {
-                final PageFrameReduceTask task = queue.get(cursor);
-                final PageFrameSequence<?> frameSequence = task.getFrameSequence();
+                final PageFrameReduceTask queuedTask = queue.get(cursor);
+                final PageFrameSequence<?> frameSequence = queuedTask.getFrameSequence();
+                // A stealing owner may yield mid-frame, so a completion-tracked task gives its slot up first, as it
+                // does on a fiber, see PageFrameReduceDispatcher.consumeOrdered().
+                final PageFrameReduceTask resultTask = frameSequence.takeQueuedTask(queuedTask, subSeq, cursor);
+                if (resultTask != null && dispatcher != null) {
+                    dispatcher.signalRingProgress(frameSequence.getShard());
+                }
+                final PageFrameReduceTask task = resultTask != null ? resultTask : queuedTask;
                 // The worker reduces the next tasks of the lane itself while their rows fit the row budget of a fiber
                 // batch, see PageFrameSequence.stagedTasks. Past it, the owner publishes the next task to the queue,
                 // where workers take the tasks of all queries in turn. A worker that steals for its own query goes
@@ -216,8 +223,8 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
                         workerId,
                         task,
                         frameSequence,
-                        subSeq,
-                        cursor,
+                        resultTask != null ? null : subSeq,
+                        resultTask != null ? -1 : cursor,
                         record,
                         circuitBreaker,
                         stealingFrameSequence,

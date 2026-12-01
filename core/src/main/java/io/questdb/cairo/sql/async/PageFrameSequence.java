@@ -122,6 +122,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // or HELD_NONE between tasks. Held across the run so its slot frees only after the last sub-frame.
     private long heldCollectCursor = HELD_NONE;
     private int heldSubFrameCount;
+    // The context that granted the helper permits of this query's tasks, see tryAcquireHelperPermit(). A detach leaves
+    // it, so every permit goes back where it came from.
+    private @Nullable FiberDispatchContext helperPermitContext;
+    // helperPermitTasks[i] while task i of a completion-tracked sequence holds a helper permit. The owner sets it before
+    // it publishes or stages the task, and the thread that ends the task clears it.
+    private boolean[] helperPermitTasks = new boolean[0];
     private long id;
     private boolean isClosing;
     // A completion-tracked sequence has no collect subscriber, so its owner never holds its shard's queue. Its tasks
@@ -639,7 +645,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             reduceStartedCounter.set(0);
             localReduceCount = 0;
             workStealingStrategy.of(reduceStartedCounter);
-            shard = selectShard(rnd);
+            shard = rnd.nextInt(messageBus.getPageFrameReduceShardCount());
             reduceQueue = messageBus.getPageFrameReduceQueue(shard);
 
             // It is essential to init the atom after we prepared sequence for dispatch.
@@ -676,12 +682,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert taskCount == 0 || reduceFinishedCounter.get() == dispatchStartTaskIndex;
         assert isNoTaskStaged();
+        assert hasNoHelperPermits();
         if (registeredContext != null) {
             registeredContext.unregisterPageFrameSequence(this);
             registeredContext = null;
         }
 
         // prepare different frame sequence using the same object instance
+        helperPermitContext = null;
         frameCount = 0;
         taskCount = 0;
         dispatchStartTaskIndex = 0;
@@ -826,6 +834,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return isCompletionTracked ? getResultTask(task.getTaskIndex()) : task;
     }
 
+    // A reducer that takes a completion-tracked task from the queue fills the task's result slot, so the queued task
+    // drops its references and its slot goes back to the publishers at once, as an unordered task's does. A reducer that
+    // waits for CPU then holds no slot, which the queue could reuse only after it. Returns the result slot to reduce
+    // instead, or null for a task that keeps its slot until the owner collects it.
+    @Nullable
+    PageFrameReduceTask takeQueuedTask(PageFrameReduceTask task, MCSequence subSeq, long cursor) {
+        if (!isCompletionTracked) {
+            return null;
+        }
+        final PageFrameReduceTask resultTask = getResultTask(task.getTaskIndex());
+        task.detach();
+        subSeq.done(cursor);
+        return resultTask;
+    }
+
     // A thread that fails to reduce a task reports it here, on every path that reduces one: PageFrameReduceJob,
     // PageFrameFiberTask, PageFrameReduceDispatcher and reduceLocally(). The sequence also keeps the first error of a
     // completion-tracked task, which the cancellation makes its owner throw before it reaches the task. Every failing
@@ -844,13 +867,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // Every path that ends a task calls this before the task's queue slot goes back to the publishers, whether it
     // reduced, failed, skipped or drained the task: PageFrameReduceJob, PageFrameFiberTask, PageFrameReduceDispatcher
     // and reduceLocally(). A completion-tracked task leaves its output in its result slot, so the queued task only
-    // drops its references, and the mark publishes the output to the owner.
+    // drops its references, the task gives its helper permit back, and the mark publishes the output to the owner.
     void onTaskReduced(PageFrameReduceTask task) {
         if (isCompletionTracked) {
             final int taskIndex = task.getTaskIndex();
             if (task != getResultTask(taskIndex)) {
                 task.detach();
             }
+            releaseHelperPermit(taskIndex);
             Unsafe.arrayPutOrdered(reducedTasks, taskIndex, 1);
         }
     }
@@ -1033,6 +1057,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         resultTasks.setPos(reduceQueue.getCycle());
         if (reducedTasks.length < taskCount) {
             reducedTasks = new int[Numbers.ceilPow2(taskCount)];
+            helperPermitTasks = new boolean[reducedTasks.length];
         } else {
             Arrays.fill(reducedTasks, 0, taskCount, 0);
         }
@@ -1228,8 +1253,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                     // Binding the result slot may allocate, so it comes before the queue slot: a failure must not
                     // leave a claimed slot unpublished, which would stop every consumer of the shard.
                     prepareResultTask(taskIndex, countOnly);
+                    if (!tryAcquireHelperPermit(taskIndex)) {
+                        return;
+                    }
                 }
                 if (!publishTask(taskIndex, getResultTask(taskIndex).isCountOnly(), reducePubSeq)) {
+                    // A staged task keeps its permit while it stays staged.
+                    if (taskIndex >= dispatchStartTaskIndex) {
+                        releaseHelperPermit(taskIndex);
+                    }
                     return;
                 }
                 if (taskIndex < dispatchStartTaskIndex) {
@@ -1287,6 +1319,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     private PageFrameReduceTask getResultTask(int taskIndex) {
         return resultTasks.getQuick(taskIndex % resultTasks.size());
+    }
+
+    private boolean hasNoHelperPermits() {
+        for (int i = 0; i < taskCount && i < helperPermitTasks.length; i++) {
+            if (helperPermitTasks[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // The task is the first of its lane, or its lane's previous task is reduced. The mark that shows it also publishes
@@ -1531,14 +1572,13 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         reduceLocally(getResultTask(taskIndex));
     }
 
-    private int selectShard(Rnd rnd) {
-        final int reservedShardCount = messageBus.getPageFrameReduceReservedShardCount();
-        final int sharedShardCount = messageBus.getPageFrameReduceShardCount() - reservedShardCount;
-        final FiberDispatchContext dispatchContext = getDispatchContext();
-        final int reservedShard = reservedShardCount > 0 && dispatchContext != null
-                ? dispatchContext.getReservedPageFrameShard(reservedShardCount)
-                : -1;
-        return reservedShard > -1 ? sharedShardCount + reservedShard : rnd.nextInt(sharedShardCount);
+    // Gives back the helper permit of a task that ends, or that the owner keeps after all.
+    private void releaseHelperPermit(int taskIndex) {
+        if (helperPermitTasks[taskIndex]) {
+            helperPermitTasks[taskIndex] = false;
+            assert helperPermitContext != null;
+            helperPermitContext.releaseHelperPermit();
+        }
     }
 
     // Once the owner stops, it ends the staged tasks of the free lanes, which no thread took, without reducing them. A
@@ -1558,17 +1598,38 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     }
 
     // Stages a task whose lane's previous task is in flight, see stagedTasks. Returns false when the lane holds a staged
-    // task already.
+    // task already, or when the task gets no helper permit: the thread that takes a staged task reduces it as a helper.
     private boolean stageTask(int taskIndex, boolean countOnly) {
         final int lane = taskIndex % laneCount;
         if (ownerStagedTasks[lane] != STAGED_NONE) {
             return false;
         }
         prepareResultTask(taskIndex, countOnly);
-        // Publishes the bound result slot to the thread that takes the task.
+        if (!tryAcquireHelperPermit(taskIndex)) {
+            return false;
+        }
+        // Publishes the bound result slot and the permit to the thread that takes the task.
         Unsafe.arrayPutOrdered(stagedTasks, lane, taskIndex);
         ownerStagedTasks[lane] = taskIndex;
         dispatchStartTaskIndex++;
+        return true;
+    }
+
+    // Takes a helper permit for a task that the owner hands to helpers, see FiberDispatchContext.tryAcquireHelperPermit().
+    // Returns false when the owner reduces the task itself. Only completion-tracked sequences take permits: a sequence
+    // with a collect subscriber, which only tests use, publishes as before.
+    private boolean tryAcquireHelperPermit(int taskIndex) {
+        final FiberDispatchContext context = getDispatchContext();
+        if (context == null) {
+            return true;
+        }
+        if (!context.tryAcquireHelperPermit()) {
+            return false;
+        }
+        // A context only ever detaches, so every permit of a query comes from one context.
+        assert helperPermitContext == null || helperPermitContext == context;
+        helperPermitContext = context;
+        helperPermitTasks[taskIndex] = true;
         return true;
     }
 

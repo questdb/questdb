@@ -211,7 +211,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             final MCSequence subSeq = orderedSubSeq;
             final PageFrameSequence<?> firstFrameSequence = orderedFrameSequence;
             firstFrameSequence.enterReducerCancellationScope();
-            if (orderedCursor < 0) {
+            if (subSeq == null) {
                 // A lane task, see PageFrameReduceDispatcher.tryLaunchLaneTask(): the fiber goes on along the lane and
                 // takes no frame from the queue. reduceLane() binds the task again before anything can fail or park.
                 final PageFrameReduceTask laneTask = orderedReduceTask;
@@ -220,7 +220,12 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 reduceLane(laneTask, firstFrameSequence);
                 return true;
             }
-            reduceLane(reduceOrderedFrame(subSeq, orderedCursor, orderedReduceTask, firstFrameSequence), firstFrameSequence);
+            // A completion-tracked task gave its slot up when the dispatcher took it, see consumeOrdered().
+            final long firstCursor = orderedCursor;
+            reduceLane(
+                    reduceOrderedFrame(firstCursor > -1 ? subSeq : null, firstCursor, orderedReduceTask, firstFrameSequence),
+                    firstFrameSequence
+            );
             while (!hasNoPendingTasks(subSeq) && batch.shouldContinue()) {
                 final long cursor;
                 while (true) {
@@ -234,14 +239,21 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 if (cursor < 0) {
                     break;
                 }
-                final PageFrameReduceTask reduceTask = queue.get(cursor);
-                final PageFrameSequence<?> frameSequence = reduceTask.getFrameSequence();
-                orderedCursor = cursor;
+                final PageFrameReduceTask queuedTask = queue.get(cursor);
+                final PageFrameSequence<?> frameSequence = queuedTask.getFrameSequence();
+                // switchTo() may wait for CPU, so a completion-tracked task gives its slot up first.
+                final PageFrameReduceTask resultTask = frameSequence.takeQueuedTask(queuedTask, subSeq, cursor);
+                if (resultTask != null) {
+                    dispatcher.signalRingProgress(frameSequence.getShard());
+                }
+                final long heldCursor = resultTask != null ? -1 : cursor;
+                final PageFrameReduceTask reduceTask = resultTask != null ? resultTask : queuedTask;
+                orderedCursor = heldCursor;
                 orderedReduceTask = reduceTask;
                 orderedFrameSequence = frameSequence;
                 frameSequence.enterReducerCancellationScope();
                 batch.switchTo(frameSequence.getDispatchContext());
-                reduceLane(reduceOrderedFrame(subSeq, cursor, reduceTask, frameSequence), frameSequence);
+                reduceLane(reduceOrderedFrame(heldCursor > -1 ? subSeq : null, heldCursor, reduceTask, frameSequence), frameSequence);
             }
         } else if (unorderedFrameSequence != null) {
             final RingQueue<UnorderedPageFrameReduceTask> queue = unorderedQueue;
@@ -342,7 +354,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             }
         } else if (unorderedFrameSequence != null) {
             try {
-                unorderedFrameSequence.getDoneLatch().countDown();
+                unorderedFrameSequence.onQueuedFrameDone();
             } finally {
                 unorderedFrameSequence.signalProgress();
             }
@@ -483,7 +495,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 MemoryTracker.detachResourceMemoryCurrentThread();
             } finally {
                 try {
-                    frameSequence.getDoneLatch().countDown();
+                    frameSequence.onQueuedFrameDone();
                 } finally {
                     dispatcher.signalProgress(frameSequence);
                 }

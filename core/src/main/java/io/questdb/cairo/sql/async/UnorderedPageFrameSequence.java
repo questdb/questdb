@@ -48,12 +48,14 @@ import io.questdb.mp.RingQueue;
 import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberDispatchContext;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -87,6 +89,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private int frameCount;
     private PageFrameCursor frameCursor;
     private boolean hasTailSpun;
+    // The context that granted the helper permits of the running round, see dispatchAndAwait(). Every queued frame of
+    // the round holds one while it is non-null, and gives it back in onQueuedFrameDone().
+    private @Nullable FiberDispatchContext helperPermitContext;
     private long id;
     private boolean isClosing;
     private boolean isReadyToDispatch;
@@ -244,6 +249,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
 
         detachContextIfOwnerCannotPark();
+        // The frames of earlier rounds have all ended, so none holds a permit of the previous context.
+        helperPermitContext = getDispatchContext();
 
         // Initialize the circuit breaker for work stealing and local reduces.
         workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
@@ -295,16 +302,24 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                         final long observedSlotProgress = canPark
                                 ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
                                 : 0;
-                        final long cursor;
-                        cursor = reducePubSeq.next();
+                        // A claimed slot must be published, so the frame takes its helper permit first.
+                        final FiberDispatchContext permitContext = helperPermitContext;
+                        if (permitContext != null && !permitContext.tryAcquireHelperPermit()) {
+                            reduceLocally(i);
+                            localCount++;
+                            break;
+                        }
+                        final long cursor = reducePubSeq.next();
                         if (cursor > -1) {
                             reduceQueue.get(cursor).of(this, i);
                             reducePubSeq.done(cursor);
-                        }
-                        if (cursor > -1) {
                             queued++;
                             break;
-                        } else if (cursor == -1) {
+                        }
+                        if (permitContext != null) {
+                            permitContext.releaseHelperPermit();
+                        }
+                        if (cursor == -1) {
                             if (dispatcher != null) {
                                 dispatcher.releasePublication();
                                 hasPublication = false;
@@ -533,6 +548,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         assert queuedCount == 0 || doneLatch.done(queuedCount);
 
         frameCount = 0;
+        helperPermitContext = null;
         queuedCount = 0;
         roundReducer = null;
         roundTaskRowCounts = null;
@@ -606,6 +622,16 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             Thread.onSpinWait();
         } while (isActive() && System.nanoTime() - startNanos < tailSpinTimeoutNanos);
         return doneLatch.done(queuedCount);
+    }
+
+    // Every path that ends a queued frame, whether it reduced, failed or drained the frame, calls this once. The permit
+    // goes back before the count, which lets the owner start the next round.
+    void onQueuedFrameDone() {
+        final FiberDispatchContext permitContext = helperPermitContext;
+        if (permitContext != null) {
+            permitContext.releaseHelperPermit();
+        }
+        doneLatch.countDown();
     }
 
     private void buildAddressCache() {
