@@ -29,6 +29,7 @@ import io.questdb.cairo.lv.LiveViewRefreshHooks;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -45,6 +46,9 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     private Runnable baseCommitBetweenAheadGuardReads;
     private QuietCloseable baseMetadataCloseFault;
     private Runnable corruptRootHealScanStart;
+    // Every derivation of the state at a view's new frontier, in the order the jobs reported
+    // them. Guarded by itself: the refresh workers of a server append while a test reads.
+    private final ObjList<FrontierStateDerivation> frontierStateDerivations = new ObjList<>();
     private Runnable headMissFrontierStateFoldStart;
     private Runnable headMissHeadSealStart;
     private boolean isColdKeyedTimelineFaultArmed;
@@ -269,6 +273,16 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     }
 
     /**
+     * A copy of every derivation of the window state at a view's new frontier the jobs these
+     * hooks run on have reported, in order. Any thread may read it while the jobs run.
+     */
+    public ObjList<FrontierStateDerivation> getFrontierStateDerivations() {
+        synchronized (frontierStateDerivations) {
+            return new ObjList<>(frontierStateDerivations);
+        }
+    }
+
+    /**
      * The calls of the job's refreshInstance that passed every hold it runs ahead of the refresh latch,
      * counted before the one-shot action {@link #setSimulatePeerTurnBeforeRefreshLatch} arms runs. A call
      * that then loses the latch, or that a hold under the latch refuses, still counts. Any thread may read
@@ -346,6 +360,25 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         }
         baseMetadataCloseFault = null;
         return Misc.freeBestEffort(null, closeFault);
+    }
+
+    @Override
+    public void onFrontierStateDerived(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
+        final FrontierStateDerivation derivation = new FrontierStateDerivation(
+                viewName, isResume, isRestored, frontierTs, floorTs, isOpenBelow, rootMaxTs, foldRows
+        );
+        synchronized (frontierStateDerivations) {
+            frontierStateDerivations.add(derivation);
+        }
     }
 
     @Override
@@ -560,5 +593,21 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
      */
     public void setSimulateSymbolRewindStart(Runnable action) {
         symbolRewindStart = action;
+    }
+
+    /**
+     * One derivation of the window state at a view's new frontier, with the arguments
+     * {@link LiveViewRefreshHooks#onFrontierStateDerived} reported it with.
+     */
+    public record FrontierStateDerivation(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
     }
 }

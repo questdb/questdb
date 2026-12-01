@@ -2896,6 +2896,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 final int result = super.rename(from, to);
                 final LiveViewRefreshJob job = faultedJob.get();
                 if (job != null
+                        && result == Files.FILES_RENAME_OK
                         && Utf8s.endsWithAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)
                         && markerRenames.incrementAndGet() == 2) {
                     job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);

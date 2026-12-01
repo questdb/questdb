@@ -213,6 +213,37 @@ public interface LiveViewRefreshHooks {
     }
 
     /**
+     * Called by the derivation of the window state at a view's new frontier F, for a resume
+     * and for a head miss alike, once it has derived that state: right after it counts the
+     * route it took and ahead of the log line that reports it. A derivation that has nothing
+     * to derive or that throws does not reach it. Inside the replay's try, with the refresh
+     * latch held.
+     *
+     * @param viewName    the view's name
+     * @param isResume    true for a whole-range predecessor resume, false for a head miss
+     * @param isRestored  true when the state starts from a restored root, false when the fold
+     *                    starts from identity
+     * @param frontierTs  F
+     * @param floorTs     the dependency floor the derivation computed for F
+     * @param isOpenBelow whether F's anchor segment is open below
+     * @param rootMaxTs   the timestamp of the newest root at or below F, complete or not, or
+     *                    {@link io.questdb.std.Numbers#LONG_NULL} when the lookup found none or
+     *                    could not read the timeline
+     * @param foldRows    the base rows the fold read; zero when the restored root sits at F
+     */
+    default void onFrontierStateDerived(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
+    }
+
+    /**
      * Called by a keyed repair's hand-back as its last step, after its retention trims and
      * its count of handed-back keys. A hand-back that throws does not reach it.
      */

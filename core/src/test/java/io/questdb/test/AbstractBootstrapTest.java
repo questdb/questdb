@@ -53,6 +53,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static io.questdb.PropertyKey.*;
 
@@ -92,6 +93,18 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
     }
 
     public static TestServerMain startWithEnvVariables(CharSequence root, String... envs) {
+        return startWithEnvVariables(root, TestServerMain::new, envs);
+    }
+
+    /**
+     * As {@link #startWithEnvVariables(CharSequence, String...)}, with {@code factory} building the
+     * server from its bootstrap, so a test can start a {@link TestServerMain} subclass.
+     */
+    public static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
         assert envs.length % 2 == 0;
 
         Map<String, String> envMap = new HashMap<>();
@@ -102,7 +115,7 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                     : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
             envMap.put(envs[i], envs[i + 1]);
         }
-        TestServerMain serverMain = new TestServerMain(newBootstrapWithEnvVariables(root, envMap));
+        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap));
         try {
             serverMain.start();
             return serverMain;

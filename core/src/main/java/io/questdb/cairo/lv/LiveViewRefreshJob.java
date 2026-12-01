@@ -12345,6 +12345,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } else {
             stats.inc(isRestored ? HEAD_MISS_FRONTIER_STATE_RESTORE_COUNT : HEAD_MISS_FRONTIER_STATE_WARM_UP_COUNT);
         }
+        hooks.onFrontierStateDerived(viewName, isResume, isRestored, frontierTs, floorTs, isOpenBelow, rootMaxTs, frontierStateFoldRows);
         (isResume
                 ? LOG.info().$("live view O3 resume derived the frontier state [view=")
                 : LOG.info().$("live view O3 head miss derived the frontier state [view=")

@@ -32,10 +32,12 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.client.Sender;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractBootstrapTest;
@@ -43,6 +45,7 @@ import io.questdb.test.TestServerMain;
 import io.questdb.test.cutlass.qwp.e2e.RestartableQwpServer;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -370,6 +373,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
         // and seals the state at the view's new frontier 23:58, which it derives from the root at
         // 23:57 and the base row above it. Each cold boot restores from that root, and the late row
         // at 23:59 after the first adds to the day's running sum: 1.5 + 2.5 + 1.0.
+        final LiveViewTestRefreshHooks hooks = new LiveViewTestRefreshHooks();
         assertMemoryLeak(() -> {
             final String rowsSql = "SELECT ts::varchar, sym, x, s FROM " + DEPARTED_VIEW + " ORDER BY 1";
             final String keptRows = """
@@ -380,7 +384,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                     2026-01-01T23:59:00.000000Z\ta\t1.0\t5.0
                     2026-01-02T00:03:00.000000Z\ta\t3.0\t3.0
                     """;
-            try (TestServerMain serverMain = startServer(1); Connection conn = connect()) {
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
                 execute(conn, "CREATE TABLE " + DEPARTED_BASE + " (ts TIMESTAMP, sym SYMBOL, x DOUBLE)"
                         + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
                 execute(conn, "CREATE LIVE VIEW " + DEPARTED_VIEW + " FLUSH EVERY 100ms START FROM BEGINNING AS"
@@ -401,7 +405,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 TestUtils.assertEquals(keptRows, readRows(conn, rowsSql));
                 assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
             }
-            try (TestServerMain serverMain = startServer(1); Connection conn = connect()) {
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
                 TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", keptRows, readRows(conn, rowsSql));
                 execute(conn, "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T23:59:00.000000Z', 'a', 1.0)");
@@ -411,20 +415,29 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 TestUtils.assertEquals(grownRows, readRows(conn, rowsSql));
                 assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
             }
-            try (TestServerMain serverMain = startServer(1); Connection conn = connect()) {
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
                 TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", grownRows, readRows(conn, rowsSql));
                 assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
             }
-            capture.drain();
-            capture.assertLogged("live view O3 resume derived the frontier state [view=" + DEPARTED_VIEW
-                    + ", frontier=2026-01-01T23:58:00.000000Z, floor=2026-01-01T00:00:00.000000Z, openBelow=false, route=restore, "
-                    + "rootMaxTs=2026-01-01T23:57:00.000000Z, rows=1]");
-            Assert.assertEquals(
-                    "both restarts must restore from the timeline",
-                    2,
-                    capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+            // The hooks, not the log: the logger drops an INFO record its ring has no slot for,
+            // which a slow console write can cause. assertRestartRestoredFromTimeline has
+            // checked each restart's route already.
+            final ObjList<LiveViewTestRefreshHooks.FrontierStateDerivation> derivations = hooks.getFrontierStateDerivations();
+            Assert.assertTrue(
+                    "the second correction's resume must derive the state at 23:58 from the root at 23:57: " + derivations,
+                    derivations.contains(new LiveViewTestRefreshHooks.FrontierStateDerivation(
+                            DEPARTED_VIEW,
+                            true,
+                            true,
+                            MicrosTimestampDriver.floor("2026-01-01T23:58:00.000000Z"),
+                            MicrosTimestampDriver.floor("2026-01-01T00:00:00.000000Z"),
+                            false,
+                            MicrosTimestampDriver.floor("2026-01-01T23:57:00.000000Z"),
+                            1
+                    ))
             );
+            capture.drain();
             capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
         });
     }
@@ -941,7 +954,26 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     }
 
     private TestServerMain startServer(int checkpointRows) {
+        return startServer(checkpointRows, null);
+    }
+
+    // As above, with hooks, when not null, installed on every refresh job the server runs.
+    private TestServerMain startServer(int checkpointRows, @Nullable LiveViewTestRefreshHooks hooks) {
         return startWithEnvVariables(
+                root,
+                bootstrap -> hooks == null ? new TestServerMain(bootstrap) : new TestServerMain(bootstrap) {
+                    @Override
+                    protected LiveViewRefreshJob newLiveViewRefreshJob(
+                            int workerId,
+                            int workerCount,
+                            CairoEngine engine,
+                            int sharedQueryWorkerCount
+                    ) {
+                        final LiveViewRefreshJob job = super.newLiveViewRefreshJob(workerId, workerCount, engine, sharedQueryWorkerCount);
+                        job.setHooksForTest(hooks);
+                        return job;
+                    }
+                },
                 PropertyKey.CAIRO_LIVE_VIEW_ENABLED.getEnvVarName(), "true",
                 PropertyKey.LIVE_VIEW_REFRESH_WORKER_COUNT.getEnvVarName(), "2",
                 PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS.getEnvVarName(), String.valueOf(checkpointRows),
