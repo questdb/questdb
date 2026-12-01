@@ -475,6 +475,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // lifetime and pay that cost on every subsequent clear(). Typical query nesting is one or two
     // levels, so retaining a small head covers realistic reuse while releasing pathological depth.
     private static final int MAX_RETAINED_WHERE_CLAUSE_PARSERS = 8;
+    // Caps nested speculative symbol-pattern compiles whose residual contains a sub-query and may
+    // bail out to the ordinary scan path, bounding worst-case compile work to 2^MAX instead of 2^D.
+    private static final int MAX_SPECULATIVE_SYMBOL_PATTERN_SUBQUERY_DEPTH = 4;
     private static final ModelOperator RESTORE_WHERE_CLAUSE = IQueryModel::restoreWhereClause;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_ALL_CONSTRUCTOR = ExceptAllRecordCursorFactory::new;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_CONSTRUCTOR = ExceptRecordCursorFactory::new;
@@ -661,6 +664,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
     private IQueryModel rowIdOrderByModel;
+    private int symbolPatternSubQueryDepth;
+    private boolean symbolPatternSubQuerySpeculated;
     private int whereClauseParserDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
@@ -839,6 +844,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         horizonJoinSlaveModel = null;
         rowIdOrderByModel = null;
         isRowIdOrderByFrameReaderAbove = false;
+        symbolPatternSubQueryDepth = 0;
+        symbolPatternSubQuerySpeculated = false;
         whereClauseParserDepth = 0;
         symbolEstimator.clear();
         intListPool.clear();
@@ -1044,6 +1051,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 clearSharedFactories();
                 seenScanFilterCopyIds.clear();
                 prunedScanFilterCopyIds.clear();
+                symbolPatternSubQueryDepth = 0;
+                symbolPatternSubQuerySpeculated = false;
             }
         }
     }
@@ -1059,6 +1068,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Each generation depth uses its own parser instance, so the budget that bounds the
         // doubling compile in WhereClauseParser only survives if it is seeded from the parent.
         parser.setScalarBoundDepth(parserIndex == 0 ? 0 : whereClauseParsers.getQuick(parserIndex - 1).childScalarBoundDepth());
+        // Mirror the same sticky per-frame budget for speculative symbol-pattern sub-query compiles,
+        // so the fallback filter descent shares the depth charge instead of resetting to O(D^MAX).
+        final int prevSymbolPatternSubQueryDepth = symbolPatternSubQueryDepth;
+        final boolean prevSymbolPatternSubQuerySpeculated = symbolPatternSubQuerySpeculated;
         // A nested call generates a sub-query, such as a cursor function's, while the caller is in the
         // middle of a generation step: GROUP BY, for example, clears its key and value types, parses
         // its functions, fills the types and only then builds its map from them. The sub-query's own
@@ -1074,6 +1087,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final int sharedPlaceMark = sharedPlaces.getPlaceCount();
         final int sharedPlaceGateMark = sharedPlaces.getGateCount();
         try {
+            symbolPatternSubQueryDepth = parserIndex == 0
+                    ? 0
+                    : (prevSymbolPatternSubQuerySpeculated ? prevSymbolPatternSubQueryDepth + 1 : prevSymbolPatternSubQueryDepth);
+            symbolPatternSubQuerySpeculated = false;
             if (parserIndex == 0) {
                 clearSharedFactories();
                 generationState.begin(model, expressionNodePool);
@@ -1088,6 +1105,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             closeSharedPrimariesSince(sharedPrimaryMark, sharedPlaceMark, sharedPlaceGateMark, th);
             throw th;
         } finally {
+            symbolPatternSubQueryDepth = prevSymbolPatternSubQueryDepth;
+            symbolPatternSubQuerySpeculated = prevSymbolPatternSubQuerySpeculated;
             generationState.exitRegion(hasEntered);
             whereClauseParserDepth--;
             try {
@@ -18045,6 +18064,34 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    private boolean hasSubQuery(@Nullable ExpressionNode root) {
+        if (root == null) {
+            return false;
+        }
+        sqlNodeStack.clear();
+        sqlNodeStack.push(root);
+        while (!sqlNodeStack.isEmpty()) {
+            final ExpressionNode node = sqlNodeStack.poll();
+            if (node.queryModel != null) {
+                sqlNodeStack.clear();
+                return true;
+            }
+            if (node.lhs != null) {
+                sqlNodeStack.push(node.lhs);
+            }
+            if (node.rhs != null) {
+                sqlNodeStack.push(node.rhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                final ExpressionNode arg = node.args.getQuick(i);
+                if (arg != null) {
+                    sqlNodeStack.push(arg);
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean isKeyedTemporalJoin(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         // Check if we can simplify ASOF JOIN ON (ts) to ASOF JOIN.
         if (listColumnFilterA.size() == 1 && listColumnFilterB.size() == 1) {
@@ -18422,14 +18469,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     residualRoot = newRoot;
                 }
             }
+            final int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
+            int[] coveringMapping = null;
+            if (!isNegated && !SqlHints.hasNoCoveringHint(model) && executionContext.isCoveringIndexEnabled()) {
+                coveringMapping = buildCoveringIndexMapping(reader, keyReaderColIdx, columnIndexes, queryMeta);
+            }
+            final boolean mayBailOutOnThreadSafety = coveringMapping == null && executionContext.isParallelFilterEnabled();
+
             IntHashSet savedSeenCopyIds = null;
             IntHashSet savedPrunedCopyIds = null;
+            QueryModelGenerationState.Snapshot subQuerySnapshot = null;
             if (residualRoot != null) {
-                if (hasScanFilterCopy(residualRoot)) {
+                final boolean residualHasSubQuery = mayBailOutOnThreadSafety && hasSubQuery(residualRoot);
+                if (residualHasSubQuery && symbolPatternSubQueryDepth >= MAX_SPECULATIVE_SYMBOL_PATTERN_SUBQUERY_DEPTH) {
+                    providerFunction = Misc.free(providerFunction);
+                    return null;
+                }
+                if (mayBailOutOnThreadSafety && (hasScanFilterCopy(residualRoot) || residualHasSubQuery)) {
                     savedSeenCopyIds = new IntHashSet(seenScanFilterCopyIds.size());
                     savedSeenCopyIds.addAll(seenScanFilterCopyIds);
                     savedPrunedCopyIds = new IntHashSet(prunedScanFilterCopyIds.size());
                     savedPrunedCopyIds.addAll(prunedScanFilterCopyIds);
+                }
+                if (residualHasSubQuery && !generationState.isReady()) {
+                    subQuerySnapshot = QueryModelGenerationState.Snapshot.captureSubQueries(residualRoot);
+                }
+                if (residualHasSubQuery) {
+                    symbolPatternSubQuerySpeculated = true;
                 }
                 residualFilter = compilePrunedScanFilter(residualRoot, queryMeta, executionContext);
                 residualRoot = lastPrunedFilterExpr;
@@ -18486,25 +18552,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     columnSizeShifts
             );
 
-            if (!isNegated && !SqlHints.hasNoCoveringHint(model) && executionContext.isCoveringIndexEnabled()) {
-                final int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
-                final int[] coveringMapping = buildCoveringIndexMapping(reader, keyReaderColIdx, columnIndexes, queryMeta);
-                if (coveringMapping != null) {
-                    coveringDelegate = new CoveringIndexRecordCursorFactory(
-                            queryMeta,
-                            sharedFrameFactory,
-                            keyReaderColIdx,
-                            null,
-                            columnIndexes,
-                            coveringMapping,
-                            null,
-                            false,
-                            null,
-                            effectiveKeys,
-                            null,
-                            false
-                    );
-                }
+            if (coveringMapping != null) {
+                coveringDelegate = new CoveringIndexRecordCursorFactory(
+                        queryMeta,
+                        sharedFrameFactory,
+                        keyReaderColIdx,
+                        null,
+                        columnIndexes,
+                        coveringMapping,
+                        null,
+                        false,
+                        null,
+                        effectiveKeys,
+                        null,
+                        false
+                );
             }
 
             // A non-thread-safe residual needs per-worker filter clones. Without a covering delegate
@@ -18516,6 +18578,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     seenScanFilterCopyIds.addAll(savedSeenCopyIds);
                     prunedScanFilterCopyIds.clear();
                     prunedScanFilterCopyIds.addAll(savedPrunedCopyIds);
+                }
+                if (subQuerySnapshot != null) {
+                    subQuerySnapshot.restore(expressionNodePool);
                 }
                 Misc.free(indexDelegate);
                 Misc.free(patternFilter);

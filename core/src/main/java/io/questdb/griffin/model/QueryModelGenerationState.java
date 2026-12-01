@@ -26,9 +26,11 @@ package io.questdb.griffin.model;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -146,6 +148,10 @@ public final class QueryModelGenerationState implements Mutable {
         return workingCopyCount;
     }
 
+    public boolean isReady() {
+        return isReady;
+    }
+
     @TestOnly
     public void setPreparationHook(Consumer<IQueryModel> hook) {
         preparationHook = hook;
@@ -157,12 +163,14 @@ public final class QueryModelGenerationState implements Mutable {
         }
     }
 
-    private static boolean addColumns(ObjList<Object> edges, ObjList<QueryColumn> columns, ObjList<ExpressionNode> pending) {
+    private static boolean addColumns(ObjList<Object> edges, ObjList<QueryColumn> columns, @Nullable ObjList<ExpressionNode> pending) {
         boolean hasWindowSubQuery = false;
         for (int i = 0; i < columns.size(); i++) {
             QueryColumn column = columns.getQuick(i);
             add(edges, column.getAst());
-            hasWindowSubQuery |= column.isWindowExpression() && containsSubQuery(column.getAst(), pending);
+            if (pending != null) {
+                hasWindowSubQuery |= column.isWindowExpression() && containsSubQuery(column.getAst(), pending);
+            }
         }
         return hasWindowSubQuery;
     }
@@ -173,6 +181,69 @@ public final class QueryModelGenerationState implements Mutable {
                 add(edges, expressions.getQuick(i));
             }
         }
+    }
+
+    private static boolean addModelEdges(IQueryModel model, ObjList<Object> edges, @Nullable ObjList<ExpressionNode> windowArguments) {
+        boolean hasSharing = model.hasSharedRefs()
+                || model.getNestedModel() instanceof QueryModelWrapper
+                || model.getUnionModel() instanceof QueryModelWrapper
+                || model.getUpdateTableModel() instanceof QueryModelWrapper;
+        add(edges, model.getNestedModel());
+        add(edges, model.getUnionModel());
+        add(edges, model.getUpdateTableModel());
+        for (int i = 1; i < model.getJoinModels().size(); i++) {
+            IQueryModel child = model.getJoinModels().getQuick(i);
+            hasSharing |= child instanceof QueryModelWrapper;
+            add(edges, child);
+        }
+        // Window generation may compile an argument once for its streaming probe and
+        // again for the cached layout. Restore sub-query predicates on the second pass
+        // just as we do for explicitly shared models.
+        hasSharing |= addColumns(edges, model.getBottomUpColumns(), windowArguments);
+        hasSharing |= addColumns(edges, model.getTopDownColumns(), windowArguments);
+        addExpressions(edges, model.getExpressionModels());
+        addExpressions(edges, model.getLatestBy());
+        addExpressions(edges, model.getOrderBy());
+        addExpressions(edges, model.getOrderByAdvice());
+        addExpressions(edges, model.getGroupBy());
+        addExpressions(edges, model.getJoinColumns());
+        addExpressions(edges, model.getUpdateExpressions());
+        addExpressions(edges, model.getUnnestExpressions());
+        addExpressions(edges, model.getSampleByFill());
+        addExpressions(edges, model.getFillValues());
+        add(edges, model.getWhereClause());
+        add(edges, model.getBackupWhereClause());
+        add(edges, model.getConditionalScanFilter());
+        add(edges, model.getConditionalPostJoinFilter());
+        add(edges, model.getPostJoinWhereClause());
+        add(edges, model.getConstWhereClause());
+        add(edges, model.getOuterJoinExpressionClause());
+        add(edges, model.getJoinCriteria());
+        add(edges, model.getLimitLo());
+        add(edges, model.getLimitHi());
+        add(edges, model.getLimitAdviceLo());
+        add(edges, model.getLimitAdviceHi());
+        add(edges, model.getTableNameExpr());
+        add(edges, model.getTimestamp());
+        add(edges, model.getSampleBy());
+        add(edges, model.getSampleByFrom());
+        add(edges, model.getSampleByTo());
+        add(edges, model.getSampleByOffset());
+        add(edges, model.getSampleByTimezoneName());
+        add(edges, model.getSubsample());
+        add(edges, model.getFillFrom());
+        add(edges, model.getFillTo());
+        add(edges, model.getFillStride());
+        add(edges, model.getFillOffset());
+        add(edges, model.getFillTimezoneName());
+        add(edges, model.getAsOfJoinTolerance());
+        add(edges, model.getLateralCountCoalesceGuard());
+        WindowJoinContext windowJoin = model.getWindowJoinContext();
+        if (windowJoin != null) {
+            add(edges, windowJoin.getLoExpr());
+            add(edges, windowJoin.getHiExpr());
+        }
+        return hasSharing;
     }
 
     private static void addWindow(ObjList<Object> edges, WindowExpression window) {
@@ -223,6 +294,12 @@ public final class QueryModelGenerationState implements Mutable {
         return result;
     }
 
+    private static void saveMarker(IdentityHashMap<ExpressionNode, Boolean> markers, ExpressionNode node) {
+        if (node != null) {
+            markers.put(node, node.implemented);
+        }
+    }
+
     private static IQueryModel unwrap(IQueryModel model) {
         return model instanceof QueryModelWrapper wrapper ? wrapper.getDelegate() : model;
     }
@@ -241,65 +318,7 @@ public final class QueryModelGenerationState implements Mutable {
             ObjList<Object> edges = new ObjList<>();
             graph.put(node, edges);
             if (node instanceof IQueryModel model) {
-                hasSharing |= model.hasSharedRefs()
-                        || model.getNestedModel() instanceof QueryModelWrapper
-                        || model.getUnionModel() instanceof QueryModelWrapper
-                        || model.getUpdateTableModel() instanceof QueryModelWrapper;
-                add(edges, model.getNestedModel());
-                add(edges, model.getUnionModel());
-                add(edges, model.getUpdateTableModel());
-                for (int i = 1; i < model.getJoinModels().size(); i++) {
-                    IQueryModel child = model.getJoinModels().getQuick(i);
-                    hasSharing |= child instanceof QueryModelWrapper;
-                    add(edges, child);
-                }
-                // Window generation may compile an argument once for its streaming probe and
-                // again for the cached layout. Restore sub-query predicates on the second pass
-                // just as we do for explicitly shared models.
-                hasSharing |= addColumns(edges, model.getBottomUpColumns(), windowArguments);
-                hasSharing |= addColumns(edges, model.getTopDownColumns(), windowArguments);
-                addExpressions(edges, model.getExpressionModels());
-                addExpressions(edges, model.getLatestBy());
-                addExpressions(edges, model.getOrderBy());
-                addExpressions(edges, model.getOrderByAdvice());
-                addExpressions(edges, model.getGroupBy());
-                addExpressions(edges, model.getJoinColumns());
-                addExpressions(edges, model.getUpdateExpressions());
-                addExpressions(edges, model.getUnnestExpressions());
-                addExpressions(edges, model.getSampleByFill());
-                addExpressions(edges, model.getFillValues());
-                add(edges, model.getWhereClause());
-                add(edges, model.getBackupWhereClause());
-                add(edges, model.getConditionalScanFilter());
-                add(edges, model.getConditionalPostJoinFilter());
-                add(edges, model.getPostJoinWhereClause());
-                add(edges, model.getConstWhereClause());
-                add(edges, model.getOuterJoinExpressionClause());
-                add(edges, model.getJoinCriteria());
-                add(edges, model.getLimitLo());
-                add(edges, model.getLimitHi());
-                add(edges, model.getLimitAdviceLo());
-                add(edges, model.getLimitAdviceHi());
-                add(edges, model.getTableNameExpr());
-                add(edges, model.getTimestamp());
-                add(edges, model.getSampleBy());
-                add(edges, model.getSampleByFrom());
-                add(edges, model.getSampleByTo());
-                add(edges, model.getSampleByOffset());
-                add(edges, model.getSampleByTimezoneName());
-                add(edges, model.getSubsample());
-                add(edges, model.getFillFrom());
-                add(edges, model.getFillTo());
-                add(edges, model.getFillStride());
-                add(edges, model.getFillOffset());
-                add(edges, model.getFillTimezoneName());
-                add(edges, model.getAsOfJoinTolerance());
-                add(edges, model.getLateralCountCoalesceGuard());
-                WindowJoinContext windowJoin = model.getWindowJoinContext();
-                if (windowJoin != null) {
-                    add(edges, windowJoin.getLoExpr());
-                    add(edges, windowJoin.getHiExpr());
-                }
+                hasSharing |= addModelEdges(model, edges, windowArguments);
             } else if (node instanceof ExpressionNode expression) {
                 hasSharing |= expression.queryModel instanceof QueryModelWrapper;
                 add(edges, expression.queryModel);
@@ -380,8 +399,92 @@ public final class QueryModelGenerationState implements Mutable {
     }
 
     private void saveMarker(ExpressionNode node) {
-        if (node != null) {
-            markers.put(node, node.implemented);
+        saveMarker(markers, node);
+    }
+
+    /**
+     * Scoped snapshot of the logical selection state of one or more sub-query models.
+     * Used around speculative compilations (such as symbol pattern index bailout or
+     * speculative scalar timestamp-bound extraction) so a fallback compile sees the exact
+     * pre-codegen WHERE, LATEST ON, post-join, and LIMIT marker state without activating
+     * full-query generation state for unrelated paths.
+     */
+    public static final class Snapshot {
+        private final IdentityHashMap<ExpressionNode, Boolean> markers = new IdentityHashMap<>();
+        private final IdentityHashMap<IQueryModel, Selection> selections = new IdentityHashMap<>();
+
+        private Snapshot() {
+        }
+
+        public static @Nullable Snapshot captureModel(@Nullable IQueryModel root) {
+            if (root == null) {
+                return null;
+            }
+            ObjList<Object> pending = new ObjList<>();
+            add(pending, root);
+            return captureFrom(pending);
+        }
+
+        public static @Nullable Snapshot captureSubQueries(@Nullable ExpressionNode root) {
+            if (root == null) {
+                return null;
+            }
+            ObjList<ExpressionNode> exprPending = new ObjList<>();
+            ObjList<Object> modelPending = new ObjList<>();
+            exprPending.add(root);
+            while (exprPending.size() > 0) {
+                ExpressionNode node = exprPending.popLast();
+                if (node == null) {
+                    continue;
+                }
+                if (node.queryModel != null) {
+                    add(modelPending, node.queryModel);
+                }
+                exprPending.add(node.lhs);
+                exprPending.add(node.rhs);
+                exprPending.addAll(node.args);
+            }
+            if (modelPending.size() == 0) {
+                return null;
+            }
+            return captureFrom(modelPending);
+        }
+
+        public void restore(ObjectPool<ExpressionNode> pool) {
+            IdentityHashMap<ExpressionNode, ExpressionNode> copies = new IdentityHashMap<>();
+            for (Map.Entry<IQueryModel, Selection> entry : selections.entrySet()) {
+                entry.getValue().apply(entry.getKey(), copies, pool);
+            }
+            for (Map.Entry<ExpressionNode, Boolean> entry : markers.entrySet()) {
+                entry.getKey().implemented = entry.getValue();
+            }
+        }
+
+        private static Snapshot captureFrom(ObjList<Object> pending) {
+            Snapshot snapshot = new Snapshot();
+            IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
+            IdentityHashMap<ExpressionNode, ExpressionNode> copies = new IdentityHashMap<>();
+            while (pending.size() > 0) {
+                Object node = pending.popLast();
+                if (visited.put(node, Boolean.TRUE) != null) {
+                    continue;
+                }
+                if (node instanceof IQueryModel model) {
+                    snapshot.selections.put(model, new Selection(model, copies));
+                    saveMarker(snapshot.markers, model.getLimitLo());
+                    saveMarker(snapshot.markers, model.getLimitHi());
+                    saveMarker(snapshot.markers, model.getLimitAdviceLo());
+                    saveMarker(snapshot.markers, model.getLimitAdviceHi());
+                    addModelEdges(model, pending, null);
+                } else if (node instanceof ExpressionNode expression) {
+                    add(pending, expression.queryModel);
+                    add(pending, expression.lhs);
+                    add(pending, expression.rhs);
+                    addExpressions(pending, expression.args);
+                    addWindow(pending, expression.windowExpression);
+                }
+            }
+            return snapshot;
         }
     }
 
