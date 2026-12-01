@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.sql.async;
 
 import io.questdb.DefaultFactoryProvider;
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -62,6 +63,59 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
     @Test
     public void testCompletionTrackedOwnerCountsReducedTasksAsFinished() throws Exception {
         assertOwnerCountsFinishedTasks(true);
+    }
+
+    @Test
+    public void testCompletionTrackedOwnerStealsBesideIdleWorkersAtOnce() throws Exception {
+        // No worker takes a task, so none is in flight and the owner reduces each task itself. Four workers at a
+        // threshold of one select AdaptiveWorkStealingStrategy, whose shouldSteal() pauses and then spins for ten
+        // seconds before each steal, waiting for a worker to pick a task up. The owner of a completion-tracked
+        // sequence asks without waiting, so it collects every task long before one such spin ends.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, TimeUnit.SECONDS.toNanos(10));
+        assertMemoryLeak(() -> {
+            // four daily partitions, so four page frames
+            execute("""
+                    CREATE TABLE idle_workers AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final Thread owner = Thread.currentThread();
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> {
+                        if (Thread.currentThread() == owner) {
+                            ownerReduceCount.incrementAndGet();
+                        }
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    4,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            try (RecordCursorFactory factory = select("idle_workers")) {
+                sequence.of(factory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                sequence.prepareForDispatch();
+                Assert.assertEquals(4, sequence.getTaskCount());
+                final long startNanos = System.nanoTime();
+                for (int i = 0; i < 4; i++) {
+                    // The dispatch limit of two keeps tasks to publish while the owner waits for the first ones.
+                    final long cursor = sequence.next(2, false);
+                    Assert.assertEquals(i, cursor);
+                    sequence.collect(cursor, false);
+                }
+                Assert.assertTrue("the owner waited for an idle worker", System.nanoTime() - startNanos < TimeUnit.SECONDS.toNanos(5));
+                Assert.assertEquals(4, ownerReduceCount.get());
+                sequence.await();
+            } finally {
+                Misc.free(sequence);
+            }
+        });
     }
 
     @Test

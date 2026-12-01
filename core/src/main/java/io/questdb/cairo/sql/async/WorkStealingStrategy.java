@@ -51,4 +51,17 @@ public interface WorkStealingStrategy {
      *                      which counts down from zero, has to negate the latch count.
      */
     boolean shouldSteal(int finishedCount);
+
+    /**
+     * Returns true if the query owner, while it waits for a task of its own that is not reduced yet,
+     * should take one of the published tasks now. Unlike {@link #shouldSteal(int)}, it answers at once
+     * and never waits for an idle worker to pick a task up: the owner reduces the task it waits for
+     * sooner itself, and such a wait adds to the latency of every short query. A strategy that does
+     * not wait in {@link #shouldSteal(int)} need not override it.
+     *
+     * @param finishedCount number of tasks that have finished so far; never negative.
+     */
+    default boolean shouldStealNow(int finishedCount) {
+        return shouldSteal(finishedCount);
+    }
 }

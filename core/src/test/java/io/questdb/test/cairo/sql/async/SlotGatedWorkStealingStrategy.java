@@ -89,6 +89,12 @@ public class SlotGatedWorkStealingStrategy extends AdaptiveWorkStealingStrategy 
         return super.shouldSteal(finishedCount);
     }
 
+    @Override
+    public boolean shouldStealNow(int finishedCount) {
+        awaitWorkerSlotAcquisition();
+        return super.shouldStealNow(finishedCount);
+    }
+
     private void awaitWorkerSlotAcquisition() {
         final CountDownLatch acquired = testAcquireLatch();
         if (acquired != null) {
