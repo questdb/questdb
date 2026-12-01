@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
@@ -664,6 +665,130 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                         Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
                         Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defAfterCompile);
                         Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractNegativeLimitChargesMemoryTracker() throws Exception {
+        // Per-worker and owner JsonExtractFunction buffers (SimdJsonParser, jsonSink, destUtf8Sink)
+        // must charge the active per-query MemoryTracker so cairo.query.memory.limit.bytes bounds
+        // large JSON documents even when the extracted array handed to JsonUnnestSource is tiny.
+        withPool(context -> {
+            final int docSize = 4 * 1024 * 1024;
+            final StringBuilder sb = new StringBuilder(docSize + 64);
+            sb.append("{\"rows\":[");
+            final String item = "{\"k\":1,\"v\":\"ab\"}";
+            for (int i = 0; sb.length() + item.length() + 30 < docSize; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(item);
+            }
+            sb.append("],\"a\":[1,2,3]}");
+            final Utf8String largeDoc = new Utf8String(sb.toString());
+
+            execute("CREATE TABLE tj_mem (x INT, d VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("tj_mem");
+            final long baseDay = 1_704_067_200_000_000L;
+            try (TableWriter writer = engine.getWriter(token, "test-json-extract-memory-tracker")) {
+                for (int p = 0; p < 16; p++) {
+                    final long dayTs = baseDay + p * 86_400_000_000L;
+                    for (int r = 0; r < 2; r++) {
+                        final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                        row.putInt(0, p * 10 + r + 1);
+                        row.putVarchar(1, largeDoc);
+                        row.append();
+                    }
+                }
+                writer.commit();
+            }
+
+            final String expected = """
+                    x\tv
+                    152\t1
+                    152\t2
+                    152\t3
+                    """;
+            final String[] queries = {
+                    "SELECT t.x, u.v FROM tj_mem t, UNNEST(json_extract(t.d, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.x, u.v FROM tj_mem t, UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.d, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3"
+            };
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                final String filterName = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+                for (String sql : queries) {
+                    assertQuery(sql)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 4\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj_mem\n"
+                            )
+                            .returns(expected);
+
+                    try (RecordCursorFactory factory = select(sql, context)) {
+                        final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                        Assert.assertNotNull(fanOut);
+                        final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                        // Unlimited run charges per-worker and owner JsonExtractFunction buffers to MemoryTracker
+                        // and deflates cleanly to 0 on cursor close.
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        long usedWhileOpen;
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                            final MemoryTracker tracker = context.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            usedWhileOpen = tracker.getUsed();
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertTrue("expected JsonExtractFunction buffers charged to MemoryTracker, used=" + usedWhileOpen, usedWhileOpen > 20L * 1024 * 1024);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                        // A 1 MiB per-query memory limit must reject the 4 MiB JSON extraction cleanly,
+                        // release worker locks, deflate buffers, and leave the cached factory reusable.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected query memory limit exceeded");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        }
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                        // Lifting the limit lets the same cached factory succeed and recycles the tracker at used == 0.
+                        assertGatedFactoryRows(factory, context, expected);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
                     }
                 }
             }

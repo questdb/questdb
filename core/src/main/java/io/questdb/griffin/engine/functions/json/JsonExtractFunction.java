@@ -454,6 +454,10 @@ public class JsonExtractFunction implements Function {
         path.init(symbolTableSource, executionContext);
         pointer = Misc.free(pointer);
         pointer = JsonExtractSupportingState.varcharConstantToJsonPointer(path);
+        stateA.init(executionContext);
+        if (stateB != null) {
+            stateB.init(executionContext);
+        }
     }
 
     @Override

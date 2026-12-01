@@ -341,6 +341,163 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonExtractFanOutLimitPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tj (id INT, x INT, d VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tj VALUES
+                    (1, 2, '{"k":"skip","a":[]}', '2024-01-01T00:00:00.000000Z'),
+                    (2, 2, '{"k":"hit","a":[10,20]}', '2024-01-02T00:00:00.000000Z'),
+                    (3, 2, '{"k":"hit","a":[30,40]}', '2024-01-03T00:00:00.000000Z'),
+                    (4, 2, '{"k":"hit","a":[]}', '2024-01-04T00:00:00.000000Z')
+                    """);
+            final String sql = "SELECT t.id, u.v FROM tj t, UNNEST(json_extract(t.d, '$.a') COLUMNS(v INT)) u WHERE t.x > 0";
+            final String wrappedSql = "SELECT t.id, u.v FROM tj t, UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.d, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0";
+            final String jsonWhereSql = "SELECT t.id, u.v FROM tj t, UNNEST(json_extract(t.d, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 AND json_extract(t.d, '$.k') = 'hit'";
+            final String expectedNeg3 = """
+                    id\tv
+                    2\t20
+                    3\t30
+                    3\t40
+                    """;
+            final String expectedPos3 = """
+                    id\tv
+                    2\t10
+                    2\t20
+                    3\t30
+                    """;
+
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    final String filterName = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+
+                    assertQuery(sql + " LIMIT -3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj\n"
+                            )
+                            .returns(expectedNeg3);
+
+                    assertQuery(sql + " LIMIT 3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: 3 skip-rows-max: 0 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row forward scan\n"
+                                            + "                    Frame forward scan on: tj\n"
+                            )
+                            .returns(expectedPos3);
+
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, -3);
+                    assertQuery(sql + " LIMIT $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: $0::long[-3] skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj\n"
+                            )
+                            .returns(expectedNeg3);
+
+                    bindVariableService.setLong(0, 3);
+                    assertQuery(sql + " LIMIT $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: $0::long[3] skip-rows-max: 0 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row forward scan\n"
+                                            + "                    Frame forward scan on: tj\n"
+                            )
+                            .returns(expectedPos3);
+
+                    assertQuery(wrappedSql + " LIMIT -3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj\n"
+                            )
+                            .returns(expectedNeg3);
+
+                    // A json_extract predicate in WHERE disables JIT compilation and runs on the async Java filter
+                    // while still keeping the negative-LIMIT fan-out plan.
+                    assertQuery(jsonWhereSql + " LIMIT -3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan("""
+                                    Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                        SelectedRecord
+                                            Unnest
+                                              columns: [v]
+                                                Async Filter workers: 1
+                                                  fan-out limit: 3
+                                                  filter: (0<x and json_extract()='hit')
+                                                    PageFrame
+                                                        Row backward scan
+                                                        Frame backward scan on: tj
+                                    """)
+                            .returns(expectedNeg3);
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(callerJitMode);
+            }
+        });
+    }
+
+    @Test
     public void testLatestOnScanTakesNoLimit() throws Exception {
         // LATEST ON reads every row of the filter below it, a bind variable residual of a sub-query here, so
         // the filter takes neither a LIMIT nor a fan-out limit. x differs in every row of ta, so every row is
