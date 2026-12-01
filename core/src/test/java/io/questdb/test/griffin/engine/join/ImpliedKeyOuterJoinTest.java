@@ -603,10 +603,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .returns("ax\tbx\tdy\nnull\t0\tnull\n0\t2\t200\n1\t2\t100\n10\t2\t200\n");
 
                         // 4. Transitive constant filter on out-of-range TIMESTAMP must not be pushed
-                        //    as `=` onto TIMESTAMP_NS slave and crash.
+                        //    as `=` onto TIMESTAMP_NS slave and crash. Test both cast (`::TIMESTAMP`,
+                        //    parsed as FUNCTION) and uncast string literal (parsed as CONSTANT, which
+                        //    analyseEquals() registers behind RIGHT JOIN and routes into
+                        //    addTransitiveFilters()).
                         assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 AND a.w = '2500-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY 1, 2")
                                 .noLeakCheck()
-                                .withPlanNotContaining("Nested Loop")
+                                .withPlanNotContaining("Nested Loop", "filter: 2500-01-01T00:00:00.000000Z=k", "filter: k=2500-01-01T00:00:00.000000Z")
+                                .returns("ax\tbx\n");
+                        assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 AND a.w = '2500-01-01T00:00:00.000000Z' ORDER BY 1, 2")
+                                .noLeakCheck()
+                                .withPlanNotContaining("Nested Loop", "filter: 2500-01-01T00:00:00.000000Z=k", "filter: k=2500-01-01T00:00:00.000000Z")
                                 .returns("ax\tbx\n");
 
                         // 5. Same-table merge onto a null-rejected outer join that already has a key on
@@ -2310,6 +2317,285 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             1\t2\t3
                             10\t3\t13
                             """);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterGuardOnMixedTimestampPrecisions() throws Exception {
+        // Pins SqlOptimiser.mayBeTimestampPrecisionMismatch() inside addTransitiveFilters().
+        // Cloning a constant equality across a TIMESTAMP / TIMESTAMP_NS boundary causes:
+        //   1. Silent lost rows (INNER/RIGHT/subquery) or wrong NULL-padded rows (LEFT) for numeric
+        //      epoch literals (LONG/INT) and INT8/LONG bind variables (1000x unit shift, JIT ON & OFF).
+        //   2. Silent lost / wrong NULL-padded rows for uncast sub-microsecond ISO strings under JIT.
+        //   3. ImplicitCastException for in-range ::TIMESTAMP_NS filters when the TIMESTAMP table has
+        //      any out-of-range row, and for out-of-range TIMESTAMP filters in either cast/uncast form.
+        //   4. The same failures when either or both join columns come from virtual / GROUP BY / CTE
+        //      subqueries (where getQueryColumnType() alone returns -1).
+        // Also pins the positive control: same-precision TIMESTAMP/TIMESTAMP_NS joins (including
+        // single-level virtual TIMESTAMP expressions like dateadd) still push transitive filters.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w TIMESTAMP)");
+            execute("INSERT INTO a VALUES "
+                    + "(1, '2024-01-01T00:00:00.000000Z'), "
+                    + "(2, '2024-01-02T00:00:00.000000Z'), "
+                    + "(3, NULL)");
+            execute("CREATE TABLE a2 (y INT, w TIMESTAMP)");
+            execute("INSERT INTO a2 VALUES "
+                    + "(10, '2024-01-01T00:00:00.000000Z'), "
+                    + "(20, '2024-01-02T00:00:00.000000Z')");
+            execute("CREATE TABLE a_oor (x INT, w TIMESTAMP)");
+            execute("INSERT INTO a_oor VALUES "
+                    + "(1, '2024-01-01T00:00:00.000000Z'), "
+                    + "(5, '2500-01-01T00:00:00.000000Z'), "
+                    + "(10, NULL)");
+            execute("CREATE TABLE c (y INT, k TIMESTAMP_NS)");
+            execute("INSERT INTO c VALUES "
+                    + "(10, '2024-01-01T00:00:00.000000000Z'), "
+                    + "(20, '2024-01-02T00:00:00.000000000Z'), "
+                    + "(30, NULL)");
+            execute("CREATE TABLE c2 (z INT, k TIMESTAMP_NS)");
+            execute("INSERT INTO c2 VALUES "
+                    + "(100, '2024-01-01T00:00:00.000000000Z'), "
+                    + "(200, '2024-01-02T00:00:00.000000000Z')");
+            execute("CREATE TABLE a_int (x INT, w TIMESTAMP)");
+            execute("INSERT INTO a_int VALUES (1, 1000::TIMESTAMP), (2, 2000::TIMESTAMP)");
+            execute("CREATE TABLE c_int (y INT, k TIMESTAMP_NS)");
+            execute("INSERT INTO c_int VALUES (10, 1000000::TIMESTAMP_NS), (20, 2000000::TIMESTAMP_NS)");
+            execute("CREATE TABLE mixed_self (id INT, w TIMESTAMP, k TIMESTAMP_NS)");
+            execute("INSERT INTO mixed_self VALUES (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z')");
+
+            final String expectedRow = "x\ty\tk\n1\t10\t2024-01-01T00:00:00.000000000Z\n";
+
+            // 1. Numeric epoch literals (both directions, JIT ON and JIT OFF)
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+
+                // TIMESTAMP -> TIMESTAMP_NS (1704067200000000 us)
+                assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k WHERE a.w = 1704067200000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k WHERE 1704067200000000 = a.w")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM a LEFT JOIN c ON a.w = c.k WHERE a.w = 1704067200000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM a RIGHT JOIN c ON a.w = c.k WHERE a.w = 1704067200000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k AND a.w = 1704067200000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT x, y, k FROM (SELECT a.x, a.w, c.y, c.k FROM a JOIN c ON a.w = c.k) WHERE w = 1704067200000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=1704067200000000L", "filter: 1704067200000000L=k")
+                        .returns(expectedRow);
+                assertQuery("SELECT a_int.x, c_int.y FROM a_int JOIN c_int ON a_int.w = c_int.k WHERE a_int.w = 1000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: 1000=k", "filter: k=1000")
+                        .returns("x\ty\n1\t10\n");
+
+                // TIMESTAMP_NS -> TIMESTAMP (1704067200000000000 ns)
+                assertQuery("SELECT a.x, c.y, c.k FROM c JOIN a ON c.k = a.w WHERE c.k = 1704067200000000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=1704067200000000000L", "filter: 1704067200000000000L=w")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM c LEFT JOIN a ON c.k = a.w WHERE c.k = 1704067200000000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=1704067200000000000L", "filter: 1704067200000000000L=w")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM c RIGHT JOIN a ON c.k = a.w WHERE c.k = 1704067200000000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=1704067200000000000L", "filter: 1704067200000000000L=w")
+                        .returns(expectedRow);
+                assertQuery("SELECT x, y, k FROM (SELECT a.x, a.w, c.y, c.k FROM c JOIN a ON c.k = a.w) WHERE k = 1704067200000000000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=1704067200000000000L", "filter: 1704067200000000000L=w")
+                        .returns(expectedRow);
+
+                // 2. LONG bind variables ($1, PGWire INT8 path) in both directions
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 1704067200000000L);
+                assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k WHERE a.w = $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=$0::long")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM a LEFT JOIN c ON a.w = c.k WHERE a.w = $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: k=$0::long")
+                        .returns(expectedRow);
+
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 1704067200000000000L);
+                assertQuery("SELECT a.x, c.y, c.k FROM c JOIN a ON c.k = a.w WHERE c.k = $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=$0::long")
+                        .returns(expectedRow);
+                assertQuery("SELECT a.x, c.y, c.k FROM c LEFT JOIN a ON c.k = a.w WHERE c.k = $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: w=$0::long")
+                        .returns(expectedRow);
+                bindVariableService.clear();
+            }
+
+            // 3. Uncast sub-microsecond ISO string on TIMESTAMP under default JIT
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
+                    .returns(expectedRow);
+            assertQuery("SELECT a.x, c.y, c.k FROM a LEFT JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
+                    .returns(expectedRow);
+            assertQuery("SELECT a.x, c.y, c.k FROM a RIGHT JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
+                    .returns(expectedRow);
+
+            // 4. In-range ::TIMESTAMP_NS filter joined to TIMESTAMP table with out-of-range row
+            assertQuery("SELECT a_oor.x, c.y, c.k FROM c JOIN a_oor ON c.k = a_oor.w WHERE c.k = '2024-01-01T00:00:00.000000000Z'::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: w=2024-01-01T00:00:00.000000000Z", "filter: 2024-01-01T00:00:00.000000000Z=w")
+                    .returns(expectedRow);
+            assertQuery("SELECT a_oor.x, c.y, c.k FROM c LEFT JOIN a_oor ON c.k = a_oor.w WHERE c.k = '2024-01-01T00:00:00.000000000Z'::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: w=2024-01-01T00:00:00.000000000Z", "filter: 2024-01-01T00:00:00.000000000Z=w")
+                    .returns(expectedRow);
+
+            // 5. Out-of-range TIMESTAMP constants (cast & uncast) on INNER / LEFT / RIGHT
+            assertQuery("SELECT a_oor.x, c.y FROM a_oor JOIN c ON a_oor.w = c.k WHERE a_oor.w = '2500-01-01T00:00:00.000000Z'::TIMESTAMP")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n");
+            assertQuery("SELECT a_oor.x, c.y FROM a_oor LEFT JOIN c ON a_oor.w = c.k WHERE a_oor.w = '2500-01-01T00:00:00.000000Z'::TIMESTAMP")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n5\tnull\n");
+            assertQuery("SELECT a_oor.x, c.y FROM a_oor JOIN c ON a_oor.w = c.k WHERE a_oor.w = '2500-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n");
+            assertQuery("SELECT a_oor.x, c.y FROM a_oor LEFT JOIN c ON a_oor.w = c.k WHERE a_oor.w = '2500-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n5\tnull\n");
+            assertQuery("SELECT a_oor.x, c.y FROM a_oor RIGHT JOIN c ON a_oor.w = c.k WHERE a_oor.w = '2500-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n");
+
+            // 6. Virtual / GROUP BY / CTE / subquery pushdown / self-join mixed-precision joins
+            assertQuery("SELECT s.x, c.y, c.k FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s JOIN c ON s.w = c.k WHERE s.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT s.x, c.y, c.k FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s LEFT JOIN c ON s.w = c.k WHERE s.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT a.x, s.y, s.k FROM a JOIN (SELECT y, dateadd('s', 0, k) AS k FROM c) s ON a.w = s.k WHERE a.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT s1.x, s2.y, s2.k FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s1 JOIN (SELECT y, dateadd('s', 0, k) AS k FROM c) s2 ON s1.w = s2.k WHERE s1.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT s.x, c.y, c.k FROM (SELECT x, min(w) AS w FROM a GROUP BY x) s JOIN c ON s.w = c.k WHERE s.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT a.x, s.y, s.k FROM a JOIN (SELECT y, min(k) AS k FROM c GROUP BY y) s ON a.w = s.k WHERE a.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT s1.x, s2.y, s2.k FROM (SELECT x, min(w) AS w FROM a GROUP BY x) s1 JOIN (SELECT y, min(k) AS k FROM c GROUP BY y) s2 ON s1.w = s2.k WHERE s1.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT s.x, c.y FROM (SELECT x, dateadd('s', 0, w) AS w FROM a_oor) s JOIN c ON s.w = c.k WHERE s.w = '2500-01-01T00:00:00.000000Z'::TIMESTAMP")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("x\ty\n");
+            assertQuery("SELECT s.y, a_oor.x FROM (SELECT y, dateadd('s', 0, k) AS k FROM c) s JOIN a_oor ON s.k = a_oor.w WHERE s.k = '2024-01-01T00:00:00.000000000Z'::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("y\tx\n10\t1\n");
+            assertQuery("WITH s AS (SELECT x, dateadd('s', 0, w) AS w FROM a) SELECT s.x, c.y, c.k FROM s JOIN c ON s.w = c.k WHERE s.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT x, y, k FROM (SELECT s.x, s.w, c.y, c.k FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s JOIN c ON s.w = c.k) WHERE w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns(expectedRow);
+            assertQuery("SELECT t1.id, t2.id FROM mixed_self t1 JOIN mixed_self t2 ON t1.w = t2.k WHERE t1.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=1704067200000000L")
+                    .returns("id\tid1\n1\t1\n");
+
+            // 7. Positive controls: same-precision TIMESTAMP/TIMESTAMP_NS joins (including single-level
+            //    virtual TIMESTAMP expressions) still push the transitive filter onto the slave.
+            assertQuery("SELECT a.x, a2.y FROM a JOIN a2 ON a.w = a2.w WHERE a.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Hash\n            Async JIT Filter",
+                            "filter: w=1704067200000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: a2"
+                    )
+                    .returns("x\ty\n1\t10\n");
+            assertQuery("SELECT c.y, c2.z FROM c JOIN c2 ON c.k = c2.k WHERE c.k = 1704067200000000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Hash\n            Async JIT Filter",
+                            "filter: k=1704067200000000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: c2"
+                    )
+                    .returns("y\tz\n10\t100\n");
+            assertQuery("SELECT s.x, a2.y FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s JOIN a2 ON s.w = a2.w WHERE s.w = 1704067200000000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Hash\n            Async JIT Filter",
+                            "filter: w=1704067200000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: a2"
+                    )
+                    .returns("x\ty\n1\t10\n");
         });
     }
 

@@ -3163,15 +3163,17 @@ public class SqlOptimiser implements Mutable {
                     tmpStringSink.put(sourceIndex).put(':').put(name);
                     final int provenance = constNameToIndex.get(tmpStringSink);
                     if (provenance != CharSequenceIntHashMap.NO_ENTRY_VALUE) {
-                        final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
-                        final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
-                        if (isTimestampPrecisionPair(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
-                            // Pushing a TIMESTAMP constant outside the TIMESTAMP_NS range onto a TIMESTAMP_NS
-                            // column throws ImplicitCastException, while the join key compares exact instants.
-                            continue;
-                        }
                         final ExpressionNode constNode = constNameToNode.get(tmpStringSink);
                         final CharSequence token = constNameToToken.get(tmpStringSink);
+                        final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
+                        final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
+                        if (mayBeTimestampPrecisionMismatch(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
+                            // Never clone a constant filter across a TIMESTAMP / TIMESTAMP_NS boundary:
+                            // numeric epoch literals and INT8 binds shift by 1000x, uncast sub-us ISO
+                            // strings truncate under JIT on TIMESTAMP only, and typed/out-of-range
+                            // constants throw ImplicitCastException in both directions.
+                            continue;
+                        }
                         final boolean isTransitiveFilterSafe;
                         if (isNullingExecOrderValid) {
                             final int boundaryModelIndex = nullingAnchorByExecPos.getQuick(nullingExecPosByModel.getQuick(sourceIndex));
@@ -8488,10 +8490,22 @@ public class SqlOptimiser implements Mutable {
     // b.v of SELECT b.v FROM a JOIN b, reads the column of the table that its prefix names: the first table
     // a may hold a column v of another type.
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
+        return getQueryColumnType(model, column, false);
+    }
+
+    private int getQueryColumnType(IQueryModel model, QueryColumn column, boolean resolveVirtual) {
         while (column != null && column.getColumnType() < 0) {
             final ExpressionNode ast = column.getAst();
+            if (ast == null) {
+                return -1;
+            }
+            if (ast.type != LITERAL) {
+                return resolveVirtual && model.getSelectModelType() == SELECT_MODEL_VIRTUAL
+                        ? getVirtualColumnType(model, column)
+                        : -1;
+            }
             model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+            if (model == null) {
                 return -1;
             }
             column = model.getAliasToColumnMap().get(ast.token);
@@ -10502,6 +10516,46 @@ public class SqlOptimiser implements Mutable {
         lateralCountCarrierRefCounts.clear();
         lateralCountTemplateMap.clear();
         return hasMaterializedCount;
+    }
+
+    // Returns true when pushing a transitive constant equality from sourceModel.sourceName onto
+    // targetModel.targetName could cross a TIMESTAMP / TIMESTAMP_NS boundary.
+    // Fast path: if either side is a known non-timestamp column, no mixed timestamp join is possible
+    // (SqlCodeGenerator rejects mismatched non-timestamp joins). Otherwise, resolve a single-level
+    // virtual column (e.g. timestamp_floor / dateadd / cast) via getVirtualColumnType() so same-precision
+    // virtual joins keep transitive pushdown, and fail closed if precision equality still cannot be proved.
+    private boolean mayBeTimestampPrecisionMismatch(
+            IQueryModel sourceModel,
+            CharSequence sourceName,
+            IQueryModel targetModel,
+            CharSequence targetName
+    ) {
+        final QueryColumn sourceCol = getModelColumn(sourceModel, sourceName);
+        int sourceType = getQueryColumnType(sourceModel, sourceCol);
+        if (sourceType >= 0 && !ColumnType.isTimestamp(sourceType)) {
+            return false;
+        }
+        final QueryColumn targetCol = getModelColumn(targetModel, targetName);
+        int targetType = getQueryColumnType(targetModel, targetCol);
+        if (targetType >= 0 && !ColumnType.isTimestamp(targetType)) {
+            return false;
+        }
+        if (sourceType >= 0 && targetType >= 0) {
+            return sourceType != targetType;
+        }
+        if (sourceType < 0) {
+            sourceType = getQueryColumnType(sourceModel, sourceCol, true);
+            if (sourceType >= 0 && !ColumnType.isTimestamp(sourceType)) {
+                return false;
+            }
+        }
+        if (targetType < 0) {
+            targetType = getQueryColumnType(targetModel, targetCol, true);
+            if (targetType >= 0 && !ColumnType.isTimestamp(targetType)) {
+                return false;
+            }
+        }
+        return sourceType < 0 || targetType < 0 || sourceType != targetType;
     }
 
     private void mergeConstIntoPostJoinWhereClause(IQueryModel model) {
