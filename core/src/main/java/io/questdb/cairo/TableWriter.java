@@ -613,7 +613,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private long o3RowCount;
     private MemoryMAT o3TimestampMem;
     private MemoryARW o3TimestampMemCpy;
-    private volatile boolean o3oomObserved;
+    private volatile CairoException o3OutOfMemory;
     // Index versions an in-place parquet O3 superseded (versionRebuiltParquetIndexes).
     // Separate from purgingOperator: getPurgingOperator() clears that one, and an
     // UPDATE or DDL holding entries in it can commit through commit() -> housekeep().
@@ -4820,15 +4820,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public void o3BumpErrorCount(Throwable failure) {
-        o3BumpErrorCount(failure, CairoException.isCairoOomError(failure));
+        o3BumpErrorCount(failure, true);
     }
 
-    public void o3BumpErrorCount(Throwable failure, boolean oom) {
+    public void o3BumpErrorCount(Throwable failure, boolean checkForOom) {
         recordO3DataSyncFailure(failure);
-        o3ErrorCount.incrementAndGet();
-        if (oom) {
-            o3oomObserved = true;
+        if (checkForOom && failure instanceof CairoException e && e.isOutOfMemory()) {
+            o3OutOfMemory = e;
         }
+        o3ErrorCount.incrementAndGet();
     }
 
     public void openLastPartition() {
@@ -8135,12 +8135,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             tableToken.getTableName() + ", tableDir=" + tableToken.getDirName() + "]");
                 }
             }
-            throw o3TaskFailure(lastErrno)
-                    .setOutOfMemory(o3oomObserved)
-                    .put("commit failed, see logs for details [table=")
-                    .put(tableToken.getTableName())
-                    .put(", tableDir=").put(tableToken.getDirName())
-                    .put(']');
+            throw o3TaskFailure(lastErrno, "commit failed, see logs for details [table=" + tableToken.getTableName()
+                    + ", tableDir=" + tableToken.getDirName() + ']');
         }
     }
 
@@ -10559,6 +10555,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 
@@ -12101,8 +12098,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             long long3,
             Throwable e
     ) {
-        recordO3DataSyncFailure(e);
-        o3ErrorCount.incrementAndGet();
+        o3BumpErrorCount(e);
         LogRecord logRecord = LOG.critical().$(message + " [table=").$(tableToken)
                 .$(", column=").$safe(getColumnNameSafe(columnIndex))
                 .$(", type=").$(ColumnType.nameOf(columnType))
@@ -12111,7 +12107,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", long2=").$(long2)
                 .$(", long3=").$(long3);
         if (e instanceof CairoException) {
-            o3oomObserved = ((CairoException) e).isOutOfMemory();
             lastErrno = lastErrno == 0 ? ((CairoException) e).errno : lastErrno;
             logRecord
                     .$(", msg=").$safe(((CairoException) e).getFlyweightMessage())
@@ -15382,11 +15377,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    private CairoException o3TaskFailure(int errno) {
+    private CairoException o3TaskFailure(int errno, String message) {
         final String operation = o3DataSyncFailureOperation;
-        return operation != null
-                ? CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation)
-                : CairoException.critical(errno);
+        if (operation != null) {
+            return CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation).put(message);
+        }
+        final CairoException oom = o3OutOfMemory;
+        return oom != null ? oom : CairoException.critical(errno).put(message);
     }
 
     private void o3TimestampSetter(long timestamp) {
@@ -15966,7 +15963,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     ) {
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
-        o3oomObserved = false;
+        o3OutOfMemory = null;
         lastErrno = 0;
         partitionRemoveCandidates.clear();
         o3ColumnCounters.clear();
@@ -16451,7 +16448,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // the engine. Ordinary worker failures are still reported from a successful dispatch only.
             if ((success || o3DataSyncFailureOperation != null) && o3ErrorCount.get() > 0) {
                 //noinspection ThrowFromFinallyBlock
-                throw o3TaskFailure(0).put("bulk update failed and will be rolled back").setOutOfMemory(o3oomObserved);
+                throw o3TaskFailure(0, "bulk update failed and will be rolled back");
             }
         }
 
@@ -17376,6 +17373,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 

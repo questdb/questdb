@@ -1293,6 +1293,39 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPostingIndexOomReportedInWalTables() throws Exception {
+        AtomicBoolean failIndexOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failIndexOpen.get() && Utf8s.endsWithAscii(name, "sym.pk")) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening posting index");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("create table events (sym symbol index type posting, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into events values ('a', '2024-01-01'), ('c', '2024-01-15')");
+            drainWalQueue();
+            execute("insert into events values ('b', '2024-01-08')");
+            failIndexOpen.set(true);
+            drainWalQueue();
+            failIndexOpen.set(false);
+
+            assertQuery("select suspended, errorTag, errorMessage from wal_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\terrorTag\terrorMessage\ntrue\tOUT OF MEMORY\tout of memory opening posting index\n");
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("alter table events resume wal");
+            drainWalQueue();
+            assertQuery("select sym from events order by ts").noLeakCheck().expectSize().returns("sym\na\nb\nc\n");
+        });
+    }
+
+    @Test
     public void testRenameDesignatedTimestampFails() throws Exception {
         failToApplyAlter(
                 "cannot rename designated timestamp column",

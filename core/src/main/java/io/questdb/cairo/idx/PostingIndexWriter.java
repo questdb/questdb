@@ -50,6 +50,7 @@ import io.questdb.mp.Sequence;
 import io.questdb.std.Decimals;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -252,6 +253,9 @@ public class PostingIndexWriter implements IndexWriter {
     // historical behaviour for callers that haven't been wired yet
     // (tests, fd-based opens, snapshot restore).
     private long currentTableTxn = -1L;
+    // Low, densely used symbol IDs can index the buffers directly. Other IDs share
+    // the remaining slots and keep their original IDs in the on-disk index.
+    private int directKeyLimit;
     private long flushHeaderBuf;
     private int flushHeaderBufCapacity;
     private long fsstBatchScratchAddr;
@@ -273,7 +277,6 @@ public class PostingIndexWriter implements IndexWriter {
     private int[] genMetaKeyCounts;
     private int[] genMetaStrideCounts;
     private boolean hasPendingData;
-    private boolean hasSpillData;
     private boolean isCoverStreaming;
     private boolean isLastRollbackStreaming;
     private boolean isLastSealIncremental;
@@ -325,6 +328,7 @@ public class PostingIndexWriter implements IndexWriter {
     // an empty chain).
     private long sealTxn;
     private MemoryMARW sidecarInfoMem;
+    private IntIntHashMap sparseKeySlots;
     private int spillArraysCapacity;
     private long spillKeyAddrsAddr;
     private long spillKeyCapacitiesAddr;
@@ -454,6 +458,9 @@ public class PostingIndexWriter implements IndexWriter {
     @Override
     public void add(int key, long value) {
         checkNotPoisoned();
+        if (key == Integer.MAX_VALUE) {
+            throw CairoException.critical(0).put("posting index key count exceeds 2^31 - 1");
+        }
         if (key < 0) {
             throw CairoException.critical(0).put("index key cannot be negative [key=").put(key).put(']');
         }
@@ -464,23 +471,25 @@ public class PostingIndexWriter implements IndexWriter {
             allocateNativeBuffers();
         }
 
-        if (key >= keyCapacity) {
-            growKeyBuffers(key + 1);
-        }
+        int slot = getOrCreatePendingSlot(key);
 
-        int count = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
+        int count = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
 
         if (count >= PENDING_SLOT_CAPACITY) {
             // Buffer full for this key — spill its values to the overflow buffer
             // instead of flushing ALL keys. This prevents gen-count explosion
             // when a single hot key drives all overflows.
-            spillKey(key, count);
+            spillKey(key, slot, count);
+            if (compactIfOverBudget()) {
+                // A spill over budget flushed the batch, so this row starts a new one.
+                slot = getOrCreatePendingSlot(key);
+            }
             count = 0;
         }
 
         if (count > 0) {
             long lastVal = Unsafe.getLong(
-                    pendingValuesAddr + ((long) key * PENDING_SLOT_CAPACITY + count - 1) * Long.BYTES);
+                    pendingValuesAddr + ((long) slot * PENDING_SLOT_CAPACITY + count - 1) * Long.BYTES);
             if (value < lastVal) {
                 throw CairoException.critical(0)
                         .put("index values must be added in ascending order [key=").put(key)
@@ -488,9 +497,9 @@ public class PostingIndexWriter implements IndexWriter {
                         .put(", newValue=").put(value).put(']');
             }
         } else {
-            int spillCount = getSpillCount(key);
+            int spillCount = getSpillCount(slot);
             if (spillCount > 0) {
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 long lastSpilledVal = Unsafe.getLong(spillAddr + (long) (spillCount - 1) * Long.BYTES);
                 if (value < lastSpilledVal) {
                     throw CairoException.critical(0)
@@ -504,8 +513,8 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         Unsafe.putLong(
-                pendingValuesAddr + ((long) key * PENDING_SLOT_CAPACITY + count) * Long.BYTES, value);
-        Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, count + 1);
+                pendingValuesAddr + ((long) slot * PENDING_SLOT_CAPACITY + count) * Long.BYTES, value);
+        Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, count + 1);
 
         if (key >= keyCount) {
             keyCount = key + 1;
@@ -2605,17 +2614,20 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void allocateNativeBuffers() {
-        keyCapacity = Math.max(INITIAL_KEY_CAPACITY, keyCount);
+        keyCapacity = INITIAL_KEY_CAPACITY;
+        directKeyLimit = INITIAL_KEY_CAPACITY;
         long valBufSize = (long) keyCapacity * PENDING_SLOT_CAPACITY * Long.BYTES;
         long countBufSize = (long) keyCapacity * Integer.BYTES;
 
-        pendingValuesAddr = Unsafe.malloc(valBufSize, MemoryTag.NATIVE_INDEX_READER);
-        Unsafe.setMemory(pendingValuesAddr, valBufSize, (byte) 0);
-
-        pendingCountsAddr = Unsafe.malloc(countBufSize, MemoryTag.NATIVE_INDEX_READER);
-        Unsafe.setMemory(pendingCountsAddr, countBufSize, (byte) 0);
-
         activeKeyIds = new int[keyCapacity];
+        pendingValuesAddr = Unsafe.malloc(valBufSize, MemoryTag.NATIVE_INDEX_READER);
+        try {
+            pendingCountsAddr = Unsafe.malloc(countBufSize, MemoryTag.NATIVE_INDEX_READER);
+        } catch (Throwable e) {
+            freePendingBuffers();
+            throw e;
+        }
+        Unsafe.setMemory(pendingCountsAddr, countBufSize, (byte) 0);
     }
 
     /**
@@ -2743,81 +2755,40 @@ public class PostingIndexWriter implements IndexWriter {
         }
     }
 
+    private void clearPendingCounts() {
+        for (int i = 0; i < activeKeyCount; i++) {
+            int slot = getPendingSlot(activeKeyIds[i]);
+            Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, 0);
+            if (slot < spillArraysCapacity) {
+                Unsafe.putInt(spillKeyCountsAddr + (long) slot * Integer.BYTES, 0);
+            }
+        }
+        if (sparseKeySlots != null && sparseKeySlots.size() > 0) {
+            sparseKeySlots.clear();
+        }
+        activeKeyCount = 0;
+        hasPendingData = false;
+    }
+
     private void closeSidecarMems() {
         Misc.freeObjListAndClear(sidecarMems);
         sidecarInfoMem = Misc.free(sidecarInfoMem);
     }
 
-    /**
-     * Mid-stream drain when the per-key spill arena exceeds
-     * {@link #indexerSpillBytesMax}. Encodes the in-memory pending+spill
-     * state into a fresh sparse generation in {@code valueMem}, publishes
-     * it to the chain, and frees the per-key spill buffers so the
-     * arena is reclaimed. The {@link #add} call that drove us here can
-     * complete its post-{@link #spillKey} write without dereferencing a
-     * freed pointer because the pending arrays stay live -- with one
-     * exception: {@link #flushAllPending} triggers an inline {@link #seal}
-     * if its {@code genCount} hits {@link #MAX_GEN_COUNT}, and that seal
-     * frees pending. The trailing {@code allocateNativeBuffers} below
-     * re-establishes pending in that case; {@code keyCount} is preserved
-     * by both flush and seal so the post-spillKey write to a key already
-     * past {@link #PENDING_SLOT_CAPACITY} adds (its first add must have
-     * bumped keyCount past it) stays within the new keyCapacity.
-     * <p>
-     * Why free spill on every trigger but pending only when the inline
-     * seal does it: spill grows linearly with rows indexed for hot keys
-     * (the unbounded blow-up the reported OOM exercised); pending is
-     * bounded by symbol cardinality times {@code PENDING_SLOT_CAPACITY *
-     * Long.BYTES}, a fixed cost we pay once per writer lifetime rather
-     * than per indexing batch. Freeing pending on every trigger would
-     * force a 64-bytes-per-key realloc on the very next {@link #add},
-     * costing tens of milliseconds per flush cycle for the
-     * high-cardinality cases this fix targets. {@link #seal} still
-     * frees both before the seal-time reencode -- that path is
-     * end-of-batch so the realloc cost is amortised across the entire
-     * next batch.
-     * <p>
-     * Called from {@link #spillKey} after the per-key buffer grow.
-     * Deliberately not called from the merge-spill grow site inside
-     * {@link #flushAllPending}: that site only runs while we are already
-     * draining, the encoded data lands in {@code valueMem} immediately
-     * after, and {@link #resetSpill} clears the per-key counts on the
-     * way out. Re-entering {@code flushAllPending} from inside itself
-     * would recurse.
-     * <p>
-     * No-op when:
-     * <ul>
-     *   <li>{@code indexerSpillBytesMax <= 0} (operator disabled the
-     *       back-pressure)</li>
-     *   <li>{@code totalSpillBytes <= indexerSpillBytesMax} (still within
-     *       budget)</li>
-     *   <li>nothing is pending or spilled (defensive)</li>
-     * </ul>
-     */
-    private void compactIfOverBudget() {
+    private boolean compactIfOverBudget() {
         if (indexerSpillBytesMax <= 0 || totalSpillBytes <= indexerSpillBytesMax) {
-            return;
-        }
-        if (!hasPendingData && !hasSpillData) {
-            return;
+            return false;
         }
         LOG.debug().$("posting index periodic flush [totalSpillBytes=").$(totalSpillBytes)
                 .$(", threshold=").$(indexerSpillBytesMax)
                 .$(", genCount=").$(genCount).I$();
         flushAllPending();
         freeSpillData();
-        // flushAllPending may have triggered the inline seal at MAX_GEN_COUNT,
-        // which calls freePendingBuffers and leaves pendingCountsAddr == 0.
-        // The in-flight spillKey caller (add) is about to write into
-        // pendingValuesAddr after we return; reallocate so it does not
-        // dereference a freed pointer. allocateNativeBuffers preserves
-        // keyCount, so the post-spillKey write to a key that already
-        // existed when spillKey ran (count >= PENDING_SLOT_CAPACITY
-        // means that key was seen at least 8 times, so its first add
-        // bumped keyCount past it) stays within the new keyCapacity.
+        // An inline seal releases the pending buffers too. add() still has a row to write.
         if (pendingCountsAddr == 0) {
             allocateNativeBuffers();
         }
+        return true;
     }
 
     private long computeStrideTrialBufSize(int ks, int[] keyCounts) {
@@ -3286,8 +3257,8 @@ public class PostingIndexWriter implements IndexWriter {
         }
     }
 
-    private void ensureSpillArrays(int key) {
-        int needed = key + 1;
+    private void ensureSpillArrays(int slot) {
+        int needed = slot + 1;
         if (spillKeyAddrsAddr == 0) {
             int cap = Math.max(keyCapacity, needed);
             long addrsSize = (long) cap * Long.BYTES;
@@ -3567,15 +3538,13 @@ public class PostingIndexWriter implements IndexWriter {
         // Count total values from active keys (pending + spilled)
         long totalValues = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            totalValues += Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            totalValues += getSpillCount(key);
+            int slot = getPendingSlot(activeKeyIds[i]);
+            totalValues += Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            totalValues += getSpillCount(slot);
         }
 
         if (totalValues == 0) {
-            hasPendingData = false;
-            activeKeyCount = 0;
-            resetSpill();
+            clearPendingCounts();
             return;
         }
 
@@ -3616,9 +3585,9 @@ public class PostingIndexWriter implements IndexWriter {
         long genOffset = valueMemSize;
         long maxDataSize = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            int count = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES)
-                    + getSpillCount(key);
+            int slot = getPendingSlot(activeKeyIds[i]);
+            int count = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES)
+                    + getSpillCount(slot);
             maxDataSize += PostingIndexUtils.computeMaxEncodedSize(count);
         }
         long maxGenSize = headerSize + maxDataSize;
@@ -3631,8 +3600,9 @@ public class PostingIndexWriter implements IndexWriter {
         long encodedOffset = 0;
         for (int idx = 0; idx < activeKeyCount; idx++) {
             int key = activeKeyIds[idx];
-            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            int spillCount = getSpillCount(key);
+            int slot = getPendingSlot(key);
+            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            int spillCount = getSpillCount(slot);
             int count = pendingCount + spillCount;
 
             Unsafe.putInt(keyIdsBase + (long) idx * Integer.BYTES, key);
@@ -3644,7 +3614,7 @@ public class PostingIndexWriter implements IndexWriter {
 
             if (spillCount == 0) {
                 // No spill — encode directly from pending buffer
-                long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                 encodeCtx.ensureCapacity(count);
                 bytesWritten = PostingIndexUtils.encodeKeyNative(keyValuesAddr, count, destAddr, encodeCtx, rowIdEncoding);
 
@@ -3658,9 +3628,9 @@ public class PostingIndexWriter implements IndexWriter {
                 // Has spill — merge spill + pending into the spill buffer, then encode from it.
                 // The spill buffer already has the earlier values; append pending values to it.
                 if (pendingCount > 0) {
-                    ensureSpillArrays(key);
+                    ensureSpillArrays(slot);
                     int needed = spillCount + pendingCount;
-                    int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES);
+                    int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES);
                     if (needed > curCap) {
                         // Long-arithmetic doubling, see spillKey for rationale.
                         long doubled = (long) curCap * 2L;
@@ -3675,21 +3645,21 @@ public class PostingIndexWriter implements IndexWriter {
                         int newCap = (int) want;
                         long oldSize = (long) curCap * Long.BYTES;
                         long newSize = (long) newCap * Long.BYTES;
-                        long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                        long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                         long newAddr = Unsafe.realloc(oldAddr, oldSize, newSize, MemoryTag.NATIVE_INDEX_READER);
-                        Unsafe.putLong(spillKeyAddrsAddr + (long) key * Long.BYTES, newAddr);
-                        Unsafe.putInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES, newCap);
+                        Unsafe.putLong(spillKeyAddrsAddr + (long) slot * Long.BYTES, newAddr);
+                        Unsafe.putInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES, newCap);
                         totalSpillBytes += newSize - oldSize;
                     }
                     // Append pending values after spill values
-                    long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                    long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                     Unsafe.copyMemory(pendingSrc,
                             spillAddr + (long) spillCount * Long.BYTES,
                             (long) pendingCount * Long.BYTES);
                 }
                 // Encode from the spill buffer (which now holds all values in order)
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 encodeCtx.ensureCapacity(count);
                 bytesWritten = PostingIndexUtils.encodeKeyNative(spillAddr, count, destAddr, encodeCtx, rowIdEncoding);
 
@@ -3709,8 +3679,8 @@ public class PostingIndexWriter implements IndexWriter {
         // Append per-gen prefix-sum index: keyOffsets[keyRange + 2] where
         // keyOffsets[k - minKey] = position of key k in the keyIds array.
         // Enables O(1) key lookup without binary search or CSR build.
-        int keyRange = maxKey - minKey + 1;
-        int prefixSumSize = (keyRange + 2) * Integer.BYTES;
+        long keyRange = (long) maxKey - minKey + 1;
+        long prefixSumSize = (keyRange + 2) * Integer.BYTES;
         // Per-gen SBBF lets readers skip this gen on key misses without touching
         // any other part of the gen. Sized for the gen's active key set at the
         // configured FPP, then suffixed with a 4B numBlocks footer so the reader
@@ -3728,10 +3698,10 @@ public class PostingIndexWriter implements IndexWriter {
                     Unsafe.getInt(prefixSumAddr + (long) (k + 1) * Integer.BYTES) + 1);
         }
         // Convert counts to prefix sums
-        for (int i = 1; i <= keyRange + 1; i++) {
-            Unsafe.putInt(prefixSumAddr + (long) i * Integer.BYTES,
-                    Unsafe.getInt(prefixSumAddr + (long) i * Integer.BYTES)
-                            + Unsafe.getInt(prefixSumAddr + (long) (i - 1) * Integer.BYTES));
+        for (long i = 1; i <= keyRange + 1; i++) {
+            Unsafe.putInt(prefixSumAddr + i * Integer.BYTES,
+                    Unsafe.getInt(prefixSumAddr + i * Integer.BYTES)
+                            + Unsafe.getInt(prefixSumAddr + (i - 1) * Integer.BYTES));
         }
 
         long sbbfAddr = prefixSumAddr + prefixSumSize;
@@ -3777,14 +3747,7 @@ public class PostingIndexWriter implements IndexWriter {
             pendingDiscardOldSealTxn = -1L;
         }
 
-        // Clear only the active keys' pending counts (not the entire array)
-        for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-        }
-        resetSpill();
-        hasPendingData = false;
-        activeKeyCount = 0;
+        clearPendingCounts();
 
         // Soft cap on per-entry gen count; trades seal frequency against
         // entry size.
@@ -3826,36 +3789,41 @@ public class PostingIndexWriter implements IndexWriter {
             Arrays.sort(activeKeyIds, 0, activeKeyCount);
         }
 
-        long totalCountsSize = (long) keyCount * Integer.BYTES;
-        long totalCountsAddr = Unsafe.malloc(totalCountsSize, MemoryTag.NATIVE_INDEX_READER);
         long strideValsAddr = 0;
         long strideValsBytes = 0;
         try {
-            Unsafe.setMemory(totalCountsAddr, totalCountsSize, (byte) 0);
+            int stride = -1;
+            int strideTotal = 0;
+            int maxStrideTotal = 0;
             long totalValues = 0;
             long maxValueAfter = this.maxValue;
             for (int i = 0; i < activeKeyCount; i++) {
                 int key = activeKeyIds[i];
-                int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                int spillCount = getSpillCount(key);
+                int slot = getPendingSlot(key);
+                int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                int spillCount = getSpillCount(slot);
                 int count = pendingCount + spillCount;
-                Unsafe.putInt(totalCountsAddr + (long) key * Integer.BYTES, count);
+                int keyStride = key / PostingIndexUtils.DENSE_STRIDE;
+                if (keyStride != stride) {
+                    stride = keyStride;
+                    strideTotal = 0;
+                }
+                strideTotal += count;
+                maxStrideTotal = Math.max(maxStrideTotal, strideTotal);
                 totalValues += count;
                 if (pendingCount > 0) {
-                    long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                     long lastVal = Unsafe.getLong(pendingSrc + (long) (pendingCount - 1) * Long.BYTES);
                     if (lastVal > maxValueAfter) maxValueAfter = lastVal;
                 } else if (spillCount > 0) {
-                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                     long lastVal = Unsafe.getLong(spillAddr + (long) (spillCount - 1) * Long.BYTES);
                     if (lastVal > maxValueAfter) maxValueAfter = lastVal;
                 }
             }
 
             if (totalValues == 0) {
-                hasPendingData = false;
-                activeKeyCount = 0;
-                resetSpill();
+                clearPendingCounts();
                 return;
             }
             if (totalValues > Integer.MAX_VALUE) {
@@ -3866,16 +3834,6 @@ public class PostingIndexWriter implements IndexWriter {
 
             int sc = PostingIndexUtils.strideCount(keyCount);
             int siSize = PostingIndexUtils.strideIndexSize(keyCount);
-            int maxStrideTotal = 0;
-            for (int s = 0; s < sc; s++) {
-                int strideTotal = 0;
-                int ks = PostingIndexUtils.keysInStride(keyCount, s);
-                for (int j = 0; j < ks; j++) {
-                    int key = s * PostingIndexUtils.DENSE_STRIDE + j;
-                    strideTotal += Unsafe.getInt(totalCountsAddr + (long) key * Integer.BYTES);
-                }
-                if (strideTotal > maxStrideTotal) maxStrideTotal = strideTotal;
-            }
             strideValsBytes = Math.max(1L, (long) maxStrideTotal * Long.BYTES);
             strideValsAddr = Unsafe.malloc(strideValsBytes, MemoryTag.NATIVE_INDEX_READER);
 
@@ -3900,42 +3858,35 @@ public class PostingIndexWriter implements IndexWriter {
                     valueMem.putLong(0L);
                 }
 
+                int active = 0;
                 for (int s = 0; s < sc; s++) {
                     int ks = PostingIndexUtils.keysInStride(keyCount, s);
                     int strideStart = s * PostingIndexUtils.DENSE_STRIDE;
 
-                    int strideValCount = 0;
-                    for (int j = 0; j < ks; j++) {
-                        int key = strideStart + j;
-                        int count = Unsafe.getInt(totalCountsAddr + (long) key * Integer.BYTES);
-                        keyCounts[j] = count;
-                        keyOffsets[j] = strideValCount;
-                        strideValCount += count;
-                    }
-
-                    if (strideValCount == 0) {
-                        long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
-                        Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
+                    long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
+                    Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
+                    if (active == activeKeyCount || activeKeyIds[active] - strideStart >= ks) {
                         continue;
                     }
-
-                    // Spill must precede pending: add() flushes pending into spill when the
-                    // pending slot fills, so spill holds the earlier rowids.
-                    for (int j = 0; j < ks; j++) {
-                        int count = keyCounts[j];
-                        if (count == 0) continue;
-                        int key = strideStart + j;
-                        long writeAddr = strideValsAddr + keyOffsets[j] * Long.BYTES;
-                        int spillCount = getSpillCount(key);
+                    Arrays.fill(keyCounts, 0, ks, 0);
+                    int strideValCount = 0;
+                    while (active < activeKeyCount && activeKeyIds[active] - strideStart < ks) {
+                        int key = activeKeyIds[active++];
+                        int slot = getPendingSlot(key);
+                        int j = key - strideStart;
+                        int spillCount = getSpillCount(slot);
+                        int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                        keyOffsets[j] = strideValCount;
+                        keyCounts[j] = spillCount + pendingCount;
+                        long writeAddr = strideValsAddr + (long) strideValCount * Long.BYTES;
+                        // Spilled rows precede the rows still in the pending buffer.
                         if (spillCount > 0) {
-                            long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                            long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                             Unsafe.copyMemory(spillAddr, writeAddr, (long) spillCount * Long.BYTES);
                         }
-                        int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                        if (pendingCount > 0) {
-                            long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-                            Unsafe.copyMemory(pendingSrc, writeAddr + (long) spillCount * Long.BYTES, (long) pendingCount * Long.BYTES);
-                        }
+                        long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+                        Unsafe.copyMemory(pendingSrc, writeAddr + (long) spillCount * Long.BYTES, (long) pendingCount * Long.BYTES);
+                        strideValCount += keyCounts[j];
                     }
 
                     long trialBufNeeded = computeStrideTrialBufSize(ks, keyCounts);
@@ -3944,8 +3895,6 @@ public class PostingIndexWriter implements IndexWriter {
                         bpTrialBufSize = trialBufNeeded;
                     }
 
-                    long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
-                    Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
                     encodeStrideBlock(ks, keyCounts, keyOffsets, strideValsAddr, strideBpKeySizes, bpTrialBuf, localHeaderBuf);
                 }
 
@@ -3986,18 +3935,11 @@ public class PostingIndexWriter implements IndexWriter {
                 pendingDiscardOldSealTxn = -1L;
             }
 
-            for (int i = 0; i < activeKeyCount; i++) {
-                int key = activeKeyIds[i];
-                Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-            }
-            resetSpill();
-            hasPendingData = false;
-            activeKeyCount = 0;
+            clearPendingCounts();
         } finally {
             if (strideValsAddr != 0) {
                 Unsafe.free(strideValsAddr, strideValsBytes, MemoryTag.NATIVE_INDEX_READER);
             }
-            Unsafe.free(totalCountsAddr, totalCountsSize, MemoryTag.NATIVE_INDEX_READER);
         }
     }
 
@@ -4057,6 +3999,7 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void freePendingBuffers() {
+        sparseKeySlots = null;
         if (pendingValuesAddr != 0) {
             Unsafe.free(pendingValuesAddr, (long) keyCapacity * PENDING_SLOT_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
             pendingValuesAddr = 0;
@@ -4083,7 +4026,6 @@ public class PostingIndexWriter implements IndexWriter {
             Unsafe.free(spillKeyCapacitiesAddr, (long) spillArraysCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
             spillKeyCapacitiesAddr = 0;
             spillArraysCapacity = 0;
-            hasSpillData = false;
         }
         // The arena is gone, so the byte counter must follow. discardForRebuild
         // (PR 7077) calls freeSpillData directly, so resetting here keeps the
@@ -4171,11 +4113,43 @@ public class PostingIndexWriter implements IndexWriter {
         return addr + offset;
     }
 
-    private int getSpillCount(int key) {
-        if (spillKeyCountsAddr == 0 || key >= spillArraysCapacity) {
+    private int getOrCreatePendingSlot(int key) {
+        if (key < directKeyLimit) {
+            return key;
+        }
+        // Grow the directly indexed range while at least half of it is in use.
+        // Once a sparse key has a slot, that boundary stays fixed until the flush.
+        if ((sparseKeySlots == null || sparseKeySlots.size() == 0) && key <= 2L * activeKeyCount) {
+            if (key >= keyCapacity) {
+                growKeyBuffers(key + 1);
+            }
+            directKeyLimit = keyCapacity;
+            return key;
+        }
+        if (sparseKeySlots == null) {
+            sparseKeySlots = new IntIntHashMap();
+        }
+        int index = sparseKeySlots.keyIndex(key);
+        if (index < 0) {
+            return sparseKeySlots.valueAt(index);
+        }
+        int slot = directKeyLimit + sparseKeySlots.size();
+        if (slot == keyCapacity) {
+            growKeyBuffers(slot + 1);
+        }
+        sparseKeySlots.putAt(index, key, slot);
+        return slot;
+    }
+
+    private int getPendingSlot(int key) {
+        return key < directKeyLimit ? key : sparseKeySlots.get(key);
+    }
+
+    private int getSpillCount(int slot) {
+        if (spillKeyCountsAddr == 0 || slot >= spillArraysCapacity) {
             return 0;
         }
-        return Unsafe.getInt(spillKeyCountsAddr + (long) key * Integer.BYTES);
+        return Unsafe.getInt(spillKeyCountsAddr + (long) slot * Integer.BYTES);
     }
 
     private void growKeyBuffers(int minCapacity) {
@@ -6018,20 +5992,6 @@ public class PostingIndexWriter implements IndexWriter {
         pendingPurges.clear();
     }
 
-    private void resetSpill() {
-        if (!hasSpillData || spillKeyCountsAddr == 0) {
-            return;
-        }
-        for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            if (key < spillArraysCapacity) {
-                Unsafe.putInt(spillKeyCountsAddr + (long) key * Integer.BYTES, 0);
-                // Keep the allocated buffer for reuse, just reset count
-            }
-        }
-        hasSpillData = false;
-    }
-
     // Fills genMetaBases/genMetaKeyCounts/genMetaStrideCounts for every source
     // generation, growing the scratch arrays on demand. Read-only over valueMem
     // (the per-key encode writes only to sealTarget, a distinct mapping), so the
@@ -6737,12 +6697,12 @@ public class PostingIndexWriter implements IndexWriter {
         sealFull(newSealTxn);
     }
 
-    private void spillKey(int key, int count) {
-        ensureSpillArrays(key);
-        int prevCount = Unsafe.getInt(spillKeyCountsAddr + (long) key * Integer.BYTES);
+    private void spillKey(int key, int slot, int count) {
+        ensureSpillArrays(slot);
+        int prevCount = Unsafe.getInt(spillKeyCountsAddr + (long) slot * Integer.BYTES);
         int needed = prevCount + count;
         // Grow per-key spill buffer if needed
-        int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES);
+        int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES);
         if (needed > curCap) {
             // Long-arithmetic doubling: curCap * 2 wraps to negative once
             // curCap >= 2^30, which would let Math.max pick `needed` and
@@ -6763,28 +6723,20 @@ public class PostingIndexWriter implements IndexWriter {
             int newCap = (int) Math.max(want, 32L); // minimum 32 values
             long oldSize = (long) curCap * Long.BYTES;
             long newSize = (long) newCap * Long.BYTES;
-            long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+            long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
             long newAddr = Unsafe.realloc(oldAddr, oldSize, newSize, MemoryTag.NATIVE_INDEX_READER);
-            Unsafe.putLong(spillKeyAddrsAddr + (long) key * Long.BYTES, newAddr);
-            Unsafe.putInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES, newCap);
+            Unsafe.putLong(spillKeyAddrsAddr + (long) slot * Long.BYTES, newAddr);
+            Unsafe.putInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES, newCap);
             totalSpillBytes += newSize - oldSize;
         }
         // Copy values from pending buffer to this key's spill
-        long srcAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+        long srcAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
         Unsafe.copyMemory(srcAddr, spillAddr + (long) prevCount * Long.BYTES,
                 (long) count * Long.BYTES);
-        Unsafe.putInt(spillKeyCountsAddr + (long) key * Integer.BYTES, needed);
-        hasSpillData = true;
+        Unsafe.putInt(spillKeyCountsAddr + (long) slot * Integer.BYTES, needed);
         // Reset pending count
-        Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-        // Bound peak RSS: if the spill arena has grown past the configured
-        // budget, drain pending+spill into a fresh sparse generation now and
-        // free the anonymous-heap buffers. Cheap when within budget (one
-        // long compare + branch). Critical for ALTER ADD INDEX, IndexBuilder,
-        // and per-O3-seal rebuilds (PR 7077) where the loop above could
-        // otherwise accumulate the whole partition in heap memory.
-        compactIfOverBudget();
+        Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, 0);
     }
 
     private void switchToSealedValueFile(long newTxn) {
@@ -7701,19 +7653,19 @@ public class PostingIndexWriter implements IndexWriter {
                 mem.putInt(totalValues);
 
                 for (int idx = 0; idx < activeKeyCount; idx++) {
-                    int key = activeKeyIds[idx];
-                    int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                    int spillCount = getSpillCount(key);
+                    int slot = getPendingSlot(activeKeyIds[idx]);
+                    int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                    int spillCount = getSpillCount(slot);
 
                     if (spillCount > 0) {
-                        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                         for (int i = 0; i < spillCount; i++) {
                             long rowId = Unsafe.getLong(spillAddr + (long) i * Long.BYTES);
                             writeSidecarValueSafe(mem, c, colTop, rowId, shift, valueSize, colType);
                         }
                     }
 
-                    long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                     for (int i = 0; i < pendingCount; i++) {
                         long rowId = Unsafe.getLong(keyValuesAddr + (long) i * Long.BYTES);
                         writeSidecarValueSafe(mem, c, colTop, rowId, shift, valueSize, colType);
@@ -7848,12 +7800,12 @@ public class PostingIndexWriter implements IndexWriter {
         int valueOrdinal = 0;
 
         for (int idx = 0; idx < activeKeyCount; idx++) {
-            int key = activeKeyIds[idx];
-            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            int spillCount = getSpillCount(key);
+            int slot = getPendingSlot(activeKeyIds[idx]);
+            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            int spillCount = getSpillCount(slot);
 
             if (spillCount > 0) {
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 for (int i = 0; i < spillCount; i++) {
                     long rowId = Unsafe.getLong(spillAddr + (long) i * Long.BYTES);
                     long off = mem.getAppendOffset() - dataStart;
@@ -7864,7 +7816,7 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
 
-            long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+            long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
             for (int i = 0; i < pendingCount; i++) {
                 long rowId = Unsafe.getLong(keyValuesAddr + (long) i * Long.BYTES);
                 long off = mem.getAppendOffset() - dataStart;

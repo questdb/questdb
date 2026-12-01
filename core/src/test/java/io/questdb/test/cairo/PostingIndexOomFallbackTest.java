@@ -75,6 +75,54 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
 
     private static final Log LOG = LogFactory.getLog(PostingIndexOomFallbackTest.class);
 
+    @Test
+    public void testSparseKeysUseOnlyActivePostingSlots() throws Exception {
+        assertMemoryLeak(() -> {
+            int[] keys = {40_000, 1, 85, 20_000};
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                int rootLen = path.size();
+                for (boolean dense : new boolean[]{false, true}) {
+                    String name = dense ? "dense" : "sparse";
+                    long savedLimit = Unsafe.getRssMemLimit();
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 128 * 1024);
+                    try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE)) {
+                        for (int row = 0; row < 80; row++) {
+                            writer.add(keys[row % keys.length], row);
+                            if (!dense && row == 39) {
+                                writer.commit();
+                            }
+                        }
+                        writer.setMaxValue(79);
+                        if (dense) {
+                            writer.commitDense();
+                        } else {
+                            writer.commit();
+                        }
+                        writer.close();
+                        writer.of(path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE);
+                        writer.setNextTxnAtSeal(1);
+                        writer.add(keys[0], 80);
+                        writer.setMaxValue(80);
+                        writer.commit();
+                    } finally {
+                        Unsafe.setRssMemLimit(savedLimit);
+                    }
+                    try (PostingIndexFwdReader reader = new PostingIndexFwdReader(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE, -1, 0)) {
+                        for (int i = 0; i < keys.length; i++) {
+                            RowCursor cursor = reader.getCursor(keys[i], 0, Long.MAX_VALUE);
+                            for (int row = i; row <= 80; row += keys.length) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(row, cursor.next());
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                            Misc.free(cursor);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     private static LongList collectAllRowIds(PostingIndexFwdReader reader, int keyCount) {
         LongList all = new LongList();
         for (int k = 0; k < keyCount; k++) {
