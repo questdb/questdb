@@ -3341,9 +3341,11 @@ public class CairoEngine implements Closeable, WriterSource {
      * Whether something can make a partition of the given materialized view read-only through the view's WAL, as
      * the seal of a storage policy does. Such partitions are final: the WAL apply skips the rows of a replace commit
      * that fall into them, and the refresh job neither recomputes their buckets nor truncates the view on a full
-     * refresh, see {@code MatViewRefreshJob}. The refresh job also keeps a view whose applied {@code _txn} has a
-     * read-only partition; this hook covers a seal that the view's WAL holds but has not applied yet, so that a full
-     * refresh's truncate, which applies after it, cannot remove the partition it seals.
+     * refresh, see {@code MatViewRefreshJob}. The refresh job also does not truncate a view whose applied {@code _txn}
+     * has a read-only partition, and the WAL apply of a view's truncate keeps the read-only partitions, see
+     * {@link TableWriter#removeWritablePartitions()}. This hook keeps a full refresh from truncating a view before it
+     * has one: a seal that applies while the refresh rebuilds the view would otherwise make final a partition that
+     * the truncate emptied and the refresh has filled only in part.
      * <p>
      * Nothing seals a partition in OSS. Enterprise overrides this for the views whose storage policy can seal.
      */

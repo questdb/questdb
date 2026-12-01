@@ -48,10 +48,15 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -70,7 +75,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * The sealed zone: the read-only partitions of a materialized view, which a storage policy seals in Enterprise, are
  * final. The refresh job does not recompute the buckets whose rows sit in them, a full refresh does not truncate a
  * view that has or can get one, and a backfill into one is refused. The WAL apply skips them in a replace commit the
- * same way however it batches the view's transactions, and the row expiry cleanup leaves them alone.
+ * same way however it batches the view's transactions, keeps them through the view's TRUNCATE, and the row expiry
+ * cleanup leaves them alone.
  * <p>
  * The tests seal a view partition the way Enterprise does: with an event in the view's WAL, whose apply sets the
  * partition's read-only flag. The engine of this class applies the event, and says that the view named by
@@ -91,6 +97,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             2024-01-03T00:00:00.000000Z\tc\t3.0
             2024-01-04T00:00:00.000000Z\td\t4.0
             """;
+    // The log line of the WAL apply of a TRUNCATE that removes all partitions, for the given table.
+    private static final String FULL_TRUNCATE_LOG = " I i\\.q\\.c\\.TableWriter removed all partitions \\(soft truncated\\) \\[name=%s~";
+    // The log line of the WAL apply of a materialized view's TRUNCATE that keeps the read-only partitions, for the
+    // given view.
+    private static final String KEEPING_TRUNCATE_LOG = " I i\\.q\\.c\\.TableWriter removed partitions that are not read-only \\(soft truncated\\) \\[name=%s~";
     private static final Log LOG = LogFactory.getLog(MatViewSealedZoneTest.class);
     // The log line of the WAL apply's skip of a read-only partition, at the given level, for the given table.
     private static final String READ_ONLY_SKIP_LOG = " %s i\\.q\\.c\\.TableWriter o3 ignoring write on read-only partition \\[table=%s~";
@@ -432,22 +443,19 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     public void testFullRefreshOfSealableViewKeepsUnappliedSeal() throws Exception {
         // The view's WAL holds a seal of 2024-01-01 that has not applied yet, so the view's _txn has no read-only
         // partition when a full refresh starts. The engine says the view can get one, so the refresh does not
-        // truncate: the seal applies before the refresh's replace commits, which skip the sealed day. For a view
-        // that the engine does not call sealable, the truncate applies after the seal and removes the sealed day.
+        // truncate: the seal applies before the refresh's replace commits, which skip the sealed day. A view that the
+        // engine does not call sealable is truncated, see testFullRefreshTruncateKeepsUnappliedSealOfFirstPartition().
         assertMemoryLeak(() -> {
             sealableViewName = "price_1h";
-            for (String view : new String[]{"price_1h", "other_1h"}) {
-                createBase(view + "_base");
-                execute("CREATE MATERIALIZED VIEW " + view + " AS (" + VIEW_SQL.replace("base", view + "_base") + ") PARTITION BY DAY");
-                insertFourDays(view + "_base");
-                drainWalAndMatViewQueues();
-                execute("ALTER TABLE " + view + "_base DROP PARTITION LIST '2024-01-01'");
-                drainWalAndMatViewQueues();
-                appendSeal(view, "2024-01-01");
-                execute("REFRESH MATERIALIZED VIEW " + view + " FULL");
+            createBaseAndView();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+            appendSeal("price_1h", "2024-01-01");
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
                 drainMatViewQueue(engine);
                 drainWalQueue();
-            }
+            });
             assertViewRows("price_1h", FOUR_DAYS);
             assertPartitions("price_1h", """
                     name\treadOnly
@@ -457,18 +465,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-04\tfalse
                     """);
             assertViewValid("price_1h");
-            assertViewRows("other_1h", """
-                    ts\tsym\tprice
-                    2024-01-02T00:00:00.000000Z\tb\t2.0
-                    2024-01-03T00:00:00.000000Z\tc\t3.0
-                    2024-01-04T00:00:00.000000Z\td\t4.0
-                    """);
-            assertPartitions("other_1h", """
-                    name\treadOnly
-                    2024-01-02\tfalse
-                    2024-01-03\tfalse
-                    2024-01-04\tfalse
-                    """);
+            assertWalApplied("price_1h");
         });
     }
 
@@ -490,6 +487,178 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-04T00:00:00.000000Z\td\t4.0
                     """);
             assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testFullRefreshTruncateFailureKeepsViewUntilResume() throws Exception {
+        // The truncate of testFullRefreshTruncateKeepsUnappliedSealOfFirstPartition() fails when it reads the sealed
+        // day's timestamps, which it needs once it removes the last partition. The WAL apply suspends the view's WAL,
+        // and the view keeps its rows and the sealed day. RESUME WAL applies the truncate again, and the refresh's
+        // commits after it.
+        final AtomicBoolean isFailureArmed = new AtomicBoolean();
+        final StringSink sealedTimestampFile = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (sealedTimestampFile.length() > 0 && Utf8s.containsAscii(name, sealedTimestampFile)
+                        && Utf8s.endsWithAscii(name, Files.SEPARATOR + "ts.d") && isFailureArmed.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBaseAndView();
+            sealedTimestampFile.put(engine.verifyTableName("price_1h").getDirName()).put(Files.SEPARATOR).put("2024-01-01");
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-03'");
+            drainWalAndMatViewQueues();
+            appendSeal("price_1h", "2024-01-01");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            isFailureArmed.set(true);
+            drainWalQueue();
+            Assert.assertFalse(isFailureArmed.get());
+            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+            try (
+                    RecordCursorFactory factory = select("SELECT errorMessage FROM wal_tables() WHERE name = 'price_1h'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                // the partition directory carries a version suffix
+                final CharSequence errorMessage = cursor.getRecord().getStrA(0);
+                TestUtils.assertContains(errorMessage, sealedTimestampFile);
+                TestUtils.assertContains(errorMessage, Files.SEPARATOR + "ts.d");
+            }
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\ttrue
+                    2024-01-02\tfalse
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    """);
+
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\ttrue
+                    2024-01-02\tfalse
+                    2024-01-04\tfalse
+                    """);
+            assertWalApplied("price_1h");
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testFullRefreshTruncateKeepsSplitPartitionWithSealedFirstPart() throws Exception {
+        assertTruncateKeepsSplitPartitionWithSealedPart(true);
+    }
+
+    @Test
+    public void testFullRefreshTruncateKeepsSplitPartitionWithSealedLastPart() throws Exception {
+        assertTruncateKeepsSplitPartitionWithSealedPart(false);
+    }
+
+    @Test
+    public void testFullRefreshTruncateKeepsUnappliedSealOfFirstPartition() throws Exception {
+        assertMemoryLeak(() -> assertTruncateKeepsUnappliedSealOfFirstPartition(false));
+    }
+
+    @Test
+    public void testFullRefreshTruncateKeepsUnappliedSealOfParquetFirstPartition() throws Exception {
+        assertMemoryLeak(() -> assertTruncateKeepsUnappliedSealOfFirstPartition(true));
+    }
+
+    @Test
+    public void testFullRefreshTruncateKeepsUnappliedSealsOfMiddleAndLastPartitions() throws Exception {
+        // As testFullRefreshTruncateKeepsUnappliedSealOfFirstPartition(), with the seals of 2024-01-02 and 2024-01-04,
+        // the last partition, and a base that no longer holds 2024-01-01 and 2024-01-03. The truncate keeps the sealed
+        // days and removes the others, and the refresh writes nothing that applies. A later base row of 2024-01-03
+        // brings its partition back between the sealed ones, and one of 2024-01-05 adds a partition after them.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-03'");
+            drainWalAndMatViewQueues();
+            appendSeal("price_1h", "2024-01-02");
+            appendSeal("price_1h", "2024-01-04");
+            assertAppliedTruncates("price_1h", 1, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+            });
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-02\ttrue
+                    2024-01-04\ttrue
+                    """);
+            assertMinMaxTimestamps("price_1h", "2024-01-02T00:00:00", "2024-01-04T00:00:00");
+            assertWalApplied("price_1h");
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+
+            execute("INSERT INTO base VALUES ('c', 33.0, '2024-01-03T00:20:00.000000Z'), ('e', 5.0, '2024-01-05T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t33.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-05T00:00:00.000000Z\te\t5.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-02\ttrue
+                    2024-01-03\tfalse
+                    2024-01-04\ttrue
+                    2024-01-05\tfalse
+                    """);
+            assertWalApplied("price_1h");
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testFullRefreshTruncateOfFullySealedViewRemovesNothing() throws Exception {
+        // All four days of the view are sealed by seals that have not applied when a full refresh truncates the view.
+        // The truncate keeps all of them and commits nothing, and the view's WAL moves past it.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            for (String day : new String[]{"2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"}) {
+                appendSeal("price_1h", day);
+            }
+            assertAppliedTruncates("price_1h", 1, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+            });
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\ttrue
+                    2024-01-02\ttrue
+                    2024-01-03\ttrue
+                    2024-01-04\ttrue
+                    """);
+            assertMinMaxTimestamps("price_1h", "2024-01-01T00:00:00", "2024-01-04T00:00:00");
+            assertWalApplied("price_1h");
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
         });
     }
 
@@ -1150,6 +1319,46 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSealBetweenReplaceCommitAndTruncateAppliesAlikeInOneOrManyPasses() throws Exception {
+        // A replace commit A of 2024-01-01, a seal of that day, and a TRUNCATE, as a full refresh that read the view's
+        // partitions before the seal applied writes one. The WAL apply skips the transactions before a TRUNCATE when
+        // it applies them in one pass, but not across the seal: A applies before the seal, and the TRUNCATE keeps the
+        // sealed day, so A's row is what the view ends with. One view applies the transactions one by one, the other
+        // in one pass, and both end the same.
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW stepwise AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW one_pass AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            insertFourDays("base");
+            drainWalAndMatViewQueues();
+
+            commitReplaceRange("stepwise", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T03:00:00");
+            drainWalQueue();
+            seal("stepwise", "2024-01-01");
+            truncateSoft("stepwise");
+            drainWalQueue();
+
+            commitReplaceRange("one_pass", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T03:00:00");
+            appendSeal("one_pass", "2024-01-01");
+            truncateSoft("one_pass");
+            drainWalQueue();
+
+            for (String view : new String[]{"stepwise", "one_pass"}) {
+                assertViewRows(view, """
+                        ts\tsym\tprice
+                        2024-01-01T03:00:00.000000Z\tx\t100.0
+                        """);
+                assertPartitions(view, """
+                        name\treadOnly
+                        2024-01-01\ttrue
+                        """);
+                assertMinMaxTimestamps(view, "2024-01-01T03:00:00", "2024-01-01T03:00:00");
+                assertWalApplied(view);
+            }
+        });
+    }
+
+    @Test
     public void testSealBetweenCoveringReplaceCommitsAppliesAlikeInOneOrManyPasses() throws Exception {
         // A replace commit A of 2024-01-01, a seal of that day, and a replace commit B of the same day. B covers A, and
         // the WAL apply skips a commit that a later one covers when it applies both in one pass. Across the seal it must
@@ -1233,6 +1442,32 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-09T00:00:00.000000Z\ti\t9.0
                     """);
             assertViewValid("v_1d");
+        });
+    }
+
+    @Test
+    public void testTableTruncateRemovesReadOnlyPartition() throws Exception {
+        // TRUNCATE TABLE removes every partition of a table, read-only ones included. Only the TRUNCATE of a
+        // materialized view, which a full refresh writes, keeps them.
+        assertMemoryLeak(() -> {
+            createBase();
+            insertFourDays("base");
+            drainWalQueue();
+            applyPartitionEvent("base", SEAL_TXN_TYPE, "2024-01-01");
+            assertPartitions("base", """
+                    name\treadOnly
+                    2024-01-01\ttrue
+                    2024-01-02\tfalse
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    """);
+            assertAppliedTruncates("base", 0, 1, () -> {
+                execute("TRUNCATE TABLE base");
+                drainWalQueue();
+            });
+            assertQuery("SELECT count() FROM base").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertPartitions("base", "name\treadOnly\n");
+            assertWalApplied("base");
         });
     }
 
@@ -1500,6 +1735,139 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         });
     }
 
+    // Runs the code and asserts the number of TRUNCATEs of the table that its WAL apply applied: ones that keep the
+    // read-only partitions, and ones that remove all partitions.
+    private static void assertAppliedTruncates(String tableName, int keepingCount, int fullCount, TestUtils.LeakProneCode code) throws Exception {
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            code.run();
+            capture.drain();
+            Assert.assertEquals(keepingCount, capture.countLoggedRE(String.format(KEEPING_TRUNCATE_LOG, tableName)));
+            Assert.assertEquals(fullCount, capture.countLoggedRE(String.format(FULL_TRUNCATE_LOG, tableName)));
+        } finally {
+            capture.stop();
+        }
+    }
+
+    private void assertMinMaxTimestamps(String tableName, String expectedMinTs, String expectedMaxTs) {
+        try (TableReader reader = engine.getReader(tableName)) {
+            Assert.assertEquals(ts(expectedMinTs), reader.getMinTimestamp());
+            Assert.assertEquals(ts(expectedMaxTs), reader.getMaxTimestamp());
+        }
+    }
+
+    // A passthrough view whose 2024-01-01 an out-of-order write splits into two parts, and whose WAL holds a seal of
+    // one of them that has not applied when a full refresh truncates the view. The truncate keeps both parts of the
+    // day, as it keeps the whole of a logical partition with a read-only part, and removes the other days. The
+    // refresh's replace commit of the day replaces the writable part and skips the sealed one, so the view ends with
+    // the base's rows: had the truncate removed the writable part, the commit could not bring its rows back. The base
+    // no longer holds 2024-01-02, and neither does the view.
+    private void assertTruncateKeepsSplitPartitionWithSealedPart(boolean isFirstPartSealed) throws Exception {
+        // Merge-append folds a backdated write into the partition instead of splitting it.
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+        setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY");
+            // 1_320 rows a minute apart from 00:00
+            execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
+            drainWalAndMatViewQueues();
+            // the out-of-order write splits 2024-01-01 at 20:01
+            execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('c', 1.0, '2024-01-02T01:00:00.000000Z'),
+                    ('d', 1.0, '2024-01-03T01:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            assertSplitPartitions("""
+                    minTimestamp\tnumRows\treadOnly
+                    2024-01-01T00:00:00.000000Z\t1201\tfalse
+                    2024-01-01T20:01:00.000000Z\t319\tfalse
+                    2024-01-02T01:00:00.000000Z\t1\tfalse
+                    2024-01-03T01:00:00.000000Z\t1\tfalse
+                    """);
+            final long splitPartTimestamp;
+            try (TableReader reader = engine.getReader("v")) {
+                splitPartTimestamp = reader.getPartitionTimestampByIndex(1);
+            }
+            // the second part starts right after the last row of the first one
+            Assert.assertEquals(ts("2024-01-01T20:00:00") + 1, splitPartTimestamp);
+            appendPartitionEvent("v", SEAL_TXN_TYPE, isFirstPartSealed ? ts("2024-01-01T00:00:00") : splitPartTimestamp);
+
+            assertAppliedTruncates("v", 1, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW v FULL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+            });
+            assertSplitPartitions("""
+                    minTimestamp\tnumRows\treadOnly
+                    2024-01-01T00:00:00.000000Z\t1201\t%s
+                    2024-01-01T20:01:00.000000Z\t319\t%s
+                    2024-01-03T01:00:00.000000Z\t1\tfalse
+                    """.formatted(isFirstPartSealed, !isFirstPartSealed));
+            assertSqlEquals("v", "base");
+            assertWalApplied("v");
+            assertViewValid("v");
+        });
+    }
+
+    // A full refresh of a view that the engine does not call sealable, while the view's WAL holds a seal of
+    // 2024-01-01 that has not applied yet: the view's applied _txn has no read-only partition, so the refresh
+    // truncates the view. The seal applies before the truncate, which keeps the sealed day and removes the others,
+    // and the refresh recomputes them from the base, which no longer holds 2024-01-01 and 2024-01-03. Later
+    // refreshes write into a recomputed day and past the last one.
+    private void assertTruncateKeepsUnappliedSealOfFirstPartition(boolean isParquet) throws Exception {
+        createBaseAndView();
+        if (isParquet) {
+            execute("ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+        }
+        execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-03'");
+        drainWalAndMatViewQueues();
+        appendSeal("price_1h", "2024-01-01");
+        assertAppliedTruncates("price_1h", 1, 0, () -> {
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+        });
+        assertViewRows("price_1h", """
+                ts\tsym\tprice
+                2024-01-01T00:00:00.000000Z\ta\t1.0
+                2024-01-02T00:00:00.000000Z\tb\t2.0
+                2024-01-04T00:00:00.000000Z\td\t4.0
+                """);
+        assertQuery("SELECT name, readOnly, isParquet FROM table_partitions('price_1h') ORDER BY name")
+                .noLeakCheck()
+                .expectSize()
+                .returns("""
+                        name\treadOnly\tisParquet
+                        2024-01-01\ttrue\t%s
+                        2024-01-02\tfalse\tfalse
+                        2024-01-04\tfalse\tfalse
+                        """.formatted(isParquet));
+        assertMinMaxTimestamps("price_1h", "2024-01-01T00:00:00", "2024-01-04T00:00:00");
+        assertWalApplied("price_1h");
+        assertViewValid("price_1h");
+        assertViewCaughtUp("price_1h");
+
+        execute("INSERT INTO base VALUES ('b', 22.0, '2024-01-02T00:20:00.000000Z'), ('e', 5.0, '2024-01-05T00:10:00.000000Z')");
+        drainWalAndMatViewQueues();
+        assertViewRows("price_1h", """
+                ts\tsym\tprice
+                2024-01-01T00:00:00.000000Z\ta\t1.0
+                2024-01-02T00:00:00.000000Z\tb\t22.0
+                2024-01-04T00:00:00.000000Z\td\t4.0
+                2024-01-05T00:00:00.000000Z\te\t5.0
+                """);
+        assertWalApplied("price_1h");
+        assertViewValid("price_1h");
+    }
+
     private void assertFullRefreshKeepsSealedPartition(String refreshLimit) throws Exception {
         currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
         createBaseAndView();
@@ -1638,6 +2006,14 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
+    // Asserts that the table's WAL is not suspended and has no transaction left to apply.
+    private void assertWalApplied(String tableName) throws Exception {
+        assertQuery("SELECT suspended, writerTxn = sequencerTxn AS applied FROM wal_tables() WHERE name = '" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("suspended\tapplied\nfalse\ttrue\n");
+    }
+
     private void assertViewValid(String viewName) throws Exception {
         assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = '" + viewName + "'")
                 .noLeakCheck()
@@ -1705,6 +2081,13 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("readOnly\ntrue\n");
+    }
+
+    // Writes a TRUNCATE straight into the table's WAL, as a full refresh writes one into a view's.
+    private static void truncateSoft(String tableName) {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName(tableName))) {
+            walWriter.truncateSoft();
+        }
     }
 
     private long ts(String isoSeconds) {

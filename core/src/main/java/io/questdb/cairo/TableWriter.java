@@ -5086,6 +5086,68 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         LOG.info().$("removed all partitions (soft truncated) [name=").$(tableToken).I$();
     }
 
+    /**
+     * Removes the partitions as {@link #removeAllPartitions()} does, but keeps every logical partition that has a
+     * read-only part, with all its parts and rows. The WAL apply of a materialized view's TRUNCATE calls it: the
+     * TRUNCATE is the first half of a full refresh, and a read-only view partition is final, see
+     * {@link CairoEngine#isMatViewSealable(TableToken)}. A writable part of a logical partition that has a read-only
+     * one stays too, so that the refresh's replace commit of the partition can replace its rows: once the part is
+     * gone, the commit's rows for it would land in the read-only part, which skips them.
+     */
+    public void removeWritablePartitions() {
+        boolean hasReadOnlyPartition = false;
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n && !hasReadOnlyPartition; i++) {
+            hasReadOnlyPartition = txWriter.isPartitionReadOnly(i);
+        }
+        if (!hasReadOnlyPartition) {
+            removeAllPartitions();
+            return;
+        }
+
+        partitionRemoveCandidates.clear();
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        // Removing a partition shifts the ones after it down, so partitionIndex stays on the next part to look at.
+        // Removing from the front reads the next partition's min timestamp, removing the last partition reads the
+        // max timestamp of the one before; a partition in the middle needs no read.
+        boolean isRemoved = false;
+        int keptCount = 0;
+        int partitionIndex = 0;
+        while (partitionIndex < txWriter.getPartitionCount()) {
+            final long logicalPartitionTimestamp = txWriter.getLogicalPartitionTimestamp(
+                    txWriter.getPartitionTimestampByIndex(partitionIndex)
+            );
+            int partCount = 0;
+            boolean isReadOnly = false;
+            for (int i = partitionIndex, n = txWriter.getPartitionCount(); i < n; i++) {
+                if (txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) != logicalPartitionTimestamp) {
+                    break;
+                }
+                isReadOnly |= txWriter.isPartitionReadOnly(i);
+                partCount++;
+            }
+            if (isReadOnly) {
+                keptCount += partCount;
+                partitionIndex += partCount;
+                continue;
+            }
+            for (int i = 0; i < partCount; i++) {
+                final boolean isPartRemoved = dropPartitionByExactTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex));
+                // the drop finds the part by the timestamp the partition table lists for it
+                assert isPartRemoved;
+            }
+            isRemoved = true;
+        }
+        if (isRemoved) {
+            commitRemovePartitionOperation(false);
+        }
+
+        LOG.info().$("removed partitions that are not read-only (soft truncated) [name=").$(tableToken)
+                .$(", keptPartitions=").$(keptCount)
+                .I$();
+    }
+
     @Override
     public void removeColumn(@NotNull CharSequence name, SecurityContext securityContext) {
         assert txWriter.getLagRowCount() == 0;

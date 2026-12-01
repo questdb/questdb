@@ -140,6 +140,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             {"Africa/Cairo", "2023-04-27T22:00:00.000000Z", "1", "59"},
             {"Australia/Lord_Howe", "2023-09-30T15:30:00.000000Z", "121", "149"}
     };
+    // When sealViewPartitions() runs a FULL refresh of a view: after the seals apply, or before.
+    private static final int FULL_REFRESH_AFTER_SEALS_APPLY = 2;
+    private static final int FULL_REFRESH_BEFORE_SEALS_APPLY = 1;
     // Two hours of fuzz data that NOT BETWEEN reads and view queries exclude.
     private static final String NOT_BETWEEN_HI = "'2022-02-24T20:00:00.000000Z'";
     private static final String NOT_BETWEEN_LO = "'2022-02-24T18:00:00.000000Z'";
@@ -245,8 +248,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
     @Test
     public void test2LevelDependencyViewSealedPartitions() throws Exception {
-        // As test2LevelDependencyView(), with partitions of both views sealed between batches, so that the child's
-        // refresh reads the parent's sealed partitions, which keep rows the base no longer gives.
+        // As test2LevelDependencyView(), with partitions of both views sealed between batches, and FULL refreshes of
+        // both views before or after the seals apply, so that the child's refresh reads the parent's sealed partitions,
+        // which keep rows the base no longer gives.
         final String tableName = testName.getMethodName();
         final String mvName = testName.getMethodName() + "_mv";
         final String mv2Name = testName.getMethodName() + "_mv2";
@@ -897,9 +901,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     @Test
     public void testOneViewSealedPartitions() throws Exception {
         // As testOneView(), with view partitions sealed between batches, as an Enterprise storage policy seals them,
-        // so that the late rows of the later batches reach sealed partitions. The view keeps the rows of a sealed
-        // partition as they were when the seal applied, and matches its SQL everywhere else, the buckets that start
-        // before a sealed partition and reach into it included.
+        // so that the late rows of the later batches reach sealed partitions, and FULL refreshes before or after the
+        // seals apply. The view keeps the rows of a sealed partition as they were when the seal applied, and matches
+        // its SQL everywhere else, the buckets that start before a sealed partition and reach into it included.
         final String tableName = testName.getMethodName();
         final String mvName = testName.getMethodName() + "_mv";
         final Rnd rnd = generateRandom(LOG);
@@ -3413,10 +3417,14 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // converts half of them to Parquet first, as the policy converts a partition before it uploads and seals it. A
     // seal is an event in the view's WAL, one per part of a split partition. Once the seals apply, the view's rows in
     // the sealed partitions go to sealedPartitions: the WAL apply skips the rows a refresh writes there, so no later
-    // refresh changes them.
+    // refresh changes them. Two times in three, it also runs a FULL refresh of each view, before the view's seals apply
+    // or after. Before, the refresh does not see the seals, so it truncates a view that has no read-only partition yet,
+    // and the WAL apply of the truncate has to keep the sealed partitions. After, the refresh keeps the view's
+    // read-only partitions without a truncate.
     private static void sealViewPartitions(Rnd rnd, long batchLo, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws SqlException {
         final LongList toSeal = new LongList();
         final long sealTs = rnd.nextBoolean() ? batchLo : batchLo + Micros.DAY_MICROS;
+        final int fullRefresh = rnd.nextInt(3);
         for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
             final String mvName = mvNamesAndSqls[i];
             final SealedViewPartitions sealed = sealedPartitions.getQuick(i / 2);
@@ -3475,6 +3483,12 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     }
                 }
             }
+            if (fullRefresh == FULL_REFRESH_BEFORE_SEALS_APPLY) {
+                // The refresh job thread can take the refresh as well, and run it after the seals apply.
+                LOG.info().$("fuzz: FULL refresh before the seals apply [view=").$(mvName).I$();
+                execute("REFRESH MATERIALIZED VIEW " + mvName + " FULL");
+                drainMatViewQueue(engine);
+            }
             drainWalQueue();
             assertNotSuspended(mvName);
 
@@ -3497,6 +3511,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         Assert.assertNull(sealed.rows.put(e.getKey(), e.getValue()));
                     }
                 }
+            }
+            if (fullRefresh == FULL_REFRESH_AFTER_SEALS_APPLY) {
+                LOG.info().$("fuzz: FULL refresh after the seals apply [view=").$(mvName).I$();
+                execute("REFRESH MATERIALIZED VIEW " + mvName + " FULL");
             }
         }
     }
@@ -4824,7 +4842,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         FORMAT_PARQUET,
         // each later batch first converts view partitions to Parquet, see convertViewPartitionsToParquet()
         PARQUET_CONVERSION,
-        // each later batch first seals view partitions, see sealViewPartitions()
+        // each later batch first seals view partitions, and may run FULL refreshes, see sealViewPartitions()
         SEALED
     }
 }

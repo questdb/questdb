@@ -2292,13 +2292,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // reverts together. Users who want to discard the frozen-zone backfill
                     // on a view with REFRESH LIMIT set should DROP and recreate the view.
                     //
-                    // No setting truncates a view that can have read-only partitions: they are final, and the
-                    // truncate would remove them along with the rows the base table may no longer hold. The
-                    // refresh then recomputes the writable partitions through replace commits instead, see
-                    // findRefreshIntervals(). The check runs before the truncate is written: when a storage policy
-                    // that can seal is set, and its first seal sequenced, in between, the truncate applies after
-                    // the seal and removes the sealed partition. The window is as wide as the step from the check
-                    // to the truncate.
+                    // No setting truncates a view that can have read-only partitions: they are final, and a seal
+                    // that applies while the refresh rebuilds the view would make final a partition that the
+                    // truncate emptied and the rebuild has filled only in part. The refresh recomputes the writable
+                    // partitions through replace commits instead, see findRefreshIntervals(). The check runs before
+                    // the truncate is written: when a storage policy that can seal is set, and its first seal
+                    // sequenced, in between, the seal applies first, and the WAL apply of the truncate keeps the
+                    // sealed partition, see TableWriter.removeWritablePartitions().
                     final boolean isKeepingSealedZone = isSealedZonePossible(viewToken);
                     if (isKeepingSealedZone) {
                         LOG.info().$("full refresh keeps the read-only partitions of materialized view, no truncate [view=")
