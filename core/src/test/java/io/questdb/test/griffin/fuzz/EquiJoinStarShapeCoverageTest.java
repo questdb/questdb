@@ -407,6 +407,50 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaterJoinsKeyOffCompositesOverOneLateColumn() {
+        // A composite key reads two key columns of its input: k and sym, lk and vk, or k and lk. A later
+        // join on such a key keys on the designated timestamps when its input's table adds either column
+        // late, see testLaterJoinsKeyOffColumnTops(), whose tables add k with sym and lk with vk: there
+        // the first two composites are late in both columns or in neither. Here t0 adds k and vk late and
+        // t1 lk and sym, so that each composite meets each of its columns as the only late one.
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        tables.add(columnTopTable("t0", 111, "k", "vk"));
+        tables.add(columnTopTable("t1", 112, "lk", "sym"));
+        tables.add(table("t2"));
+        final ObjList<FuzzTable> twins = tables();
+        final Rnd rnd = new Rnd(0x5eed, 0xc07a);
+        final Rnd twinRnd = new Rnd(0x5eed, 0xc07a);
+        // The composites that later joins keyed on the timestamps in place of, as "<the late column>
+        // late, <the other column> not".
+        final Set<String> replaced = new HashSet<>();
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final Query query = new Query(EquiJoinClause.generate(rnd, tables.getQuick(rnd.nextInt(3)), tables.getQuick(rnd.nextInt(3)), tables, null, false).sql());
+            final Query twin = new Query(EquiJoinClause.generate(twinRnd, twins.getQuick(twinRnd.nextInt(3)), twins.getQuick(twinRnd.nextInt(3)), twins, null, false).sql());
+            Assert.assertEquals(query.sql, twin.joins.size(), query.joins.size());
+            for (int j = 1, n = query.joins.size(); j < n; j++) {
+                final Join join = query.joins.getQuick(j);
+                // A null table: an input whose name FuzzNames garbled, which reads no table.
+                final FuzzTable table = tableOf(tables, join.input);
+                final Join twinJoin = twin.joins.getQuick(j);
+                final Set<String> keyColumns = twinJoin.keyColumns(join.alias);
+                if (table == null || keyColumns.size() != 2) {
+                    continue;
+                }
+                final Set<String> late = lateColumns(table, keyColumns);
+                if (late.size() == 1) {
+                    Assert.assertEquals(query.sql, tsKey(twinJoin), join.key());
+                    keyColumns.removeAll(late);
+                    replaced.add(late.iterator().next() + " late, " + keyColumns.iterator().next() + " not");
+                }
+            }
+        }
+        for (String composite : new String[]{"k late, sym not", "sym late, k not", "lk late, vk not", "vk late, lk not", "k late, lk not", "lk late, k not"}) {
+            Assert.assertTrue("no later join keyed on the timestamps in place of a composite key with " + composite + ", only of " + replaced,
+                    replaced.contains(composite));
+        }
+    }
+
+    @Test
     public void testSingleJoinDrawsNoStar() {
         // The single join keeps the shape EquiJoinShapeCoverageTest pins: one join, no window. The
         // ASOF or LT join of a LIMIT form goes with the form, which Query leaves out.
