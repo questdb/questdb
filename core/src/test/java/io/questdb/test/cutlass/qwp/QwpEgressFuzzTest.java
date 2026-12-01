@@ -56,8 +56,9 @@ import org.junit.Test;
  *   <li>Inserts those values as literal rows (single multi-row {@code INSERT VALUES}).</li>
  *   <li>Picks a random query shape -- full scan, projection reorder, id-range
  *       filter, or reverse-order limit -- and random per-query options: a row
- *       window, the row count of the whole result, execution statistics and
- *       the error position.</li>
+ *       window, the row count of the whole result, execution statistics, the
+ *       designated timestamp, the error position, and leaving out the bytes
+ *       of BINARY values.</li>
  *   <li>Streams the results over QWP and asserts per-row-per-cell that the
  *       observed hash matches the stored expected hash. Null cells are checked
  *       against a parallel null map.</li>
@@ -665,9 +666,9 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      * Per-query options for a query whose result has {@code resultRows} rows in
      * a known order: half of the time a row window -- a skip inside, at or past
      * the end of the result, and a max of 0, inside the result or past its end
-     * -- and each of the row count, the statistics, the designated timestamp
-     * and the error position a third of the time. The error position must
-     * leave a query that succeeds alone.
+     * -- and each of the row count, the statistics, the designated timestamp,
+     * the error position and leaving out the BINARY values a third of the
+     * time. The error position must leave a query that succeeds alone.
      */
     private QwpQueryOptions randomQueryOptions(long resultRows) {
         final QwpQueryOptions options = new QwpQueryOptions();
@@ -689,7 +690,8 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         return options.countRows(random.nextInt(3) == 0)
                 .stats(random.nextInt(3) == 0)
                 .errorPosition(random.nextInt(3) == 0)
-                .designatedTimestamp(random.nextInt(3) == 0);
+                .designatedTimestamp(random.nextInt(3) == 0)
+                .omitBinaryValues(random.nextInt(3) == 0);
     }
 
     /**
@@ -1045,6 +1047,15 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
     private interface ColumnGenerator {
         long observedHash(QwpColumnBatch batch, int col, int row);
 
+        /**
+         * The hash {@link #observedHash} returns for a value of {@code hash} that a
+         * query asking for {@code QUERY_FLAG_OMIT_BINARY_VALUES} receives: the
+         * same hash, unless the flag leaves the bytes of the type out.
+         */
+        default long omittedHash(long hash) {
+            return hash;
+        }
+
         void randomValue(Rnd rnd, RandomValue out);
 
         String sqlType();
@@ -1113,8 +1124,10 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                     } else {
                         Assert.assertFalse("expected non-NULL: " + ctx, batch.isNull(rc, r));
                         long observed = cols[origCol].observedHash(batch, rc, r);
+                        long hash = expected[rowIdx][origCol];
                         Assert.assertEquals("value mismatch: " + ctx,
-                                expected[rowIdx][origCol], observed);
+                                options.isBinaryValueOmissionRequested() ? cols[origCol].omittedHash(hash) : hash,
+                                observed);
                     }
                 }
                 observedLogicalRows++;
@@ -1125,8 +1138,9 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
     /**
      * BINARY: QuestDB has no CAST from STRING to BINARY, so we source bytes via
      * {@code rnd_bin} in a scalar subquery. That means Java doesn't know the
-     * resulting bytes; we verify only that the cell decodes without throwing.
-     * The exhaustive test covers bit-level BINARY round-trip.
+     * resulting bytes; we verify only that the cell decodes at its length, which
+     * is zero when the query leaves the BINARY values out, and that NULL stays
+     * NULL. The exhaustive test covers bit-level BINARY round-trip.
      */
     private static final class BinaryGenerator implements ColumnGenerator {
         private static final int FIXED_LEN = 12;
@@ -1135,6 +1149,12 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         public long observedHash(QwpColumnBatch batch, int col, int row) {
             io.questdb.client.std.bytes.DirectByteSequence v = batch.getBinaryA(col, row);
             return v == null ? 0 : v.size();
+        }
+
+        @Override
+        public long omittedHash(long hash) {
+            // an empty value
+            return 0;
         }
 
         @Override
@@ -1148,11 +1168,6 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         @Override
         public String sqlType() {
             return "BINARY";
-        }
-
-        @Override
-        public boolean supportsNull() {
-            return false;
         }
     }
 
