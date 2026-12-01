@@ -31,10 +31,13 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
@@ -341,6 +344,67 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSingleTailFrameDispatchesInFirstWave() throws Exception {
+        assertMemoryLeak(() -> {
+            // 2, 5 (= INITIAL_LIMIT + 1), and 6 (= INITIAL_LIMIT + 2) hourly frames of 1_000 rows each
+            execute("CREATE TABLE t2 AS (SELECT x, x % 1_000 v, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE t5 AS (SELECT x, x % 1_000 v, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE q5 AS (SELECT x y, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE t6 AS (SELECT x, x % 1_000 v, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE q6 AS (SELECT x y, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE s AS (SELECT x, x y FROM long_sequence(10))");
+
+            try (SqlExecutionContextImpl multiWorkerCtx = new SqlExecutionContextImpl(engine, INITIAL_LIMIT)) {
+                multiWorkerCtx.with(
+                        configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                        bindVariableService,
+                        null,
+                        -1,
+                        null
+                );
+
+                // F = INITIAL_LIMIT + 1 = 5 with workerCount = 4 dispatches all 5 tasks in Wave 1
+                // across Java filter, JIT filter, INNER JOIN, and HORIZON JOIN projection.
+                multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                Assert.assertEquals(5, firstWavePublishedTasks("SELECT * FROM t5 WHERE abs(v) = -1 LIMIT 0, 10", multiWorkerCtx));
+                Assert.assertEquals(4, firstWavePublishedTasks("SELECT * FROM t6 WHERE abs(v) = -1 LIMIT 0, 10", multiWorkerCtx));
+
+                if (JitUtil.isJitSupported()) {
+                    multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    Assert.assertEquals(5, firstWavePublishedTasks("SELECT * FROM t5 WHERE v = -1 LIMIT 0, 10", multiWorkerCtx));
+                    Assert.assertEquals(4, firstWavePublishedTasks("SELECT * FROM t6 WHERE v = -1 LIMIT 0, 10", multiWorkerCtx));
+                }
+
+                Assert.assertEquals(5, firstWavePublishedTasks("SELECT a.x, b.y FROM t5 a JOIN s b ON a.x = b.x WHERE a.v = -1 LIMIT 0, 10", multiWorkerCtx));
+                Assert.assertEquals(4, firstWavePublishedTasks("SELECT a.x, b.y FROM t6 a JOIN s b ON a.x = b.x WHERE a.v = -1 LIMIT 0, 10", multiWorkerCtx));
+
+                final int prevSmallMin = configuration.getSqlSmallPageFrameMinRows();
+                final int prevSmallMax = configuration.getSqlSmallPageFrameMaxRows();
+                setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
+                setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+                try {
+                    Assert.assertEquals(5, firstWavePublishedTasks("SELECT a.x, h.offset, b.y FROM t5 a HORIZON JOIN q5 b LIST (0s) AS h WHERE a.v = -1 LIMIT 10", multiWorkerCtx));
+                    Assert.assertEquals(4, firstWavePublishedTasks("SELECT a.x, h.offset, b.y FROM t6 a HORIZON JOIN q6 b LIST (0s) AS h WHERE a.v = -1 LIMIT 10", multiWorkerCtx));
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, prevSmallMin);
+                    setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, prevSmallMax);
+                }
+
+                // When workerCount < INITIAL_LIMIT (default single-worker context), Wave 1 stays capped at INITIAL_LIMIT
+                Assert.assertEquals(4, firstWavePublishedTasks("SELECT * FROM t5 WHERE v = -1 LIMIT 0, 10", sqlExecutionContext));
+
+                // initialLimit == 1 stays strictly non-speculative even when F == 2 and workerCount == 4
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+                try {
+                    Assert.assertEquals(1, firstWavePublishedTasks("SELECT * FROM t2 WHERE v = -1 LIMIT 0, 10", multiWorkerCtx));
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, INITIAL_LIMIT);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUnnestFanOutLimitReadsTheLastFrames() throws Exception {
         // The last row of each frame holds one element and the other rows an empty array, so the negative
         // LIMIT under UNNEST finds one row per frame, from the last frame back.
@@ -527,5 +591,22 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     FROM long_sequence(100_000)
                 ) TIMESTAMP(ts) PARTITION BY HOUR
                 """);
+    }
+
+    private int firstWavePublishedTasks(String sql, SqlExecutionContext ctx) throws Exception {
+        final int[] wave1Published = {-1};
+        final long pubBefore = engine.getMessageBus().getPageFrameReducePubSeq(0).current();
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+            if (taskIndex == 0 && wave1Published[0] == -1) {
+                wave1Published[0] = (int) (engine.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBefore);
+            }
+        });
+        try (RecordCursorFactory factory = select(sql, ctx);
+             RecordCursor cursor = factory.getCursor(ctx)) {
+            Assert.assertFalse(cursor.hasNext());
+        } finally {
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
+        return wave1Published[0];
     }
 }

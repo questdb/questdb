@@ -114,7 +114,8 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
             int @NotNull [] columnSources,
             int @NotNull [] columnIndexes,
             boolean isMasterFiltered,
-            int defaultDispatchLimit
+            int defaultDispatchLimit,
+            int workerCount
     ) {
         this.slaveFactories = slaveFactories;
         this.slaveCount = slaveFactories.size();
@@ -124,7 +125,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         this.masterTimestampIndex = masterTimestampIndex;
         this.maxTaskRows = maxTaskRows;
         this.isMasterFiltered = isMasterFiltered;
-        this.dispatchLimit = new AdaptiveDispatchLimit(defaultDispatchLimit);
+        this.dispatchLimit = new AdaptiveDispatchLimit(defaultDispatchLimit, workerCount);
         this.matchedSlaveRecords = new ObjList<>(slaveCount);
         matchedSlaveRecords.setPos(slaveCount);
         this.nullSlaveRecords = new ObjList<>(slaveCount);
@@ -426,7 +427,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         prepareForDispatchConditionally();
         try {
             do {
-                cursor = frameSequence.next(dispatchLimit.get(), isCountOnly);
+                cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), isCountOnly);
                 if (cursor > -1) {
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()

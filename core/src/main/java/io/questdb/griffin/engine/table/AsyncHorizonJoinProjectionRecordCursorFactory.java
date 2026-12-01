@@ -195,7 +195,8 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
                     columnSources,
                     columnIndexes,
                     isFiltered,
-                    configuration.getSqlParallelFilterDispatchLimit()
+                    configuration.getSqlParallelFilterDispatchLimit(),
+                    workerCount
             );
         } catch (Throwable th) {
             Misc.free(this, th);

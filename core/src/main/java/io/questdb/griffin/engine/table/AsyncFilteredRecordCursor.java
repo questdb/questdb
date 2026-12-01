@@ -80,7 +80,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     // It is typically copied from LIMIT clause on SQL statement.
     private long rowsRemaining;
 
-    public AsyncFilteredRecordCursor(@NotNull CairoConfiguration configuration, Function filter, int scanDirection) {
+    public AsyncFilteredRecordCursor(@NotNull CairoConfiguration configuration, Function filter, int scanDirection, int workerCount) {
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -97,7 +97,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.record = record;
         this.frameMemoryPool = frameMemoryPool;
-        this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit());
+        this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit(), workerCount);
         this.rampFirstFrameRowCount = configuration.getSqlPageFrameRampStartRows();
     }
 
@@ -431,10 +431,10 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                             frameRowCount = 0;
                             break;
                         }
-                        cursor = frameSequence.next(dispatchLimit.get(), countOnly);
+                        cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), countOnly);
                     }
                 } else {
-                    cursor = frameSequence.next(dispatchLimit.get(), countOnly);
+                    cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), countOnly);
                 }
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);

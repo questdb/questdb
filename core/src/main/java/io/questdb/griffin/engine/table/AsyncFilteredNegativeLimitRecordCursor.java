@@ -102,7 +102,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
     // Buffer used to accumulate all filtered row ids.
     private DirectLongList rows;
 
-    public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection) {
+    public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection, int workerCount) {
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -119,7 +119,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.frameMemoryPool = frameMemoryPool;
         this.dispatchLimit = configuration.getSqlParallelFilterDispatchLimit();
-        this.fanOutDispatchLimit = new AdaptiveDispatchLimit(dispatchLimit);
+        this.fanOutDispatchLimit = new AdaptiveDispatchLimit(dispatchLimit, workerCount);
     }
 
     @Override
@@ -275,7 +275,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(fanOut != null ? fanOutDispatchLimit.get() : dispatchLimit, false);
+                final long cursor = frameSequence.next(fanOut != null ? fanOutDispatchLimit.get(frameSequence.getTaskCount()) : dispatchLimit, false);
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     // the frames that the cursor drains once it reached the LIMIT are not part of the read

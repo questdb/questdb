@@ -187,6 +187,72 @@ public class AdaptiveDispatchLimitTest {
     }
 
     @Test
+    public void testSingleTailTaskDispatchesInFirstWave() {
+        // F = initialLimit + 1 <= workerCount + 1 absorbs the single stranded tail task on Wave 1
+        final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        limit.of(Long.MAX_VALUE);
+        limit.expectLimitedRead();
+        Assert.assertEquals(INITIAL_LIMIT, limit.get());
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(0));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(1));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(INITIAL_LIMIT));
+        Assert.assertEquals(INITIAL_LIMIT + 1, limit.get(INITIAL_LIMIT + 1));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(INITIAL_LIMIT + 2));
+
+        // once frame 0 is collected, normal adaptive rules apply
+        limit.onFrameCollected(1);
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(INITIAL_LIMIT + 1));
+
+        // toTop() restarts Wave 1
+        limit.toTop();
+        Assert.assertEquals(INITIAL_LIMIT + 1, limit.get(INITIAL_LIMIT + 1));
+
+        // cursor-owned LIMIT also absorbs a single tail task
+        final AdaptiveDispatchLimit cursorLimit = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        cursorLimit.of(10);
+        Assert.assertEquals(INITIAL_LIMIT + 1, cursorLimit.get(INITIAL_LIMIT + 1));
+        Assert.assertEquals(INITIAL_LIMIT, cursorLimit.get(INITIAL_LIMIT + 2));
+
+        // >32-core host: default cap 32 with 64 workers absorbs 33rd task, leaves 34 capped at 32
+        final AdaptiveDispatchLimit largeHost = new AdaptiveDispatchLimit(32, 64);
+        largeHost.of(Long.MAX_VALUE);
+        largeHost.expectLimitedRead();
+        Assert.assertEquals(33, largeHost.get(33));
+        Assert.assertEquals(32, largeHost.get(34));
+
+        // initialLimit > workerCount does not expand beyond workerCount + 1
+        final AdaptiveDispatchLimit overConfigured = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT - 1);
+        overConfigured.of(Long.MAX_VALUE);
+        overConfigured.expectLimitedRead();
+        Assert.assertEquals(INITIAL_LIMIT, overConfigured.get(INITIAL_LIMIT + 1));
+
+        // initialLimit == 1 stays strictly non-speculative (never prefetches task 1)
+        final AdaptiveDispatchLimit nonSpeculative = new AdaptiveDispatchLimit(1, 4);
+        nonSpeculative.of(Long.MAX_VALUE);
+        nonSpeculative.expectLimitedRead();
+        Assert.assertEquals(1, nonSpeculative.get(2));
+
+        // initialLimit < 1 stays owner-local
+        for (int initial = -1; initial < 1; initial++) {
+            final AdaptiveDispatchLimit localOnly = new AdaptiveDispatchLimit(initial, 4);
+            localOnly.of(10);
+            Assert.assertEquals(initial, localOnly.get(1));
+        }
+
+        // overflow safety near Integer.MAX_VALUE
+        final AdaptiveDispatchLimit maxInitial = new AdaptiveDispatchLimit(Integer.MAX_VALUE, Integer.MAX_VALUE);
+        maxInitial.of(10);
+        Assert.assertEquals(Integer.MAX_VALUE, maxInitial.get(Integer.MAX_VALUE));
+        Assert.assertEquals(Integer.MAX_VALUE, maxInitial.get(Integer.MIN_VALUE));
+        Assert.assertEquals(Integer.MAX_VALUE, maxInitial.get());
+
+        final AdaptiveDispatchLimit nearMax = new AdaptiveDispatchLimit(Integer.MAX_VALUE - 1, Integer.MAX_VALUE);
+        nearMax.of(10);
+        Assert.assertEquals(Integer.MAX_VALUE - 1, nearMax.get());
+        Assert.assertEquals(Integer.MAX_VALUE, nearMax.get(Integer.MAX_VALUE));
+    }
+
+    @Test
     public void testSkipCountsTheRowsTheReaderConsumed() {
         final AdaptiveDispatchLimit limit = limitedRead();
         // one frame of 100 rows, of which the reader read 30

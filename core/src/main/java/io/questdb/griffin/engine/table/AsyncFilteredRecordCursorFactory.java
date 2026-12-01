@@ -134,8 +134,8 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         final int maxNegativeLimit;
         boolean isPerWorkerFiltersOwned = true;
         try {
-            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection());
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection());
+            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection(), workerCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
             final int columnCount = base.getMetadata().getColumnCount();
             final IntList columnTypes = new IntList(columnCount);
             for (int i = 0; i < columnCount; i++) {
@@ -738,7 +738,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
 
     private AsyncTailWindowRecordCursor getTailWindowCursor() {
         if (tailWindowCursor == null) {
-            tailWindowCursor = new AsyncTailWindowRecordCursor(configuration, base.getScanDirection());
+            tailWindowCursor = new AsyncTailWindowRecordCursor(configuration, base.getScanDirection(), workerCount);
         }
         return tailWindowCursor;
     }

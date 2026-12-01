@@ -143,8 +143,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         final int maxNegativeLimit;
         boolean isPerWorkerFiltersOwned = true;
         try {
-            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection());
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection());
+            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection(), workerCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
             bindVarMemory = Vm.getCARWInstance(
                     configuration.getSqlJitBindVarsMemoryPageSize(),
                     configuration.getSqlJitBindVarsMemoryMaxPages(),
@@ -724,7 +724,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
 
     private AsyncTailWindowRecordCursor getTailWindowCursor() {
         if (tailWindowCursor == null) {
-            tailWindowCursor = new AsyncTailWindowRecordCursor(configuration, base.getScanDirection());
+            tailWindowCursor = new AsyncTailWindowRecordCursor(configuration, base.getScanDirection(), sharedQueryWorkerCount);
         }
         return tailWindowCursor;
     }

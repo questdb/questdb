@@ -89,7 +89,7 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
     private long replayStart;
     private DirectLongList rows;
 
-    AsyncTailWindowRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection) {
+    AsyncTailWindowRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection, int workerCount) {
         PageFrameMemoryRecord record = null;
         PageFrameMemoryPool frameMemoryPool = null;
         try {
@@ -103,7 +103,7 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
         this.record = record;
         this.frameMemoryPool = frameMemoryPool;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
-        this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit());
+        this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit(), workerCount);
         this.rampFirstFrameRowCount = configuration.getSqlPageFrameRampStartRows();
     }
 
@@ -131,7 +131,7 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
 
         try {
             do {
-                cursor = frameSequence.next(dispatchLimit.get(), false);
+                cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), false);
                 if (cursor > -1) {
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()

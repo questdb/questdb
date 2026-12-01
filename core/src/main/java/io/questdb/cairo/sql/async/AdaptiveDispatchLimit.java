@@ -28,8 +28,8 @@ import io.questdb.cairo.sql.RecordCursor;
 
 /**
  * Sizes the page frame tasks that an ordered parallel cursor keeps in flight for a reader that may
- * stop before the last frame, such as the reader of a LIMIT. {@link #get()} returns the dispatch
- * limit that the cursor passes to {@link PageFrameSequence#next(int, boolean)}.
+ * stop before the last frame, such as the reader of a LIMIT. {@link #get()} and {@link #get(int)}
+ * return the dispatch limit that the cursor passes to {@link PageFrameSequence#next(int, boolean)}.
  * <p>
  * A limit too small starves the workers of a long scan: the owner thread has no queued task to
  * steal, and a worker that finishes ahead of the oldest task idles until the reader collects that
@@ -38,6 +38,10 @@ import io.questdb.cairo.sql.RecordCursor;
  * {@code cairo.sql.parallel.filter.dispatch.limit}, so a reader that finds its rows in the first
  * frames stops as early as before, and grows while the reader keeps asking for frames:
  * <ul>
+ * <li>on the initial dispatch before any frame is collected, when {@code initialLimit > 1},
+ * {@code initialLimit <= workerCount}, and the sequence has exactly {@code initialLimit + 1} tasks,
+ * to {@code taskCount} so that the single tail task runs alongside the workers via owner
+ * work-stealing instead of stalling behind task 0 completion;</li>
  * <li>to the number of frames the reader collected, rounded down to a power of two, so that it
  * doubles each time the reader consumes the frames it dispatched and still asks for rows;</li>
  * <li>when the reader announced how many rows it reads, to the number of frames that the rows it
@@ -53,7 +57,9 @@ import io.questdb.cairo.sql.RecordCursor;
  */
 public final class AdaptiveDispatchLimit {
     private static final long NO_ROW_COUNT = -1;
+    private static final int UNKNOWN_TASK_COUNT = 0;
     private final int initialLimit;
+    private final int workerCount;
     // Rows that the reader announced to read from the start of the read, NO_ROW_COUNT when it did not.
     private long announcedRowCount = NO_ROW_COUNT;
     // Frames collected since the start of the read, the empty ones included.
@@ -65,7 +71,12 @@ public final class AdaptiveDispatchLimit {
     private long limitRowCount = Long.MAX_VALUE;
 
     public AdaptiveDispatchLimit(int initialLimit) {
+        this(initialLimit, initialLimit);
+    }
+
+    public AdaptiveDispatchLimit(int initialLimit, int workerCount) {
         this.initialLimit = initialLimit;
+        this.workerCount = workerCount;
     }
 
     /**
@@ -77,6 +88,10 @@ public final class AdaptiveDispatchLimit {
     }
 
     public int get() {
+        return get(UNKNOWN_TASK_COUNT);
+    }
+
+    public int get(int taskCount) {
         if (!isLimitedRead) {
             return Integer.MAX_VALUE;
         }
@@ -104,6 +119,17 @@ public final class AdaptiveDispatchLimit {
                     ? Long.MAX_VALUE
                     : (neededRowCount * collectedFrameCount + foundRowCount - 1) / foundRowCount;
             limit = Math.max(limit, frameCount);
+        }
+        // When a single tail task sits beyond the initial window and fits alongside the workers
+        // via owner work-stealing (taskCount == initialLimit + 1 <= workerCount + 1), dispatch it
+        // in the first wave rather than stalling it behind task 0 completion. Keep initialLimit == 1
+        // strict so callers disabling speculative dispatch never prefetch a second task.
+        if (collectedFrameCount == 0
+                && initialLimit > 1
+                && initialLimit <= workerCount
+                && taskCount > 0
+                && taskCount - 1 == initialLimit) {
+            limit = Math.max(limit, taskCount);
         }
         return (int) Math.min(limit, Integer.MAX_VALUE);
     }
