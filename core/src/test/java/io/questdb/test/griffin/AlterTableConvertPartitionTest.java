@@ -1217,6 +1217,26 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConvertMissingPartitionOfWalTableSkipped() throws Exception {
+        // SQL does not check that a WAL table's partition exists. The apply skips the statement over a missing
+        // partition, in either direction, instead of suspending the table.
+        assertMemoryLeak(TestFilesFacadeImpl.INSTANCE, () -> {
+            final TableToken token = createConvertTable(false);
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-06-20'");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            execute("ALTER TABLE x CONVERT PARTITION TO NATIVE LIST '2024-06-20'");
+            assertNextAlterApplies(token);
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertEquals(3, reader.getPartitionCount());
+                for (int i = 0; i < 3; i++) {
+                    Assert.assertFalse(reader.getTxFile().isPartitionParquet(i));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConvertToParquetSkippedWhenPartitionTurnsDelta() throws Exception {
         assertMemoryLeak(TestFilesFacadeImpl.INSTANCE, () -> {
             final TableToken token = createConvertTable(false);

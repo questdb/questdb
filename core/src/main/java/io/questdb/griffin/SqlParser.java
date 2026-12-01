@@ -5332,6 +5332,15 @@ public class SqlParser {
 
         tok = sqlParserCallback.parseTtlSettings(lexer, tok, partitionBy, tableOpBuilder, true);
 
+        // Optional: FORMAT PARQUET | NATIVE, after the partitioning and TTL clauses, as in CREATE TABLE. A view is a
+        // partitioned WAL table, so it takes either format. SHOW CREATE MATERIALIZED VIEW prints the clause here too.
+        if (tok != null && isFormatKeyword(tok)) {
+            tok = parseCreateTableFormat(lexer, tableOpBuilder);
+            if (tok != null && isFormatKeyword(tok)) {
+                throw SqlException.$(lexer.lastTokenPosition(), "duplicate FORMAT clause");
+            }
+        }
+
         // Optional: EXPIRE ROWS WHEN <predicate> [CLEANUP EVERY <duration>]. Mirrors CREATE TABLE:
         // it sits after the TTL/partition clauses and feeds the SAME CreateTableOperationBuilder
         // fields (which the underlying CreateTableOperation persists to _meta), exactly like TTL.

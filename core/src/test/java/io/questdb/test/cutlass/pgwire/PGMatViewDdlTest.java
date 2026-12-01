@@ -50,9 +50,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The materialized view statements of this feature over pg-wire, driven by the PostgreSQL JDBC driver: view ADD and
- * DROP COLUMN, ALTER ... AS, REFRESH ... RESUME and view DROP PARTITION, each prepared once and executed twice, in
- * the simple and the extended protocol. A second execution either repeats the statement or fails the way the same
- * ALTER TABLE does on a table, and the connection stays usable.
+ * DROP COLUMN, ALTER ... AS, REFRESH ... RESUME, view DROP and CONVERT PARTITION, and SET FORMAT, each prepared once
+ * and executed twice, in the simple and the extended protocol. A second execution either repeats the statement or
+ * fails the way the same ALTER TABLE does on a table, and the connection stays usable.
  */
 public class PGMatViewDdlTest extends BasePGTest {
     private static final String VIEW_ROWS = """
@@ -324,6 +324,40 @@ public class PGMatViewDdlTest extends BasePGTest {
                 "column 'extra' already exists",
                 "Invalid column: extra"
         ));
+    }
+
+    @Test
+    public void testConvertPartitionWhereReBound() throws Exception {
+        // The prepared CONVERT PARTITION WHERE converts by the value bound at each execution, and a second execution
+        // over a partition already in the format is a no-op.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            createBaseAndView();
+            try (PreparedStatement convert = connection.prepareStatement("ALTER MATERIALIZED VIEW mv CONVERT PARTITION TO PARQUET WHERE ts < ?")) {
+                convert.setTimestamp(1, Timestamp.valueOf("2024-01-02 00:00:00"));
+                convert.execute();
+                drainWalAndMatViewQueues();
+                assertQueryResult(connection, "SELECT name, isParquet FROM table_partitions('mv') ORDER BY name", """
+                        name[VARCHAR],isParquet[BIT]
+                        2024-01-01,true
+                        2024-01-02,false
+                        2024-01-03,false
+                        2024-01-04,false
+                        """);
+                convert.setTimestamp(1, Timestamp.valueOf("2024-01-03 00:00:00"));
+                convert.execute();
+                drainWalAndMatViewQueues();
+            }
+            assertQueryResult(connection, "SELECT name, isParquet FROM table_partitions('mv') ORDER BY name", """
+                    name[VARCHAR],isParquet[BIT]
+                    2024-01-01,true
+                    2024-01-02,true
+                    2024-01-03,false
+                    2024-01-04,false
+                    """);
+            assertQueryResult(connection, "SELECT * FROM mv ORDER BY ts", VIEW_ROWS);
+            assertQueryResult(connection, "SELECT view_status, suspended FROM materialized_views() JOIN wal_tables() ON view_name = name",
+                    "view_status[VARCHAR],suspended[BIT]\nvalid,false\n");
+        });
     }
 
     @Test
@@ -696,6 +730,37 @@ public class PGMatViewDdlTest extends BasePGTest {
             execute("INSERT INTO base VALUES ('a', 5.0, '2024-01-05T00:10:00.000000Z')");
             drainWalAndMatViewQueues();
             assertQueryResult(connection, "SELECT * FROM mv ORDER BY ts", VIEW_ROWS + "2024-01-05 00:00:00.0,a,5.0\n");
+        });
+    }
+
+    @Test
+    public void testSetFormatExecutedTwice() throws Exception {
+        // A second execution sets the format the view already has; the partitions the view gets afterward are born in
+        // it, and SHOW CREATE prints it.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            createBaseAndView();
+            try (PreparedStatement setFormat = connection.prepareStatement("ALTER MATERIALIZED VIEW mv SET FORMAT PARQUET")) {
+                for (int i = 0; i < 2; i++) {
+                    setFormat.execute();
+                    drainWalAndMatViewQueues();
+                }
+            }
+            execute("INSERT INTO base VALUES ('a', 5.0, '2024-01-05T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertQueryResult(connection, "SELECT name, isParquet FROM table_partitions('mv') ORDER BY name", """
+                    name[VARCHAR],isParquet[BIT]
+                    2024-01-01,false
+                    2024-01-02,false
+                    2024-01-03,false
+                    2024-01-04,false
+                    2024-01-05,true
+                    """);
+            try (PreparedStatement show = connection.prepareStatement("SHOW CREATE MATERIALIZED VIEW mv")) {
+                assertSingleDdl(show, "CREATE MATERIALIZED VIEW 'mv' WITH BASE 'base' REFRESH IMMEDIATE AS (\n"
+                        + "SELECT ts, sym, sum(price) AS price FROM base SAMPLE BY 1h\n) PARTITION BY DAY FORMAT PARQUET;");
+            }
+            assertQueryResult(connection, "SELECT view_status, suspended FROM materialized_views() JOIN wal_tables() ON view_name = name",
+                    "view_status[VARCHAR],suspended[BIT]\nvalid,false\n");
         });
     }
 

@@ -327,7 +327,7 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
             createView();
             insertBaseRows();
             drainWalAndMatViewQueues();
-            final String expected = "'add', 'alter', 'as', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected";
+            final String expected = "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected";
             for (String sql : new String[]{
                     "ALTER MATERIALIZED VIEW price_1h",
                     "ALTER MATERIALIZED VIEW price_1h;"

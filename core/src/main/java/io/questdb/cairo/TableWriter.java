@@ -2717,8 +2717,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // SQL does not check that a WAL table's partition exists, the WAL apply does: it skips the statement, as
+            // it skips a DROP PARTITION of a missing partition, instead of suspending the table.
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink).put(']');
         }
 
@@ -2883,8 +2885,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         partitionTimestamp = txWriter.getLogicalPartitionTimestamp(partitionTimestamp);
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // as in convertPartitionNativeToParquet()
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
         }
@@ -2896,9 +2899,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // logical partition and sits at the floor.
         assert txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
 
+        // SQL refuses a read-only partition before WAL. A seal sequenced between the statement's compile and its apply
+        // makes the partition read-only too late for that check; WAL apply tolerates it and skips the statement, as
+        // every node that applies the seal first does.
         if (txWriter.isPartitionReadOnly(partitionIndex)) {
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert read-only partition to native [table=")
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert read-only partition to native [table=")
                     .put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
@@ -5765,9 +5771,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (tableFormat == TableUtils.TABLE_FORMAT_PARQUET) {
             if (!metadata.isWalEnabled()) {
                 throw CairoException.nonCritical().put("FORMAT PARQUET is only supported on WAL tables");
-            }
-            if (tableToken.isMatView()) {
-                throw CairoException.nonCritical().put("FORMAT PARQUET is not supported on materialized views");
             }
         }
         commit();

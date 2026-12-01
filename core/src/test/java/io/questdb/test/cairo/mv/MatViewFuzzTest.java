@@ -214,7 +214,21 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
         final Rnd rnd = generateRandom(LOG);
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, true, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
+        testMvFuzz(rnd, true, false, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
+    }
+
+    @Test
+    public void test2LevelDependencyViewFormatParquet() throws Exception {
+        // As test2LevelDependencyView(), with both views created with FORMAT PARQUET, so that every view partition is
+        // born in Parquet, refreshes write into them, and the child's refresh reads them from its parent.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final String mv2Name = testName.getMethodName() + "_mv2";
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by 1h";
+        final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
+        final Rnd rnd = generateRandom(LOG);
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, false, true, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
     }
 
     @Test
@@ -829,6 +843,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     }
 
     @Test
+    public void testOneViewFormatParquet() throws Exception {
+        // As testOneView(), with the view created with FORMAT PARQUET, so that every view partition is born in Parquet
+        // and every refresh writes its replace commits into Parquet partitions.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final Rnd rnd = generateRandom(LOG);
+        final int mins = 1 + rnd.nextInt(300);
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, false, true, tableName, start, start, mvName, viewSql);
+    }
+
+    @Test
     public void testOneViewParquetPartitions() throws Exception {
         // As testOneView(), with view partitions converted to Parquet between batches, as a storage policy's TO PARQUET
         // converts them, so that the refreshes of later batches write their replace commits into Parquet partitions.
@@ -838,7 +865,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int mins = 1 + rnd.nextInt(300);
         final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
         final long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        testMvFuzz(rnd, true, tableName, start, start, mvName, viewSql);
+        testMvFuzz(rnd, true, false, tableName, start, start, mvName, viewSql);
     }
 
     @Test
@@ -3275,7 +3302,12 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     }
 
     private static void createMatView(String viewSql, String mvName, boolean deferred) throws SqlException {
-        execute("create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") + " as (" + viewSql + ") partition by DAY");
+        createMatView(viewSql, mvName, deferred, false);
+    }
+
+    private static void createMatView(String viewSql, String mvName, boolean deferred, boolean isFormatParquet) throws SqlException {
+        execute("create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") + " as (" + viewSql + ") partition by DAY"
+                + (isFormatParquet ? " format parquet" : ""));
     }
 
     private static void createPeriodMatView(
@@ -4260,17 +4292,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     }
 
     private void testMvFuzz(Rnd rnd, String baseTableName, long start, long hotTs, String... mvNamesAndSqls) throws Exception {
-        testMvFuzz(rnd, false, baseTableName, start, hotTs, mvNamesAndSqls);
+        testMvFuzz(rnd, false, false, baseTableName, start, hotTs, mvNamesAndSqls);
     }
 
     // The first batch of transactions writes rows over 5 to 14 days from start. Later batches write rows
     // over up to 2 days starting within a day of hotTs, so their incremental refreshes start at various
     // points around hotTs and revisit buckets that an earlier refresh has already written. With
     // isParquetConversion, each later batch first converts view partitions to Parquet, see
-    // convertViewPartitionsToParquet().
+    // convertViewPartitionsToParquet(). With isFormatParquet, the views are created with FORMAT PARQUET, and
+    // every view partition must be Parquet at the end.
     private void testMvFuzz(
             Rnd rnd,
             boolean isParquetConversion,
+            boolean isFormatParquet,
             String baseTableName,
             long start,
             long hotTs,
@@ -4283,7 +4317,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 final String mvName = mvNamesAndSqls[i];
                 final String mvSql = mvNamesAndSqls[i + 1];
                 final boolean deferred = rnd.nextBoolean();
-                createMatView(mvSql, mvName, deferred);
+                createMatView(mvSql, mvName, deferred, isFormatParquet);
             }
 
             AtomicBoolean stop = new AtomicBoolean();
@@ -4336,6 +4370,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                             .noRandomAccess()
                             .returns("view_name\tinvalidation_reason\n");
                     assertViewMatchesBase(compiler, mvSql, mvName, baseRowsReplay);
+                    if (isFormatParquet) {
+                        // the view has partitions, and all of them are Parquet
+                        assertQuery("select distinct isParquet from table_partitions('" + mvName + "')")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("isParquet\ntrue\n");
+                    }
                 }
             }
         });
