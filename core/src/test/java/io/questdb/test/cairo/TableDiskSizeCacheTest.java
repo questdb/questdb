@@ -48,16 +48,20 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -75,6 +79,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 @RunWith(Parameterized.class)
 public class TableDiskSizeCacheTest extends AbstractCairoTest {
@@ -291,19 +296,49 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     @Test
     public void testDetectsAttachAfterDropOfLastPartitionMeasuredMidway() throws Exception {
         // the partition the attach truncates was cached before the drop made it the last one again
-        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, true);
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.MEASURED_AS_LAST_AFTER_DROP, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachAfterRewriteOfLastPartitionMeasuredMidway() throws Exception {
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.REWRITTEN, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachAfterRewriteOfLastWalPartitionMeasuredMidway() throws Exception {
+        // with merge-append on, a WAL table's writer holds no partition open for appends
+        Assume.assumeFalse(isMergeAppend);
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(true, PrevLastPartition.REWRITTEN, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachAfterStaleSnapshotMeasuredMidway() throws Exception {
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.STALE_AFTER_DROP, "2024-01-06");
     }
 
     @Test
     public void testDetectsAttachOfNewerPartitionMeasuredMidway() throws Exception {
-        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, false);
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.MEASURED_AS_LAST, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachOfNewerPartitionMeasuredMidwayByFirstCall() throws Exception {
+        // the cache holds nothing of the table, as after a server start
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.UNMEASURED, "2024-01-06");
     }
 
     @Test
     public void testDetectsAttachOfNewerWalPartitionMeasuredMidway() throws Exception {
         // with merge-append on, a WAL table's writer holds no partition open for appends
         Assume.assumeFalse(isMergeAppend);
-        assertDetectsAttachOfNewerPartitionMeasuredMidway(true, false);
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(true, PrevLastPartition.MEASURED_AS_LAST, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachOfPartitionListMeasuredMidway() throws Exception {
+        // The first attach makes 2024-01-06 the last partition and the writer grows its column files; the second
+        // one truncates them. No call sees 2024-01-06 as the last partition in between.
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.MEASURED_AS_LAST, "2024-01-06", "2024-01-07");
     }
 
     @Test
@@ -1054,6 +1089,29 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeepsPartitionBeforeLastAfterDropAndOutOfOrderRewrite() throws Exception {
+        // A drop bumps the truncate version as an ATTACH does, and an out-of-order write moves a partition to a
+        // new directory, but only an ATTACH puts the last partition in a directory no call has seen.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", false);
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            execute("ALTER TABLE x DROP PARTITION LIST '2024-01-01'");
+            execute("INSERT INTO x VALUES ('2024-01-02T12:30:00.000000Z', 'z', 1, 'abc')");
+            engine.releaseAllWriters();
+            // the test relies on the write moving 2024-01-02 to a new directory
+            Assert.assertTrue(readTxn(txReader -> txReader.getPartitionNameTxn(0)) > -1);
+            setClockPastRacyWindow();
+            ff.walkedDirs.clear();
+            assertDiskSize("x");
+            Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-04"));
+        });
+    }
+
+    @Test
     public void testKeepsSealedPartitionsAfterRemovalOfOlderPartitions() throws Exception {
         // the drop of a partition that is not the last one, and TTL eviction, reopen nothing
         final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
@@ -1190,6 +1248,70 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadOnlyInstanceStartsWindowOnTableRecreatedByPrimary() throws Exception {
+        // The first call on a table that attached or dropped partitions cannot tell whether the writer has yet to
+        // truncate the partition before the last one after an ATTACH, so the window starts for that partition. A
+        // read-only instance that meets a table the primary created again under the same directory name holds the
+        // truncate version of the old table, here the same as that of the new one.
+        final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
+        assertMemoryLeak(() -> {
+            createDailyTable("x", false);
+            execute("ALTER TABLE x DROP PARTITION LIST '2024-01-01'");
+            engine.releaseAllWriters();
+            final long truncateVersion = readTxn(TxReader::getTruncateVersion);
+            Assert.assertTrue(truncateVersion > 0);
+            final CairoConfiguration roConfiguration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public boolean getAllowTableRegistrySharedWrite() {
+                    return false;
+                }
+
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public MillisecondClock getMillisecondClock() {
+                    return () -> defaultMicrosecondClock.getTicks() / 1000L;
+                }
+
+                @Override
+                public boolean isReadOnlyInstance() {
+                    return true;
+                }
+            };
+            try (
+                    CairoEngine roEngine = new CairoEngine(roConfiguration);
+                    SqlExecutionContext roContext = TestUtils.createSqlExecutionCtx(roEngine)
+            ) {
+                roEngine.reloadTableNames();
+                setClockPastRacyWindow();
+                assertDiskSize(roEngine, roContext);
+                final String dirName = token("x").getDirName();
+
+                // Both instances share the process-wide file descriptor cache, which a separate process would not.
+                roEngine.releaseInactive();
+                execute("DROP TABLE x");
+                createDailyTable("x", false);
+                execute("ALTER TABLE x DROP PARTITION LIST '2024-01-01'");
+                engine.releaseAllWriters();
+                // the test relies on the new table taking the directory name and the truncate version of the old one
+                Assert.assertEquals(dirName, token("x").getDirName());
+                Assert.assertEquals(truncateVersion, (long) readTxn(TxReader::getTruncateVersion));
+
+                roEngine.reloadTableNames();
+                setClockPastRacyWindow();
+                assertDiskSize(roEngine, roContext);
+                ff.walkedDirs.clear();
+                assertDiskSize(roEngine, roContext);
+                Assert.assertEquals(1, ff.countWalks("2024-01-04"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-03"));
+            }
+        });
+    }
+
+    @Test
     public void testTtlChangeAppliesToCachedSizes() throws Exception {
         // a configuration reload changes the TTL of the sizes the cache already holds
         final WalkRecordingFilesFacade ff = new WalkRecordingFilesFacade();
@@ -1272,14 +1394,21 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     // ATTACH of a partition newer than the last one commits _txn and only then truncates the column files of
-    // the previous last partition, which the writer held open for appends, grown to an append page.
-    private static void assertDetectsAttachOfNewerPartitionMeasuredMidway(boolean isWal, boolean dropsLastPartitionFirst) throws Exception {
-        final AtomicInteger partitionWalks = new AtomicInteger();
+    // the previous last partition, which the writer held open for appends, grown to an append page. A call
+    // measures the table after the commit of the last attach and before that truncate.
+    private static void assertDetectsAttachOfNewerPartitionMeasuredMidway(
+            boolean isWal,
+            PrevLastPartition prevLastPartition,
+            String... attachedPartitions
+    ) throws Exception {
+        final AtomicReference<String> countedDir = new AtomicReference<>();
+        final AtomicInteger countedWalks = new AtomicInteger();
         final InterleavingFilesFacade ff = new InterleavingFilesFacade() {
             @Override
             public long getDirSize(Path path) {
-                if (Utf8s.endsWithAscii(path, Files.SEPARATOR + "2024-01-02")) {
-                    partitionWalks.incrementAndGet();
+                final String dir = countedDir.get();
+                if (dir != null && Utf8s.endsWithAscii(path, Files.SEPARATOR + dir)) {
+                    countedWalks.incrementAndGet();
                 }
                 return super.getDirSize(path);
             }
@@ -1288,61 +1417,113 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             final String ddl = " (ts TIMESTAMP, v LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY " + (isWal ? "WAL" : "BYPASS WAL");
             execute("CREATE TABLE x" + ddl);
             execute("CREATE TABLE y" + ddl);
+            // 10 rows in each of 2024-01-01 and 2024-01-02, and in each of 2024-01-06 to 2024-01-08
             execute("INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(20)");
-            execute("INSERT INTO y SELECT timestamp_sequence('2024-01-06', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(20)");
-            execute("ALTER TABLE y DETACH PARTITION LIST '2024-01-06'");
-            if (isWal) {
-                drainWalQueue();
-            }
+            execute("INSERT INTO y SELECT timestamp_sequence('2024-01-06', 8_640_000_000L), x, x::VARCHAR FROM long_sequence(30)");
+            final String partitionList = "'" + String.join("', '", attachedPartitions) + "'";
+            execute("ALTER TABLE y DETACH PARTITION LIST " + partitionList);
+            drainWalQueueIf(isWal);
             // Without the metadata copy of y, which x would refuse, the attach reads the column files.
             final java.nio.file.Path dbRoot = java.nio.file.Path.of(configuration.getDbRoot().toString());
-            final java.nio.file.Path attachable = dbRoot.resolve(token("x").getDirName())
-                    .resolve("2024-01-06" + configuration.getAttachPartitionSuffix());
-            java.nio.file.Files.move(
-                    dbRoot.resolve(token("y").getDirName()).resolve("2024-01-06" + TableUtils.DETACHED_DIR_MARKER),
-                    attachable
-            );
-            for (String file : new String[]{TableUtils.META_FILE_NAME, TableUtils.COLUMN_VERSION_FILE_NAME, TableUtils.TXN_FILE_NAME}) {
-                java.nio.file.Files.deleteIfExists(attachable.resolve(file));
-            }
-            if (dropsLastPartitionFirst) {
-                // The cache keeps 2024-01-02 while 2024-01-03 is the last partition. The drop makes 2024-01-02 the
-                // last one again, with its _txn entry unchanged, and the writer reopens it, growing its column files.
-                execute("INSERT INTO x VALUES ('2024-01-03T01:00:00.000000Z', 100, 'b')");
-                if (isWal) {
-                    drainWalQueue();
+            for (String partition : attachedPartitions) {
+                final java.nio.file.Path attachable = dbRoot.resolve(token("x").getDirName())
+                        .resolve(partition + configuration.getAttachPartitionSuffix());
+                java.nio.file.Files.move(
+                        dbRoot.resolve(token("y").getDirName()).resolve(partition + TableUtils.DETACHED_DIR_MARKER),
+                        attachable
+                );
+                for (String file : new String[]{TableUtils.META_FILE_NAME, TableUtils.COLUMN_VERSION_FILE_NAME, TableUtils.TXN_FILE_NAME}) {
+                    java.nio.file.Files.deleteIfExists(attachable.resolve(file));
                 }
-                setClockPastRacyWindow();
-                assertDiskSize("x");
-                execute("ALTER TABLE x DROP PARTITION LIST '2024-01-03'");
-            } else {
-                // the writer keeps 2024-01-02, the last partition, open with its column files grown
-                execute("INSERT INTO x VALUES ('2024-01-02T23:00:00.000000Z', 100, 'b')");
             }
-            if (isWal) {
-                drainWalQueue();
+            switch (prevLastPartition) {
+                case MEASURED_AS_LAST -> {
+                    // the writer keeps 2024-01-02, the last partition, open with its column files grown
+                    execute("INSERT INTO x VALUES ('2024-01-02T23:00:00.000000Z', 100, 'b')");
+                    drainWalQueueIf(isWal);
+                    setClockPastRacyWindow();
+                    assertDiskSize("x");
+                }
+                case MEASURED_AS_LAST_AFTER_DROP, STALE_AFTER_DROP -> {
+                    // The cache keeps 2024-01-02 while 2024-01-03 is the last partition. The drop makes 2024-01-02 the
+                    // last one again, with its _txn entry unchanged, and the writer reopens it, growing its column files.
+                    execute("INSERT INTO x VALUES ('2024-01-03T01:00:00.000000Z', 100, 'b')");
+                    drainWalQueueIf(isWal);
+                    setClockPastRacyWindow();
+                    assertDiskSize("x");
+                    if (prevLastPartition == PrevLastPartition.MEASURED_AS_LAST_AFTER_DROP) {
+                        execute("ALTER TABLE x DROP PARTITION LIST '2024-01-03'");
+                        drainWalQueueIf(isWal);
+                        setClockPastRacyWindow();
+                        assertDiskSize("x");
+                    } else {
+                        try (
+                                SqlExecutionContext staleContext = TestUtils.createSqlExecutionCtx(engine);
+                                RecordCursorFactory factory = engine.select("SELECT rowCount, diskSize FROM table_storage() WHERE tableName = 'x'", staleContext);
+                                RecordCursor cursor = factory.getCursor(staleContext)
+                        ) {
+                            Assert.assertTrue(cursor.hasNext());
+                            // the row count loads the _txn snapshot that the disk size measures later
+                            Assert.assertEquals(21, cursor.getRecord().getLong(0));
+                            execute("ALTER TABLE x DROP PARTITION LIST '2024-01-03'");
+                            drainWalQueueIf(isWal);
+                            setClockPastRacyWindow();
+                            assertDiskSize("x");
+                            final long expected;
+                            try (Path path = new Path()) {
+                                expected = Files.getDirSize(tableDir(path, "x"));
+                            }
+                            // the call measures the table with the snapshot from before the drop
+                            Assert.assertEquals(expected, cursor.getRecord().getLong(1));
+                        }
+                        // the attach comes once the window of the stale call has passed
+                        setCurrentMicros(currentMicros + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS * 1000L);
+                    }
+                }
+                case REWRITTEN -> {
+                    setClockPastRacyWindow();
+                    assertDiskSize("x");
+                    // A row inside the last partition moves 2024-01-02 to a new directory, which the writer keeps
+                    // open with its column files grown. No call measures that directory before the attach.
+                    execute("INSERT INTO x VALUES ('2024-01-02T01:00:00.000000Z', 100, 'b')");
+                    drainWalQueueIf(isWal);
+                    setClockPastRacyWindow();
+                    Assert.assertTrue(readTxn(txReader -> txReader.getPartitionNameTxn(1)) > -1);
+                }
+                case UNMEASURED -> {
+                    execute("INSERT INTO x VALUES ('2024-01-02T23:00:00.000000Z', 100, 'b')");
+                    drainWalQueueIf(isWal);
+                    setClockPastRacyWindow();
+                    Assert.assertEquals(0, engine.getTableDiskSizeCache().getTableCount());
+                }
             }
-            setClockPastRacyWindow();
-            assertDiskSize("x");
-            final long sizeWithOpenWriter = partitionSize("2024-01-02");
 
-            ff.onTruncate(() -> measureDiskSizeOnThisThread("x"));
-            execute("ALTER TABLE x ATTACH PARTITION LIST '2024-01-06'");
-            if (isWal) {
-                drainWalQueue();
-            }
+            final int partitionCount = 2 + attachedPartitions.length;
+            final AtomicLong sizeBeforeTruncate = new AtomicLong(-1);
+            ff.onTruncate(() -> {
+                if (readTxn(TxReader::getPartitionCount) < partitionCount) {
+                    // the last attach has not committed _txn yet
+                    return;
+                }
+                sizeBeforeTruncate.accumulateAndGet(partitionSize(partitionBeforeLastDirName()), Math::max);
+                measureDiskSizeOnThisThread("x");
+            });
+            execute("ALTER TABLE x ATTACH PARTITION LIST " + partitionList);
+            drainWalQueueIf(isWal);
             ff.assertFired();
             ff.onTruncate(null);
-            // the test relies on the attach truncating 2024-01-02
-            Assert.assertTrue(partitionSize("2024-01-02") < sizeWithOpenWriter);
+            Assert.assertEquals(partitionCount, (int) readTxn(TxReader::getPartitionCount));
+            final String truncatedDir = partitionBeforeLastDirName();
+            // the test relies on a call measuring the partition before the attach truncated it
+            Assert.assertTrue(partitionSize(truncatedDir) < sizeBeforeTruncate.get());
             assertDiskSize("x");
 
             // the cache keeps the size again once the window has passed
             setCurrentMicros(currentMicros + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS * 1000L);
             assertDiskSize("x");
-            partitionWalks.set(0);
+            countedDir.set(truncatedDir);
             assertDiskSize("x");
-            Assert.assertEquals(0, partitionWalks.get());
+            Assert.assertEquals(0, countedWalks.get());
         });
     }
 
@@ -1480,6 +1661,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         return tableDir(path, tableName).concat(partition).concat(TableUtils.DELTA_DIR_NAME);
     }
 
+    private static void drainWalQueueIf(boolean isWal) {
+        if (isWal) {
+            drainWalQueue();
+        }
+    }
+
     // Executes a statement with an execution context of the calling thread.
     private static void executeOnThisThread(String sql) throws SqlException {
         try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
@@ -1539,6 +1726,22 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
+    // Returns the directory name of the partition before the last one in the committed _txn of x.
+    private static String partitionBeforeLastDirName() {
+        return readTxn(txReader -> {
+            final int index = txReader.getPartitionCount() - 2;
+            final StringSink name = new StringSink();
+            TableUtils.setSinkForNativePartition(
+                    name,
+                    ColumnType.TIMESTAMP,
+                    PartitionBy.DAY,
+                    txReader.getPartitionTimestampByIndex(index),
+                    txReader.getPartitionNameTxn(index)
+            );
+            return name.toString();
+        });
+    }
+
     private static boolean partitionFileExists(String partition, String fileName) {
         try (Path path = new Path()) {
             return Files.exists(tableDir(path, "x").concat(partition).concat(fileName).$());
@@ -1551,14 +1754,27 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
+    // Reads a value of the committed _txn of x.
+    private static <T> T readTxn(Function<TxReader, T> getter) {
+        try (
+                Path path = new Path();
+                TxReader txReader = new TxReader(configuration.getFilesFacade())
+        ) {
+            TableUtils.setTxReaderPath(txReader, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+            TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+            return getter.apply(txReader);
+        }
+    }
+
     // Moves the test clock far enough ahead of every directory written so far to let the cache keep them.
     private static void setClockPastRacyWindow() {
         setCurrentMicros((System.currentTimeMillis() + 2 * TableDiskSizeCache.RACY_WINDOW_MILLIS) * 1000L);
     }
 
+    // Files.setLastModified() cannot open a directory on Windows, java.io.File can.
     private static void setPartitionModifiedTime(String partition, long millis) {
         try (Path path = new Path()) {
-            Assert.assertTrue(Files.setLastModified(tableDir(path, "x").concat(partition).$(), millis));
+            Assert.assertTrue(new File(tableDir(path, "x").concat(partition).toString()).setLastModified(millis));
         }
     }
 
@@ -1724,6 +1940,21 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private void onTruncate(TestUtils.LeakProneCode action) {
             this.truncateAction = action;
         }
+    }
+
+    // How the cache last saw the partition that an ATTACH of a newer partition truncates after its commit.
+    private enum PrevLastPartition {
+        // a call measured it as the last partition
+        MEASURED_AS_LAST,
+        // a call measured it sealed, a drop of the newer partition made it the last one again, and a call measured
+        // it as the last one
+        MEASURED_AS_LAST_AFTER_DROP,
+        // an out-of-order write moved it to a new directory, which no call measured
+        REWRITTEN,
+        // as MEASURED_AS_LAST_AFTER_DROP, but a call that read _txn before the drop measured the table last
+        STALE_AFTER_DROP,
+        // no call measured the table
+        UNMEASURED
     }
 
     private static class WalkRecordingFilesFacade extends TestFilesFacadeImpl {

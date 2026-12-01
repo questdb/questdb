@@ -111,14 +111,20 @@ import java.util.concurrent.locks.ReentrantLock;
  * that are about to shrink. A partition that got such a write is walked on every call inside the
  * window and once more after it.
  * <p>
- * The window also starts at the call that first sees a newer partition replace the last one. An
- * ATTACH of a newer partition commits {@code _txn} and only then truncates the column files of the
- * previous last partition, which the writer held open for appends, grown to an append page.
+ * The window also starts for the partition before the last one at a call that finds the truncate
+ * version changed since the previous call, or other than 0 at the first call on a table, and the
+ * last partition in a directory the cache holds no entry of. An ATTACH of a partition newer than
+ * the last one does both: it bumps that version and names the directory of the attached partition
+ * after its own transaction. It commits {@code _txn} and only then truncates the column files of
+ * the previous last partition, which the writer held open for appends, grown to an append page. No
+ * call needs to have seen that partition as the last one: an out-of-order write may have moved it
+ * to a new directory, the cache may hold nothing of the table, or a call may have applied an older
+ * {@code _txn} snapshot after a newer one.
  * <p>
  * A call that holds no earlier entry of a partition cannot see a change, so the window also
  * starts when the cache first measures a composite partition, which is what such a commit leaves
  * behind: after a server start, an eviction of the table or a TTL of 0. Any other partition
- * measured for the first time is kept at once.
+ * measured for the first time is kept at once, unless the rule above applies to it.
  * <p>
  * Callers measuring the same table serialize on a per-table lock; different tables proceed in
  * parallel.
@@ -288,8 +294,6 @@ public class TableDiskSizeCache {
         private int txnIndex;
         // fourth word of the partition's _txn entry at the last measurement, see TxReader#getPartitionVersionWord
         private long versionWord;
-        // whether the last measurement found the partition the last one in _txn
-        private boolean wasLast;
     }
 
     private static class TableEntry {
@@ -305,7 +309,7 @@ public class TableDiskSizeCache {
         private int metadataVersion = -1;
         private int tableId = -1;
         // truncate version in the _txn snapshot of the previous measurement round
-        private long truncateVersion = -1;
+        private long truncateVersion;
 
         private void evictStalePartitions(long epoch) {
             final ObjList<CharSequence> names = partitions.keys();
@@ -330,9 +334,11 @@ public class TableDiskSizeCache {
                 SqlExecutionCircuitBreaker circuitBreaker
         ) {
             if (tableId != tableToken.getTableId()) {
-                // the table was dropped and re-created under the same directory name
+                // A new entry, or the table was dropped and re-created under the same directory name. The
+                // truncate version starts at 0, the version of a table that never attached a partition.
                 partitions.clear();
                 tableId = tableToken.getTableId();
+                truncateVersion = 0;
             }
 
             // A schema change such as ADD INDEX grows files of every partition in place and only
@@ -349,6 +355,7 @@ public class TableDiskSizeCache {
             final long epoch = ++this.epoch;
             final int partitionCount = txReader.getPartitionCount();
             boolean hasPrevLastPartition = false;
+            boolean isLastPartitionNew = false;
             PartitionEntry newestKnownPartition = null;
             for (int i = 0; i < partitionCount; i++) {
                 final long partitionTimestamp = txReader.getPartitionTimestampByIndex(i);
@@ -372,10 +379,14 @@ public class TableDiskSizeCache {
                 } else {
                     partition = new PartitionEntry();
                     partitions.putAt(keyIndex, nameSink.toString(), partition);
+                    isLastPartitionNew = i == partitionCount - 1;
                 }
                 partition.epoch = epoch;
                 partition.txnIndex = i;
             }
+            // An ATTACH of a partition newer than the last one bumps the truncate version and names the
+            // directory of the attached partition after its own transaction, which no earlier commit used.
+            final boolean isAttachPossible = isTruncated && isLastPartitionNew;
             // When the last partition of the previous round is gone or a drop happened, the newest
             // partition known before may have been the last one in between, its files grown by the
             // writer. Any older partition kept a newer one throughout, so the writer never reopened it.
@@ -416,7 +427,7 @@ public class TableDiskSizeCache {
                             }
                         }
                         total += partition != null
-                                ? measurePartition(partition, partitionCount, txReader, path, ff, clock, ttl)
+                                ? measurePartition(partition, partitionCount, isAttachPossible, txReader, path, ff, clock, ttl)
                                 : ff.getDirSize(path);
                         circuitBreaker.statefulThrowExceptionIfTripped();
                     } while (ff.findNext(pFind) > 0);
@@ -434,6 +445,7 @@ public class TableDiskSizeCache {
         private long measurePartition(
                 PartitionEntry partition,
                 int partitionCount,
+                boolean isAttachPossible,
                 TxReader txReader,
                 Path path,
                 FilesFacade ff,
@@ -444,7 +456,6 @@ public class TableDiskSizeCache {
             if (index == partitionCount - 1) {
                 // appends land in the last partition and grow its files in place
                 partition.size = -1;
-                partition.wasLast = true;
                 return ff.getDirSize(path);
             }
 
@@ -459,10 +470,12 @@ public class TableDiskSizeCache {
                 path.trimTo(partitionLen).$();
             }
             final long now = clock.getTicks();
-            if (partition.wasLast || partition.rowCount != rowCount || partition.versionWord != versionWord) {
-                if (partition.wasLast || partition.rowCount > -1 || txReader.isPartitionComposite(index)) {
-                    // A commit changed the partition's files in place, or made a newer partition the
-                    // last one. The writer may still change the files right after the commit, which
+            // an ATTACH of the last partition truncates the files of the partition before it after its commit
+            final boolean isTruncatePossible = isAttachPossible && index == partitionCount - 2;
+            if (isTruncatePossible || partition.rowCount != rowCount || partition.versionWord != versionWord) {
+                if (isTruncatePossible || partition.rowCount > -1 || txReader.isPartitionComposite(index)) {
+                    // A commit changed the partition's files in place, or may have attached a newer
+                    // partition. The writer may still change the files right after the commit, which
                     // nothing shows: it gives back the space a merge-append commit reserved and did not
                     // write, and after an ATTACH it truncates the files of the previous last partition.
                     // The cache keeps no size until the window passes. A composite partition seen for
@@ -472,7 +485,6 @@ public class TableDiskSizeCache {
                 partition.rowCount = rowCount;
                 partition.versionWord = versionWord;
                 partition.size = -1;
-                partition.wasLast = false;
             }
             if (
                     partition.size > -1
