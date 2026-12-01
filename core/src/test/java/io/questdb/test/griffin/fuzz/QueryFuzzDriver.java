@@ -57,19 +57,22 @@ public final class QueryFuzzDriver {
     // working planner runs on the fused hash join GROUP BY, as runFuzz's guard models it. The share
     // is well below 100% because the generator sends a minority of its queries through features the
     // fused planner refuses, and a RIGHT join takes the fused plan only under the conditions that
-    // HashJoinGroupByClause describes. Sixty default runs, each on its own random schema, measured
-    // 44% over 1_872 completed comparisons, with per-run shares from 21% to 62% over 16 to 46
-    // comparisons that scatter around the mean as binomial draws do; eight 5_000-query runs measured
-    // 42% to 52%. The baseline sits below the measured share, so that a small drift in the
-    // generator's mix does not raise the guard's false-alarm rate.
-    private static final double FUSED_SHARE_BASELINE = 0.4;
+    // HashJoinGroupByClause describes. One of them, a build table that holds no more rows than the
+    // preserved one, holds for about half of the table pairs, because a run's tables differ in size
+    // (see FuzzConfig.getTableRows()). Twenty-five default runs, each on its own random schema,
+    // measured 33% over 540 completed comparisons, with per-run shares from 12% to 56% over 11 to 31
+    // comparisons that scatter around the mean as binomial draws do; fifteen 40_000-query runs
+    // measured 29% to 35% over about 900 comparisons each. The baseline sits below the measured
+    // share, so that a small drift in the generator's mix does not raise the guard's false-alarm
+    // rate.
+    private static final double FUSED_SHARE_BASELINE = 0.3;
     // Chance, at FUSED_SHARE_BASELINE, that a run's fused count falls low enough for runFuzz's guard
-    // to fail it. No fixed percentage floor stays both safe and useful over the default budget's 20
-    // to 45 comparisons: the old 15% floor failed about one run in 3_000 at the measured share, and
-    // CI ran into it with 2 fused of 26. The exact binomial tail fails a run at the measured share
-    // less than once in a million, still fails every guarded run of a planner that stops fusing
-    // (0.6^25 = 2.8e-6 at the smallest guarded sample), and on a 5_000-query soak of about 170
-    // comparisons fails a share of 24% or less.
+    // to fail it. The guard tests the exact binomial tail rather than a fixed percentage floor: an
+    // old 15% floor failed about one run in 3_000 at the share measured then, and CI ran into it
+    // with 2 fused of 26. The tail fails a run at the measured share less than three times in a
+    // million, still fails every guarded run of a planner that stops fusing (0.7^33 = 7.7e-6 at the
+    // smallest guarded sample, MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD), and on a 40_000-query
+    // soak of about 900 comparisons fails a share of about 23% or less.
     private static final double FUSED_SHARE_FALSE_ALARM = 1e-5;
     private static final Log LOG = LogFactory.getLog(QueryFuzzDriver.class);
     // Lowest share, in percent, of a shape's differential queries that must actually run rather
@@ -93,6 +96,12 @@ public final class QueryFuzzDriver {
     // measured per-arm fire rates run 49-88% by type, so at a pessimistic 30% it takes 20 arms for
     // an all-miss run to drop below 1e-3. See the guard in runFuzz.
     private static final int MIN_FAULT_QUERIES_PER_TYPE_FOR_FIRE_FLOOR = 20;
+    // Completed comparisons of the fused on/off axis from which run()'s guard holds a run to
+    // FUSED_SHARE_BASELINE: the smallest sample, MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR or more, on
+    // which a planner that fuses none of them fails. At the 30% baseline that is 33
+    // (0.7^32 = 1.1e-5 passes, 0.7^33 = 7.7e-6 fails). Below it no fused count can fail the run,
+    // so run() logs the run as not guarded.
+    static final int MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD = minFusedAxisComparisonsForShareGuard();
     // Differential queries a run needs before runFuzz asserts that a shape it could draw generated
     // at least one query. The rarest such shape takes ~4% of the differential queries, so at this
     // sample size an all-miss run sits below 1e-8; under it a zero is small-sample noise and
@@ -508,12 +517,14 @@ public final class QueryFuzzDriver {
         // completed comparisons: the serial arm and the fault branch never run the axis, and a
         // query that fails to compile fails in both plans. The guard fails a run only when a working
         // planner would select the fused plan this rarely with a chance below FUSED_SHARE_FALSE_ALARM.
-        // It holds the run to the same sample floor as the accepted rate above, and logs below it.
+        // It holds a run from MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD completed comparisons
+        // on, the accept floor or the smallest sample on which a planner that stops fusing fails,
+        // whichever is larger, and logs below it.
         final int fusedCompleted = runner.getFusedAxisCompletedRuns();
         if (config.isDiffFusedEnabled() && generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()] > 0) {
-            if (fusedCompleted < MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            if (!isFusedAxisGuarded(fusedCompleted)) {
                 LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
-                        .$(fusedCompleted).$('/').$(MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR)
+                        .$(fusedCompleted).$('/').$(MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD)
                         .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
                         .$();
             } else {
@@ -651,6 +662,15 @@ public final class QueryFuzzDriver {
             tail += Math.exp(logTerm);
         }
         return tail;
+    }
+
+    /**
+     * Says whether run()'s guard holds a run of {@code completed} comparisons of the fused on/off
+     * axis to FUSED_SHARE_BASELINE, which it does from MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD
+     * on. Below that no fused count can fail the run, and run() logs the axis as not guarded.
+     */
+    static boolean isFusedAxisGuarded(int completed) {
+        return completed >= MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD;
     }
 
     /**
@@ -844,6 +864,14 @@ public final class QueryFuzzDriver {
         }
         String message = sb.toString();
         LOG.info().$safe(message).$();
+    }
+
+    private static int minFusedAxisComparisonsForShareGuard() {
+        int completed = MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR;
+        while (!isFusedShareImplausible(0, completed)) {
+            completed++;
+        }
+        return completed;
     }
 
     private static BufferedWriter openDump(String path) throws IOException {

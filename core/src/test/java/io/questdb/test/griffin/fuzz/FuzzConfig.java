@@ -78,9 +78,11 @@ public final class FuzzConfig {
     //
     // At 100 only SAMPLE_BY reached the floor of 25, so the guard was dormant for the other nine
     // shapes - every join shape among them. At 1000 all ten clear it on this seed, for ~3s more
-    // (1.9s -> 4.6s), which is noise next to the build it rides on. The same budget also gives the
-    // fused on/off axis in QueryRunner enough completed comparisons for its own floor: 30 to 41
-    // over ten measured default runs, against a sample floor of 25.
+    // (1.9s -> 4.6s), which is noise next to the build it rides on. The budget is too small for the
+    // fused on/off axis's share guard, though: 25 measured default runs completed 11 to 31 of the
+    // axis's comparisons, and QueryFuzzDriver holds a run to the share only from
+    // MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD (33) on, so a default run nearly always logs the
+    // axis as not guarded, and only a soak with a raised -Dquestdb.fuzz.queries reliably holds it.
     //
     // Read POSTING's figures as conditional on the seed: PostingClause generates only when the
     // run's random schema draw put a posting-indexed SYMBOL on some table, which

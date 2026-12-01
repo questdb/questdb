@@ -169,9 +169,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *         GROUP BY disabled and compare the two materializations (default
  *         true). The JIT, storage and bind axes run the fused plan on both of
  *         their sides, so only this axis sees a fused plan that returns wrong
- *         rows. The run asserts that the fused plan ran on enough of the
- *         comparisons whose query compiled to rule out a planner that has
- *         stopped selecting it.</li>
+ *         rows. From 33 comparisons whose query compiled on, more than the
+ *         default budget usually completes, the run asserts that the fused plan
+ *         ran on enough of them to rule out a planner that has stopped
+ *         selecting it; a smaller run logs the axis as not guarded.</li>
  *     <li>{@code -Dquestdb.fuzz.equijoin=true|false} &mdash; generate
  *         row-producing equi-join shapes (an INNER or LEFT join on one or two of
  *         the shared key columns, alone or followed by up to five more joins over
@@ -412,18 +413,35 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testFusedShareGuard() {
+        // Exact rational arithmetic computed each expectation below, outside the code under test.
         // A working planner drew 2 fused of 26 completed comparisons on CI, which the old 15% floor
         // failed. Every share at or above the baseline passes.
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(2, 26));
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(1, 26));
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(11, 26));
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(26, 26));
-        // A planner that stops fusing fails at the smallest guarded sample.
-        Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(0, QueryFuzzDriver.MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR));
+        // The guard holds a run from 33 completed comparisons on, the smallest sample at the accept
+        // floor or above on which a planner that stops fusing fails: 0.7^32 = 1.1e-5 passes and
+        // 0.7^33 = 7.7e-6 fails. Below it no fused count fails, and the run logs as not guarded.
+        Assert.assertEquals(33, QueryFuzzDriver.MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD);
+        Assert.assertFalse(QueryFuzzDriver.isFusedAxisGuarded(32));
+        Assert.assertTrue(QueryFuzzDriver.isFusedAxisGuarded(33));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(0, QueryFuzzDriver.MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR));
         Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(1, QueryFuzzDriver.MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR));
-        // A soak's larger sample holds the share to more: 41 of 170 (24%) fails and 42 passes.
-        Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(41, 170));
-        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(42, 170));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(0, 32));
+        // A planner that stops fusing fails at the smallest guarded sample.
+        Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(0, 33));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(1, 33));
+        // A soak's larger sample holds the share to more: 26 of 170 (15%) fails and 27 passes, and
+        // 204 of 871 (23%), a 40_000-query run's sample, fails and 205 passes.
+        Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(26, 170));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(27, 170));
+        Assert.assertTrue(QueryFuzzDriver.isFusedShareImplausible(204, 871));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(205, 871));
+        // Working 40_000-query runs that the old 40% baseline failed pass: 284 of 871 (33%), and
+        // 252 of 872 (29%), the lowest share measured.
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(284, 871));
+        Assert.assertFalse(QueryFuzzDriver.isFusedShareImplausible(252, 872));
     }
 
     @Test
