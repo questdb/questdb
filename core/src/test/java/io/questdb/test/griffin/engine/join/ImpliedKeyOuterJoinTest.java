@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -1255,6 +1256,148 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         "expected linear O(N) breaker checks on count(), got " + countRes[1] + " (fullFat=" + isFullFat + ")",
                         countRes[1] < maxLinearChecks
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testLimitCorrelatedOnAndTrailingUnnestOverImpliedKeyLeftJoin() throws Exception {
+        // Covers correlated ON (a.v > b.v) across multi-partition tables, trailing UNNEST after
+        // implied-key LEFT JOIN, NULL-key rows (both NULL-extended and ON-matched/dropped),
+        // light and full-fat join modes, and both JIT and Java async filters.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, v INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES"
+                    + " (1, 10, 1, ARRAY[1.0, 2.0], '2025-01-01T00:00:00.000000Z'),"
+                    + " (2, 10, 1, ARRAY[3.0, 4.0], '2025-01-01T00:00:01.000000Z'),"
+                    + " (3, 10, 1, ARRAY[5.0, 6.0], '2025-01-02T00:00:00.000000Z'),"
+                    + " (4, 10, 1, ARRAY[7.0, 8.0], '2025-01-02T00:00:01.000000Z')");
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (3, 1), (4, 1)");
+
+            // Matching rows in day 1, non-matching rows in day 2.
+            execute("CREATE TABLE a_tail (k INT, v INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_tail VALUES"
+                    + " (3, 10, 1, ARRAY[10.0], '2025-01-01T00:00:00.000000Z'),"
+                    + " (4, 10, 1, ARRAY[20.0], '2025-01-01T00:00:01.000000Z'),"
+                    + " (1, 10, 1, ARRAY[30.0, 40.0], '2025-01-02T00:00:00.000000Z'),"
+                    + " (2, 10, 1, ARRAY[50.0, 60.0], '2025-01-02T00:00:01.000000Z')");
+
+            // 2-row table where the non-matching tail row alone has 2 array elements (fan-out limit 2).
+            execute("CREATE TABLE a_unnest (k INT, v INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_unnest VALUES"
+                    + " (3, 10, 1, ARRAY[10.0, 20.0], '2025-01-01T00:00:00.000000Z'),"
+                    + " (1, 10, 1, ARRAY[30.0, 40.0], '2025-01-02T00:00:00.000000Z')");
+
+            // NULL keys: row 0 fails ON -> NULL-extended; row 1 matches b(3,1) on ON -> dropped.
+            execute("CREATE TABLE a_null (k INT, v INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_null VALUES"
+                    + " (null, 0, 1, '2025-01-01T00:00:00.000000Z'),"
+                    + " (null, 10, 1, '2025-01-01T00:00:01.000000Z'),"
+                    + " (3, 10, 1, '2025-01-02T00:00:00.000000Z'),"
+                    + " (99, 10, 1, '2025-01-02T00:00:01.000000Z')");
+
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        final String modeSuffix = isFullFat ? "" : " Light";
+
+                        assertQuery("SELECT a.k, a.v, b.v bv FROM a LEFT JOIN b ON a.v > b.v WHERE a.k = b.k AND a.x > 0 LIMIT 2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .returns("""
+                                        k\tv\tbv
+                                        3\t10\t1
+                                        4\t10\t1
+                                        """);
+
+                        assertQuery("SELECT a_tail.k, a_tail.v, b.v bv FROM a_tail LEFT JOIN b ON a_tail.v > b.v WHERE a_tail.k = b.k AND a_tail.x > 0 LIMIT -2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
+                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .returns("""
+                                        k\tv\tbv
+                                        3\t10\t1
+                                        4\t10\t1
+                                        """);
+
+                        // Trailing UNNEST after implied-key LEFT JOIN must not attach fan-out limit.
+                        assertQuery("SELECT a_unnest.k, u.e FROM a_unnest LEFT JOIN b ON a_unnest.v > b.v, UNNEST(a_unnest.arr) u(e) WHERE a_unnest.k = b.k AND a_unnest.x > 0 LIMIT -2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
+                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .returns("""
+                                        k\te
+                                        3\t10.0
+                                        3\t20.0
+                                        """);
+
+                        assertQuery("SELECT a_tail.k, u.e FROM a_tail LEFT JOIN b ON a_tail.v > b.v, UNNEST(a_tail.arr) u(e) WHERE a_tail.k = b.k AND a_tail.x > 0 LIMIT -2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
+                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .returns("""
+                                        k\te
+                                        3\t10.0
+                                        4\t20.0
+                                        """);
+
+                        // NULL-key implied-key LEFT JOIN with positive and negative LIMIT.
+                        assertQuery("SELECT a_null.k, a_null.v, b.v bv FROM a_null LEFT JOIN b ON a_null.v > b.v WHERE a_null.k = b.k AND a_null.x > 0 LIMIT 2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .returns("""
+                                        k\tv\tbv
+                                        null\t0\tnull
+                                        3\t10\t1
+                                        """);
+
+                        assertQuery("SELECT a_null.k, a_null.v, b.v bv FROM a_null LEFT JOIN b ON a_null.v > b.v WHERE a_null.k = b.k AND a_null.x > 0 LIMIT -2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
+                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .returns("""
+                                        k\tv\tbv
+                                        null\t0\tnull
+                                        3\t10\t1
+                                        """);
+                    }
+                }
+
+                // Control: a regular (non-implied-key) LEFT JOIN without post-join WHERE still keeps scan limit.
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertQuery("SELECT a.k, a.v, b.v bv FROM a LEFT JOIN b ON a.k = b.k WHERE a.x > 0 LIMIT 2")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Hash Left Outer Join Light", "limit: 2")
+                        .withPlanNotContaining("impliedKey")
+                        .returns("""
+                                k\tv\tbv
+                                1\t10\tnull
+                                2\t10\tnull
+                                """);
+            } finally {
+                sqlExecutionContext.setJitMode(savedJitMode);
             }
         });
     }
