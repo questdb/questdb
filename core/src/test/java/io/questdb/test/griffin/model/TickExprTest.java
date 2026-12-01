@@ -3691,8 +3691,11 @@ public class TickExprTest {
         // A named zone turns a local interval into one more for each of its ends, its start or the
         // instant right after it, that falls strictly inside the local times that a clock change
         // repeats. The time slots of a day start and end at the same times of day on every date, so
-        // the bound counts the ends whose time of day the zone ever repeats. London repeats 01:00 to
-        // 02:00 every autumn, as it has since 1981, and repeated 02:00 to 03:00 from 1916 to 1980.
+        // the bound counts the ends whose time of day the zone ever repeats, capped at two when both
+        // ends repeat but the fixed-length span stays within getMinRepeatGap() (so both ends cannot
+        // reach two different clock changes). London repeats 01:00 to 02:00 every autumn, as it has
+        // since 1981, and repeated 02:00 to 03:00 from 1916 to 1980; its shortest repeat gap is
+        // 2015 hours (1945-07-15 to 1945-10-07), less 14 days of rule slack (~69.96 days).
         assertMaxIntervalCount("$todayT09:00@Europe/London", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT14:30@Europe/London", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("[$today]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 2);
@@ -3700,26 +3703,49 @@ public class TickExprTest {
         assertMaxIntervalCount("[$tomorrow + 1M]T09:00@Europe/London", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("[$today - 2bd]T09:00@Europe/London", Integer.MAX_VALUE, 1);
         // The slot ends where a repeat starts, starts where it starts, starts inside it and ends
-        // where it ends, and lies inside it.
+        // where it ends, and lies inside it (span 1m <= minRepeatGap, so at most two intervals).
         assertMaxIntervalCount("$todayT00:59@Europe/London", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT01:00@Europe/London", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT01:59@Europe/London", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$todayT01:30@Europe/London", Integer.MAX_VALUE, 3);
-        assertMaxIntervalCount("$todayT02:30@Europe/London", Integer.MAX_VALUE, 3);
-        assertMaxIntervalCount("[$today]T[09:00,01:30]@Europe/London", Integer.MAX_VALUE, 4);
-        // A duration moves the end of the slot, forward or back. Days, weeks, months and years keep
-        // the time of day.
+        assertMaxIntervalCount("$todayT01:30@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today]T[09:00,01:30]@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("[$today]T[01:15,01:30]@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$today]T[01:15,01:30,01:45]@Europe/London", Integer.MAX_VALUE, 6);
+        assertMaxIntervalCount("[$yesterday, $today]T01:30@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London", 10, 8);
+        // A duration moves the end of the slot, forward or back. Fixed-length spans within
+        // getMinRepeatGap() stay capped at two even when both ends repeat; spans exceeding it, or
+        // variable-length months/years with both ends repeated, count three. Days, weeks, months
+        // and years keep the time of day, so non-repeated times still count one.
         assertMaxIntervalCount("$todayT09:30@America/New_York;6h30m", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT00:30@Europe/London;1h", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$todayT02:30@Europe/London;-1h", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-1h", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT09:00@Europe/London;-8h", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT09:00@Europe/London;1M", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT09:00@Europe/London;1y", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1M", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1y", Integer.MAX_VALUE, 3);
         assertMaxIntervalCount("$todayT09:00@Europe/London;2w1d16h30m", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$todayT01:30@Europe/London;1d", Integer.MAX_VALUE, 3);
-        // A whole day with a duration starts at midnight, which London never repeats.
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;-1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;0s", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;69d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-69d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;84d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-84d", Integer.MAX_VALUE, 3);
+        // Addis Ababa set its clocks back only once, 23:30 to 00:00 in 1930 (getMinRepeatGap() == Long.MAX_VALUE).
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;-300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;367d", Integer.MAX_VALUE, 3);
+        // A whole day with a duration starts at midnight, which London never repeats, while St.
+        // John's repeated midnight on autumn fall-backs (gap ~350d).
         assertMaxIntervalCount("$today@Europe/London;6h", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$today@Europe/London;90m", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/St_Johns;1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/St_Johns;-1d", Integer.MAX_VALUE, 2);
         // An end that overflows on some date would land at another time of day there, so a slot with
         // a duration over a year counts three.
         assertMaxIntervalCount("$todayT09:00@Europe/London;367d", Integer.MAX_VALUE, 3);
@@ -3730,12 +3756,13 @@ public class TickExprTest {
         // repeated a whole day from 15:33:32 in 1867, and St. John's went back across midnight, from
         // 00:01 to 23:01, in the autumns of 1987 to 2010.
         assertMaxIntervalCount("$todayT12:00@America/New_York", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$todayT12:01@America/New_York", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT12:01@America/New_York", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT12:03@America/New_York", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT12:04@America/New_York", Integer.MAX_VALUE, 1);
-        assertMaxIntervalCount("$todayT09:00@America/Juneau", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today]T[09:00,10:00,11:00,12:00]@America/Juneau", 10, 8);
         assertMaxIntervalCount("$todayT15:33:31@America/Juneau", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$todayT23:59@America/St_Johns", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT23:59@America/St_Johns", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT00:00@America/St_Johns", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$todayT00:01@America/St_Johns", Integer.MAX_VALUE, 1);
         // Kolkata went back only around midnight, and Dubai never went back.
@@ -3757,16 +3784,20 @@ public class TickExprTest {
         // A zone without clock changes, and a fixed offset.
         assertMaxIntervalCount("$todayT01:30@UTC", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT01:30@+01:00", Integer.MAX_VALUE, 1);
-        // The JIT IN list threshold, 10 by default, takes four slots that London never splits, but
-        // not four that it splits in three.
+        // The JIT IN list threshold, 10 by default, fits four and five repeated-hour slots (8 and
+        // 10 intervals), and declines six (12 intervals).
         assertMaxIntervalCount("[$today]T[09:00,10:00,11:00,12:00]@Europe/London", 10, 4);
-        assertMaxIntervalCount("[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 10, 8);
+        assertMaxIntervalCount("[$today]T[01:05,01:15,01:25,01:35,01:45]@Europe/London", 10, 10);
+        assertMaxIntervalCount("[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London", Integer.MAX_VALUE, 12);
 
         // The bound is reached: on 2024-10-27 and 2025-10-26 London repeats 01:00 to 02:00, and a
         // slot that starts or ends inside it covers both occurrences, but not the instants between.
         assertMaxIntervalCountReached("$todayT09:00@Europe/London", 1);
         assertMaxIntervalCountReached("[$today]T[09:00,14:30]@Europe/London", 2);
         assertMaxIntervalCountReached("$todayT01:00@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:30@Europe/London", 2);
         assertMaxIntervalCountReached("$todayT01:59@Europe/London", 2);
         assertMaxIntervalCountReached("$todayT00:30@Europe/London;1h", 2);
         assertMaxIntervalCountReached("$today@Europe/London;90m", 2);
@@ -3790,6 +3821,22 @@ public class TickExprTest {
             out.clear();
             stJohnsTwo.evaluate(out, driver.parseFloorLiteral("2010-11-07T12:00:00.000000Z"));
             Assert.assertEquals(4, out.size() / 2);
+        }
+
+        // Both +84d on 1945-07-15 and -84d on 1945-10-07 span two different London clock changes
+        // and reach their bound of three intervals (guarding Math.abs(end - start) on negative
+        // durations).
+        for (String[] pair : new String[][]{
+                {"$todayT02:30@Europe/London;84d", "1945-07-15T12:00:00.000000Z"},
+                {"$todayT02:30@Europe/London;-84d", "1945-10-07T12:00:00.000000Z"}
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, configuration, pair[0], 0, pair[0].length(), 0)) {
+                Assert.assertEquals(pair[0], 3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                out.clear();
+                compiled.evaluate(out, driver.parseFloorLiteral(pair[1]));
+                Assert.assertEquals(pair[0] + " at " + pair[1], 3, out.size() / 2);
+            }
         }
     }
 
@@ -3903,10 +3950,10 @@ public class TickExprTest {
         assertMaxIntervalCount(trigger, 10, 2);
         assertMaxIntervalCount("$todayT[09:00@Europe/London,10:00@America/New_York]", 10, 2);
         assertMaxIntervalCount("[$today]T[09:00@Europe/London]", 10, 1);
-        assertMaxIntervalCount("[$today]T[01:30@Europe/London]", 10, 3);
-        assertMaxIntervalCount("[$today]T[01:30@Europe/London,10:00@America/New_York]", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London,10:00@America/New_York]", 10, 3);
         assertMaxIntervalCount("[$today]T[01:00@Europe/London,01:59@Europe/London]", 10, 4);
-        assertMaxIntervalCount("[$today]T[12:00@America/New_York,23:59@America/St_Johns]", 10, 5);
+        assertMaxIntervalCount("[$today]T[12:00@America/New_York,23:59@America/St_Johns]", 10, 4);
         assertMaxIntervalCount("[$today]T[01:30@UTC,01:30@Asia/Dubai]", 10, 2);
 
         // Numeric per-slot offsets never repeat, even when a repeating global timezone is present.
@@ -3916,14 +3963,17 @@ public class TickExprTest {
 
         // Mixed slots: slots without '@' inherit the global timezone, while slots with '@' use
         // their own timezone.
-        assertMaxIntervalCount("[$today]T[01:30,10:00@America/New_York]@Europe/London", 10, 4);
-        assertMaxIntervalCount("[$today]T[09:00,01:30@America/New_York]@Europe/London", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:30,10:00@America/New_York]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$today]T[09:00,01:30@America/New_York]@Europe/London", 10, 3);
         assertMaxIntervalCount("[$today]T[09:00,10:00@America/New_York]", 10, 2);
 
-        // Durations (positive, negative, zero, and >1 year overflow), day filters, and multi-var lists.
+        // Durations (positive, negative, zero, gap-exceeding, and >1 year overflow), day filters,
+        // and multi-var lists.
         assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];1h", 10, 2);
         assertMaxIntervalCount("[$today]T[00:30@Europe/London,10:00@America/New_York];1h", 10, 3);
-        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-1h", 10, 4);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-1h", 10, 3);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];84d", 10, 4);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-84d", 10, 4);
         assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];0s", 10, 2);
         assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];367d", 10, 6);
         assertMaxIntervalCount("[$today, $yesterday]T[09:00@Europe/London,10:00@America/New_York]", 10, 4);
@@ -3934,7 +3984,7 @@ public class TickExprTest {
         // $now ignores the time list and uses only the global timezone.
         assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]", 10, 1);
         assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]@America/New_York", 10, 2);
-        assertMaxIntervalCount("[$now, $today]T[01:30@Europe/London,10:00@America/New_York]", 10, 5);
+        assertMaxIntervalCount("[$now, $today]T[01:30@Europe/London,10:00@America/New_York]", 10, 4);
 
         // Cap enforcement and early exit inside countDayElementIntervals().
         assertMaxIntervalCount(
@@ -3951,16 +4001,19 @@ public class TickExprTest {
                 10,
                 -1
         );
-        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 10, -1);
-        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", Integer.MAX_VALUE, 12);
+        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 10, 8);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:15@Europe/London,01:25@Europe/London,01:35@Europe/London,01:45@Europe/London]", 10, 10);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]", Integer.MAX_VALUE, 12);
 
         // Evaluation reaches the computed bounds.
         assertMaxIntervalCountReached(trigger, 2);
         assertMaxIntervalCountReached("[$today]T[01:00@Europe/London,10:00@America/New_York]", 3);
+        assertMaxIntervalCountReached("[$today]T[01:30@Europe/London,10:00@America/New_York]", 3);
 
         // Fractional seconds inside per-slot zoned time lists keep their per-slot bounds.
         assertMaxIntervalCount("[$today]T[09:00:00.500@Europe/London,10:00:00.250@America/New_York]", 10, 2);
-        assertMaxIntervalCount("[$today]T[01:30:00.500@Europe/London]", 10, 3);
+        assertMaxIntervalCount("[$today]T[01:30:00.500@Europe/London]", 10, 2);
 
         // Expressions that keep COMPILE_NONE (no bound) for ranges, static elements, repeating
         // suffixes, ISO 'Z' times, non-time-list brackets, trailing suffixes, or unknown units.

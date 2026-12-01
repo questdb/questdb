@@ -289,7 +289,10 @@ one.
 
 For the date variable elements, the day filter only drops intervals, and a
 numeric offset maps each interval to one. A named timezone with clock changes
-converts an interval that starts or ends inside a repeated hour to up to three
+converts an interval that starts or ends inside a repeated hour to up to two
+when its fixed-length span stays within `getMinRepeatGap()`, or up to three
+when both ends can fall inside two different clock changes or its duration
+holds variable-length months/years or exceeds a year
 (for time lists with per-slot timezones, each slot checks its own timezone
 rules or inherits the global zone if omitted, while a numeric per-slot offset
 counts one);

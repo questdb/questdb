@@ -1651,16 +1651,23 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // The lean filter keeps the first range check of each IN over a date variable expression that
         // takes more than one, and leaves out the others and the ORs that join them, where the rest
         // of the filter stays as it is. The last bind variable slot, which the IR does not read,
-        // selects it. London repeats 01:00 to 02:00 every autumn, so a slot at 01:30 takes three
-        // checks.
+        // selects it. An 84-day span from 02:30 in Europe/London exceeds its repeat gap and takes
+        // three checks (exercising multi-OR lean cuts), while a 1-minute slot at 01:30 takes two.
         final String check = "(i64 :%2$d)(i64 %1$s)(>=)(i64 :%3$d)(i64 %1$s)(<=)(&&)";
-        final String london = "'$todayT01:30@Europe/London'";
+        final String londonThree = "'$todayT02:30@Europe/London;84d'";
+        final String londonTwo = "'$todayT01:30@Europe/London'";
         for (String c : new String[]{"adate", "atimestamp", "atimestampns"}) {
             final String c0 = String.format(check, c, 0, 1);
             final String c1 = String.format(check, c, 2, 3);
             final String c2 = String.format(check, c, 4, 5);
 
-            serialize(c + " IN " + london);
+            serialize(c + " IN " + londonTwo);
+            assertIR(c0 + c1 + "(||)(ret)");
+            assertTickBoundBindVariables(4);
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+            assertIRStackBalanced(leanIrMemory);
+
+            serialize(c + " IN " + londonThree);
             assertIR(c0 + c1 + c2 + "(||)(||)(ret)");
             assertTickBoundBindVariables(6);
             Assert.assertEquals(c0 + "(ret)", leanIR());
@@ -1668,16 +1675,16 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             // the lean filter takes the memory as it finds it
             Assert.assertEquals(c0 + "(ret)", leanIR());
 
-            serialize(c + " NOT IN " + london);
+            serialize(c + " NOT IN " + londonThree);
             assertIR(c0 + c1 + c2 + "(||)(||)(!)(ret)");
             Assert.assertEquals(c0 + "(!)(ret)", leanIR());
 
-            serialize(c + " IN " + london + " OR along = 1");
+            serialize(c + " IN " + londonThree + " OR along = 1");
             assertIR("(i64 1L)(i64 along)(=)" + c0 + c1 + c2 + "(||)(||)(||)(ret)");
             Assert.assertEquals("(i64 1L)(i64 along)(=)" + c0 + "(||)(ret)", leanIR());
 
             // Two of them, and one that takes a single check, which the lean filter keeps whole.
-            serialize(c + " IN '[$yesterday, $today]' AND along IN (1, 2) AND " + c + " IN " + london + " AND " + c + " IN '$today'");
+            serialize(c + " IN '[$yesterday, $today]' AND along IN (1, 2) AND " + c + " IN " + londonThree + " AND " + c + " IN '$today'");
             final String ir = new TestIRSerializer(irMemory, metadata).serialize();
             Assert.assertEquals(ir, 6, ir.split("\\(>=\\)", -1).length - 1);
             assertTickBoundBindVariables(12);
@@ -1688,7 +1695,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         }
 
         // In a short-circuit AND chain, the chain emits the exit of the IN after its checks.
-        serialize("anint = 1 and atimestamp IN " + london, true, false, true);
+        serialize("anint = 1 and atimestamp IN " + londonThree, true, false, true);
         final String a0 = String.format(check, "atimestamp", 0, 1);
         final String a1 = String.format(check, "atimestamp", 2, 3);
         final String a2 = String.format(check, "atimestamp", 4, 5);
@@ -1698,9 +1705,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // A CHAR ordering comparison rewinds the IR to its operands to expand itself, on either
         // side of the IN, and the lean filter leaves out the same checks.
         for (String filter : new String[]{
-                "achar >= 'a' and atimestamp IN " + london,
-                "atimestamp IN " + london + " and achar >= 'a'",
-                "atimestamp IN " + london + " or achar >= 'a'"
+                "achar >= 'a' and atimestamp IN " + londonThree,
+                "atimestamp IN " + londonThree + " and achar >= 'a'",
+                "atimestamp IN " + londonThree + " or achar >= 'a'"
         }) {
             for (boolean isScalar : new boolean[]{false, true}) {
                 serialize(filter, isScalar, false, true);
@@ -1780,15 +1787,23 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]'", 10);
         // A time slot in a named zone takes one check, and one more for each of its ends, its start
         // or the instant after it, whose time of day lies strictly inside the local times that a
-        // clock change of the zone repeats. London repeats 01:00 to 02:00 every autumn, and New York
-        // repeated 12:00 to 12:03:58 in 1883. $now can land at any time of day, but an interval
-        // shorter than the gap between two clock changes of the zone holds at most one of them.
+        // clock change of the zone repeats, capped at two when its fixed-length span stays within
+        // the shortest gap between two clock changes of the zone. London repeats 01:00 to 02:00
+        // every autumn, and New York repeated 12:00 to 12:03:58 in 1883. $now can land at any time
+        // of day, and uses the same gap bound.
         assertDateVariableCheckCount("atimestamp IN '$todayT09:00@Europe/London'", 1);
         assertDateVariableCheckCount("atimestampns IN '[$today]T[09:00,14:30]@Europe/London'", 2);
         assertDateVariableCheckCount("adate IN ('$todayT09:30@America/New_York;6h30m')", 1);
         assertDateVariableCheckCount("atimestamp IN '$todayT01:00@Europe/London'", 2);
-        assertDateVariableCheckCount("atimestamp IN '$todayT01:30@Europe/London'", 3);
-        assertDateVariableCheckCount("atimestamp IN '$todayT12:01@America/New_York'", 3);
+        assertDateVariableCheckCount("atimestamp IN '$todayT01:30@Europe/London'", 2);
+        assertDateVariableCheckCount("atimestamp IN '$todayT12:01@America/New_York'", 2);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday, $today]T01:30@Europe/London'", 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", 8);
+        assertDateVariableCheckCount("atimestamp IN '[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London'", 8);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@America/Juneau'", 8);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:05,01:15,01:25,01:35,01:45]@Europe/London'", 10);
+        assertDateVariableCheckCount("atimestamp IN '$todayT02:30@Europe/London;84d'", 3);
+        assertDateVariableCheckCount("atimestamp IN '$todayT02:30@Europe/London;-84d'", 3);
         assertDateVariableCheckCount("atimestamp IN '$now@Europe/London'", 2);
         assertDateVariableCheckCount("atimestampns IN '$now - 1h@Europe/London;1h'", 2);
         assertDateVariableCheckCount("atimestamp IN '$now@Europe/London;100d'", 3);
@@ -1805,8 +1820,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'", 2);
         assertDateVariableCheckCount("atimestampns IN '$todayT[09:00@Europe/London,10:00@America/New_York]'", 2);
         assertDateVariableCheckCount("adate IN ('[$today]T[09:00@+00:00,10:00@-05:00]')", 2);
-        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London]'", 3);
-        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'", 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London]'", 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'", 3);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]'", 8);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@+00:00,10:00]@Europe/London'", 2);
 
         bindVariableService.clear();
@@ -1870,14 +1886,12 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 oct26,
                 Micros.toMicros(2024, 10, 26, 0, 30), Micros.toMicros(2024, 10, 26, 0, 31) - 1,
                 empty, emptyHi,
-                empty, emptyHi,
                 1
         );
         assertTickBounds(
                 oct27,
                 Micros.toMicros(2024, 10, 27, 0, 30), Micros.toMicros(2024, 10, 27, 0, 31) - 1,
                 Micros.toMicros(2024, 10, 27, 1, 30), Micros.toMicros(2024, 10, 27, 1, 31) - 1,
-                empty, emptyHi,
                 0
         );
 
@@ -1905,9 +1919,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 "$today..$today+2d;1h",
                 // Eleven intervals a day.
                 "[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00,11:00]",
-                // Four slots inside the hour that London repeats, three intervals each.
-                "[$today]T[01:10,01:20,01:30,01:40]@Europe/London",
-                "[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]",
+                // Six slots inside the hour that London repeats, two intervals each (12 > 10).
+                "[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London",
+                "[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]",
                 // A date range with per-slot zones has no fixed bound.
                 "[$today..$tomorrow]T[09:00@Europe/London,10:00@America/New_York]",
                 // Ten minutes on ten days and $today.

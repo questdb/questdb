@@ -426,14 +426,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     A day-aligned value starts at a local midnight, so its time slots, and the whole day with a
      *     duration, start and end at the same times of day on every date, and each counts one, plus
      *     one for each end at a time of day that its timezone (per-slot if present, otherwise global)
-     *     ever repeats; a numeric offset always counts one. A duration of more than a
-     *     year counts three in a repeating zone: its end can overflow on some date, which puts it at
-     *     another time of day there. A whole day starts at local midnight and ends right before the
-     *     next one, so it counts one where the zone never repeats midnight (a repeated hour that
-     *     starts or ends at midnight, or holds no midnight, leaves the days whole), two where a
-     *     clock change repeats midnight (such as a fall-back across midnight or a full-day
-     *     fall-back), or three where two such clock changes can lie within a day of each other, see
-     *     {@link TimeZoneRules#getMinRepeatGap}. $now and an offset below a day yield one
+     *     ever repeats, capped at two when both ends repeat but the duration has no variable-length
+     *     month or year unit and its length stays within {@link TimeZoneRules#getMinRepeatGap} (so
+     *     both ends cannot fall inside two different clock changes); a numeric offset always counts
+     *     one. A duration of more than a year counts three in a repeating zone: its end can overflow
+     *     on some date, which puts it at another time of day there. A whole day starts at local
+     *     midnight and ends right before the next one, so it counts one where the zone never repeats
+     *     midnight (a repeated hour that starts or ends at midnight, or holds no midnight, leaves
+     *     the days whole), two where a clock change repeats midnight (such as a fall-back across
+     *     midnight or a full-day fall-back), or three where two such clock changes can lie within a
+     *     day of each other, see {@link TimeZoneRules#getMinRepeatGap}. $now and an offset below a
+     *     day yield one
      *     interval, whatever the time overrides, which can start and end at any time of day, so it
      *     counts two, one more for its ends inside the local times that one clock change repeats, or
      *     three where it can reach those that two clock changes repeat, see
@@ -765,7 +768,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // The intervals that the timezone step makes at most of a local interval of a day-aligned
     // element, which starts at the given start on 1970-01-01 and ends right before the given end, or
     // starts at the end and ends right before the start, for a negative duration: one, plus one for
-    // each end at a time of day that the clocks of the zone repeat.
+    // each end at a time of day that the clocks of the zone repeat, capped at two when both ends
+    // repeat but the duration has fixed length no greater than the shortest gap between two clock
+    // changes of the zone.
     private long countIntervals(long start, long end, TimeZoneRules rules) {
         final long year = timestampDriver.fromDays(366);
         if (end > start + year || end < start - year) {
@@ -774,8 +779,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             return 3;
         }
         final long day = timestampDriver.fromDays(1);
-        return 1 + (rules.isRepeatedTimeOfDay(Math.floorMod(start, day)) ? 1 : 0)
-                + (rules.isRepeatedTimeOfDay(Math.floorMod(end, day)) ? 1 : 0);
+        final boolean isStartRepeated = rules.isRepeatedTimeOfDay(Math.floorMod(start, day));
+        final boolean isEndRepeated = rules.isRepeatedTimeOfDay(Math.floorMod(end, day));
+        if (isStartRepeated && isEndRepeated) {
+            return !hasVariableLengthDuration() && Math.abs(end - start) <= rules.getMinRepeatGap() ? 2 : 3;
+        }
+        return isStartRepeated || isEndRepeated ? 2 : 1;
     }
 
     // The intervals that the timezone step makes at most of the interval of $now or of an offset
@@ -786,12 +795,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // a point in time ends right before the next unit
         long length = 1;
         if (durationPartCount > 0) {
-            for (int i = 0; i < durationPartCount; i++) {
-                final char unit = (char) ((ir.getQuick(durationOff + i) >>> 32) & 0xFFFF);
-                if (unit == 'M' || unit == 'y') {
-                    // the length of months and years depends on the date
-                    return 3;
-                }
+            if (hasVariableLengthDuration()) {
+                // the length of months and years depends on the date
+                return 3;
             }
             final long end = applyDuration(0);
             final long year = timestampDriver.fromDays(366);
@@ -1000,6 +1006,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } else {
             out.add(timestamp, timestamp);
         }
+    }
+
+    private boolean hasVariableLengthDuration() {
+        for (int i = 0; i < durationPartCount; i++) {
+            final char unit = (char) ((ir.getQuick(durationOff + i) >>> 32) & 0xFFFF);
+            if (unit == 'M' || unit == 'y') {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

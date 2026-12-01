@@ -137,7 +137,7 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
         // padding fills every check of them but the first. London repeats 01:00 to 02:00 on
         // 2024-10-27, which splits the slot at 01:30 in two, and $today merges with 2024-10-28 on
         // that day and on the next.
-        final CompiledFilterTickBounds slot = newBounds("$todayT01:30@Europe/London", ColumnType.TIMESTAMP, 3, false);
+        final CompiledFilterTickBounds slot = newBounds("$todayT01:30@Europe/London", ColumnType.TIMESTAMP, 2, false);
         final CompiledFilterTickBounds days = newBounds("[$today, 2024-10-28]", ColumnType.TIMESTAMP, 2, false);
         final ObjList<CompiledFilterTickBounds> bounds = new ObjList<>();
         bounds.add(slot);

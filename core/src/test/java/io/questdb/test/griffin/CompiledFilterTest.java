@@ -801,10 +801,10 @@ public class CompiledFilterTest extends AbstractCairoTest {
     public void testDateVariableIntervalTimeSlotsInNamedZoneFollowClock() throws Exception {
         // London goes back from 02:00 BST to 01:00 GMT at 01:00Z on 2024-10-27, so the local times
         // from 01:00 up to 02:00 occur twice that day. A slot that starts or ends strictly inside
-        // them covers both occurrences but not the instants between, so it turns into two or three
-        // intervals, and the JIT checks a range more for each such end. A slot that misses them
-        // takes one check, so four such slots fit the IN list threshold (10 by default), and a slot
-        // that ends right where they end turns into one interval.
+        // them covers both occurrences but not the instants between, so a sub-gap slot turns into at
+        // most two intervals, and four repeated-hour slots (8 checks) stay within the IN list
+        // threshold (10 by default). A slot that misses them takes one check, and a slot that ends
+        // right where they end turns into one interval.
         assertMemoryLeak(() -> {
             createFallBackTable();
             final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
@@ -818,6 +818,13 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 assertFilterFollowsClock(c + " IN '$today@Europe/London;90m'", true, oct27, keys(3, 5), oct26, keys());
                 assertFilterFollowsClock(c + " IN '$today@Europe/London;2h'", true, oct27, keys(3, 4, 5, 6), oct26, keys(1));
                 assertFilterFollowsClock(c + " IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", true, oct27, keys(7, 8), oct26, keys(2));
+                // Four repeated-hour slots (8 checks <= 10) keep the JIT filter enabled for both IN
+                // and NOT IN, including per-slot zones and multi-day date lists.
+                assertFilterFollowsClock(c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " NOT IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertFilterFollowsClock(c + " IN '[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London'", true, oct27, keys(1, 4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " NOT IN '[$today]T[09:00,10:00,11:00,12:00]@America/Juneau'", true, oct27, keys(1, 2, 3, 4, 5, 6, 7, 8), oct26, keys(1, 2, 3, 4, 5, 6, 7, 8));
                 // $now evaluates to the local time 01:30 at 02:30Z, and the hour from then covers
                 // both occurrences of 01:30 to 02:00 BST on 2024-10-27, and 01:30 to 02:30 GMT.
                 assertFilterFollowsClock(c + " IN '$now - 1h@Europe/London;1h'", true, oct27Now, keys(4, 6), oct26Now, keys(1));
@@ -833,6 +840,14 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     true,
                     oct27, keys(1, 7, 8),
                     oct26, keys(1, 2)
+            );
+            // A negative duration exceeding getMinRepeatGap() still compiles three JIT checks so
+            // 1945-10-07T02:30 - 84d (three intervals across two London fall-backs) does not fail.
+            assertFilterFollowsClock(
+                    "tm IN '$todayT02:30@Europe/London;-84d'",
+                    true,
+                    Micros.toMicros(1945, 10, 7, 12, 0), keys(),
+                    oct27, keys(1, 2, 3, 4, 5, 6)
             );
         });
     }
