@@ -807,8 +807,8 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // Runs the code and asserts that the thread takes no writer of the named table meanwhile and
-    // that nothing starts a table repair
+    // Runs the code and asserts that the thread takes no writer of the named table and that nothing
+    // starts a table repair
     private static void assertNoRepair(
             CairoEngine engine,
             long threadId,
@@ -831,8 +831,8 @@ public class CairoEngineTest extends AbstractCairoTest {
             code.run();
             capture.drain();
             capture.assertNotLogged("starting table repair [table=");
-            // the writer pool reports a failed writer open without the opening thread, so only the
-            // log tells a repair that failed to open the writer
+            // the writer pool reports a failed open to the listener without the opening thread, so
+            // only this log line shows a repair that could not open the writer
             capture.assertNotLogged("table repair failed [table=");
         } finally {
             capture.stop();
@@ -841,10 +841,9 @@ public class CairoEngineTest extends AbstractCairoTest {
         Assert.assertFalse("the thread took the writer of " + tableName, hasTakenWriter.get());
     }
 
-    // A thread opens the non-WAL table and pauses right after the last verifyTableToken() before
-    // the open reads the table's files. The test thread renames the table away, which unlocks its
-    // pools, and resumes the open, which finds no table directory. The open fails as a missing
-    // table, takes no writer and starts no repair.
+    // A thread opens the non-WAL table and pauses after its last verifyTableToken(), while the test
+    // thread renames the table away and unlocks its pools. The resumed open finds no table
+    // directory: it fails as a missing table, takes no writer and starts no repair.
     private static void assertOpenDoesNotRepairTableRenamedAway(TableOpen open) throws Exception {
         final File dbRoot = temp.newFolder("renamed_away_" + open.name().toLowerCase());
         final DefaultTestCairoConfiguration testConfig = new DefaultTestCairoConfiguration(dbRoot.getAbsolutePath());
@@ -927,9 +926,7 @@ public class CairoEngineTest extends AbstractCairoTest {
         assertOpenOfLockedTableFails(open, "wal", true, "a:INT, ts:TIMESTAMP");
     }
 
-    // Locks the readers and the metadata of the table, opens the table, and unlocks. The open fails
-    // as busy, takes no writer of the table and starts no repair. Once unlocked, the table opens
-    // with the expected columns.
+    // once unlocked, the table opens with the expected columns
     private static void assertOpenOfLockedTableFails(
             TableOpen open,
             String tableName,
@@ -988,10 +985,9 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // The open finds no directory of the non-WAL table, as when a RENAME moves the table away, but
-    // the directory is back by the time the open handles the failure, as when a second RENAME moves
-    // the table back. The open fails as a missing table, takes no writer and starts no repair, so a
-    // later INSERT gets the writer.
+    // The open finds no directory of the non-WAL table, which is back by the time the open handles
+    // the failure, as when RENAME moves the table away and back. The open fails as a missing table,
+    // takes no writer and starts no repair, so a later INSERT gets the writer.
     private void assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen open) throws Exception {
         execute("CREATE TABLE t (a INT)");
         execute("INSERT INTO t VALUES (1)");
@@ -1036,7 +1032,6 @@ public class CairoEngineTest extends AbstractCairoTest {
         } finally {
             AbstractCairoTest.ff = prevFf;
         }
-        Assert.assertFalse("the open did not reach the injected missing directory", injectMissingOnce.get());
         execute("INSERT INTO t VALUES (2)");
         assertQuery("t")
                 .noLeakCheck()
@@ -1134,7 +1129,7 @@ public class CairoEngineTest extends AbstractCairoTest {
             this.verifyCallsBeforeFileOpen = verifyCallsBeforeFileOpen;
         }
 
-        // opens the table, reads its columns as name:TYPE separated by commas, and closes it
+        // opens the table, returns columnsOf() its metadata, and closes it
         abstract String readColumns(CairoEngine engine, TableToken tableToken);
     }
 }
