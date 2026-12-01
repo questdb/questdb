@@ -43,7 +43,12 @@ import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.DateLocale;
+import io.questdb.std.datetime.TimeZoneRuleFactory;
+import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
+import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
@@ -57,6 +62,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import java.math.BigInteger;
+import java.text.DateFormatSymbols;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -66,12 +72,16 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.TemporalAdjusters;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -3731,8 +3741,18 @@ public class TickExprTest {
         // Kolkata went back only around midnight, and Dubai never went back.
         assertMaxIntervalCount("$todayT14:30@Asia/Kolkata", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$todayT01:30@Asia/Dubai", Integer.MAX_VALUE, 1);
-        // A whole day counts one, and $now two, see testCompiledTickExprMaxIntervalCountOfPointsInTime().
+        // A whole day counts one where the zone never repeats midnight (including 00:00 -> 23:00
+        // fall-backs like Santiago and Beirut), two where a clock change crosses midnight (like
+        // St. John's, Phoenix and Juneau), and $now two, see
+        // testCompiledTickExprMaxIntervalCountOfPointsInTime().
         assertMaxIntervalCount("$today@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@America/Santiago", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@Asia/Beirut", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@America/St_Johns", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/Phoenix", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today, $today - 371d]@America/St_Johns", 10, 4);
+        assertMaxIntervalCount("[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix", 10, 8);
         assertMaxIntervalCount("[$today, $now]T09:00@Europe/London", Integer.MAX_VALUE, 3);
         // A zone without clock changes, and a fixed offset.
         assertMaxIntervalCount("$todayT01:30@UTC", Integer.MAX_VALUE, 1);
@@ -3751,6 +3771,119 @@ public class TickExprTest {
         assertMaxIntervalCountReached("$todayT00:30@Europe/London;1h", 2);
         assertMaxIntervalCountReached("$today@Europe/London;90m", 2);
         assertMaxIntervalCountReached("$todayT09:30@America/New_York;6h30m", 1);
+        // St. John's fell back from 00:01 to 23:01 on 2010-11-07 (and 2009-11-01, 371 days earlier),
+        // splitting both 2010-11-06 and 2010-11-07 into two UTC intervals.
+        final TimestampDriver driver = timestampType.getDriver();
+        try (CompiledTickExpression stJohnsDay = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today@America/St_Johns", 0, "$today@America/St_Johns".length(), 0)) {
+            Assert.assertEquals(2, stJohnsDay.getMaxIntervalCount(10));
+            for (String splitNow : new String[]{"2010-11-06T12:00:00.000000Z", "2010-11-07T12:00:00.000000Z"}) {
+                out.clear();
+                stJohnsDay.evaluate(out, driver.parseFloorLiteral(splitNow));
+                Assert.assertEquals(splitNow, 2, out.size() / 2);
+            }
+        }
+        final String twoStJohnsDays = "[$today, $today - 371d]@America/St_Johns";
+        try (CompiledTickExpression stJohnsTwo = IntervalUtils.compileTickExpr(
+                driver, configuration, twoStJohnsDays, 0, twoStJohnsDays.length(), 0)) {
+            Assert.assertEquals(4, stJohnsTwo.getMaxIntervalCount(10));
+            out.clear();
+            stJohnsTwo.evaluate(out, driver.parseFloorLiteral("2010-11-07T12:00:00.000000Z"));
+            Assert.assertEquals(4, out.size() / 2);
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfWholeDaysAtClockChanges() throws SqlException {
+        // For every IANA zone whose clocks ever went back, verify that the whole-day bound holds
+        // around every clock-change repeat and equals 2 iff local midnight itself repeats (1 otherwise).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int midnightCrossingZones = 0;
+        int nonMidnightZones = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final ZoneRules zoneRules = ZoneId.of(zone).getRules();
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(zoneRules, second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            final TimeZoneRules tzRules = isNano ? new TimeZoneRulesNanos(zoneRules) : new TimeZoneRulesMicros(zoneRules);
+            final boolean isMidnightRepeated = tzRules.isRepeatedTimeOfDay(0);
+            if (isMidnightRepeated) {
+                midnightCrossingZones++;
+            } else {
+                nonMidnightZones++;
+            }
+            expression.clear();
+            expression.put("$today@").put(zone);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                Assert.assertEquals(expression.toString(), isMidnightRepeated ? 2 : 1, bound);
+                for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                    final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                    final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                    for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                        intervals.clear();
+                        compiled.evaluate(intervals, dayStart + day / 2);
+                        final int count = intervals.size() / 2;
+                        if (count > bound) {
+                            Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                    + ", on " + timestampDriver.toMSecString(dayStart));
+                        }
+                    }
+                }
+            }
+        }
+        Assert.assertTrue(String.valueOf(midnightCrossingZones), midnightCrossingZones > 0);
+        Assert.assertTrue(String.valueOf(nonMidnightZones), nonMidnightZones > 400);
+
+        // Two consecutive midnight-crossing fall-backs leave getMinRepeatGap() < 1 day, so a single
+        // whole day splits at both ends into three UTC intervals and must get bound 3.
+        final ZoneOffset off2 = ZoneOffset.ofHours(2);
+        final ZoneOffset off1 = ZoneOffset.ofHours(1);
+        final ZoneOffset off0 = ZoneOffset.UTC;
+        final ZoneRules twoNightRules = ZoneRules.of(
+                off2,
+                off2,
+                Collections.emptyList(),
+                Arrays.asList(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2024, 11, 2, 0, 1), off2, off1),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2024, 11, 3, 0, 1), off1, off0)
+                ),
+                Collections.emptyList()
+        );
+        final TimeZoneRules customTzRules = isNano ? new TimeZoneRulesNanos(twoNightRules) : new TimeZoneRulesMicros(twoNightRules);
+        Assert.assertTrue(customTzRules.isRepeatedTimeOfDay(0));
+        Assert.assertTrue(customTzRules.getMinRepeatGap() < day);
+        final DateLocale customLocale = new DateLocale(
+                Locale.US.toLanguageTag(),
+                new DateFormatSymbols(Locale.US),
+                TimeZoneRuleFactory.INSTANCE
+        ) {
+            @Override
+            public TimeZoneRules getZoneRules(int index, int resolution) {
+                return customTzRules;
+            }
+        };
+        final CairoConfiguration customConfig = new DefaultCairoConfiguration("/tmp") {
+            @Override
+            public DateLocale getDefaultDateLocale() {
+                return customLocale;
+            }
+        };
+        final String expr = "$today@UTC";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, customConfig, expr, 0, expr.length(), 0)) {
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(10));
+            intervals.clear();
+            compiled.evaluate(intervals, timestampDriver.parseFloorLiteral("2024-11-02T12:00:00.000000Z"));
+            Assert.assertEquals(3, intervals.size() / 2);
+        }
     }
 
     @Test

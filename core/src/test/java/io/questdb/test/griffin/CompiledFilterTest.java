@@ -647,6 +647,60 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableWholeDayMidnightCrossingDstFollowsClock() throws Exception {
+        // America/St_Johns fell back across midnight on 2010-11-07 from 00:01 NDT (-02:30) to
+        // 23:01 NST (-03:30), splitting both 2010-11-06 and 2010-11-07 into two UTC intervals.
+        // Normal days yield one interval and run the 1-range lean filter; split days run the full
+        // 2-range filter without failing SELECT or EXPLAIN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, '2010-11-06T03:00:00.000Z', '2010-11-06T03:00:00.000000Z', '2010-11-06T03:00:00.000000000Z', '2010-11-06T03:00:00.000000Z'),
+                    (2, '2010-11-07T02:29:59.000Z', '2010-11-07T02:29:59.000000Z', '2010-11-07T02:29:59.000000000Z', '2010-11-07T02:29:59.000000Z'),
+                    (3, '2010-11-07T02:30:30.000Z', '2010-11-07T02:30:30.000000Z', '2010-11-07T02:30:30.000000000Z', '2010-11-07T02:30:30.000000Z'),
+                    (4, '2010-11-07T03:00:00.000Z', '2010-11-07T03:00:00.000000Z', '2010-11-07T03:00:00.000000000Z', '2010-11-07T03:00:00.000000Z'),
+                    (5, '2010-11-07T04:00:00.000Z', '2010-11-07T04:00:00.000000Z', '2010-11-07T04:00:00.000000000Z', '2010-11-07T04:00:00.000000Z'),
+                    (6, '2010-11-08T04:00:00.000Z', '2010-11-08T04:00:00.000000Z', '2010-11-08T04:00:00.000000000Z', '2010-11-08T04:00:00.000000Z')
+                    """);
+            final long nov6 = Micros.toMicros(2010, 11, 6, 12, 0);
+            final long nov7 = Micros.toMicros(2010, 11, 7, 12, 0);
+            final long nov8 = Micros.toMicros(2010, 11, 8, 12, 0);
+            final long nov7Plus16y = Micros.toMicros(2026, 11, 7, 12, 0);
+            final long nov8Plus16y = Micros.toMicros(2026, 11, 8, 12, 0);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                final String wholeDay = c + " IN '$today@America/St_Johns'";
+                assertFilterFollowsClock(wholeDay, true, nov8, keys(6), nov7, keys(3, 5));
+                assertFilterFollowsClock(wholeDay, true, nov6, keys(1, 2, 4), nov8, keys(6));
+                assertLeanSelectionFollowsClock(wholeDay, nov8, true, nov7, false);
+                assertLeanSelectionFollowsClock(wholeDay, nov8, true, nov6, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + wholeDay, true, nov8, 1, nov7, 2);
+
+                final String shiftedDay = c + " IN '$today - 16y@America/St_Johns'";
+                assertFilterFollowsClock(shiftedDay, true, nov8Plus16y, keys(6), nov7Plus16y, keys(3, 5));
+                assertLeanSelectionFollowsClock(shiftedDay, nov8Plus16y, true, nov7Plus16y, false);
+            }
+            // Mixed OR on designated timestamp stays in the JIT filter instead of intrinsic pushdown.
+            final String tsOr = "ts IN '$today - 16y@America/St_Johns' OR k = 0";
+            assertFilterFollowsClock(tsOr, true, nov8Plus16y, keys(6), nov7Plus16y, keys(3, 5));
+            assertLeanSelectionFollowsClock(tsOr, nov8Plus16y, true, nov7Plus16y, false);
+
+            // EXPLAIN opens the cursor and evaluates tick bounds, so it must also succeed on split days.
+            setCurrentMicros(nov7Plus16y);
+            assertQuery("SELECT k FROM x WHERE tm IN '$today - 16y@America/St_Johns'")
+                    .noLeakCheck()
+                    .withPlanContaining("Async JIT Filter")
+                    .withPlanContaining("filter: tm in [1289097000000000,1289097059999999,1289100600000000,1289186999999999]")
+                    .returns(keys(3, 5));
+            assertQuery("SELECT k FROM x WHERE ts IN '$today - 16y@America/St_Johns' OR k = 0")
+                    .noLeakCheck()
+                    .withPlanContaining("Async JIT Filter")
+                    .withPlanContaining("ts in [1289097000000000,1289097059999999,1289100600000000,1289186999999999]")
+                    .returns(keys(3, 5));
+        });
+    }
+
+    @Test
     public void testDateVariableIntervalOnDesignatedTimestampFollowsClock() throws Exception {
         // The interval scan takes an IN on the designated timestamp from an AND chain, and has
         // resolved date variables on every run since #6780. Under OR, the IN stays in the filter,

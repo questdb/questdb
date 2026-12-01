@@ -913,6 +913,73 @@ public class WalTickExprTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWholeDayMidnightCrossingDstUpdateDoesNotSuspend() throws Exception {
+        // America/St_Johns fell back across midnight on 2010-11-07 from 00:01 NDT (-02:30) to
+        // 23:01 NST (-03:30), splitting the day into [02:30:00Z, 02:30:59.999999Z] and
+        // [03:30:00Z, 03:29:59.999999Z+1d]. Whole-day date-variable TICK literals in JIT-filtered
+        // WAL UPDATEs must not fail with an interval bound mismatch or suspend the table, whether
+        // on non-designated columns, mixed OR predicates, or LATEST ON subqueries with parallel
+        // WAL apply disabled.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-11-07T12:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE wt_dst (s SYMBOL, ts TIMESTAMP, col TIMESTAMP, col_ns TIMESTAMP_NS, col_d DATE, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO wt_dst VALUES
+                        ('a', '2010-11-07T02:30:30.000000Z', '2010-11-07T02:30:30.000000Z', '2010-11-07T02:30:30.000000000Z', '2010-11-07T02:30:30.000Z', 10),
+                        ('b', '2010-11-07T03:00:00.000000Z', '2010-11-07T03:00:00.000000Z', '2010-11-07T03:00:00.000000000Z', '2010-11-07T03:00:00.000Z', 20),
+                        ('a', '2010-11-07T04:00:00.000000Z', '2010-11-07T04:00:00.000000Z', '2010-11-07T04:00:00.000000000Z', '2010-11-07T04:00:00.000Z', 30)
+                        """);
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("wt_dst");
+
+                update("UPDATE wt_dst SET v = 1 WHERE col IN '$today - 16y@America/St_Johns'");
+                update("UPDATE wt_dst SET v = 2 WHERE col_ns IN '$today - 16y@America/St_Johns'");
+                update("UPDATE wt_dst SET v = 3 WHERE col_d IN '$today - 16y@America/St_Johns'");
+                // 2026-12-01 minus 5868 days is 2010-11-07: reaches the split day on any day of the year.
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-12-01T12:00:00.000000Z"));
+                update("UPDATE wt_dst SET v = 4 WHERE ts IN '$today - 5868d@America/St_Johns' OR v = 0");
+                execute("INSERT INTO wt_dst VALUES ('c', '2026-12-01T12:00:00.000000Z', '2026-12-01T12:00:00.000000Z', '2026-12-01T12:00:00.000000000Z', '2026-12-01T12:00:00.000Z', 40)");
+                drainWalQueue();
+
+                Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(token));
+                assertQuery("SELECT ts, v FROM wt_dst")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv
+                                2010-11-07T02:30:30.000000Z\t4
+                                2010-11-07T03:00:00.000000Z\t20
+                                2010-11-07T04:00:00.000000Z\t4
+                                2026-12-01T12:00:00.000000Z\t40
+                                """);
+
+                // Even with parallel WAL SQL disabled, a self-referencing LATEST ON subquery uses
+                // LatestByCompiledFilter (JIT) and must apply cleanly without suspending the table.
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_PARALLEL_SQL_ENABLED, "false");
+                update("UPDATE wt_dst SET v = 99 WHERE v = (SELECT max(v) FROM (SELECT v FROM wt_dst WHERE col IN '$today - 5868d@America/St_Johns' LATEST ON ts PARTITION BY s))");
+                drainWalQueue();
+
+                Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(token));
+                assertQuery("SELECT ts, v FROM wt_dst")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv
+                                2010-11-07T02:30:30.000000Z\t99
+                                2010-11-07T03:00:00.000000Z\t20
+                                2010-11-07T04:00:00.000000Z\t99
+                                2026-12-01T12:00:00.000000Z\t40
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static String expectedRows(String values) {
         Assert.assertEquals(TIMESTAMPS.length, values.length());
         final StringBuilder sb = new StringBuilder("ts\tv\n");

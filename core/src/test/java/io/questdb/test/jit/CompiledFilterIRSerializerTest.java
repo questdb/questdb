@@ -1793,6 +1793,14 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestampns IN '$now - 1h@Europe/London;1h'", 2);
         assertDateVariableCheckCount("atimestamp IN '$now@Europe/London;100d'", 3);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", 4);
+        // Whole days in zones with midnight-crossing fall-backs take two checks (with a 1-range lean
+        // filter for normal days), while 00:00 -> 23:00 zones stay at one check with no lean filter.
+        assertDateVariableCheckCount("atimestamp IN '$today@America/St_Johns'", 2);
+        assertDateVariableCheckCount("atimestampns IN '$today@America/Juneau'", 2);
+        assertDateVariableCheckCount("adate IN ('$today@America/Phoenix')", 2);
+        assertDateVariableCheckCount("atimestamp IN '$today@America/Santiago'", 1);
+        assertDateVariableCheckCount("atimestamp IN '$today@Asia/Beirut'", 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix'", 8);
         // Time lists whose slots carry their own timezone keep a per-slot bound for the JIT filter.
         assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'", 2);
         assertDateVariableCheckCount("atimestampns IN '$todayT[09:00@Europe/London,10:00@America/New_York]'", 2);

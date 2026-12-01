@@ -270,7 +270,7 @@ an upper bound on the interval count that holds for every "now".
 | Element    | Bound                                                        |
 |------------|--------------------------------------------------------------|
 | STATIC     | all entries together: runs plus empty intervals (see below)  |
-| SINGLE_VAR | `max(1, T)`, three times that under a named timezone with clock changes, unless the element is a whole day |
+| SINGLE_VAR | `max(1, T)`, up to three times that under a named timezone with clock changes (whole days count 1 unless midnight repeats, then 2 or 3 by `getMinRepeatGap()`) |
 | RANGE      | 1 if contiguous (see below), otherwise no bound              |
 
 The compiler writes one STATIC entry per bracket leaf, day or list value, or
@@ -293,8 +293,10 @@ converts an interval that starts or ends inside a repeated hour to up to three
 (for time lists with per-slot timezones, each slot checks its own timezone
 rules or inherits the global zone if omitted, while a numeric per-slot offset
 counts one);
-a whole day stays whole unless the clocks fall back across midnight, where
-`CompiledFilterTickBounds` fails the query rather than lose rows. Phase 5 only
+a whole day stays whole (bound 1) when the zone never repeats local midnight,
+counts 2 where a clock change falls back across midnight (or repeats a full day),
+and counts 3 only if two such clock changes can lie within a day of each other
+(`getMinRepeatGap() < 1 day`). Phase 5 only
 joins intervals. The method returns -1 (no bound) for an expression without
 IR or with `parseFirst`, for an exchange calendar, for any other range, and
 when the sum exceeds `cap`. A list with `boundOnly` gets the bound of its IR:

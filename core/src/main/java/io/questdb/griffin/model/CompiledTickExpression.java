@@ -428,11 +428,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     one for each end at a time of day that its timezone (per-slot if present, otherwise global)
      *     ever repeats; a numeric offset always counts one. A duration of more than a
      *     year counts three in a repeating zone: its end can overflow on some date, which puts it at
-     *     another time of day there. A whole day counts one: a repeated hour that starts or ends at
-     *     midnight, or holds no midnight, leaves the days whole. A zone whose clocks fall back across
-     *     midnight would split a day, and
-     *     {@link io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds} fails the query
-     *     rather than lose rows when the bound falls short. $now and an offset below a day yield one
+     *     another time of day there. A whole day starts at local midnight and ends right before the
+     *     next one, so it counts one where the zone never repeats midnight (a repeated hour that
+     *     starts or ends at midnight, or holds no midnight, leaves the days whole), two where a
+     *     clock change repeats midnight (such as a fall-back across midnight or a full-day
+     *     fall-back), or three where two such clock changes can lie within a day of each other, see
+     *     {@link TimeZoneRules#getMinRepeatGap}. $now and an offset below a day yield one
      *     interval, whatever the time overrides, which can start and end at any time of day, so it
      *     counts two, one more for its ends inside the local times that one clock change repeats, or
      *     three where it can reach those that two clock changes repeat, see
@@ -462,7 +463,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 && dayFilterMask == 0
                 && tzRules == null;
         long count = 0;
-        // the count of a day-aligned element other than a whole day, the same for every such element
+        // the count of a day-aligned element, the same for every such element
         long dayElementCount = -1;
         // the count of an element that is not day-aligned, the same for every such element
         long pointElementCount = -1;
@@ -484,8 +485,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         }
                         count += pointElementCount;
                     }
-                } else if (!hasDayZoneBounds || (timeOverrideCount == 0 && durationPartCount == 0)) {
-                    // a zone whose clocks never went back, or a whole day
+                } else if (!hasDayZoneBounds) {
+                    // a zone whose clocks never went back
                     count += perDayCount;
                 } else {
                     if (dayElementCount < 0) {
@@ -713,13 +714,22 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache);
     }
 
-    // The intervals that the timezone step makes at most of those of a day-aligned element with a
-    // time override or a duration, see getMaxIntervalCount(). The element starts at a local
-    // midnight, as emitDayInterval() receives it, so each interval starts and ends at the same times
-    // of day on every date. Each time slot uses its own timezone if present (Long.MAX_VALUE marks a
-    // fixed numeric offset, which never repeats) and otherwise inherits the global tzRules.
+    // The intervals that the timezone step makes at most of those of a day-aligned element, see
+    // getMaxIntervalCount(). The element starts at a local midnight, as emitDayInterval() receives
+    // it, so each interval starts and ends at the same times of day on every date. Each time slot
+    // uses its own timezone if present (Long.MAX_VALUE marks a fixed numeric offset, which never
+    // repeats) and otherwise inherits the global tzRules.
     private long countDayElementIntervals(int cap) {
         if (timeOverrideCount == 0) {
+            if (durationPartCount == 0) {
+                // a whole day starts at local midnight and ends right before the next one, so it
+                // splits only where a clock change repeats midnight: into two for one clock change,
+                // or three where two can lie within a day of each other
+                if (!tzRules.isRepeatedTimeOfDay(0)) {
+                    return 1;
+                }
+                return timestampDriver.fromDays(1) <= tzRules.getMinRepeatGap() ? 2 : 3;
+            }
             // the whole day with a duration
             return countIntervals(0, applyDuration(0), tzRules);
         }
