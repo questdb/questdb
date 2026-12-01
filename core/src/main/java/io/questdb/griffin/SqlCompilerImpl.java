@@ -781,6 +781,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getJoinModelNameIndexBuildsForTesting() {
+        return optimiser.getJoinModelNameIndexBuildsForTesting();
+    }
+
+    @TestOnly
+    public int getJoinModelNameIndexCapacityForTesting() {
+        return optimiser.getJoinModelNameIndexCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getJoinModelNameScansForTesting() {
+        return optimiser.getJoinModelNameScansForTesting();
+    }
+
+    @TestOnly
     public long getKeyMoveEdgeReadsForTesting() {
         return optimiser.getKeyMoveEdgeReadsForTesting();
     }
