@@ -76,6 +76,16 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(PostingIndexOomFallbackTest.class);
 
     @Test
+    public void testSparseKeysFullSealUnderRssLimit() throws Exception {
+        assertMemoryLeak(() -> assertSparseSealUnderRssLimit(false));
+    }
+
+    @Test
+    public void testSparseKeysIncrementalSealUnderRssLimit() throws Exception {
+        assertMemoryLeak(() -> assertSparseSealUnderRssLimit(true));
+    }
+
+    @Test
     public void testSparseKeysUseOnlyActivePostingSlots() throws Exception {
         assertMemoryLeak(() -> {
             int[] keys = {40_000, 1, 85, 20_000};
@@ -121,6 +131,75 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private static void assertPostingRows(PostingIndexFwdReader reader, int key, long... expected) {
+        try (RowCursor cursor = reader.getCursor(key, 0, Long.MAX_VALUE)) {
+            for (long row : expected) {
+                Assert.assertTrue("missing row " + row + " for key " + key, cursor.hasNext());
+                Assert.assertEquals(row, cursor.next());
+            }
+            Assert.assertFalse("extra row for key " + key, cursor.hasNext());
+        }
+    }
+
+    private static void assertSparseSealUnderRssLimit(boolean incremental) {
+        final long savedLimit = Unsafe.getRssMemLimit();
+        try (Path path = new Path().of(configuration.getDbRoot())) {
+            final int rootLen = path.size();
+            final String name = "idx";
+            // The count table fits in 1 MiB. Reserving eight longs for every ID up to 40,000 does not.
+            final long limit = Unsafe.getRssMemUsed() + 1024 * 1024L;
+            Unsafe.setRssMemLimit(limit);
+            try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, name, COLUMN_NAME_TXN_NONE)) {
+                writer.setNextTxnAtSeal(1);
+                writer.add(1, 0);
+                writer.add(40_000, 1);
+                writer.add(1, 2);
+                writer.setMaxValue(2);
+                if (incremental) {
+                    writer.commitDense();
+                } else {
+                    writer.commit();
+                }
+
+                writer.setNextTxnAtSeal(2);
+                writer.add(1, 3);
+                writer.add(20_000, 4);
+                writer.setMaxValue(4);
+                writer.commit();
+                Assert.assertEquals(2, writer.getGenCount());
+
+                // Reject the first native allocation before the new generation can be published.
+                Unsafe.setRssMemLimit(1);
+                try {
+                    CairoException error = Assert.assertThrows(CairoException.class, writer::seal);
+                    Assert.assertTrue(error.isOutOfMemory());
+                } finally {
+                    Unsafe.setRssMemLimit(limit);
+                }
+                Assert.assertEquals(2, writer.getGenCount());
+                assertSparsePostingRows(path.trimTo(rootLen), name);
+
+                writer.seal();
+                Assert.assertEquals(1, writer.getGenCount());
+                Assert.assertEquals(incremental, writer.isLastSealIncrementalForTesting());
+            }
+            assertSparsePostingRows(path.trimTo(rootLen), name);
+        } finally {
+            Unsafe.setRssMemLimit(savedLimit);
+        }
+    }
+
+    private static void assertSparsePostingRows(Path path, String name) {
+        try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                configuration, path, name, COLUMN_NAME_TXN_NONE, -1, 0
+        )) {
+            assertPostingRows(reader, 1, 0, 2, 3);
+            assertPostingRows(reader, 10_000);
+            assertPostingRows(reader, 20_000, 4);
+            assertPostingRows(reader, 40_000, 1);
+        }
     }
 
     private static LongList collectAllRowIds(PostingIndexFwdReader reader, int keyCount) {
