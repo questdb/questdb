@@ -85,6 +85,35 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
     }
 
     @Test
+    public void testBucketCeil() throws Exception {
+        // Daily buckets WITH OFFSET '09:00': a timestamp's bucket ends at the earliest 09:00 after it, where the
+        // iterator ends the step-group of an interval that ends at the timestamp.
+        final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
+        iterator.of(
+                sampler,
+                timestampDriver.fromHours(9),
+                null,
+                timestampDriver.parseFloorLiteral("2024-03-16T00:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2024-03-19T00:00:00.000000Z"),
+                1
+        );
+        final String[][] ceils = {
+                {"2024-03-16T00:00:00.000000Z", "2024-03-16T09:00:00.000000Z"},
+                {"2024-03-17T08:59:59.999999Z", "2024-03-17T09:00:00.000000Z"},
+                {"2024-03-17T09:00:00.000000Z", "2024-03-18T09:00:00.000000Z"},
+                {"2024-03-18T00:00:00.000000Z", "2024-03-18T09:00:00.000000Z"},
+                {"2024-03-18T23:59:59.999999Z", "2024-03-19T09:00:00.000000Z"}
+        };
+        for (String[] ceil : ceils) {
+            final long timestamp = timestampDriver.parseFloorLiteral(ceil[0]);
+            Assert.assertEquals(ceil[0], timestampDriver.parseFloorLiteral(ceil[1]), iterator.bucketCeil(timestamp));
+            // the iterator merges no buckets
+            Assert.assertTrue(ceil[0], iterator.isBucketCeilExact(timestamp));
+        }
+    }
+
+    @Test
     public void testBucketFloor() throws Exception {
         // Daily buckets WITH OFFSET '09:00': a timestamp's bucket starts at the latest 09:00 at or before it.
         final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
