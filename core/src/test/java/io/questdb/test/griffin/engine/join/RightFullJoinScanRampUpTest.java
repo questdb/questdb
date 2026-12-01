@@ -188,6 +188,143 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCoveringIndexSingleKeySkipsLocalPrefixUnderConcurrentCommit() throws Exception {
+        // Metadata-only single-key covering scans do not ramp frame sizes and must enumerate
+        // all frames and freeze posting readers before decode starts. Skipping local-prefix
+        // ramp-up prevents nextLocal() from decoding Frame 0 unfrozen and racing with a live
+        // commit before Frame 1+ dispatches to workers.
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                engine.execute(
+                        "CREATE TABLE t ("
+                                + " ts TIMESTAMP,"
+                                + " sym SYMBOL INDEX TYPE POSTING INCLUDE (k, x),"
+                                + " k INT,"
+                                + " x INT"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        ctx
+                );
+                // Keep the writer open (no releaseAllWriters) so the active partition stays
+                // unsealed with sparse gens and 'A' sits at slot > 0 behind 'Z1'..'Z20'.
+                // 2,490 rows match sym = 'A' -> 3 frames (1000, 1000, 490) at maxRows = 1000.
+                // Frame 0 has one join match (x = 22, k = 1); subsequent matches start in Frame 1 (x >= 2202).
+                engine.execute(
+                        "INSERT INTO t SELECT"
+                                + " dateadd('s', (x * 10)::INT, '2024-01-01T00:00:00Z'::TIMESTAMP),"
+                                + " CASE WHEN x <= 20 THEN 'Z' || x"
+                                + "      WHEN x = 21 THEN 'B'"
+                                + "      WHEN x % 2 = 0 THEN 'A'"
+                                + "      ELSE 'Z' || ((x % 20) + 1)"
+                                + " END,"
+                                + " CASE WHEN x = 22 OR x > 2200 THEN 1 ELSE 3 END,"
+                                + " x::INT"
+                                + " FROM long_sequence(5000)",
+                        ctx
+                );
+                engine.execute("CREATE TABLE w (k INT)", ctx);
+                engine.execute("INSERT INTO w VALUES (1), (2), (7)", ctx);
+
+                final String rightJoinSql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
+                        + " RIGHT JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 5";
+                final String fullJoinSql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
+                        + " FULL JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 1005";
+                final String multiKeySql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym IN ('A', 'B')) s"
+                        + " RIGHT JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 5";
+
+                int commitSeq = 0;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    ctx.getBindVariableService().clear();
+                    ctx.getBindVariableService().setInt(0, 1);
+
+                    // Verify plan uses covering index under an async filter.
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(engine, ctx, "EXPLAIN " + rightJoinSql, plan);
+                    Assert.assertTrue("expected CoveringIndex in plan:\n" + plan,
+                            plan.toString().contains("CoveringIndex on: sym"));
+
+                    // RIGHT JOIN ... LIMIT 5: all frames must be listed before row 1, and a live
+                    // commit to the active partition after row 1 must not break remaining rows.
+                    try (RecordCursorFactory factory = engine.select(rightJoinSql, ctx)) {
+                        final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink sink = new StringSink();
+                            final Record record = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            TestUtils.println(record, factory.getMetadata(), sink);
+                            Assert.assertTrue(
+                                    "metadata-only covering scan must not stop after Frame 0 in nextLocal()",
+                                    scanFilter.frameCount() >= 3
+                            );
+                            // Commit a live row into the same active unsealed partition mid-stream.
+                            commitSeq++;
+                            engine.execute(
+                                    "INSERT INTO t VALUES (dateadd('s', " + commitSeq
+                                            + ", '2024-01-01T20:00:00Z'::TIMESTAMP), 'A', 1, "
+                                            + (90_000 + commitSeq) + ")",
+                                    ctx
+                            );
+                            while (cursor.hasNext()) {
+                                TestUtils.println(record, factory.getMetadata(), sink);
+                            }
+                            TestUtils.assertEquals("22\t1\n2202\t1\n2204\t1\n2206\t1\n2208\t1\n", sink);
+                        }
+                    }
+
+                    // FULL JOIN ... LIMIT 1005: row 1 is in Frame 0, row 1005 is in Frame 1.
+                    try (RecordCursorFactory factory = engine.select(fullJoinSql, ctx)) {
+                        final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(22, cursor.getRecord().getInt(0));
+                            Assert.assertEquals(1, cursor.getRecord().getInt(1));
+                            Assert.assertTrue(scanFilter.frameCount() >= 3);
+                            commitSeq++;
+                            engine.execute(
+                                    "INSERT INTO t VALUES (dateadd('s', " + commitSeq
+                                            + ", '2024-01-01T20:00:00Z'::TIMESTAMP), 'A', 1, "
+                                            + (90_000 + commitSeq) + ")",
+                                    ctx
+                            );
+                            int count = 1;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(1005, count);
+                        }
+                    }
+
+                    // Multi-key covering scan (IN) eagerly materializes frames (postingReader == null),
+                    // so it must continue to work cleanly without tripping the nextLocal() assert.
+                    try (RecordCursorFactory factory = engine.select(multiKeySql, ctx)) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertRows(factory, cursor, "22\t1\n2202\t1\n2204\t1\n2206\t1\n2208\t1\n");
+                        }
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testDefaultRampStart() throws Exception {
         // cairo.sql.page.frame.ramp.start.rows defaults to 1_000 rows: one day of 100_000 rows in
         // regular frames of 100_000 rows keeps LIMIT 3 on the first 1_000-row frame, and ramps up

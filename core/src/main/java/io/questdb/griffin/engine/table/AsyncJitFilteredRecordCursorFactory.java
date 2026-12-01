@@ -442,9 +442,15 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
      * RecordCursor#expectLimitedIteration(), start at cairo.sql.page.frame.ramp.start.rows rows and
      * ramp up to their regular size, see PageFrameCursor#rampUpFrameSizes(int). SqlCodeGenerator
      * calls it for the scan ahead of a RIGHT or FULL join, which takes no LIMIT of its own.
+     * <p>
+     * Skipped when the base produces metadata-only covering-index page frames
+     * ({@code !base.producesMaterializedPageFrames()}): those cursors do not ramp frame sizes and
+     * require all frames to be listed and their posting readers frozen before decode starts.
      */
     public void rampUpLimitedReads() {
-        cursor.rampUpLimitedReads();
+        if (base.producesMaterializedPageFrames()) {
+            cursor.rampUpLimitedReads();
+        }
     }
 
     @Override

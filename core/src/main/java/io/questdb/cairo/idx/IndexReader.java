@@ -247,6 +247,15 @@ public interface IndexReader extends Closeable {
             long partitionTimestamp
     );
 
+    /**
+     * Ensures any shared lookup caches and required sidecar mappings are
+     * populated for {@code key} before {@link #setFrozen(boolean) setFrozen(true)}
+     * makes the reader read-only for parallel worker cursors. Readers that hold
+     * no shared worker state (bitmap, null) ignore this call.
+     */
+    default void prepareForFreeze(int key, int[] requiredCoverColumns) {
+    }
+
     void reloadConditionally();
 
     /**

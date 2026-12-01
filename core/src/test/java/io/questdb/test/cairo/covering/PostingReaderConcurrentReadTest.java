@@ -623,6 +623,138 @@ public class PostingReaderConcurrentReadTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPrepareForFreezeReprimesAfterReloadInvalidation() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final String name = "prepare_for_freeze_reprime";
+                final int plen = path.size();
+                final int[] sparseKeys = {0, 50, 100};
+                final int rowsPerKeyPerGen = 40;
+                final int totalRows = sparseKeys.length * rowsPerKeyPerGen * 2;
+                final long colBytes = (long) totalRows * Long.BYTES;
+                final long colAddr = Unsafe.malloc(colBytes, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < totalRows; i++) {
+                        Unsafe.putLong(colAddr + (long) i * Long.BYTES, 10_000L + i);
+                    }
+                    final RecordMetadata md = coveringMetadata(new int[]{1}, new int[]{ColumnType.LONG});
+                    final int[] required = {0};
+                    final int probeKey = 50;
+
+                    try (PostingIndexWriter writer = new PostingIndexWriter(
+                            configuration, path, name, COLUMN_NAME_TXN_NONE
+                    )) {
+                        writer.configureCovering(
+                                new long[]{colAddr},
+                                new long[]{0},
+                                new int[]{3},
+                                new int[]{1},
+                                new int[]{ColumnType.LONG},
+                                1
+                        );
+                        int row = 0;
+                        for (int r = 0; r < rowsPerKeyPerGen; r++) {
+                            for (int sk : sparseKeys) {
+                                writer.add(sk, row++);
+                            }
+                        }
+                        writer.setMaxValue(row - 1);
+                        writer.commit(); // gen 0 (sparse)
+
+                        try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                                configuration,
+                                path.trimTo(plen),
+                                name,
+                                COLUMN_NAME_TXN_NONE,
+                                -1,
+                                0,
+                                md,
+                                EMPTY_CVR,
+                                0
+                        )) {
+                            reader.reloadConditionally();
+                            CoveringRowCursor prep = (CoveringRowCursor) reader.getCursor(
+                                    probeKey, 0, Long.MAX_VALUE, required
+                            );
+                            Misc.free(prep);
+                            reader.populateCacheForKey(probeKey);
+                            final PostingGenLookup lookup = genLookupOf(reader);
+                            assertTrue(lookup.cacheLookup(probeKey) != CACHE_NOT_PRESENT);
+                            assertTrue(reader.isSidecarGenPrimedForTesting(0));
+
+                            // Concurrent writer commits a second sparse gen; a subsequent reload
+                            // invalidates genLookup and bumps cacheVersion before freeze.
+                            for (int r = 0; r < rowsPerKeyPerGen; r++) {
+                                for (int sk : sparseKeys) {
+                                    writer.add(sk, row++);
+                                }
+                            }
+                            writer.setMaxValue(row - 1);
+                            writer.commit(); // gen 1 (sparse)
+
+                            reader.reloadConditionally();
+                            assertEquals(CACHE_NOT_PRESENT, lookup.cacheLookup(probeKey));
+
+                            // prepareForFreeze must re-prime both genLookup and sidecarPrefixSum
+                            // for all visible sparse gens before setFrozen(true).
+                            reader.prepareForFreeze(probeKey, required);
+                            reader.setFrozen(true);
+                            // Idempotent no-op once frozen.
+                            reader.prepareForFreeze(probeKey, required);
+
+                            assertTrue(lookup.cacheLookup(probeKey) != CACHE_NOT_PRESENT);
+                            assertTrue(reader.isSidecarGenPrimedForTesting(0));
+                            assertTrue(reader.isSidecarGenPrimedForTesting(1));
+
+                            final int threads = 4;
+                            final int iterations = 100;
+                            final AtomicReference<Throwable> error = new AtomicReference<>();
+                            final CyclicBarrier start = new CyclicBarrier(threads);
+                            final Thread[] workers = new Thread[threads];
+                            for (int t = 0; t < threads; t++) {
+                                workers[t] = new Thread(() -> {
+                                    try {
+                                        start.await();
+                                        for (int it = 0; it < iterations && error.get() == null; it++) {
+                                            try (CoveringRowCursor cc = (CoveringRowCursor)
+                                                    reader.getDetachedCursor(probeKey, 0, Long.MAX_VALUE, required)) {
+                                                int count = 0;
+                                                while (cc.hasNext()) {
+                                                    long r = cc.next();
+                                                    assertEquals(10_000L + r, cc.getCoveredLong(0));
+                                                    count++;
+                                                }
+                                                assertEquals(rowsPerKeyPerGen * 2, count);
+                                            }
+                                        }
+                                    } catch (Throwable e) {
+                                        error.compareAndSet(null, e);
+                                    }
+                                }, "prepare-freeze-worker-" + t);
+                            }
+                            for (Thread w : workers) {
+                                w.start();
+                            }
+                            for (Thread w : workers) {
+                                w.join();
+                            }
+                            reader.setFrozen(false);
+                            if (error.get() != null) {
+                                throw new AssertionError(
+                                        "frozen detached decode failed after prepareForFreeze",
+                                        error.get()
+                                );
+                            }
+                        }
+                    }
+                } finally {
+                    Unsafe.free(colAddr, colBytes, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
     /**
      * Pins the documented memory bound of the (deliberately unbudgeted) sparse-gen
      * sidecar prefix-sum memo: pair rows retain at most two ints per active key, and

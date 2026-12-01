@@ -25,6 +25,7 @@
 package io.questdb.cairo.sql;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.std.ByteList;
@@ -388,6 +389,30 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     public void freezeCoveredReaders() {
         if (!hasCoveredFrames) {
             return;
+        }
+        // Pass 1: ensure every covered reader's genLookup cache, sidecar prefix-sum
+        // memo, and required sidecar mmaps are populated for its frame's key before
+        // freezing. A concurrent write during multi-frame partition listing (e.g.
+        // descending sub-frames or multi-interval scans) can trigger
+        // reloadConditionally() and invalidate the cache built for an earlier frame
+        // of the same partition.
+        IndexReader prevReader = null;
+        int prevKey = SymbolTable.VALUE_NOT_FOUND;
+        int[] prevIncludes = null;
+        for (int i = 0, n = coveredIndexReaders.size(); i < n; i++) {
+            final IndexReader reader = coveredIndexReaders.getQuick(i);
+            if (reader != null) {
+                final int rawKey = coveredKeys.getQuick(i);
+                final int[] includes = coveredIncludeIndices.getQuick(i);
+                if (reader != prevReader || rawKey != prevKey || includes != prevIncludes) {
+                    if (rawKey != SymbolTable.VALUE_NOT_FOUND) {
+                        reader.prepareForFreeze(TableUtils.toIndexKey(rawKey), includes);
+                    }
+                    prevReader = reader;
+                    prevKey = rawKey;
+                    prevIncludes = includes;
+                }
+            }
         }
         for (int i = 0, n = coveredIndexReaders.size(); i < n; i++) {
             final IndexReader reader = coveredIndexReaders.getQuick(i);

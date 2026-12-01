@@ -641,6 +641,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
             final int newFrameIndex = frameCount;
             frameAddressCache.add(newFrameIndex, frame);
+            assert frameAddressCache.getCoveredIndexReader(newFrameIndex) == null
+                    : "nextLocal cannot reduce metadata-only covered frames before readers are frozen";
             runFirstFrames.add(newFrameIndex);
             frameRowCounts.add(frame.getPartitionHi() - frame.getPartitionLo());
             frameCount = newFrameIndex + 1;
