@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
@@ -68,16 +69,28 @@ import io.questdb.std.str.Utf8String;
  * flags of a call from it. The audit builds every scalar overload of the cache over constants of its parameter types,
  * trying sample values until one builds, and checks the function built; then over bind variables, runtime constants,
  * wherever the bind variable service holds the type of a parameter the signature does not declare constant, and checks
- * the function of every overload that builds so. It leaves out what a declaration does not cover: aggregates and window
- * functions, which read rows, a cursor parameter or result, and the overloads the caller lists as unbuildable. The
- * samples try values that decide nothing alone first: a value of a constant parameter that folds a call whatever its
- * other arguments, as text no INT spells folds the = of an INT with it, or an empty IN list, folds it where it binds,
- * before any rewrite reads a declaration.
+ * the function of every overload that builds so. A cursor parameter takes a sub-query, as the binder passes it, over
+ * each of CURSOR_SAMPLES: the column a sub-query returns decides which function a factory builds, so the audit checks
+ * the function of every sub-query that builds one. It leaves out what a declaration does not cover: aggregates and
+ * window functions, which read rows, a record parameter, a cursor result, and the overloads the caller lists as
+ * unbuildable. The samples try values that decide nothing alone first: a value of a constant parameter that folds a call
+ * whatever its other arguments, as text no INT spells folds the = of an INT with it, or an empty IN list, folds it where
+ * it binds, before any rewrite reads a declaration.
  * <p>
  * The caller runs it in dev mode, which builds the functions some test factories build only there, with a table named
- * {@code tab}, which one sample text names, and frees no function it built: the audit frees them.
+ * {@code tab}, which one sample text and one sub-query name, and frees no function it built: the audit frees them.
  */
 public final class FunctionConstnessAudit {
+    /**
+     * The sub-queries a cursor parameter takes: a column of each type a cursor parameter of the registered functions
+     * reads, as a constant and as a bind variable, see {@link #defineCursorVariables}, a NULL column, and a scan of the
+     * table {@code tab}, whose page frames a function may read.
+     */
+    private static final String[] CURSOR_SAMPLES = {
+            "SELECT 'a' s", "SELECT :s s", "SELECT 'a'::SYMBOL s", "SELECT :s::SYMBOL s", "SELECT 'a'::VARCHAR s",
+            "SELECT :s::VARCHAR s", "SELECT 1 s", "SELECT :i s", "SELECT 1L s", "SELECT :l s", "SELECT 1.5 s", "SELECT :d s",
+            "SELECT '2024-01-01'::TIMESTAMP s", "SELECT :t s", "SELECT null s", "SELECT * FROM tab"
+    };
     private static final int[][] NO_VARIADIC = {{}};
     // text that the parameters of the registered functions read: a number, a word, a zone, a date, JSON and its path,
     // a table, a format, a unit, an offset, an IPv4 address and subnet, a UUID, an array, a part of a date, a class
@@ -120,50 +133,67 @@ public final class FunctionConstnessAudit {
         final ObjList<CharSequence> names = factories.keys();
         final StringSink failure = new StringSink();
         final ObjList<Function> args = new ObjList<>();
-        final boolean[] argumentConstness = new boolean[2];
+        final boolean[] argumentConstness = new boolean[3];
         for (int i = 0, n = names.size(); i < n; i++) {
             final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
             for (int k = 0, m = overloads.size(); k < m; k++) {
                 final FunctionFactoryDescriptor overload = overloads.getQuick(k);
                 final FunctionFactory factory = overload.getFactory();
                 final String signature = factory.getSignature();
-                if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || hasCursorParameter(overload)) {
+                if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || hasParameter(overload, ColumnType.RECORD)) {
                     continue;
                 }
+                final int cursorCount = hasParameter(overload, ColumnType.CURSOR) ? CURSOR_SAMPLES.length : 1;
+                passes:
                 for (boolean isRuntime : new boolean[]{false, true}) {
-                    final Function function = buildOverSamples(overload, isRuntime, args, argumentConstness, failure, configuration, executionContext);
-                    try {
-                        if (function == null) {
-                            if (!isRuntime && !isUnbuildable(unbuildable, signature)) {
-                                result.failures.put(signature).put(": no sample constants build it, the last failing with ").put(failure).put('\n');
+                    boolean isBuilt = false;
+                    for (int c = 0; c < cursorCount; c++) {
+                        final String cursorQuery = cursorCount > 1 ? CURSOR_SAMPLES[c] : null;
+                        final Function function = buildOverSamples(overload, isRuntime, cursorQuery, args, argumentConstness, failure,
+                                configuration, executionContext);
+                        try {
+                            if (function == null) {
+                                continue;
                             }
-                            break;
+                            isBuilt = true;
+                            if (ColumnType.isCursor(function.getType()) || isRuntime && !argumentConstness[2]) {
+                                // a cursor result, or no parameter takes a bind variable
+                                break passes;
+                            }
+                            if (isRuntime) {
+                                result.runtimeConstantCount++;
+                            } else {
+                                result.constantCount++;
+                            }
+                            if (cursorQuery != null) {
+                                result.cursorCount++;
+                            }
+                            final int declared = factory.getConstness().flagsOf(argumentConstness[0], argumentConstness[1]);
+                            final int built = constnessOf(function);
+                            if (built != declared) {
+                                result.failures.put(signature).put(isRuntime ? " over runtime constants" : " over constants");
+                                if (cursorQuery != null) {
+                                    result.failures.put(" and ").put(cursorQuery);
+                                }
+                                result.failures.put(": declares ").put(factory.getConstness().name()).put(", builds ")
+                                        .put(constnessName(built)).put('\n');
+                            }
+                        } finally {
+                            Misc.free(function);
+                            Misc.freeObjList(args);
+                            args.clear();
                         }
-                        if (!isRuntime && isUnbuildable(unbuildable, signature)) {
+                    }
+                    if (!isRuntime) {
+                        final boolean isListed = isUnbuildable(unbuildable, signature);
+                        if (!isBuilt && !isListed) {
+                            result.failures.put(signature).put(": no sample constants build it, the last failing with ").put(failure).put('\n');
+                        } else if (isBuilt && isListed) {
                             result.failures.put(signature).put(": builds, so the unbuildable list should not hold it\n");
                         }
-                        if (ColumnType.isCursor(function.getType())) {
-                            break;
-                        }
-                        if (isRuntime) {
-                            if (argumentConstness[0]) {
-                                // no parameter takes a bind variable
-                                break;
-                            }
-                            result.runtimeConstantCount++;
-                        } else {
-                            result.constantCount++;
-                        }
-                        final int declared = factory.getConstness().flagsOf(argumentConstness[0], argumentConstness[1]);
-                        final int built = constnessOf(function);
-                        if (built != declared) {
-                            result.failures.put(signature).put(isRuntime ? " over runtime constants" : " over constants").put(": declares ")
-                                    .put(factory.getConstness().name()).put(", builds ").put(constnessName(built)).put('\n');
-                        }
-                    } finally {
-                        Misc.free(function);
-                        Misc.freeObjList(args);
-                        args.clear();
+                    }
+                    if (!isBuilt) {
+                        break;
                     }
                 }
             }
@@ -175,9 +205,10 @@ public final class FunctionConstnessAudit {
     /**
      * Builds the overload over constants of its parameter types, or, when {@code isRuntime}, over bind variables for
      * every parameter that takes one that is not constant and whose type the bind variable service holds, and
-     * constants elsewhere, or returns null when no sample builds
-     * it, putting the error of the last sample in {@code failure} and whether every argument is constant, and every one
-     * constant or runtime constant, in {@code argumentConstness}. Numbers grow with the position of the parameter, so a range reads low
+     * constants elsewhere, and a cursor parameter over the sub-query {@code cursorQuery}, see {@link #sampleCursor}, or
+     * returns null when no sample builds it, putting the error of the last sample in {@code failure}, and whether every
+     * argument is constant, whether every one is constant or runtime constant, and whether a parameter takes a bind
+     * variable in {@code argumentConstness}. Numbers grow with the position of the parameter, so a range reads low
      * to high, and then fall with it, over arrays of one dimension and then two, and intervals of timestamps and then
      * raw ones; text parameters take every combination of SAMPLE_TEXTS up to the third, and a variadic tail every
      * pattern of VARIADIC_SAMPLES. The caller frees the arguments the last sample left in {@code args}.
@@ -185,6 +216,7 @@ public final class FunctionConstnessAudit {
     private static Function buildOverSamples(
             FunctionFactoryDescriptor overload,
             boolean isRuntime,
+            String cursorQuery,
             ObjList<Function> args,
             boolean[] argumentConstness,
             StringSink failure,
@@ -218,6 +250,11 @@ public final class FunctionConstnessAudit {
                     for (int a = 0; a < count; a++) {
                         final int typeWithFlags = overload.getArgTypeWithFlags(a);
                         final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+                        if (tag == ColumnType.CURSOR) {
+                            args.add(sampleCursor(cursorQuery, executionContext));
+                            positions.add(0);
+                            continue;
+                        }
                         if (tag == ColumnType.VAR_ARG) {
                             final int text = combination / pow(SAMPLE_TEXTS.length, digits - 1) % SAMPLE_TEXTS.length;
                             for (int v = 0; v < variadic.length; v++) {
@@ -243,6 +280,7 @@ public final class FunctionConstnessAudit {
                         argumentConstness[0] &= args.getQuick(a).isConstant();
                         argumentConstness[1] &= args.getQuick(a).isConstant() || args.getQuick(a).isRuntimeConstant();
                     }
+                    argumentConstness[2] = bindVariableService.getIndexedVariableCount() > 0;
                     try {
                         return overload.getFactory().newInstance(0, args, positions, configuration, executionContext);
                     } catch (Throwable th) {
@@ -269,10 +307,20 @@ public final class FunctionConstnessAudit {
         return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 
-    private static boolean hasCursorParameter(FunctionFactoryDescriptor overload) {
+    /**
+     * Defines the bind variables the sub-queries of CURSOR_SAMPLES read, one of each type they read.
+     */
+    private static void defineCursorVariables(BindVariableService bindVariableService) throws SqlException {
+        bindVariableService.setStr("s", "a");
+        bindVariableService.setInt("i", 1);
+        bindVariableService.setLong("l", 1);
+        bindVariableService.setDouble("d", 1.5);
+        bindVariableService.setTimestamp("t", 1_000_000L);
+    }
+
+    private static boolean hasParameter(FunctionFactoryDescriptor overload, short tag) {
         for (int a = 0, c = overload.getSigArgCount(); a < c; a++) {
-            final short tag = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(a));
-            if (tag == ColumnType.CURSOR || tag == ColumnType.RECORD) {
+            if (FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(a)) == tag) {
                 return true;
             }
         }
@@ -337,6 +385,12 @@ public final class FunctionConstnessAudit {
         return sampleConstant(tag, isArray, position, text, arrayDimensions, intervalType);
     }
 
+    // the sub-query a cursor parameter takes, as the binder passes it: a cursor function that owns its factory
+    private static Function sampleCursor(String query, SqlExecutionContext executionContext) throws SqlException {
+        defineCursorVariables(executionContext.getBindVariableService());
+        return new CursorFunction(executionContext.getCairoEngine().select(query, executionContext));
+    }
+
     // a constant of the type, the number growing with the position of its parameter, and text the text sample
     private static Function sampleConstant(short tag, boolean isArray, int position, int text, int arrayDimensions, int intervalType) {
         if (isArray) {
@@ -380,12 +434,13 @@ public final class FunctionConstnessAudit {
 
     /**
      * What an audit found: a line per overload whose function differs from its declaration, or that builds when listed
-     * unbuildable, or that no sample builds when not listed, and how many functions it checked over constants and over
-     * runtime constants.
+     * unbuildable, or that no sample builds when not listed, and how many functions it checked over constants, over
+     * runtime constants, and, of either, over a sub-query.
      */
     public static final class Result {
         public final StringSink failures = new StringSink();
         public int constantCount;
+        public int cursorCount;
         public int runtimeConstantCount;
     }
 }

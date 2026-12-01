@@ -40,7 +40,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.CharSequenceHashSet;
@@ -89,14 +88,16 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
                 ? cursorFunction.getRecordCursorFactory().getMetadata().getColumnType(0)
                 : ColumnType.NULL;
         if (ColumnType.isNull(zeroColumnType)) {
-            if (valueFunction.isNullConstant()) {
+            // only NULL matches a NULL sub-query; the function holds the sub-query it never reads, so that it is as
+            // constant as both its arguments, as the factory declares, see FunctionFactory.getConstness()
+            if (valueFunction.isNullConstant() && cursorFunction.isConstant()) {
                 Misc.freeObjList(args);
                 return BooleanConstant.TRUE;
             }
             if (valueFunction instanceof SymbolFunction symbolFunction && symbolFunction.isSymbolTableStatic()) {
-                return new SymbolInNullCursorFunc(symbolFunction);
+                return new SymbolInNullCursorFunc(symbolFunction, cursorFunction);
             }
-            return new StrInNullCursorFunc(valueFunction);
+            return new StrInNullCursorFunc(valueFunction, cursorFunction);
         }
 
         // use first column to create list of values (over multiple records)
@@ -211,21 +212,33 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class StrInNullCursorFunc extends BooleanFunction implements UnaryFunction {
+    private static class StrInNullCursorFunc extends BooleanFunction implements BinaryFunction {
+        private final Function cursorArg;
         private final Function valueArg;
 
-        public StrInNullCursorFunc(Function valueArg) {
+        public StrInNullCursorFunc(Function valueArg, Function cursorArg) {
             this.valueArg = valueArg;
-        }
-
-        @Override
-        public Function getArg() {
-            return valueArg;
+            this.cursorArg = cursorArg;
         }
 
         @Override
         public boolean getBool(Record rec) {
             return valueArg.getSymbol(rec) == null;
+        }
+
+        @Override
+        public Function getLeft() {
+            return valueArg;
+        }
+
+        @Override
+        public Function getRight() {
+            return cursorArg;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return valueArg.isThreadSafe();
         }
 
         @Override
@@ -311,21 +324,28 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class SymbolInNullCursorFunc extends BooleanFunction implements UnaryFunction {
+    private static class SymbolInNullCursorFunc extends BooleanFunction implements BinaryFunction {
+        private final Function cursorArg;
         private final Function valueArg;
 
-        public SymbolInNullCursorFunc(Function valueArg) {
+        public SymbolInNullCursorFunc(Function valueArg, Function cursorArg) {
             this.valueArg = valueArg;
-        }
-
-        @Override
-        public Function getArg() {
-            return valueArg;
+            this.cursorArg = cursorArg;
         }
 
         @Override
         public boolean getBool(Record rec) {
             return valueArg.getInt(rec) == SymbolTable.VALUE_IS_NULL;
+        }
+
+        @Override
+        public Function getLeft() {
+            return valueArg;
+        }
+
+        @Override
+        public Function getRight() {
+            return cursorArg;
         }
 
         @Override
