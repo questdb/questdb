@@ -174,6 +174,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             "2022-10-01T15:30:00.000000Z", "2022-04-02T15:00:00.000000Z"
     );
     private static final ObjList<String> periodTimeZones = new ObjList<>("America/New_York", "Europe/Berlin", "Australia/Lord_Howe");
+    // Told of each seal that applySeal() applies, see runViewAndBaseOperations(); empty outside it.
+    private static final AtomicReference<SealListener> sealListener = new AtomicReference<>();
     private static final String[] timestampTypes = new String[]{"timestamp", "timestamp_ns"};
     // None of these time zones changes its UTC offset within two weeks of the monthStarts.
     private static final ObjList<String> timeZones = new ObjList<>("Europe/Berlin", "Asia/Kolkata", "America/Sao_Paulo");
@@ -1383,7 +1385,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // marker before the range tasks queued ahead of them run, as an apply-time invalidation does, see
         // invalidateOperationsFuzzView(), backlog updates, WAL
         // purges, which delete the txn-log parts below the applied ones in a round that keeps the transaction logs in
-        // parts, and restarts of the view states, among
+        // parts, in two rounds of three seals of view partitions, some converted to Parquet first and some racing a
+        // RANGE or FULL refresh, as an Enterprise storage policy seals the partitions it moved to cold storage, which
+        // keep their rows from then on, see sealOperationsFuzzViewPartition(), and restarts of the view states, among
         // them restarts right after a base replacement followed by FULL or RESUME, and reloads of a base day with
         // TRUNCATE, ATTACH PARTITION and UPDATE in one WAL apply run, whose range task the refresh job takes before the
         // apply job moves the base's SeqTxnTracker. The WAL apply and the refresh job run at random points in between.
@@ -1393,10 +1397,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // days after the first take no base row until their period ends, as a weekend does, so a firing can find its
         // day without a base partition while the range of an UPDATE or ATTACH waits in the view's cache. Oracle: a
         // twin view with every column the view's SQL can produce, and the period of a period view, created and fully
-        // refreshed at each check, which the view must match outside the base days the fuzzer removed and the view
-        // days it dropped, see MatViewFuzzOracle; at each check, the view that SHOW CREATE's output creates, which must
-        // have the view's columns, see checkOperationsFuzzShowCreate(); and at each restart, the view state that the
-        // writers committed to the view's WAL, see restartOperationsFuzzViewStates().
+        // refreshed at each check, which the view must match outside the base days the fuzzer removed, the view
+        // days it dropped and the sealed view days, which must keep the rows of their seal, see MatViewFuzzOracle; at
+        // each check, the view that SHOW CREATE's output creates, which must have the view's columns, see
+        // checkOperationsFuzzShowCreate(); and at each restart, the view state that the writers committed to the
+        // view's WAL, see restartOperationsFuzzViewStates().
         // The budget: questdb.fuzz.matview.rounds independent rounds of questdb.fuzz.matview.steps operations.
         final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
@@ -1404,9 +1409,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
         assertMemoryLeak(() -> {
             final Rnd rnd = generateRandom(LOG);
-            for (int round = 0; round < rounds; round++) {
-                LOG.info().$("fuzz: round ").$(round).$();
-                runViewAndBaseOperations(rnd, steps > 0 ? steps : 40 + rnd.nextInt(40));
+            try {
+                for (int round = 0; round < rounds; round++) {
+                    LOG.info().$("fuzz: round ").$(round).$();
+                    runViewAndBaseOperations(rnd, steps > 0 ? steps : 40 + rnd.nextInt(40));
+                }
+            } finally {
+                sealListener.set(null);
             }
         });
     }
@@ -1991,6 +2000,18 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             oracle.onFullRange(baseDays);
         }
 
+        // the view's read-only partitions are those of the days the oracle holds sealed
+        try (TableReader reader = engine.getReader("mv")) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType());
+            final boolean[] isReadOnly = new boolean[OPS_DAY_COUNT];
+            for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
+                final long micros = driver.toMicros(reader.getPartitionTimestampByIndex(p));
+                isReadOnly[(int) ((micros - OPS_DAY_LO) / Micros.DAY_MICROS)] |= reader.getTxFile().isPartitionReadOnly(p);
+            }
+            for (int d = 0; d < OPS_DAY_COUNT; d++) {
+                Assert.assertEquals("read-only view partition [day=" + d + "] " + context, oracle.isSealed(d), isReadOnly[d]);
+            }
+        }
         final TreeMap<String, MatViewFuzzOracle.Row> viewRows = readOperationsFuzzRows("mv");
         oracle.assertView(viewRows, twinRows, baseDays, generator.getSqlColumns(), context);
         oracle.onChecked(viewRows, baseDays);
@@ -2871,14 +2892,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 sql.put("ALTER MATERIALIZED VIEW mv DROP PARTITION LIST ");
                 appendDay(sql, op.day);
                 execute(sql);
-                oracle.onViewDropped(op.day);
+                oracle.onViewDropped(op.day, opsViewSeqTxn());
             }
             case VIEW_DROP_PARTITION_WHERE -> {
                 sql.put("ALTER MATERIALIZED VIEW mv DROP PARTITION WHERE ts < ");
                 appendDay(sql, op.day);
                 execute(sql);
-                oracle.onViewDroppedBefore(op.day);
+                oracle.onViewDroppedBefore(op.day, opsViewSeqTxn());
             }
+            case VIEW_SEAL_PARTITION -> sealOperationsFuzzViewPartition(op, oracle);
             case VIEW_ALTER_AS -> {
                 final String viewSql = MatViewFuzzOpGenerator.viewSql(op.sqlColumns, op.isPositional);
                 LOG.info().$("fuzz: ALTER AS ").$(viewSql).$();
@@ -2995,6 +3017,101 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             // apply job takes one now and then, so that the purge deletes the view's txn-log parts below them
             case PURGE_WAL -> MatViewTxnLogParts.purge(engine, engine.verifyTableName("mv"));
             default -> throw new AssertionError("unexpected operation: " + op.kind);
+        }
+    }
+
+    // A VIEW_SEAL_PARTITION: seals the view's partition of the drawn day, or the nearest one the view has applied, as an
+    // Enterprise storage policy seals a partition it moved to cold storage. It prefers a partition that is not read-only
+    // yet, and seals a read-only one again only when the view has no other. The seal is an event in the view's WAL, one
+    // per physical part, which the engine's handler applies with the view's WAL, whenever that comes, see applySeal();
+    // the oracle learns of it there, see runViewAndBaseOperations(). A seal drawn with isConvertedToParquet runs ALTER
+    // MATERIALIZED VIEW ... CONVERT PARTITION TO PARQUET first, unless the partition is Parquet already, as the policy
+    // converts a partition before it uploads and seals it; the view's WAL holds the conversion before the seal. A seal
+    // that races a refresh, see MatViewFuzzOpGenerator.SEAL_RACE_*, first UPDATEs the base rows of the sealed day, as
+    // late base data for a day the policy has just sealed, and issues REFRESH ... RANGE over the day or REFRESH ... FULL.
+    // Once the seal is in the view's WAL, it applies the base's WAL alone and runs the refresh job, which computes the
+    // day's buckets with the new values and does not see the seal. A view without a partition takes no seal.
+    private static void sealOperationsFuzzViewPartition(MatViewFuzzOpGenerator.Op op, MatViewFuzzOracle oracle) throws SqlException {
+        final boolean isRaced = op.sealRace != MatViewFuzzOpGenerator.SEAL_RACE_NONE;
+        if (isRaced) {
+            // a REFRESH waits for an ALTER ... AS until the view's WAL applies it
+            drainWalQueue();
+        }
+        final TableToken viewToken = engine.verifyTableName("mv");
+        long partitionTimestamp = Numbers.LONG_NULL;
+        int day = -1;
+        boolean isParquet = false;
+        boolean isReadOnly = false;
+        try (TableReader reader = engine.getReader(viewToken)) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType());
+            for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
+                final long micros = driver.toMicros(reader.getPartitionTimestampByIndex(p));
+                // a view of the fuzz holds a few rows a day, far below the size that splits a partition, so each day is
+                // one physical partition
+                Assert.assertEquals("split view partition", 0, (micros - OPS_DAY_LO) % Micros.DAY_MICROS);
+                final int partitionDay = (int) ((micros - OPS_DAY_LO) / Micros.DAY_MICROS);
+                final boolean isPartitionReadOnly = reader.getTxFile().isPartitionReadOnly(p);
+                // the nearest partition that is not read-only yet, or the nearest one when every partition is
+                if (day < 0
+                        || (isReadOnly && !isPartitionReadOnly)
+                        || (isReadOnly == isPartitionReadOnly && Math.abs(partitionDay - op.day) < Math.abs(day - op.day))) {
+                    day = partitionDay;
+                    partitionTimestamp = reader.getPartitionTimestampByIndex(p);
+                    isParquet = reader.getTxFile().isPartitionParquet(p);
+                    isReadOnly = isPartitionReadOnly;
+                }
+            }
+        }
+        if (day < 0) {
+            LOG.info().$("fuzz: no view partition to seal").$();
+            return;
+        }
+        LOG.info().$("fuzz: sealing view partition [day=").$(day)
+                .$(", toParquet=").$(op.isConvertedToParquet && !isParquet)
+                .$(", race=").$(op.sealRace)
+                .I$();
+        if (isRaced) {
+            updateOperationsFuzzDay(day, oracle);
+            oracle.onPostAlterRowsUnchecked();
+        }
+        final StringSink sql = new StringSink();
+        switch (op.sealRace) {
+            case MatViewFuzzOpGenerator.SEAL_RACE_RANGE -> {
+                sql.put("REFRESH MATERIALIZED VIEW mv RANGE FROM ");
+                appendDay(sql, day);
+                sql.put(" TO ");
+                appendDay(sql, day + 1);
+                try {
+                    execute(sql);
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "materialized view is invalid, run REFRESH MATERIALIZED VIEW mv RESUME first");
+                    Assert.assertTrue(opsViewState("mv").isInvalid());
+                }
+            }
+            case MatViewFuzzOpGenerator.SEAL_RACE_FULL -> {
+                execute("REFRESH MATERIALIZED VIEW mv FULL");
+                oracle.onFullIssued();
+            }
+            default -> {
+                // no refresh races the seal
+            }
+        }
+        if (op.isConvertedToParquet && !isParquet) {
+            sql.clear();
+            sql.put("ALTER MATERIALIZED VIEW mv CONVERT PARTITION TO PARQUET LIST ");
+            appendDay(sql, day);
+            execute(sql);
+        }
+        final long sealedTimestamp = partitionTimestamp;
+        try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+            walWriter.appendCustomEvent(SEAL_TXN_TYPE, mem -> mem.putLong(sealedTimestamp));
+        }
+        if (isRaced) {
+            // the refresh does not see the seal, which the view's WAL holds unapplied
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(engine.verifyTableName("base"), Job.RUNNING_STATUS);
+            }
+            drainMatViewQueue(engine);
         }
     }
 
@@ -3134,7 +3251,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final boolean isPeriodView = viewRefresh != null;
         final boolean isTimerView = "EVERY 1h".equals(viewRefresh);
         currentMicros = isPeriodView ? OPS_DAY_LO : -1;
-        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(OPS_DAY_COUNT, isPeriodView);
+        // Two rounds in three seal view partitions. A sealed day keeps its rows, which the other operations then cannot
+        // change there, so the rest of the rounds leave every day to them.
+        final boolean isSealing = rnd.nextInt(3) > 0;
+        LOG.info().$("fuzz: sealing round ").$(isSealing).$();
+        final MatViewFuzzOpGenerator generator = isSealing
+                ? MatViewFuzzOpGenerator.forSealingRound(OPS_DAY_COUNT, isPeriodView)
+                : new MatViewFuzzOpGenerator(OPS_DAY_COUNT, isPeriodView);
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
         createOperationsFuzzBase(timestampType);
         // a third of the views take their columns from a column list that differs from the SQL's
@@ -3168,6 +3291,21 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             fireOperationsFuzzTimer();
         }
         drainOperationsFuzzQueues(oracle);
+        // The oracle learns of each seal of the view from its WAL apply, right after the seal's commit, with the view's
+        // rows as the seal left them, see MatViewFuzzOracle.onSealApplied().
+        sealListener.set((tableToken, viewTimestampType, partitionTimestamp, seqTxn) -> {
+            if (!"mv".equals(tableToken.getTableName())) {
+                return;
+            }
+            final long micros = ColumnType.getTimestampDriver(viewTimestampType).toMicros(partitionTimestamp);
+            final int day = (int) ((micros - OPS_DAY_LO) / Micros.DAY_MICROS);
+            LOG.info().$("fuzz: seal applied [day=").$(day).$(", seqTxn=").$(seqTxn).I$();
+            try {
+                oracle.onSealApplied(day, seqTxn, readOperationsFuzzRows("mv"));
+            } catch (SqlException e) {
+                throw new AssertionError(e);
+            }
+        });
 
         final ObjList<String> sqlColumnsBefore = new ObjList<>();
         boolean isViewColumnAdded = false;
@@ -3362,14 +3500,34 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     }
 
     // The engine's WalTxnTypeHandler: makes the partition at the event's timestamp read-only, and commits the change
-    // with the event's seqTxn, as Enterprise's PARTITION_SEAL does.
+    // with the event's seqTxn, as Enterprise's PARTITION_SEAL does. Like it, it skips a partition that is gone, which a
+    // view DROP PARTITION or a full refresh's TRUNCATE that the view's WAL holds before the seal removed, and one that is
+    // read-only already; the WAL apply then marks the seqTxn applied. It tells sealListener of a seal it applied.
     private static int applySeal(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
         Assert.assertEquals(SEAL_TXN_TYPE, walTxnType);
         final long partitionTimestamp = Unsafe.getLong(cursor.getUnknownInfo().getPayloadAddr());
+        int partitionIndex = -1;
+        for (int i = 0, n = writer.getPartitionCount(); i < n; i++) {
+            if (writer.getPartitionTimestamp(i) == partitionTimestamp) {
+                partitionIndex = i;
+                break;
+            }
+        }
+        if (partitionIndex < 0 || writer.isPartitionReadOnly(partitionIndex)) {
+            LOG.info().$("skipping seal [table=").$(writer.getTableToken())
+                    .$(", partitionTs=").$(partitionTimestamp)
+                    .$(", gone=").$(partitionIndex < 0)
+                    .I$();
+            return 0;
+        }
         final TxWriter txWriter = writer.getTxWriter();
         txWriter.setPartitionReadOnlyByTimestamp(partitionTimestamp, true);
         txWriter.bumpPartitionTableVersion();
         writer.commitSeqTxn(seqTxn);
+        final SealListener listener = sealListener.get();
+        if (listener != null) {
+            listener.onSealApplied(writer.getTableToken(), writer.getMetadata().getTimestampType(), partitionTimestamp, seqTxn);
+        }
         return 0;
     }
 
@@ -4832,6 +4990,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             }
             return -1;
         }
+    }
+
+    // Told of a seal that applySeal() applied, from within the WAL apply, right after the seal's _txn commit: a reader the
+    // listener opens sees the table as the seal left it, before the transactions after the seal apply.
+    @FunctionalInterface
+    private interface SealListener {
+        void onSealApplied(TableToken tableToken, int timestampType, long partitionTimestamp, long seqTxn);
     }
 
     // What testMvFuzz() does to the views' partitions.
