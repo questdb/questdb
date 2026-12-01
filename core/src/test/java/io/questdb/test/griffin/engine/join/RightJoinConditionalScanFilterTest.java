@@ -832,22 +832,45 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                                timestamp_sequence('2024-01-05T00:00:00.000000Z', 60_000_000L)
                         FROM long_sequence(500)
                         """);
+                // Insert into a second day partition so 2024-01-05 is non-active and actually converts to Parquet.
+                execute("INSERT INTO pq_nat VALUES (501, 0, '2024-01-06T00:00:00.000000Z')");
                 execute("ALTER TABLE pq_nat CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-05'");
+                try (TableReader reader = engine.getReader("pq_nat")) {
+                    Assert.assertTrue("expected at least one Parquet partition in pq_nat", reader.hasParquetPartitions());
+                }
                 execute("CREATE TABLE pq_t2 (k INT)");
                 execute("INSERT INTO pq_t2 VALUES (0), (1), (9)");
 
                 final String nativePqSql = "SELECT pq_nat.id, pq_t2.k FROM pq_nat RIGHT JOIN pq_t2 ON pq_t2.k = pq_nat.k"
                         + " WHERE pq_nat.id = $1 ORDER BY pq_nat.id, pq_t2.k";
-                bindVariableService.clear();
-                bindVariableService.setInt(0, 250);
-                final String nativePlan = planFrom(nativePqSql, "Hash Right Outer Join Light");
-                Assert.assertTrue(nativePlan, nativePlan.contains("Conditional Filter"));
-                assertMatchesReferenceForBinds(nativePqSql,
-                        s -> s.setInt(0, 250),
-                        s -> s.setInt(0, Numbers.INT_NULL),
-                        s -> s.setInt(0, 5),
-                        s -> s.setInt(0, Numbers.INT_NULL)
-                );
+                final int savedJit = sqlExecutionContext.getJitMode();
+                try {
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                            continue;
+                        }
+                        sqlExecutionContext.setJitMode(jitMode);
+                        bindVariableService.clear();
+                        bindVariableService.setInt(0, 250);
+                        final String nativePlan = planFrom(nativePqSql, "Hash Right Outer Join Light");
+                        Assert.assertTrue(nativePlan, nativePlan.contains("Conditional Filter"));
+                        Assert.assertTrue(nativePlan, nativePlan.contains(
+                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"
+                        ));
+                        // Two Frame forward scan children (filtered Parquet-pruned + unfiltered fallback)
+                        // prove generateConditionalTableQuery() took the Parquet row-group pruning path.
+                        Assert.assertEquals(nativePlan, 2, countOccurrences(nativePlan, "Frame forward scan on: pq_nat"));
+                        assertMatchesReferenceForBinds(nativePqSql,
+                                s -> s.setInt(0, 250),
+                                s -> s.setInt(0, Numbers.INT_NULL),
+                                s -> s.setInt(0, 5),
+                                s -> s.setInt(0, 501),
+                                s -> s.setInt(0, Numbers.INT_NULL)
+                        );
+                    }
+                } finally {
+                    sqlExecutionContext.setJitMode(savedJit);
+                }
 
                 // 2) read_parquet(): must NOT mutate shared read_parquet pushdown state across non-null / NULL opens!
                 execute("CREATE TABLE pq_file_src (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");

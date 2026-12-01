@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -183,6 +184,122 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             try (TableReader reader = engine.getReader("t")) {
                 Assert.assertEquals(20, reader.getPartitionCount());
                 Assert.assertEquals(1, reader.getOpenPartitionCount());
+            }
+        });
+    }
+
+    @Test
+    public void testConditionalIntervalAndParquetResidualRampsUpOnReorderedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (2)");
+
+            // a (joinModel 0) has no join keys and defers before the RIGHT JOIN, while t (joinModel 1,
+            // i > 0) has keyed dependent c so t is reordered to orderedJoinModels[0] (the master scan).
+            // hasRightOrFullJoin(t) is false on joinModel 1, so generateConditionalTableQuery()'s
+            // rampUpLimitedReads() calls are load-bearing for both JIT and Java async residual filters
+            // over interval and Parquet scans.
+            final String intervalResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.ts >= $1 AND t.x >= $2 LIMIT 3";
+            final String parquetResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.x >= $1 LIMIT 3";
+
+            final int savedJit = sqlExecutionContext.getJitMode();
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01");
+                    bindVariableService.setInt(1, 1);
+
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + intervalResidualSql, plan);
+                    final String planStr = plan.toString();
+                    Assert.assertTrue("expected Conditional Filter + Interval scan in plan:\n" + planStr,
+                            planStr.contains("Conditional Filter")
+                                    && planStr.contains("Interval forward scan on: t"));
+                    // Verify t (joinModel 1) was reordered ahead of a (joinModel 0): Conditional Filter
+                    // appears before Frame forward scan on: a in the plan tree.
+                    Assert.assertTrue("expected t reordered ahead of a in plan:\n" + planStr,
+                            planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
+
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(intervalResidualSql)) {
+                        final RecordCursorFactory scanFilter = findScanFilter(factory);
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
+                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
+                        } else {
+                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
+                        }
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        // NULL binds fall back to the unfiltered delegate and preserve the NULL-extended w row.
+                        bindVariableService.setStr(0, null);
+                        bindVariableService.setInt(1, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+
+                // Convert non-active partitions 0..18 of t to Parquet and verify Parquet pushdown +
+                // residual async/JIT filter on the reordered joinModel 1 master scan also ramps up.
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                try (TableReader reader = engine.getReader("t")) {
+                    Assert.assertTrue("expected Parquet partitions in t", reader.hasParquetPartitions());
+                }
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 1);
+
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + parquetResidualSql, plan);
+                    final String planStr = plan.toString();
+                    final int firstScan = planStr.indexOf("Frame forward scan on: t");
+                    final int secondScan = firstScan < 0 ? -1 : planStr.indexOf("Frame forward scan on: t", firstScan + 1);
+                    Assert.assertTrue("expected Conditional Filter with Parquet-pruned + unfiltered scan on reordered t in plan:\n" + planStr,
+                            planStr.contains("Conditional Filter")
+                                    && secondScan > firstScan
+                                    && planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
+
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(parquetResidualSql)) {
+                        final RecordCursorFactory scanFilter = findScanFilter(factory);
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
+                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
+                        } else {
+                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
+                        }
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", "100", 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJit);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
             }
         });
     }
