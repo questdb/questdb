@@ -279,18 +279,24 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 if (pieceLo == Long.MIN_VALUE || pieceHi == Long.MAX_VALUE || pieceLo + margin >= pieceHi - margin) {
                     final long walkLo = (pieceLo != Long.MIN_VALUE ? pieceLo : pieceHi) - margin;
                     final long walkHi = (pieceHi != Long.MAX_VALUE ? pieceHi : pieceLo) + margin;
-                    pieceLo = adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, walkLo, walkHi, intervals
-                    );
+                    if (!adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, walkLo, walkHi, intervals
+                    )) {
+                        intervals.setPos(size);
+                        return MonotonicTimestampFunction.NONE;
+                    }
                 } else {
                     final long origPieceLo = pieceLo;
-                    pieceLo = adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, origPieceLo - margin, origPieceLo + margin, intervals
-                    );
-                    pieceLo = adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, pieceLo, pieceHi - margin, pieceHi + margin, intervals
-                    );
+                    if (!adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, origPieceLo - margin, origPieceLo + margin, intervals
+                    ) || !adjustFloorGapsInWindow(
+                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, pieceHi - margin, pieceHi + margin, intervals
+                    )) {
+                        intervals.setPos(size);
+                        return MonotonicTimestampFunction.NONE;
+                    }
                 }
+                pieceLo = scratch.getLo();
             }
             if (pieceLo <= pieceHi) {
                 intervals.add(pieceLo, pieceHi);
@@ -356,7 +362,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return !returnUtc && effectiveOffset == 0 && isFloorExactlyInvertible(timestampDriver, floorFunc, unit, stride, 0);
     }
 
-    private static long adjustFloorGapsInWindow(
+    private static boolean adjustFloorGapsInWindow(
             TimeZoneRules tzRules,
             TimestampDriver timestampDriver,
             TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
@@ -364,15 +370,22 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             int stride,
             long lo,
             long hi,
-            long pieceLo,
+            Interval piece,
             long walkLo,
             long walkHi,
             LongList intervals
     ) {
+        long pieceLo = piece.getLo();
         long instant = walkLo;
         long offset = tzRules.getOffset(instant);
-        long transition;
-        while ((transition = tzRules.getNextDST(instant)) <= walkHi) {
+        while (true) {
+            final long transition = tzRules.getNextDST(instant);
+            if (transition <= instant) {
+                return false;
+            }
+            if (transition > walkHi) {
+                break;
+            }
             final long nextOffset = tzRules.getOffset(transition);
             if (nextOffset > offset) {
                 // clocks spring forward over the local times [gapLo, gapHi)
@@ -397,7 +410,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             offset = nextOffset;
             instant = transition;
         }
-        return pieceLo;
+        piece.of(pieceLo, piece.getHi());
+        return true;
     }
 
     private static boolean canSkipDstGapCorrection(TimestampDriver timestampDriver, int stride, char unit, long from, long offset) {

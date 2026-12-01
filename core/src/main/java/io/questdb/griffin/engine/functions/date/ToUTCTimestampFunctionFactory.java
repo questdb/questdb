@@ -158,7 +158,9 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
             if (MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)) {
                 return NONE;
             }
-            IntervalUtils.utcIntervalsToLocal(tzRules, intervals, startIndex, margin);
+            if (!IntervalUtils.utcIntervalsToLocal(tzRules, intervals, startIndex, margin)) {
+                return NONE;
+            }
             return EXACT;
         }
 

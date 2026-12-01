@@ -27,11 +27,13 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
@@ -52,6 +54,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.model.TickExprEngineJobTest;
 import io.questdb.test.tools.TestUtils;
@@ -906,6 +909,109 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNamedZonePastLastRepresentableDstTransition() throws Exception {
+        // Wide spans, cast chains, microsecond boundary years, persisted views across the last
+        // representable DST transition, and non-advancing TimeZoneRules must all terminate cleanly
+        // without looping, OOMing, or hanging ViewCompilerJob.compileAllViews().
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2026-12-01T12:00:00.000000000Z', '2026-12-01T12:00:00.000000000Z', 1),
+                        ('2261-12-31T12:00:00.000000000Z', '2261-12-31T12:00:00.000000000Z', 2)
+                    """);
+            execute("CREATE TABLE t_us (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('2026-12-01T12:00:00.000000Z', '2026-12-01T12:00:00.000000Z', 1)");
+            try {
+                // 1. Storable MAX_NANO_YEAR = 2261 in Africa/Cairo (last representable DST is 2261-10-31)
+                setCurrentMicros(parseMicros("2026-12-01T12:00:00.000000Z"));
+                final String[] cairoPredicates = {
+                        "to_utc({ts}, 'Africa/Cairo') IN '[$today, 2261-12-31]'",
+                        "to_utc({ts}, 'Africa/Cairo') IN '$today;85_861d'",
+                        "to_utc({ts}, 'Africa/Cairo') IN '$today + 235y'",
+                        "dateadd('h', 1, {ts}, 'Africa/Cairo') IN '[$today, 2261-12-31]'",
+                        "timestamp_floor('h', {ts}, null, '00:00', 'Africa/Cairo') IN '[$today, 2261-12-31]'",
+                        "timestamp_floor('45m', {ts}, null, '00:00', 'Africa/Cairo') IN '[$today, 2261-12-31]'"
+                };
+                for (String predicate : cairoPredicates) {
+                    assertNoRowFilter(predicate);
+                    assertSameRowsAsRowFilter(predicate);
+                }
+                Assert.assertEquals(2L, rowCount("to_utc({ts}, 'Africa/Cairo') IN '[$today, 2261-12-31]'"));
+
+                // 2. Factory compiled in 2026 and executed after clock advances to 2262-04-06
+                final String runtimeSql = "SELECT count() FROM t WHERE to_utc(ts, 'Europe/London') IN '$now'";
+                try (RecordCursorFactory factory = select(runtimeSql)) {
+                    setCurrentMicros(parseMicros("2262-04-06T00:00:00.000000Z"));
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n0\n");
+                }
+
+                // 3. Ordinary TIMESTAMP (micros) table via ts::timestamp_ns spanning to 2262-04-06
+                //    and native micros at 294246-12 ($today + 292220y)
+                setCurrentMicros(parseMicros("2026-12-01T12:00:00.000000Z"));
+                for (String expr : new String[]{
+                        "to_utc({ts}::timestamp_ns, 'Europe/London') IN '$today;85_958d'",
+                        "dateadd('h', 1, {ts}::timestamp_ns, 'Africa/Cairo') IN '$today + 235y'",
+                        "timestamp_floor('h', {ts}::timestamp_ns, null, '00:00', 'Africa/Cairo') IN '$today + 235y'",
+                        "to_utc({ts}, 'Europe/London') IN '$today + 292_220y'",
+                        "dateadd('h', 1, {ts}, 'Europe/London') IN '$today + 292_220y'",
+                        "timestamp_floor('h', {ts}, null, '00:00', 'Europe/London') IN '$today + 292_220y'"
+                }) {
+                    assertSqlCursors(
+                            "SELECT * FROM t_us WHERE " + expr.replace("{ts}", "ts2"),
+                            "SELECT * FROM t_us WHERE " + expr.replace("{ts}", "ts")
+                    );
+                }
+                Assert.assertEquals(1L, countRows("SELECT count() FROM t_us WHERE to_utc(ts::timestamp_ns, 'Europe/London') IN '$today;85_958d'"));
+
+                // 4. Persisted CREATE VIEW created just before 2262-03-28T01:00Z and recompiled
+                //    by ViewCompilerJob.compileAllViews() after the clock crosses it
+                setCurrentMicros(parseMicros("2262-03-28T00:58:55.000000Z"));
+                execute("CREATE VIEW v_b1 AS (SELECT * FROM t_us WHERE to_utc(ts::timestamp_ns, 'Europe/London') IN '$now + 1m')");
+                setCurrentMicros(parseMicros("2262-03-28T01:00:05.000000Z"));
+                final ObjList<TableToken> tempSink = new ObjList<>();
+                ViewCompilerJob.compileAllViews(engine, sqlExecutionContext, tempSink);
+                assertQuery("SELECT count() FROM v_b1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n0\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+
+        // 5. Fail-closed guards when getNextDST() does not advance past instant:
+        //    utcIntervalsToLocal must return false and leave intervals untouched across narrow,
+        //    wide lower-window, and wide upper-window walks.
+        final long margin = MicrosTimestampDriver.INSTANCE.fromHours(48);
+        final TimeZoneRulesMillis nonAdvancing = new TimeZoneRulesMillis(ZoneId.of("Europe/London").getRules());
+        final long base = parseMicros("2024-01-15T12:00:00.000000Z");
+        for (long hi : new long[]{base + 1_000L, base + 4 * margin + 1}) {
+            final LongList intervals = new LongList();
+            intervals.add(1L, 2L);
+            intervals.add(base, hi);
+            Assert.assertFalse(IntervalUtils.utcIntervalsToLocal(nonAdvancing, intervals, 2, margin));
+            assertIntervals(intervals, 1L, 2L, base, hi);
+        }
+
+        // Wide interval whose lower endpoint advances normally while the upper endpoint fails to advance.
+        final TimeZoneRules london = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
+        final long wideHi = base + 5 * margin;
+        final TimeZoneRules failingUpper = new CountingTimeZoneRules(london) {
+            @Override
+            public long getNextDST(long utcEpoch) {
+                return utcEpoch >= wideHi - margin ? utcEpoch : super.getNextDST(utcEpoch);
+            }
+        };
+        final LongList upperFailIntervals = new LongList();
+        upperFailIntervals.add(1L, 2L);
+        upperFailIntervals.add(base, wideHi);
+        Assert.assertFalse(IntervalUtils.utcIntervalsToLocal(failingUpper, upperFailIntervals, 2, margin));
+        assertIntervals(upperFailIntervals, 1L, 2L, base, wideHi);
+    }
+
+    @Test
     public void testNonZeroOriginFloorCachedSelectAcrossOrigin() throws Exception {
         // A non-zero-origin floor widens any interval straddling its origin to [LONG_NULL, hi].
         // When compiled before the origin (where hi < origin drops to empty), chains whose inner
@@ -1573,6 +1679,16 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         return count;
     }
 
+    private static long countRows(String sql) throws SqlException {
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getLong(0);
+        }
+    }
+
     private static void createTable(String type, String from, int count, long stepMicros) throws SqlException {
         createTable(type, from, count, stepMicros, "PARTITION BY DAY");
     }
@@ -1761,7 +1877,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         }
     }
 
-    private static final class CountingTimeZoneRules implements TimeZoneRules {
+    private static class CountingTimeZoneRules implements TimeZoneRules {
         private final TimeZoneRules delegate;
         private int nextDstCalls;
 

@@ -1741,11 +1741,14 @@ public final class IntervalUtils {
      * makes go after the others, then the intervals from {@code startIndex} on are sorted and
      * merged. A finite end must lie further than {@code 2 * margin} from the ends of the long
      * range, and {@code margin} must exceed any offset and any change of an offset.
+     *
+     * @return {@code true} if converted, or {@code false} if {@code tzRules.getNextDST()} failed
+     * to advance past the current instant (leaving {@code intervals} unchanged)
      */
-    public static void utcIntervalsToLocal(TimeZoneRules tzRules, LongList intervals, int startIndex, long margin) {
+    public static boolean utcIntervalsToLocal(TimeZoneRules tzRules, LongList intervals, int startIndex, long margin) {
         final int size = intervals.size();
         if (size <= startIndex) {
-            return;
+            return true;
         }
         if (tzRules.hasFixedOffset()) {
             final long offset = tzRules.getOffset(0);
@@ -1761,7 +1764,7 @@ public final class IntervalUtils {
                 }
             }
             intervals.setPos(writeIndex);
-            return;
+            return true;
         }
         // Cache the last transition-free run [cachedFrom, cachedNextDst) across consecutive narrow
         // intervals (e.g. daily/hourly TICK lists between two DST transitions).
@@ -1796,6 +1799,10 @@ public final class IntervalUtils {
                 boolean isFirstRun = true;
                 while (true) {
                     final long transition = tzRules.getNextDST(instant);
+                    if (transition <= instant) {
+                        intervals.setPos(size);
+                        return false;
+                    }
                     final boolean isLastRun = transition > walkHi;
                     if (isFirstRun && isLastRun) {
                         cachedFrom = walkLo;
@@ -1825,7 +1832,10 @@ public final class IntervalUtils {
                 // strictly inside [lo, hi], so interior DST transitions cannot create holes. Walk
                 // only the two endpoint windows and bridge them directly in O(1).
                 final long bridgeLo = walkUtcToLocalLoWindow(tzRules, lo, lo - margin, lo + margin, intervals);
-                walkUtcToLocalHiWindow(tzRules, hi, hi - margin, hi + margin, bridgeLo, intervals);
+                if (bridgeLo == Long.MIN_VALUE || !walkUtcToLocalHiWindow(tzRules, hi, hi - margin, hi + margin, bridgeLo, intervals)) {
+                    intervals.setPos(size);
+                    return false;
+                }
             }
         }
         // move the pieces down over the UTC intervals, and join overlapping or adjacent pieces
@@ -1835,6 +1845,7 @@ public final class IntervalUtils {
         }
         intervals.setPos(startIndex + pieceSize);
         unionBracketExpandedIntervals(intervals, startIndex);
+        return true;
     }
 
     /**
@@ -6510,7 +6521,8 @@ public final class IntervalUtils {
 
     // Walks the upper endpoint window [walkLo, walkHi] of a wide UTC interval whose lower endpoint
     // already bridged to bridgeLo across the interior, emitting the bridge and any upper pieces.
-    private static void walkUtcToLocalHiWindow(
+    // Returns false if getNextDST() fails to advance past the current instant.
+    private static boolean walkUtcToLocalHiWindow(
             TimeZoneRules tzRules,
             long hi,
             long walkLo,
@@ -6524,6 +6536,9 @@ public final class IntervalUtils {
         boolean isBridgeRun = true;
         while (true) {
             final long transition = tzRules.getNextDST(instant);
+            if (transition <= instant) {
+                return false;
+            }
             final boolean isLastRun = transition > walkHi;
             final long nextOffset = isLastRun ? offset : tzRules.getOffset(transition);
             final long runHi = isLastRun ? Long.MAX_VALUE : transition + Math.max(offset, nextOffset);
@@ -6535,7 +6550,7 @@ public final class IntervalUtils {
                 out.add(pieceLo, pieceHi);
             }
             if (isLastRun) {
-                break;
+                return true;
             }
             runLo = runHi;
             offset = nextOffset;
@@ -6545,7 +6560,8 @@ public final class IntervalUtils {
     }
 
     // Walks the lower endpoint window [walkLo, walkHi] of a wide UTC interval, emitting any pieces
-    // before the run that crosses walkHi and returning the starting local time of that bridge run.
+    // before the run that crosses walkHi and returning the starting local time of that bridge run,
+    // or Long.MIN_VALUE if getNextDST() fails to advance past the current instant.
     private static long walkUtcToLocalLoWindow(
             TimeZoneRules tzRules,
             long lo,
@@ -6558,6 +6574,9 @@ public final class IntervalUtils {
         long runLo = Long.MIN_VALUE;
         while (true) {
             final long transition = tzRules.getNextDST(instant);
+            if (transition <= instant) {
+                return Long.MIN_VALUE;
+            }
             final boolean isLastRun = transition > walkHi;
             final long pieceLo = Math.max(lo + offset, runLo);
             if (isLastRun) {

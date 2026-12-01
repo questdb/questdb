@@ -250,7 +250,9 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                     || (shift < 0 && intervals.getQuick(size - 1) > Long.MAX_VALUE + shift - 2 * margin))) {
                 return NONE;
             }
-            IntervalUtils.utcIntervalsToLocal(timeZoneRules, intervals, startIndex, margin);
+            if (!IntervalUtils.utcIntervalsToLocal(timeZoneRules, intervals, startIndex, margin)) {
+                return NONE;
+            }
             for (int i = startIndex, n = intervals.size(); i < n; i++) {
                 final long value = intervals.getQuick(i);
                 if (value != Long.MIN_VALUE && value != Long.MAX_VALUE) {
