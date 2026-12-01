@@ -307,6 +307,11 @@ public class FoldedComparisonOwnershipTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isConstant() {
+            return true;
+        }
+
+        @Override
         public boolean isNullConstant() {
             return true;
         }
