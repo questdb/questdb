@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -8224,6 +8225,478 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t20
                             2\t30
                             2\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftJoinLateralOuterRefProjectionNotLifted() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, m INT)");
+            execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55), (4, 4, 10), (5, 1, 500)");
+            execute("CREATE TABLE ov (id INT, k INT, v INT)");
+            execute("INSERT INTO ov VALUES (1, 99, 100), (2, 1, 200), (3, 2, NULL)");
+            execute("CREATE TABLE ta (id INT, x INT, sh SHORT, v INT)");
+            execute("INSERT INTO ta VALUES (1, 1, 10, 100), (2, 2, 20, 200), (3, 1, 30, 300), (4, 3, 40, 400)");
+            execute("CREATE TABLE tb (id INT, x INT, v INT)");
+            execute("INSERT INTO tb VALUES (51, 1, 15), (52, 2, 25), (53, 3, 35), (54, 1, 45)");
+            execute("CREATE TABLE r (rid INT)");
+            execute("INSERT INTO r VALUES (1), (99)");
+
+            // Shared-column multi-table LEFT JOIN LATERAL: CASE ... ELSE 0 (wildcard and explicit),
+            // with both key-miss (row 4) and key-hit / filter-miss (row 5)
+            final String expectedCase = """
+                    oid\tid\ts
+                    1\t1\t51
+                    1\t1\t54
+                    1\t3\t51
+                    1\t3\t54
+                    2\t2\t52
+                    3\t4\t0
+                    4\tnull\tnull
+                    5\tnull\tnull
+                    """;
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+
+            // Outer ON referencing the outer-ref projection column
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l ON l.s > 0
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            2\t2\t52
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            5\tnull\tnull
+                            """);
+
+            // Shared-column multi-table LEFT JOIN LATERAL: bare outer column (including matched row with NULL v)
+            final String expectedOv = """
+                    id\ty
+                    1\tnull
+                    2\t200
+                    2\t200
+                    2\t200
+                    2\t200
+                    3\tnull
+                    """;
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY o.id, l.y
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedOv);
+            assertQuery("""
+                    SELECT o.id, l.*
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY o.id, l.y
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedOv);
+
+            // Shared-column multi-table LEFT JOIN LATERAL: coalesce(b.v, o.v)
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT coalesce(b.v, o.v) AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t15
+                            2\t15
+                            2\t45
+                            2\t45
+                            3\t25
+                            """);
+
+            // Mapped equality key o.k projected while !isAllEqualities due to extra predicate a.v > o.m
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT o.k AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t1
+                            1\t1
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\tnull
+                            5\tnull
+                            """);
+
+            // Single-table LEFT JOIN LATERAL: bare outer ref, CASE, coalesce, non-nullable BOOLEAN and SHORT
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t200
+                            2\t200
+                            3\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN a.v > o.m THEN a.id ELSE 0 END s
+                        FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t1
+                            1\t3\t3
+                            2\t2\t2
+                            3\t4\t4
+                            4\tnull\tnull
+                            5\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT coalesce(a.v, o.v) AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t100
+                            2\t300
+                            3\t200
+                            """);
+            // BOOLEAN: unmatched row must be false (NullRecordFactory), not true (NULL != 10)
+            assertQuery("""
+                    SELECT o.id, l.flag
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.v != o.m AS flag FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tflag
+                            1\ttrue
+                            1\ttrue
+                            2\ttrue
+                            3\ttrue
+                            4\tfalse
+                            5\tfalse
+                            """);
+            // SHORT: NullRecordFactory fills unmatched SHORT with 0, so lifted a.sh + o.m would return 0 + o.m
+            assertQuery("""
+                    SELECT o.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.sh + o.m AS s FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t20
+                            1\t40
+                            2\t40
+                            3\t95
+                            4\tnull
+                            5\tnull
+                            """);
+
+            // SYMBOL type preservation, INTERVAL, and DOUBLE[] (types that synthetic CASE wrapping breaks)
+            execute("CREATE TABLE o_exotic (id INT, k INT, sym SYMBOL, arr DOUBLE[])");
+            execute("INSERT INTO o_exotic VALUES (1, 99, 'MISS', ARRAY[1.0, 2.0]), (2, 1, 'HIT', ARRAY[3.0])");
+            final String symSql = """
+                    SELECT o.id, l.y, l.a
+                    FROM o_exotic o LEFT JOIN LATERAL (
+                        SELECT o.sym AS y, o.arr AS a FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """;
+            assertQuery(symSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty\ta
+                            1\t\tnull
+                            2\tHIT\t[3.0]
+                            2\tHIT\t[3.0]
+                            """);
+            try (RecordCursorFactory factory = select(symSql)) {
+                Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType("y"));
+            }
+            assertQuery("""
+                    WITH oi AS (
+                        SELECT 1 AS id, 99 AS k, interval('2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z') AS iv
+                        UNION ALL
+                        SELECT 2 AS id, 2 AS k, interval('2024-01-03T00:00:00Z', '2024-01-04T00:00:00Z') AS iv
+                    )
+                    SELECT o.id, l.y
+                    FROM oi o LEFT JOIN LATERAL (
+                        SELECT o.iv AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')
+                            """);
+
+            // INNER JOIN LATERAL followed by RIGHT JOIN / FULL JOIN (shared-column and single-table)
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    RIGHT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            99\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN a.v > o.m THEN a.id ELSE 0 END s
+                        FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    RIGHT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t1
+                            1\t3\t3
+                            99\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id oid, r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    FULL JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\trid\tid\ts
+                            null\t99\tnull\tnull
+                            1\t1\t1\t51
+                            1\t1\t1\t54
+                            1\t1\t3\t51
+                            1\t1\t3\t54
+                            2\tnull\t2\t52
+                            3\tnull\t4\t0
+                            """);
+
+            // Nested LEFT JOIN LATERAL (... JOIN LATERAL (...) l2) l1
+            assertQuery("""
+                    SELECT o.id oid, l1.id, l1.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, l2.s
+                        FROM ta a
+                        JOIN LATERAL (
+                            SELECT CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                            FROM tb b WHERE b.x = a.x
+                        ) l2
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l1
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+        });
+    }
+
+    @Test
+    public void testLeftJoinLateralPass3PreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, m INT)");
+            execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55), (4, 4, 10)");
+            execute("CREATE TABLE ta (id INT, x INT, v INT)");
+            execute("INSERT INTO ta VALUES (1, 1, 100), (2, 2, 200), (3, 1, 300), (4, 3, 400)");
+            execute("CREATE TABLE tb (id INT, x INT, v INT)");
+            execute("INSERT INTO tb VALUES (51, 1, 15), (52, 2, 25), (53, 3, 35), (54, 1, 45)");
+            execute("CREATE TABLE r (rid INT)");
+            execute("INSERT INTO r VALUES (1), (99)");
+
+            // LEFT JOIN LATERAL with outer ref only in WHERE (no outer-ref SELECT projection): Pass 3 kept
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, b.v
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND b.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join", "condition: l.x=o.k")
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            oid\tid\tv
+                            1\t1\t15
+                            1\t1\t45
+                            1\t3\t15
+                            1\t3\t45
+                            2\t2\t25
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            """);
+
+            // LEFT JOIN LATERAL with isAllEqualities == true: outer ref rewritten inside branchTop, Pass 3 kept
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT o.k AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join", "condition: l.y=o.k")
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            id\ty
+                            1\t1
+                            1\t1
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\tnull
+                            """);
+
+            // INNER JOIN LATERAL with outer-ref SELECT projection and no later master-nulling join: Pass 3 kept
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join", "condition: l.x=o.k")
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            2\t2\t52
+                            3\t4\t0
+                            """);
+
+            // RIGHT JOIN before INNER JOIN LATERAL does not NULL-extend the lateral side: Pass 3 kept
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o RIGHT JOIN r ON r.rid = o.id
+                    JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            """);
+
+            // LEFT JOIN after INNER JOIN LATERAL only NULL-extends r, not l: Pass 3 kept
+            assertQuery("""
+                    SELECT o.id oid, r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    LEFT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            oid\trid\tid\ts
+                            1\t1\t1\t51
+                            1\t1\t1\t54
+                            1\t1\t3\t51
+                            1\t1\t3\t54
+                            2\tnull\t2\t52
+                            3\tnull\t4\t0
                             """);
         });
     }

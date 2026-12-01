@@ -768,6 +768,39 @@ class LateralJoinRewriter implements Mutable {
                 && Chars.equalsIgnoreCase(node.token, "count");
     }
 
+    // True when the rows emitted by joinModel can be NULL-extended before selectModel evaluates
+    // its projection: either joinModel itself NULL-extends its right side (e.g. LEFT JOIN LATERAL),
+    // or a later RIGHT/FULL/SPLICE join in joinLayer (or selectModel when selectModel is the parent
+    // of joinLayer) NULL-extends joinModel. Lifting an outer-ref SELECT expression into selectModel
+    // is unsound in either case because it evaluates against the live outer row or non-NULL branches
+    // (such as CASE ... ELSE 0 or coalesce) instead of NULL-extending to NULL.
+    private static boolean isLateralOutputNullable(
+            IQueryModel joinLayer,
+            IQueryModel joinModel,
+            IQueryModel selectModel
+    ) {
+        if (joinModel != null) {
+            final int joinType = joinModel.getJoinType();
+            if (joinType != IQueryModel.JOIN_INNER && joinType != IQueryModel.JOIN_CROSS) {
+                return true;
+            }
+            if (joinLayer != null) {
+                final ObjList<IQueryModel> joinModels = joinLayer.getJoinModels();
+                final int lastNulling = lastMasterNullingJoin(joinModels);
+                if (lastNulling > 0) {
+                    for (int i = 1; i < lastNulling; i++) {
+                        if (joinModels.getQuick(i) == joinModel) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return selectModel != null
+                && selectModel != joinLayer
+                && lastMasterNullingJoin(selectModel.getJoinModels()) > 0;
+    }
+
     // True when the layer itself, its nested model, or any of its joined relations is correlated
     // at depth, ignoring any sibling set-operation branch attached via unionModel.
     private static boolean isLayerCorrelated(IQueryModel layer, int depth) {
@@ -3395,6 +3428,22 @@ class LateralJoinRewriter implements Mutable {
         }
         for (int i = 0, n = node.args.size(); i < n; i++) {
             if (hasGroupingKeyRef(node.args.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Mirrors the selection predicate of liftOuterRefExpressions(): true when branchTop projects
+    // at least one non-generated column whose AST references outerRefAlias.
+    private boolean hasLiftableOuterRefProjection(IQueryModel branchTop, CharSequence outerRefAlias) {
+        final ObjList<QueryColumn> innerCols = branchTop.getBottomUpColumns();
+        for (int j = 0, n = innerCols.size(); j < n; j++) {
+            final QueryColumn col = innerCols.getQuick(j);
+            final ExpressionNode ast = col.getAst();
+            if (ast != null
+                    && !(ast.type == ExpressionNode.LITERAL && col.isGenerated())
+                    && hasOuterRefLiteral(ast, outerRefAlias)) {
                 return true;
             }
         }
@@ -6910,7 +6959,10 @@ class LateralJoinRewriter implements Mutable {
         ExpressionNode simpleChainCriteria = null;
         ExpressionNode liftedJoinCriteria = null;
         if (!isAllEqualities) {
-            if (hasSiblingSelectAliasConflict(branchTop, outerRefAlias)) {
+            if ((selectModel != null
+                    && isLateralOutputNullable(joinLayer, joinModel, selectModel)
+                    && hasLiftableOuterRefProjection(branchTop, outerRefAlias))
+                    || hasSiblingSelectAliasConflict(branchTop, outerRefAlias)) {
                 return;
             }
             if (joinModel != null) {

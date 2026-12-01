@@ -81,6 +81,9 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             "SELECT b.id + {m} s FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} AND b.v > {m}",
             "SELECT b.*, a.v + {m} s FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} AND b.v > {m}",
             "SELECT a.id, CASE WHEN b.v > {m} THEN b.id ELSE 0 END s FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} AND a.v > {m}",
+            "SELECT {m} y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k}",
+            "SELECT a.id, coalesce(b.v, {m}) y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k}",
+            "SELECT {k} ok FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} AND a.v > {m}",
             // the join sits under layers that pass its columns on
             "SELECT * FROM (SELECT * FROM ta a JOIN tb b ON b.x = a.x WHERE b.y = {k})",
             "SELECT {k} ok, * FROM (SELECT * FROM ta a JOIN tb b ON b.x = a.x WHERE b.y = {k})",
@@ -107,8 +110,8 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             "SELECT * FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} ORDER BY b.id DESC, a.id DESC LIMIT 1",
             "SELECT * FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = {k} AND b.v > {m} ORDER BY b.id DESC, a.id DESC LIMIT 1",
     };
-    // the outer rows: id, k, m
-    private static final int[][] OUTER = {{1, 1, 10}, {2, 2, 20}, {3, 3, 55}};
+    // the outer rows: id, k, m (row 4 has no match in ta/tb/tc/te to exercise LEFT JOIN NULL-extension)
+    private static final int[][] OUTER = {{1, 1, 10}, {2, 2, 20}, {3, 3, 55}, {4, 4, 10}};
 
     @Test
     public void testBodyMatchesPerOuterRowReference() throws Exception {
@@ -437,7 +440,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
         execute("CREATE TABLE tb (id INT, x INT, y INT, v INT)");
         execute("CREATE TABLE tc (id INT, x INT, y INT, v INT)");
         execute("CREATE TABLE te (id INT, x INT, w INT)");
-        execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55)");
+        execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55), (4, 4, 10)");
         execute("INSERT INTO ta VALUES (1, 1, 7, 100), (2, 2, 8, 200), (3, 1, 9, 300), (4, 3, 3, 400)");
         execute("INSERT INTO tb VALUES (51, 1, 1, 15), (52, 2, 2, 25), (53, 3, 3, 35), (54, 1, 2, 45)");
         execute("INSERT INTO tc VALUES (71, 1, 5, 5), (72, 2, 6, 65), (73, 3, 7, 75), (74, 1, 8, 85)");
