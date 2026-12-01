@@ -3765,16 +3765,48 @@ class LateralJoinRewriter implements Mutable {
                 return true;
             }
 
-            if (m.getOrderBy().size() > 0 && parent != null) {
-                for (int i = 0, n = m.getOrderBy().size(); i < n; i++) {
-                    QueryColumn column = parent.getAliasToColumnMap().get(m.getOrderBy().getQuick(i).token);
-                    if (column != null && hasUnmappedOuterRefLiteral(column.getAst(), outerRefAlias, aliasMap)) {
+            if (m != branchTop) {
+                final ObjList<QueryColumn> cols = m.getBottomUpColumns();
+                for (int i = 0, n = cols.size(); i < n; i++) {
+                    final QueryColumn col = cols.getQuick(i);
+                    final ExpressionNode ast = col.getAst();
+                    if (ast == null) {
+                        continue;
+                    }
+                    // Pass 3 only lifts outer-ref projections from branchTop; any non-carrier column
+                    // below branchTop that reads an unmapped outer-ref column would either keep a
+                    // dangling __qdb_outer_ref__ reference or be dropped when the outer-ref join is
+                    // removed.
+                    final boolean isOuterRefCarrier = col.isGenerated()
+                            && ast.type == ExpressionNode.LITERAL
+                            && col.getAlias() != null
+                            && matchesOuterRefAlias(col.getAlias(), outerRefAlias);
+                    if (!isOuterRefCarrier && hasUnmappedOuterRefLiteral(ast, outerRefAlias, aliasMap)) {
                         return true;
                     }
                 }
             }
 
+            if (m.getOrderBy().size() > 0) {
+                for (int i = 0, n = m.getOrderBy().size(); i < n; i++) {
+                    final ExpressionNode orderCol = m.getOrderBy().getQuick(i);
+                    if (hasUnmappedOuterRefLiteral(orderCol, outerRefAlias, aliasMap)) {
+                        return true;
+                    }
+                    if (parent != null) {
+                        final QueryColumn column = parent.getAliasToColumnMap().get(orderCol.token);
+                        if (column != null && hasUnmappedOuterRefLiteral(column.getAst(), outerRefAlias, aliasMap)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
             if (m == dataSourceLayer) {
+                if (m.getWhereClause() != null
+                        && hasUnmappedOuterRefLiteral(m.getWhereClause(), outerRefAlias, aliasMap)) {
+                    return true;
+                }
                 for (int ji = 1, jn = m.getJoinModels().size(); ji < jn; ji++) {
                     IQueryModel bjm = m.getJoinModels().getQuick(ji);
                     if (bjm.getAlias() != null

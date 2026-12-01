@@ -3738,6 +3738,428 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralPass3LowerLayerPreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, k INT, v INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 50), (2, 20, 60), (3, 99, 10)");
+            execute("CREATE TABLE a (ak INT, av INT)");
+            execute("INSERT INTO a VALUES (10, 50), (10, 99), (20, 60), (40, 50)");
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (10, 60), (10, 50), (10, 40), (20, 70), (20, 60), (30, 80)");
+
+            // Correlated expression at branchTop (above an uncorrelated inner subquery) still eliminates __qdb_outer_ref__
+            assertQuery("""
+                    SELECT o.id, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y + o.v AS z
+                        FROM (
+                            SELECT b.v AS y, b.k FROM b WHERE b.k = o.k
+                        ) s
+                        WHERE y > 50
+                    ) lat
+                    ORDER BY o.id, lat.z
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            id\tz
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            // Qualified wildcard b.* without lower-layer correlated SELECT still eliminates __qdb_outer_ref__
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT v
+                        FROM (
+                            SELECT b.*
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            id\tv
+                            1\t50
+                            2\t60
+                            """);
+
+            // Computed alias in upper WHERE without lower-layer correlated SELECT still eliminates __qdb_outer_ref__
+            assertQuery("""
+                    SELECT o.id, lat.k
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT k
+                        FROM (
+                            SELECT b.v + 10 AS y, b.k FROM b WHERE b.k = o.k
+                        ) s
+                        WHERE y = o.v
+                    ) lat
+                    ORDER BY o.id, lat.k
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_outer_ref__")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            // Correlated FULL OUTER JOIN without lower-layer correlated SELECT keeps Pass 3 elimination of __qdb_outer_ref__0
+            assertQuery("""
+                    SELECT o.id, lat.av, lat.y
+                    FROM outer_t o
+                    LEFT JOIN LATERAL (
+                        SELECT av, y
+                        FROM (
+                            SELECT a.av, b.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE y > 55
+                    ) lat ON true
+                    ORDER BY o.id, lat.av, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("lat.__qdb_outer_ref__0")
+                    .returns("""
+                            id\tav\ty
+                            1\t50\t60
+                            2\t60\t60
+                            2\t60\t70
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3LowerLayerProjectionAndOrderByKept() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, k INT, v INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 50), (2, 20, 60), (3, 99, 10)");
+            execute("CREATE TABLE a (ak INT, av INT)");
+            execute("INSERT INTO a VALUES (10, 50), (10, 99), (20, 60), (40, 50)");
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (10, 60), (10, 50), (10, 40), (20, 70), (20, 60), (30, 80)");
+
+            // Correlated FULL OUTER JOIN ON + correlated inner SELECT inside 2-layer subquery (CROSS and LEFT)
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE a.av IS NOT NULL AND b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    LEFT JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE a.av IS NOT NULL AND b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat ON true
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            3\tnull
+                            """);
+
+            // Inner qualified wildcard (b.* and subquery s1.*), bare *, and shadowed alias + correlated inner SELECT
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.*, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT s1.*, s1.v + o.v AS y
+                            FROM (SELECT k, v FROM b) s1
+                            WHERE s1.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT *, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + 10 AS v, b.*, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t90
+                            """);
+
+            // Plain 2-layer and 3-layer nested subqueries with correlated inner/middle SELECT and computed upper WHERE
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + 0 AS bv, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE bv = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT z
+                        FROM (
+                            SELECT y + o.v AS z
+                            FROM (
+                                SELECT b.v AS y, b.k
+                                FROM b
+                                WHERE b.k = o.k
+                            ) s1
+                        ) s2
+                        WHERE z > 100
+                    ) lat
+                    ORDER BY o.id, lat.z
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tz
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            // Bare non-generated outer ref in inner subquery must not be dropped (neither Invalid column nor missing from SELECT *)
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT o.v AS y, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) s
+                        WHERE y > 10
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t50
+                            1\t50
+                            1\t50
+                            2\t60
+                            2\t60
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.*
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT *
+                        FROM (
+                            SELECT o.v AS kept_v, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) s
+                    ) lat
+                    ORDER BY o.id, lat.k
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tkept_v\tk
+                            1\t50\t10
+                            1\t50\t10
+                            1\t50\t10
+                            2\t60\t20
+                            2\t60\t20
+                            """);
+
+            // Direct ORDER BY on unmapped outer ref under SELECT *
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT * FROM b WHERE b.k = o.k ORDER BY o.v
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t40
+                            1\t50
+                            1\t60
+                            2\t60
+                            2\t70
+                            """);
+
+            // Nested LATERAL referencing outer columns from both levels inside 2-layer inner subquery
+            assertQuery("""
+                    SELECT o1.id, l1.id2, l1.y
+                    FROM outer_t o1
+                    CROSS JOIN LATERAL (
+                        SELECT o2.id AS id2, l2.y
+                        FROM outer_t o2
+                        CROSS JOIN LATERAL (
+                            SELECT y
+                            FROM (
+                                SELECT b.v + o1.v + o2.v AS y, b.k
+                                FROM b
+                                WHERE b.k = o2.k
+                            ) s
+                            WHERE y > 150
+                        ) l2
+                        WHERE o2.k = o1.k
+                    ) l1
+                    ORDER BY o1.id, l1.id2, l1.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tid2\ty
+                            1\t1\t160
+                            2\t2\t180
+                            2\t2\t190
+                            """);
+        });
+    }
+
+    @Test
     public void testLateralRequiresSubquery() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
