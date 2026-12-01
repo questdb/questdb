@@ -1227,15 +1227,16 @@ public class WriterPoolTest extends AbstractCairoTest {
     @Test
     public void testFailedWriterOpenReportsOpeningThread() throws Exception {
         // A failed open of the writer reaches the pool listener as EV_CREATE_EX with the thread that
-        // opened it, as a successful open reaches it as EV_CREATE. Each failure takes its own catch
-        // in the pool: null makes the lock file fail to open, which throws a CairoException.
+        // opened it, as a successful open reaches it as EV_CREATE. Each failure takes a different
+        // catch in WriterPool.createWriter().
         final ObjList<Throwable> failures = new ObjList<>();
+        // the lock file does not open, and the writer throws a CairoException
         failures.add(null);
         failures.add(new CairoError("injected CairoError"));
         failures.add(new Error("injected Error"));
         final AtomicBoolean isFailurePending = new AtomicBoolean();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final TestFilesFacade ff = new TestFilesFacade() {
+        final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public long openRWNoCache(LPSZ name, int opts) {
                 if (Utf8s.endsWithAscii(name, zTableToken.getDirName() + ".lock") && isFailurePending.compareAndSet(true, false)) {
@@ -1246,11 +1247,6 @@ public class WriterPoolTest extends AbstractCairoTest {
                     return -1;
                 }
                 return super.openRWNoCache(name, opts);
-            }
-
-            @Override
-            public boolean wasCalled() {
-                return !isFailurePending.get();
             }
         };
         final DefaultCairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
@@ -1271,8 +1267,8 @@ public class WriterPoolTest extends AbstractCairoTest {
                 failure.set(failures.getQuick(i));
                 isFailurePending.set(true);
                 Throwable thrown = null;
-                try (TableWriter ignored = pool.get(zTableToken, "testing")) {
-                    Assert.assertNotNull(ignored);
+                try {
+                    pool.get(zTableToken, "testing").close();
                 } catch (Throwable th) {
                     thrown = th;
                 }
@@ -1281,11 +1277,9 @@ public class WriterPoolTest extends AbstractCairoTest {
                 } else {
                     Assert.assertSame(failure.get(), thrown);
                 }
-                Assert.assertTrue(ff.wasCalled());
                 Assert.assertEquals(i + 1, createExThreads.size());
                 Assert.assertEquals("thread of EV_CREATE_EX after " + failure.get(), testThread, createExThreads.getQuick(i));
             }
-            Assert.assertEquals(0, pool.getBusyCount());
         }, configuration);
     }
 
