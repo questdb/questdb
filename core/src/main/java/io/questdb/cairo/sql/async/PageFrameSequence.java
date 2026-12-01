@@ -1097,6 +1097,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             MCSequence reduceSubSeq,
             MPSequence reducePubSeq
     ) {
+        // A completion-tracked sequence dispatches through nextReduced() instead.
+        assert !isCompletionTracked;
         boolean hasPublication = dispatcher == null || dispatcher.tryAcquirePublication();
         boolean idle = true;
         boolean dispatched = false;
@@ -1141,7 +1143,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         dispatched = true;
                         break;
                     } else if (cursor == -1) {
-                        if (!workStealingStrategy.shouldSteal(collectedTaskCount)) {
+                        if (!shouldStealPublishedTask()) {
                             return dispatched;
                         }
                         // start stealing work to unload the queue
@@ -1389,11 +1391,9 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
                 continue;
             }
-            // While tasks remain to publish, the owner leaves the published ones to the workers as long as the strategy
-            // finds enough of them in flight, as dispatch0() does when the shard is full. Once it published every task,
-            // or stopped publishing, it joins the workers.
+            // Once the owner published every task, or stopped publishing, it joins the workers.
             final boolean hasTasksToPublish = isActive() && dispatchStartTaskIndex < taskCount;
-            if (!hasTasksToPublish || workStealingStrategy.shouldSteal(reduceFinishedCounter.get())) {
+            if (!hasTasksToPublish || shouldStealPublishedTask()) {
                 workStealingStrategy.onBeforeDirectSteal();
                 if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
                     continue;
@@ -1573,6 +1573,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     private void reduceStagedLocally(int taskIndex) {
         unstageTask(taskIndex);
         reduceLocally(getResultTask(taskIndex));
+    }
+
+    // While tasks remain to publish, the owner takes a task that it published only when the strategy finds too few
+    // tasks in flight: dispatch0() asks when the shard is full, nextReduced() when the task it waits for is not reduced
+    // yet. A completion-tracked task counts as finished once reduced, any other task once collected.
+    private boolean shouldStealPublishedTask() {
+        final int finishedCount = isCompletionTracked ? reduceFinishedCounter.get() : collectedTaskIndex + 1;
+        return workStealingStrategy.shouldSteal(finishedCount);
     }
 
     // Once the owner stops, it ends the staged tasks of the free lanes, which no thread took, without reducing them. A

@@ -27,21 +27,42 @@ package io.questdb.test.cairo.sql.async;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.AdaptiveWorkStealingStrategy;
+import io.questdb.cairo.sql.async.PageFrameReduceJob;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.mp.MCSequence;
+import io.questdb.mp.RingQueue;
+import io.questdb.mp.SCSequence;
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class PageFrameSequenceTest extends AbstractCairoTest {
+
+    @Test
+    public void testCompletionTrackedOwnerCountsReducedTasksAsFinished() throws Exception {
+        assertOwnerCountsFinishedTasks(true);
+    }
 
     @Test
     public void testOwnerConsultsStrategyBeforeStealingOwnFrame() throws Exception {
@@ -91,6 +112,139 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals("execution " + i, 2, directStealCount.get());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testOwnerCountsCollectedTasksAsFinished() throws Exception {
+        assertOwnerCountsFinishedTasks(false);
+    }
+
+    // A worker holds task 0 while another reduces task 1, so one task is reduced and none collected when the owner,
+    // short of dispatch room, asks the strategy whether to steal. A completion-tracked owner counts the reduced task as
+    // finished, any other owner only the collected ones.
+    private void assertOwnerCountsFinishedTasks(boolean isCompletionTracked) throws Exception {
+        final IntList finishedCounts = new IntList();
+        final AtomicBoolean isStealAllowed = new AtomicBoolean();
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                    @NotNull CairoConfiguration configuration,
+                    int workerCount,
+                    @NotNull StatefulAtom atom
+            ) {
+                return new WorkStealingStrategy() {
+                    @Override
+                    public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                        return this;
+                    }
+
+                    @Override
+                    public boolean shouldSteal(int finishedCount) {
+                        finishedCounts.add(finishedCount);
+                        return isStealAllowed.get();
+                    }
+                };
+            }
+        };
+        assertMemoryLeak(() -> {
+            // four daily partitions, so four page frames
+            execute("""
+                    CREATE TABLE finished_count AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CountDownLatch isTaskHeld = new CountDownLatch(1);
+            final CountDownLatch isTaskReleased = new CountDownLatch(1);
+            final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (_, _, task, _, _) -> {
+                        if (task.getFrameIndex() == 0) {
+                            isTaskHeld.countDown();
+                            try {
+                                Assert.assertTrue(isTaskReleased.await(20, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    4,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            final PageFrameMemoryRecord heldRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+            final PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+            final SqlExecutionCircuitBreakerWrapper heldCircuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                    engine,
+                    configuration.getCircuitBreakerConfiguration()
+            );
+            final SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                    engine,
+                    configuration.getCircuitBreakerConfiguration()
+            );
+            final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+            Thread worker = null;
+            try (RecordCursorFactory factory = select("finished_count")) {
+                sequence.of(
+                        factory,
+                        sqlExecutionContext,
+                        isCompletionTracked ? null : new SCSequence(),
+                        PartitionFrameCursorFactory.ORDER_ASC
+                );
+                sequence.prepareForDispatch();
+                Assert.assertEquals(4, sequence.getTaskCount());
+                final int shard = sequence.getShard();
+                final RingQueue<PageFrameReduceTask> queue = engine.getMessageBus().getPageFrameReduceQueue(shard);
+                final MCSequence subSeq = engine.getMessageBus().getPageFrameReduceSubSeq(shard);
+
+                // The owner publishes tasks 0 and 1, the dispatch limit, and holds back from them.
+                Assert.assertEquals(-1, sequence.next(2, false));
+                worker = new Thread(() -> {
+                    try {
+                        PageFrameReduceJob.consumeQueue(queue, subSeq, heldRecord, heldCircuitBreaker, null);
+                    } catch (Throwable th) {
+                        workerFailure.set(th);
+                    }
+                });
+                worker.start();
+                Assert.assertTrue(isTaskHeld.await(20, TimeUnit.SECONDS));
+                Assert.assertFalse(PageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker, null));
+                Assert.assertEquals(1, sequence.getReducedTaskCount());
+
+                finishedCounts.clear();
+                Assert.assertEquals(-1, sequence.next(2, false));
+                Assert.assertEquals(isCompletionTracked ? "[1]" : "[0]", finishedCounts.toString());
+
+                isTaskReleased.countDown();
+                worker.join();
+                Assert.assertNull(workerFailure.get());
+                // With one task in flight at most, the owner asks once more, for task 2, and the strategy now lets it
+                // steal: both owners count two tasks finished by then.
+                finishedCounts.clear();
+                isStealAllowed.set(true);
+                for (int i = 0; i < 4; i++) {
+                    final long cursor = sequence.next(1, false);
+                    Assert.assertTrue(cursor > -1);
+                    sequence.collect(cursor, false);
+                }
+                Assert.assertEquals("[2]", finishedCounts.toString());
+                sequence.await();
+            } finally {
+                isTaskReleased.countDown();
+                if (worker != null) {
+                    worker.join();
+                }
+                Misc.free(sequence);
+                Misc.free(heldRecord);
+                Misc.free(record);
+                Misc.free(heldCircuitBreaker);
+                Misc.free(circuitBreaker);
             }
         });
     }
