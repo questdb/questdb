@@ -350,6 +350,26 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetReaderWithRepairDoesNotRepairOnTransientlyMissingDirectory() throws Exception {
+        assertMemoryLeak(() -> assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen.GET_READER_WITH_REPAIR));
+    }
+
+    @Test
+    public void testGetReaderWithRepairDoesNotRepairTableRenamedAway() throws Exception {
+        assertMemoryLeak(() -> assertOpenDoesNotRepairTableRenamedAway(TableOpen.GET_READER_WITH_REPAIR));
+    }
+
+    @Test
+    public void testGetReaderWithRepairOfLockedTableFailsWithoutTakingWriter() throws Exception {
+        assertMemoryLeak(() -> assertOpenOfLockedTableFails(TableOpen.GET_READER_WITH_REPAIR));
+    }
+
+    @Test
+    public void testGetReaderWithRepairRepairsNonWalTableAfterMetaSwapCrash() throws Exception {
+        assertMemoryLeak(() -> assertOpenRepairsNonWalTableAfterMetaSwapCrash(TableOpen.GET_READER_WITH_REPAIR));
+    }
+
+    @Test
     public void testGetTableFlagResolver() throws Exception {
         assertMemoryLeak(() -> {
             final TableFlagResolver tableFlagResolver = engine.getTableFlagResolver();
@@ -427,6 +447,52 @@ public class CairoEngineTest extends AbstractCairoTest {
                     assertReader(engine, y);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testNonWalRenameDropsOldNameBeforeUnlockingPools() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT)");
+            execute("INSERT INTO t VALUES (1)");
+            final AtomicBoolean tableMetadataUnlocked = new AtomicBoolean();
+            final AtomicBoolean readerUnlocked = new AtomicBoolean();
+            final AtomicBoolean oldTokenStillRegisteredOnUnlock = new AtomicBoolean();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_UNLOCKED
+                        && tableToken != null
+                        && tableToken.getTableName().equals("t")) {
+                    if (factoryType == PoolListener.SRC_TABLE_METADATA) {
+                        tableMetadataUnlocked.set(true);
+                    } else if (factoryType == PoolListener.SRC_READER) {
+                        readerUnlocked.set(true);
+                    }
+                    if (engine.getTableTokenIfExists("t") != null) {
+                        oldTokenStillRegisteredOnUnlock.set(true);
+                    }
+                }
+            });
+            try {
+                execute("RENAME TABLE t TO t_tmp");
+            } finally {
+                engine.setPoolListener(null);
+            }
+            Assert.assertTrue("expected table metadata pool to unlock", tableMetadataUnlocked.get());
+            Assert.assertTrue("expected reader pool to unlock", readerUnlocked.get());
+            Assert.assertFalse(
+                    "old table name was still registered when renameTable unlocked pools",
+                    oldTokenStillRegisteredOnUnlock.get()
+            );
+            execute("RENAME TABLE t_tmp TO t");
+            execute("INSERT INTO t VALUES (2)");
+            assertQuery("t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a
+                            1
+                            2
+                            """);
         });
     }
 
@@ -650,267 +716,23 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testGetReaderWithRepairDoesNotRepairOnLockedOrMissingTable() throws Exception {
-        assertMemoryLeak(() -> {
-            // 1. Locked table: getReaderWithRepair() must propagate EntryLockedException without
-            //    starting a repair or touching the writer pool.
-            execute("CREATE TABLE t_locked (a INT)");
-            final TableToken lockedToken = engine.verifyTableName("t_locked");
-            Assert.assertFalse(lockedToken.isWal());
-            final long testThread = Thread.currentThread().threadId();
-            final AtomicBoolean hasTakenWriter = new AtomicBoolean();
-            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                if (thread == testThread
-                        && factoryType == PoolListener.SRC_WRITER
-                        && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
-                        && tableToken != null
-                        && tableToken.getTableName().equals("t_locked")) {
-                    hasTakenWriter.set(true);
-                }
-            });
-            final LogCapture capture = new LogCapture();
-            capture.start();
-            try {
-                Assert.assertTrue(engine.lockReadersAndMetadata(lockedToken));
-                try (TableReader ignore = engine.getReaderWithRepair(lockedToken)) {
-                    Assert.fail("expected getReaderWithRepair on locked table to fail");
-                } catch (EntryLockedException e) {
-                    TestUtils.assertEquals("table busy [reason=unknown]", e.getFlyweightMessage());
-                } finally {
-                    engine.unlockReadersAndMetadata(lockedToken);
-                }
-                capture.drain();
-                capture.assertNotLogged("starting table repair [table=");
-                capture.assertNotLogged("table repair failed [table=");
-            } finally {
-                capture.stop();
-                engine.setPoolListener(null);
-            }
-            Assert.assertFalse("getReaderWithRepair took the writer of locked table", hasTakenWriter.get());
-
-            // 2. Missing directory race (verifyTableToken passes, then concurrent RENAME removes
-            //    the directory before readerPool.get opens _meta): must throw tableDoesNotExist
-            //    without starting a repair or taking a writer.
-            assertMissingDirectoryAfterVerifyDoesNotRepair(true);
-        });
+    public void testTableMetadataDoesNotRepairOnTransientlyMissingDirectory() throws Exception {
+        assertMemoryLeak(() -> assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen.GET_TABLE_METADATA));
     }
 
     @Test
-    public void testGetReaderWithRepairRepairsNonWalTableAfterMetaSwapCrash() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t_swap (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO t_swap VALUES (1, '2024-01-01T00:00:00.000000Z')");
-            final TableToken swapToken = engine.verifyTableName("t_swap");
-            Assert.assertFalse(swapToken.isWal());
-            RecoveryCoordinatorTest.crashMetaSwap(swapToken, false);
-            Assert.assertFalse(isPresentInTableDir(swapToken, TableUtils.META_FILE_NAME));
-            spinLockTimeout = 1;
-            final LogCapture capture = new LogCapture();
-            capture.start();
-            try {
-                try (TableReader reader = engine.getReaderWithRepair(swapToken)) {
-                    Assert.assertEquals(1, reader.size());
-                }
-                capture.drain();
-                capture.assertLogged("starting table repair [table=t_swap~, cause=");
-            } finally {
-                capture.stop();
-            }
-            Assert.assertTrue(isPresentInTableDir(swapToken, TableUtils.META_FILE_NAME));
-            assertQuery("t_swap")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            a\tts
-                            1\t2024-01-01T00:00:00.000000Z
-                            """);
-        });
-    }
-
-    @Test
-    public void testNonWalRenameDropsOldNameBeforeUnlockingPools() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (a INT)");
-            execute("INSERT INTO t VALUES (1)");
-            final AtomicBoolean tableMetadataUnlocked = new AtomicBoolean();
-            final AtomicBoolean readerUnlocked = new AtomicBoolean();
-            final AtomicBoolean oldTokenStillRegisteredOnUnlock = new AtomicBoolean();
-            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                if (event == PoolListener.EV_UNLOCKED
-                        && tableToken != null
-                        && tableToken.getTableName().equals("t")) {
-                    if (factoryType == PoolListener.SRC_TABLE_METADATA) {
-                        tableMetadataUnlocked.set(true);
-                    } else if (factoryType == PoolListener.SRC_READER) {
-                        readerUnlocked.set(true);
-                    }
-                    if (engine.getTableTokenIfExists("t") != null) {
-                        oldTokenStillRegisteredOnUnlock.set(true);
-                    }
-                }
-            });
-            try {
-                execute("RENAME TABLE t TO t_tmp");
-            } finally {
-                engine.setPoolListener(null);
-            }
-            Assert.assertTrue("expected table metadata pool to unlock", tableMetadataUnlocked.get());
-            Assert.assertTrue("expected reader pool to unlock", readerUnlocked.get());
-            Assert.assertFalse(
-                    "old table name was still registered when renameTable unlocked pools",
-                    oldTokenStillRegisteredOnUnlock.get()
-            );
-            execute("RENAME TABLE t_tmp TO t");
-            execute("INSERT INTO t VALUES (2)");
-            assertQuery("t")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            a
-                            1
-                            2
-                            """);
-        });
-    }
-
-    @Test
-    public void testTableMetadataDoesNotRepairOnMissingDirectory() throws Exception {
-        assertMemoryLeak(() -> {
-            // 1. Real concurrent check-then-open race: verifyTableToken() succeeds, then RENAME
-            //    moves the table away and unlocks its pools before tableMetadataPool.get() runs.
-            assertMissingDirectoryAfterVerifyDoesNotRepair(false);
-
-            // 2. Rename-back race: loadMetadata() observes a missing directory while the table is
-            //    valid again by the time catch (CairoException) runs. Must not repair or steal the
-            //    writer from a subsequent INSERT.
-            execute("CREATE TABLE t_back (a INT)");
-            execute("INSERT INTO t_back VALUES (1)");
-            final TableToken tt = engine.verifyTableName("t_back");
-            Assert.assertFalse(tt.isWal());
-            engine.releaseInactive();
-
-            final long testThread = Thread.currentThread().threadId();
-            final AtomicBoolean injectMissingOnce = new AtomicBoolean(true);
-            final AtomicBoolean hasTakenWriter = new AtomicBoolean();
-            final FilesFacade prevFf = AbstractCairoTest.ff;
-            AbstractCairoTest.ff = new TestFilesFacadeImpl() {
-                @Override
-                public boolean exists(LPSZ path) {
-                    if (Thread.currentThread().threadId() == testThread
-                            && Utf8s.containsAscii(path, tt.getDirName())
-                            && injectMissingOnce.compareAndSet(true, false)) {
-                        return false;
-                    }
-                    return super.exists(path);
-                }
-
-                @Override
-                public long openRO(LPSZ name) {
-                    if (Thread.currentThread().threadId() == testThread
-                            && injectMissingOnce.get()
-                            && Utf8s.containsAscii(name, tt.getDirName())
-                            && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)) {
-                        return -1;
-                    }
-                    return super.openRO(name);
-                }
-            };
-            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                if (thread == testThread
-                        && factoryType == PoolListener.SRC_WRITER
-                        && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
-                        && tableToken != null
-                        && tableToken.getTableName().equals("t_back")) {
-                    hasTakenWriter.set(true);
-                }
-            });
-            final LogCapture capture = new LogCapture();
-            capture.start();
-            try {
-                try (TableMetadata ignore = engine.getTableMetadata(tt)) {
-                    Assert.fail("expected getTableMetadata to fail with table does not exist");
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
-                }
-                capture.drain();
-                capture.assertNotLogged("starting table repair [table=");
-                capture.assertNotLogged("table repair failed [table=");
-            } finally {
-                capture.stop();
-                engine.setPoolListener(null);
-                AbstractCairoTest.ff = prevFf;
-            }
-            Assert.assertFalse("getTableMetadata took the writer on missing directory", hasTakenWriter.get());
-            execute("INSERT INTO t_back VALUES (2)");
-            assertQuery("t_back")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            a
-                            1
-                            2
-                            """);
-        });
+    public void testTableMetadataDoesNotRepairTableRenamedAway() throws Exception {
+        assertMemoryLeak(() -> assertOpenDoesNotRepairTableRenamedAway(TableOpen.GET_TABLE_METADATA));
     }
 
     @Test
     public void testTableMetadataOfLockedTableFailsWithoutTakingWriter() throws Exception {
-        // The test thread locks the readers and the metadata of a table, as DROP and RENAME do before
-        // they lock the writer. The lock says nothing about the table's files, so a read of the
-        // metadata fails as busy at once: it does not open the writer to repair the table, which
-        // would make the DDL's lock of the writer fail.
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE plain (a INT)");
-            execute("CREATE TABLE partitioned (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("CREATE TABLE wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            drainWalQueue();
-            assertTableMetadataOfLockedTableFails("plain", false, "a:INT");
-            assertTableMetadataOfLockedTableFails("partitioned", false, "a:INT, ts:TIMESTAMP");
-            assertTableMetadataOfLockedTableFails("wal", true, "a:INT, ts:TIMESTAMP");
-        });
+        assertMemoryLeak(() -> assertOpenOfLockedTableFails(TableOpen.GET_TABLE_METADATA));
     }
 
     @Test
     public void testTableMetadataRepairsNonWalTableAfterMetaSwapCrash() throws Exception {
-        // A crash between the two renames of the writer's metadata swap leaves a non-WAL table with
-        // no _meta, only _meta.prev and a _todo_ armed to restore it. A read of the metadata cannot
-        // load the table, so it opens the writer, which restores _meta, and reads again.
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO t VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
-            final TableToken tt = engine.verifyTableName("t");
-            Assert.assertFalse(tt.isWal());
-            RecoveryCoordinatorTest.crashMetaSwap(tt, false);
-            Assert.assertFalse(isPresentInTableDir(tt, TableUtils.META_FILE_NAME));
-            Assert.assertTrue(isPresentInTableDir(tt, TableUtils.META_PREV_FILE_NAME));
-
-            // the read of the missing _meta gives up after the spin lock timeout, and not after the
-            // default 5 seconds
-            spinLockTimeout = 1;
-            final LogCapture capture = new LogCapture();
-            capture.start();
-            try {
-                try (TableMetadata metadata = engine.getTableMetadata(tt)) {
-                    Assert.assertEquals("a:INT, ts:TIMESTAMP", columnsOf(metadata));
-                }
-                capture.drain();
-                capture.assertLogged("starting table repair [table=t~, cause=");
-            } finally {
-                capture.stop();
-            }
-            Assert.assertTrue(isPresentInTableDir(tt, TableUtils.META_FILE_NAME));
-            Assert.assertFalse(isPresentInTableDir(tt, TableUtils.META_PREV_FILE_NAME));
-            assertQuery("t")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            a\tts
-                            1\t2024-01-01T00:00:00.000000Z
-                            2\t2024-01-02T00:00:00.000000Z
-                            """);
-        });
+        assertMemoryLeak(() -> assertOpenRepairsNonWalTableAfterMetaSwapCrash(TableOpen.GET_TABLE_METADATA));
     }
 
     @Test
@@ -985,20 +807,52 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // Pauses a reader/metadata thread right after verifyTableToken() while the main thread renames
-    // the non-WAL table away and unlocks its pools, then resumes the thread into the pool open so
-    // TableReaderMetadata.loadMetadata() observes the missing directory. Neither getTableMetadata()
-    // nor getReaderWithRepair() may attempt table repair or acquire the writer pool.
-    private static void assertMissingDirectoryAfterVerifyDoesNotRepair(boolean useReaderWithRepair) throws Exception {
-        final File dbRoot = temp.newFolder(useReaderWithRepair ? "reader_missing_dir" : "meta_missing_dir");
+    // Runs the code and asserts that the thread takes no writer of the named table meanwhile and
+    // that nothing starts a table repair
+    private static void assertNoRepair(
+            CairoEngine engine,
+            long threadId,
+            String tableName,
+            TestUtils.LeakProneCode code
+    ) throws Exception {
+        final AtomicBoolean hasTakenWriter = new AtomicBoolean();
+        engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+            if (thread == threadId
+                    && factoryType == PoolListener.SRC_WRITER
+                    && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
+                    && tableToken != null
+                    && tableToken.getTableName().equals(tableName)) {
+                hasTakenWriter.set(true);
+            }
+        });
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            code.run();
+            capture.drain();
+            capture.assertNotLogged("starting table repair [table=");
+            // the writer pool reports a failed writer open without the opening thread, so only the
+            // log tells a repair that failed to open the writer
+            capture.assertNotLogged("table repair failed [table=");
+        } finally {
+            capture.stop();
+            engine.setPoolListener(null);
+        }
+        Assert.assertFalse("the thread took the writer of " + tableName, hasTakenWriter.get());
+    }
+
+    // A thread opens the non-WAL table and pauses right after the last verifyTableToken() before
+    // the open reads the table's files. The test thread renames the table away, which unlocks its
+    // pools, and resumes the open, which finds no table directory. The open fails as a missing
+    // table, takes no writer and starts no repair.
+    private static void assertOpenDoesNotRepairTableRenamedAway(TableOpen open) throws Exception {
+        final File dbRoot = temp.newFolder("renamed_away_" + open.name().toLowerCase());
         final DefaultTestCairoConfiguration testConfig = new DefaultTestCairoConfiguration(dbRoot.getAbsolutePath());
         final CountDownLatch verified = new CountDownLatch(1);
         final CountDownLatch renamed = new CountDownLatch(1);
         final AtomicReference<Thread> armedThread = new AtomicReference<>();
         final AtomicInteger verifyCalls = new AtomicInteger();
-        final int targetVerifyCall = useReaderWithRepair ? 2 : 1;
-        final AtomicBoolean hasTakenWriter = new AtomicBoolean();
-        final AtomicReference<Throwable> readerError = new AtomicReference<>();
+        final AtomicReference<Throwable> openError = new AtomicReference<>();
 
         try (CairoEngine testEngine = new CairoEngine(testConfig) {
             @Override
@@ -1006,7 +860,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                 super.verifyTableToken(tableToken);
                 if (Thread.currentThread() == armedThread.get()
                         && tableToken.getTableName().equals("t")
-                        && verifyCalls.incrementAndGet() == targetVerifyCall) {
+                        && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen) {
                     verified.countDown();
                     try {
                         Assert.assertTrue("timed out waiting for rename", renamed.await(30, TimeUnit.SECONDS));
@@ -1023,61 +877,33 @@ public class CairoEngineTest extends AbstractCairoTest {
             Assert.assertFalse(tt.isWal());
             testEngine.releaseInactive();
 
-            final Thread readerThread = new Thread(() -> {
+            final Thread openThread = new Thread(() -> {
                 try {
-                    if (useReaderWithRepair) {
-                        try (TableReader ignore = testEngine.getReaderWithRepair(tt)) {
-                            Assert.fail("expected getReaderWithRepair to fail with tableDoesNotExist");
-                        }
-                    } else {
-                        try (TableMetadata ignore = testEngine.getTableMetadata(tt)) {
-                            Assert.fail("expected getTableMetadata to fail with tableDoesNotExist");
-                        }
-                    }
+                    final String columns = open.readColumns(testEngine, tt);
+                    Assert.fail(open + " read the columns of the table renamed away: " + columns);
                 } catch (Throwable th) {
-                    readerError.set(th);
+                    openError.set(th);
                 } finally {
                     Path.clearThreadLocals();
                 }
-            }, "missing-dir-reader");
-            armedThread.set(readerThread);
+            }, "renamed-away-open");
+            armedThread.set(openThread);
 
-            testEngine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                if (thread == readerThread.threadId()
-                        && factoryType == PoolListener.SRC_WRITER
-                        && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
-                        && tableToken != null
-                        && tableToken.getTableName().equals("t")) {
-                    hasTakenWriter.set(true);
+            assertNoRepair(testEngine, openThread.threadId(), "t", () -> {
+                try {
+                    openThread.start();
+                    Assert.assertTrue("timed out waiting for verifyTableToken", verified.await(30, TimeUnit.SECONDS));
+                    testEngine.execute("RENAME TABLE t TO t_tmp");
+                } finally {
+                    renamed.countDown();
                 }
+                openThread.join(30_000);
+                Assert.assertFalse("the open thread did not finish", openThread.isAlive());
             });
-
-            final LogCapture capture = new LogCapture();
-            capture.start();
-            try {
-                readerThread.start();
-                Assert.assertTrue("timed out waiting for verifyTableToken", verified.await(30, TimeUnit.SECONDS));
-                testEngine.execute("RENAME TABLE t TO t_tmp");
-                renamed.countDown();
-                readerThread.join(30_000);
-                Assert.assertFalse("reader thread did not finish", readerThread.isAlive());
-                capture.drain();
-                capture.assertNotLogged("starting table repair [table=");
-                capture.assertNotLogged("table repair failed [table=");
-            } finally {
-                renamed.countDown();
-                capture.stop();
-                testEngine.setPoolListener(null);
+            if (!(openError.get() instanceof CairoException e)) {
+                throw new AssertionError("expected a missing table, got: " + openError.get(), openError.get());
             }
-
-            final Throwable th = readerError.get();
-            Assert.assertNotNull("expected tableDoesNotExist exception", th);
-            Assert.assertTrue("expected CairoException, got: " + th, th instanceof CairoException);
-            Assert.assertTrue(
-                    "expected tableDoesNotExist, got: " + ((CairoException) th).getFlyweightMessage(),
-                    ((CairoException) th).isTableDoesNotExist()
-            );
-            Assert.assertFalse("reader thread took the writer during missing-dir race", hasTakenWriter.get());
+            Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
 
             testEngine.execute("RENAME TABLE t_tmp TO t");
             testEngine.execute("INSERT INTO t VALUES (2)");
@@ -1087,44 +913,43 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // Locks the readers and the metadata of the table, reads the metadata, and unlocks. The read
-    // fails as busy, takes no writer of the table and starts no repair. Once unlocked, the table's
-    // metadata holds the expected columns.
-    private static void assertTableMetadataOfLockedTableFails(String tableName, boolean isWal, String expectedColumns) {
+    // The test thread locks the readers and the metadata of a table, as DROP and RENAME do before
+    // they lock the writer. The lock says nothing about the table's files, so an open of the table
+    // fails as busy at once: it does not open the writer to repair the table, which would make the
+    // DDL's lock of the writer fail.
+    private static void assertOpenOfLockedTableFails(TableOpen open) throws Exception {
+        execute("CREATE TABLE plain (a INT)");
+        execute("CREATE TABLE partitioned (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        execute("CREATE TABLE wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        drainWalQueue();
+        assertOpenOfLockedTableFails(open, "plain", false, "a:INT");
+        assertOpenOfLockedTableFails(open, "partitioned", false, "a:INT, ts:TIMESTAMP");
+        assertOpenOfLockedTableFails(open, "wal", true, "a:INT, ts:TIMESTAMP");
+    }
+
+    // Locks the readers and the metadata of the table, opens the table, and unlocks. The open fails
+    // as busy, takes no writer of the table and starts no repair. Once unlocked, the table opens
+    // with the expected columns.
+    private static void assertOpenOfLockedTableFails(
+            TableOpen open,
+            String tableName,
+            boolean isWal,
+            String expectedColumns
+    ) throws Exception {
         final TableToken tt = engine.verifyTableName(tableName);
         Assert.assertEquals(isWal, tt.isWal());
-        final long testThread = Thread.currentThread().threadId();
-        final AtomicBoolean hasTakenWriter = new AtomicBoolean();
-        engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-            if (thread == testThread
-                    && factoryType == PoolListener.SRC_WRITER
-                    && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
-                    && tableToken != null
-                    && tableToken.getTableName().equals(tableName)) {
-                hasTakenWriter.set(true);
-            }
-        });
-        final LogCapture capture = new LogCapture();
-        capture.start();
-        try {
+        assertNoRepair(engine, Thread.currentThread().threadId(), tableName, () -> {
             Assert.assertTrue(engine.lockReadersAndMetadata(tt));
-            try (TableMetadata ignore = engine.getTableMetadata(tt)) {
-                Assert.fail("expected the metadata read of the locked table " + tableName + " to fail");
+            try {
+                final String columns = open.readColumns(engine, tt);
+                Assert.fail(open + " read the columns of the locked table " + tableName + ": " + columns);
             } catch (EntryLockedException e) {
                 TestUtils.assertEquals("table busy [reason=unknown]", e.getFlyweightMessage());
             } finally {
                 engine.unlockReadersAndMetadata(tt);
             }
-            capture.drain();
-            capture.assertNotLogged("starting table repair [table=");
-        } finally {
-            capture.stop();
-            engine.setPoolListener(null);
-        }
-        Assert.assertFalse("the metadata read took the writer of " + tableName, hasTakenWriter.get());
-        try (TableMetadata metadata = engine.getTableMetadata(tt)) {
-            Assert.assertEquals(expectedColumns, columnsOf(metadata));
-        }
+        });
+        Assert.assertEquals(expectedColumns, open.readColumns(engine, tt));
     }
 
     // the columns of the metadata as name:TYPE, separated by commas
@@ -1163,6 +988,103 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
+    // The open finds no directory of the non-WAL table, as when a RENAME moves the table away, but
+    // the directory is back by the time the open handles the failure, as when a second RENAME moves
+    // the table back. The open fails as a missing table, takes no writer and starts no repair, so a
+    // later INSERT gets the writer.
+    private void assertOpenDoesNotRepairOnTransientlyMissingDirectory(TableOpen open) throws Exception {
+        execute("CREATE TABLE t (a INT)");
+        execute("INSERT INTO t VALUES (1)");
+        final TableToken tt = engine.verifyTableName("t");
+        Assert.assertFalse(tt.isWal());
+        engine.releaseInactive();
+
+        final long testThread = Thread.currentThread().threadId();
+        final AtomicBoolean injectMissingOnce = new AtomicBoolean(true);
+        final FilesFacade prevFf = AbstractCairoTest.ff;
+        AbstractCairoTest.ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean exists(LPSZ path) {
+                if (Thread.currentThread().threadId() == testThread
+                        && Utf8s.containsAscii(path, tt.getDirName())
+                        && injectMissingOnce.compareAndSet(true, false)) {
+                    return false;
+                }
+                return super.exists(path);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (Thread.currentThread().threadId() == testThread
+                        && injectMissingOnce.get()
+                        && Utf8s.containsAscii(name, tt.getDirName())
+                        && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        try {
+            assertNoRepair(engine, testThread, "t", () -> {
+                try {
+                    final String columns = open.readColumns(engine, tt);
+                    Assert.fail(open + " read the columns of the table with no directory: " + columns);
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+                }
+            });
+        } finally {
+            AbstractCairoTest.ff = prevFf;
+        }
+        Assert.assertFalse("the open did not reach the injected missing directory", injectMissingOnce.get());
+        execute("INSERT INTO t VALUES (2)");
+        assertQuery("t")
+                .noLeakCheck()
+                .expectSize()
+                .returns("""
+                        a
+                        1
+                        2
+                        """);
+    }
+
+    // A crash between the two renames of the writer's metadata swap leaves a non-WAL table with no
+    // _meta, only _meta.prev and a _todo_ armed to restore it. The open cannot load the table, so it
+    // opens the writer, which restores _meta, and loads the table again.
+    private void assertOpenRepairsNonWalTableAfterMetaSwapCrash(TableOpen open) throws Exception {
+        execute("CREATE TABLE t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        execute("INSERT INTO t VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+        final TableToken tt = engine.verifyTableName("t");
+        Assert.assertFalse(tt.isWal());
+        RecoveryCoordinatorTest.crashMetaSwap(tt, false);
+        Assert.assertFalse(isPresentInTableDir(tt, TableUtils.META_FILE_NAME));
+        Assert.assertTrue(isPresentInTableDir(tt, TableUtils.META_PREV_FILE_NAME));
+
+        // the load of the missing _meta gives up after the spin lock timeout, and not after the
+        // default 5 seconds
+        spinLockTimeout = 1;
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            Assert.assertEquals("a:INT, ts:TIMESTAMP", open.readColumns(engine, tt));
+            capture.drain();
+            capture.assertLogged("starting table repair [table=t~, cause=");
+        } finally {
+            capture.stop();
+        }
+        Assert.assertTrue(isPresentInTableDir(tt, TableUtils.META_FILE_NAME));
+        Assert.assertFalse(isPresentInTableDir(tt, TableUtils.META_PREV_FILE_NAME));
+        assertQuery("t")
+                .noLeakCheck()
+                .timestamp("ts")
+                .expectSize()
+                .returns("""
+                        a\tts
+                        1\t2024-01-01T00:00:00.000000Z
+                        2\t2024-01-02T00:00:00.000000Z
+                        """);
+    }
+
     private void assertReader(CairoEngine engine, TableToken name) {
         try (TableReader reader = engine.getReader(name)) {
             Assert.assertNotNull(reader);
@@ -1183,5 +1105,36 @@ public class CairoEngineTest extends AbstractCairoTest {
     private TableToken createY(CairoEngine engine) {
         TableModel model = new TableModel(configuration, "y", PartitionBy.NONE).col("b", ColumnType.INT);
         return TestUtils.createTable(engine, model);
+    }
+
+    // The engine's calls that open a table and repair a non-WAL table they cannot load
+    private enum TableOpen {
+        GET_READER_WITH_REPAIR(2) {
+            @Override
+            String readColumns(CairoEngine engine, TableToken tableToken) {
+                try (TableReader reader = engine.getReaderWithRepair(tableToken)) {
+                    return columnsOf(reader.getMetadata());
+                }
+            }
+        },
+        GET_TABLE_METADATA(1) {
+            @Override
+            String readColumns(CairoEngine engine, TableToken tableToken) {
+                try (TableMetadata metadata = engine.getTableMetadata(tableToken)) {
+                    return columnsOf(metadata);
+                }
+            }
+        };
+
+        // the verifyTableToken() calls the open makes before it reads the table's files:
+        // getReaderWithRepair() verifies the token, and so does the getReader() it calls
+        final int verifyCallsBeforeFileOpen;
+
+        TableOpen(int verifyCallsBeforeFileOpen) {
+            this.verifyCallsBeforeFileOpen = verifyCallsBeforeFileOpen;
+        }
+
+        // opens the table, reads its columns as name:TYPE separated by commas, and closes it
+        abstract String readColumns(CairoEngine engine, TableToken tableToken);
     }
 }
