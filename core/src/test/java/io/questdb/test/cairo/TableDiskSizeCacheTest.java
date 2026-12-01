@@ -322,6 +322,18 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDetectsAttachOfNewerPartitionMeasuredMidwayAfterStoppedCall() throws Exception {
+        // the call that stopped recorded the attach, so the next one has nothing to compare with
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.MEASURED_AS_LAST, true, "2024-01-06");
+    }
+
+    @Test
+    public void testDetectsAttachOfNewerPartitionMeasuredMidwayAfterStoppedFirstCall() throws Exception {
+        // the cache held nothing of the table before the call that stopped
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.UNMEASURED, true, "2024-01-06");
+    }
+
+    @Test
     public void testDetectsAttachOfNewerPartitionMeasuredMidwayByFirstCall() throws Exception {
         // the cache holds nothing of the table, as after a server start
         assertDetectsAttachOfNewerPartitionMeasuredMidway(false, PrevLastPartition.UNMEASURED, "2024-01-06");
@@ -779,6 +791,21 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("TRUNCATE TABLE x");
             assertDiskSize("x");
             Assert.assertEquals(0, engine.getTableDiskSizeCache().getPartitionCount(token("x")));
+        });
+    }
+
+    @Test
+    public void testDetectsTruncateFollowedByNewPartition() throws Exception {
+        // the call finds the truncate and a new last partition, as after an ATTACH, but no partition before it
+        assertMemoryLeak(() -> {
+            createDailyTable("x", false);
+            setClockPastRacyWindow();
+            assertDiskSize("x");
+
+            execute("TRUNCATE TABLE x");
+            execute("INSERT INTO x VALUES ('2024-01-07T00:00:00.000000Z', 'a', 1, 'v')");
+            assertDiskSize("x");
+            Assert.assertEquals(1, engine.getTableDiskSizeCache().getPartitionCount(token("x")));
         });
     }
 
@@ -1393,12 +1420,22 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         });
     }
 
-    // ATTACH of a partition newer than the last one commits _txn and only then truncates the column files of
-    // the previous last partition, which the writer held open for appends, grown to an append page. A call
-    // measures the table after the commit of the last attach and before that truncate.
     private static void assertDetectsAttachOfNewerPartitionMeasuredMidway(
             boolean isWal,
             PrevLastPartition prevLastPartition,
+            String... attachedPartitions
+    ) throws Exception {
+        assertDetectsAttachOfNewerPartitionMeasuredMidway(isWal, prevLastPartition, false, attachedPartitions);
+    }
+
+    // ATTACH of a partition newer than the last one commits _txn and only then truncates the column files of
+    // the previous last partition, which the writer held open for appends, grown to an append page. A call
+    // measures the table after the commit of the last attach and before that truncate, after a call that
+    // read the same _txn and stopped before its walk, when isAfterStoppedCall is set.
+    private static void assertDetectsAttachOfNewerPartitionMeasuredMidway(
+            boolean isWal,
+            PrevLastPartition prevLastPartition,
+            boolean isAfterStoppedCall,
             String... attachedPartitions
     ) throws Exception {
         final AtomicReference<String> countedDir = new AtomicReference<>();
@@ -1500,12 +1537,26 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
             final int partitionCount = 2 + attachedPartitions.length;
             final AtomicLong sizeBeforeTruncate = new AtomicLong(-1);
+            final AtomicBoolean hasStoppedCall = new AtomicBoolean(!isAfterStoppedCall);
             ff.onTruncate(() -> {
                 if (readTxn(TxReader::getPartitionCount) < partitionCount) {
                     // the last attach has not committed _txn yet
                     return;
                 }
                 sizeBeforeTruncate.accumulateAndGet(partitionSize(partitionBeforeLastDirName()), Math::max);
+                if (!hasStoppedCall.getAndSet(true)) {
+                    // The call stops after it reads _txn, before its walk reaches any partition: here it cannot
+                    // list the table directory, out of file descriptors. A cancelled query stops the same way.
+                    ff.failListing(Files.SEPARATOR + token("x").getDirName());
+                    try {
+                        measureDiskSizeOnThisThread("x");
+                        Assert.fail("the call did not stop");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "findFirst failed");
+                    }
+                    // the test relies on the call recording every partition of the snapshot before it stops
+                    Assert.assertEquals(partitionCount, engine.getTableDiskSizeCache().getPartitionCount(token("x")));
+                }
                 measureDiskSizeOnThisThread("x");
             });
             execute("ALTER TABLE x ATTACH PARTITION LIST " + partitionList);
@@ -1843,15 +1894,28 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     // Runs an action on another thread at a chosen file operation of the measured table and waits
-    // for it: on the walk of a directory, or on the first read of a file.
+    // for it: on the walk of a directory, or on the first read of a file. It can also fail the next
+    // listing of a directory.
     private static class InterleavingFilesFacade extends TestFilesFacadeImpl {
         private volatile TestUtils.LeakProneCode action;
         private volatile String dirSizeSuffix;
         private volatile Throwable error;
+        private volatile String failedListingSuffix;
         private volatile boolean hasFired;
         private volatile long readFd = -1;
         private volatile String readSuffix;
         private volatile TestUtils.LeakProneCode truncateAction;
+
+        @Override
+        public long findFirst(LPSZ path) {
+            final String suffix = failedListingSuffix;
+            if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                failedListingSuffix = null;
+                // what FilesFacadeImpl throws when it cannot open the directory, here for EMFILE
+                throw CairoException.critical(24).put("findFirst failed on ").put(path);
+            }
+            return super.findFirst(path);
+        }
 
         @Override
         public long getDirSize(Path path) {
@@ -1901,6 +1965,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             if (error != null) {
                 throw new AssertionError(error);
             }
+        }
+
+        private void failListing(String dirSuffix) {
+            this.failedListingSuffix = dirSuffix;
         }
 
         private void fire() {
