@@ -35,14 +35,17 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.join.AbstractJoinRecordCursorFactory;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.ConditionalScanFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
@@ -54,8 +57,6 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
-
-import java.lang.reflect.Field;
 
 /**
  * Verifies runtime-guarded conditional scan-filter copies ({@link ConditionalScanFilterRecordCursorFactory})
@@ -369,6 +370,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertTrue(cond.isStableWithinExecution());
                 Assert.assertTrue(cond.supportsPageFrameCursor());
                 Assert.assertTrue(cond.producesMaterializedPageFrames());
+                Assert.assertFalse(cond.usesCompiledFilter());
                 cond.changePageFrameSizes(16, 64);
                 try (PageFrameCursor pfc = cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                     Assert.assertNotNull(pfc);
@@ -386,6 +388,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(cond.supportsTimeFrameCursor());
                 Assert.assertFalse(cond.supportsPageFrameCursor());
                 Assert.assertFalse(cond.producesMaterializedPageFrames());
+                Assert.assertFalse(cond.usesCompiledFilter());
                 Assert.assertNull(cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC));
             }
 
@@ -398,7 +401,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(cond.supportsFilterStealing());
                 Assert.assertFalse(cond.supportsTimeFrameCursor());
                 Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertEquals(JitUtil.isJitSupported(), cond.usesCompiledFilter());
                 Assert.assertNull(cond.getTableToken());
+            }
+
+            // 4) Serial fallback conditional scan: supportsPageFrameCursor == false, usesCompiledFilter == false.
+            final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
+            try {
+                sqlExecutionContext.setParallelFilterEnabled(false);
+                try (RecordCursorFactory root = select("SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1")) {
+                    final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                    Assert.assertNotNull(cond);
+                    Assert.assertFalse(cond.supportsFilterStealing());
+                    Assert.assertFalse(cond.supportsTimeFrameCursor());
+                    Assert.assertFalse(cond.supportsPageFrameCursor());
+                    Assert.assertFalse(cond.usesCompiledFilter());
+                    Assert.assertNull(cond.getTableToken());
+                }
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(origParallel);
             }
         });
     }
@@ -1000,25 +1021,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private static ConditionalScanFilterRecordCursorFactory findConditionalFactory(RecordCursorFactory factory) throws Exception {
-        if (factory == null) {
-            return null;
-        }
+    private static ConditionalScanFilterRecordCursorFactory findConditionalFactory(RecordCursorFactory factory) {
         if (factory instanceof ConditionalScanFilterRecordCursorFactory cond) {
             return cond;
         }
-        if (factory instanceof AbstractJoinRecordCursorFactory) {
-            final Field masterField = AbstractJoinRecordCursorFactory.class.getDeclaredField("masterFactory");
-            masterField.setAccessible(true);
-            final ConditionalScanFilterRecordCursorFactory left = findConditionalFactory((RecordCursorFactory) masterField.get(factory));
-            if (left != null) {
-                return left;
+        final class ConditionalFactoryFinder extends TextPlanSink {
+            private ConditionalScanFilterRecordCursorFactory found;
+
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof ConditionalScanFilterRecordCursorFactory cond) {
+                    Assert.assertNull("expected a single ConditionalScanFilterRecordCursorFactory", found);
+                    found = cond;
+                }
+                return super.child(p);
             }
-            final Field slaveField = AbstractJoinRecordCursorFactory.class.getDeclaredField("slaveFactory");
-            slaveField.setAccessible(true);
-            return findConditionalFactory((RecordCursorFactory) slaveField.get(factory));
         }
-        return findConditionalFactory(factory.getBaseFactory());
+        final ConditionalFactoryFinder finder = new ConditionalFactoryFinder();
+        finder.of(factory, sqlExecutionContext);
+        return finder.found;
     }
 
     private static String planFrom(String sql, String marker) throws SqlException {
