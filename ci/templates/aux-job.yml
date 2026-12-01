@@ -31,11 +31,8 @@ jobs:
         displayName: "Activate JDK 25 (openjdk amd64)"
       - template: detect-local-client.yml
 
-      - bash: |
-          set -eu
-          python3 ci/test_configure_hetzner_apt_mirrors.py
-          bash ci/test_apt_get_deadline.sh
-        displayName: "Test the apt helper scripts"
+      - bash: python3 ci/test_configure_hetzner_apt_mirrors.py
+        displayName: "Test Hetzner APT mirror configuration"
 
       - template: java-lint.yml
 
@@ -116,8 +113,8 @@ jobs:
             # A stale HashiCorp apt source on the agent image makes apt-get update
             # exit 100, which set -e turns into a dead step. The install below
             # still runs under set -e, so a broken Ubuntu mirror still fails here.
-            bash ci/apt-get-deadline.sh update || echo "apt-get update reported errors; continuing"
-            bash ci/apt-get-deadline.sh install -y cmake nasm build-essential
+            sudo apt-get update || echo "apt-get update reported errors; continuing"
+            sudo apt-get install -y cmake nasm build-essential
           fi
           # The library embeds jni.h from JAVA_HOME.
           export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-25-openjdk-amd64}"

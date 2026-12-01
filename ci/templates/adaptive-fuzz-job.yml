@@ -21,7 +21,7 @@ parameters:
   - name: setupScript
     type: string
     default: |
-      bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" update && bash "$(Build.SourcesDirectory)/ci/apt-get-deadline.sh" install -y openjdk-25-jdk maven build-essential zip
+      sudo apt-get update && sudo apt-get install -y openjdk-25-jdk maven build-essential zip
       JAVA_PATH="/usr/lib/jvm/java-25-openjdk-amd64"
       echo "##vso[task.setvariable variable=JAVA_HOME]$JAVA_PATH"
       echo "##vso[task.setvariable variable=JAVA_HOME_25_X64]$JAVA_PATH"
