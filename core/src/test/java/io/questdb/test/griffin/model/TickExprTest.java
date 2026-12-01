@@ -1104,6 +1104,174 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledDateRangeBetweenStaticElementsEvaluatesIr() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final StringSink parseSink = new StringSink();
+        final LongList compiledOut = new LongList();
+        final LongList parsedOut = new LongList();
+
+        // 1,000-day range between fixed dates keeps its compiled IR and merges in growing batches
+        // rather than re-parsing on every evaluation.
+        final long jun15 = driver.parseFloorLiteral("2025-06-15T12:34:56.789000Z");
+        final LocalDate jun15Date = LocalDate.of(2025, 6, 15);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final String between1000 = "[2024-01-01, $today - 1000d..$today, 2030-01-01]T09:00;1h";
+        final LongList expected1000 = new LongList();
+        addDayIntervals(expected1000, jun15Date.minusDays(1_000), jun15Date, null, nine, nine + hour - 1);
+        addDayIntervals(expected1000, LocalDate.of(2030, 1, 1), LocalDate.of(2030, 1, 1), null, nine, nine + hour - 1);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, between1000, 0, between1000.length(), 0)) {
+            Assert.assertFalse(between1000, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(3, compiled.getElementCount());
+            final long mergeBefore = compiled.getRangeMergeIntervalCountForTesting();
+            compiled.evaluate(compiledOut, jun15);
+            final long mergeDelta = compiled.getRangeMergeIntervalCountForTesting() - mergeBefore;
+            Assert.assertEquals(expected1000, compiledOut);
+            Assert.assertEquals(1_002, compiledOut.size() / 2);
+            // Two growing-batch merges during the range (256 + 256 intervals), not quadratic per-day merges.
+            Assert.assertTrue("expected bounded batch merges, got " + mergeDelta, mergeDelta < 600);
+        }
+        IntervalUtils.parseTickExpr(driver, configuration, between1000, 0, between1000.length(), 0, parsedOut, parseSink, jun15);
+        Assert.assertEquals(parsedOut, compiledOut);
+
+        // Trailing covering static months must NOT be hoisted ahead of a business-day range:
+        // hoisting would absorb the ~18 weekly runs into 2 intervals while the parser fails at max 16.
+        final CairoConfiguration smallLimits = intervalLimitConfiguration(8, 16);
+        final long jan20 = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+        final String coveringTail = "[2024-01-01, $today-120d..$today+0bd, 2024-09, 2024-10, 2024-11, 2024-12, 2025-01]";
+        final String dateRangeError = "Date range expansion produces too many intervals (max 16)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, coveringTail, 0, coveringTail.length(), 5)) {
+            Assert.assertFalse(coveringTail, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            try {
+                compiled.evaluate(compiledOut, jan20);
+                Assert.fail(coveringTail);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+                Assert.assertEquals(5, e.getPosition());
+            }
+        }
+        parsedOut.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, smallLimits, coveringTail, 0, coveringTail.length(), 5, parsedOut, parseSink, jan20);
+            Assert.fail(coveringTail);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+            Assert.assertEquals(5, e.getPosition());
+        }
+
+        // Multiple ranges, trailing static earlier than the range, SINGLE_VAR before a range,
+        // day-filtered empty static before a range, and deduplicated repeated ranges all stay in IR.
+        final String[] irParityExprs = {
+                "[2024-01-01, $today-5d..$today-3d, 2024-06-01, $yesterday..$today, 2030-01-01]T09:00;1h",
+                "[2024-06-01, $today-5d..$today, 2020-01-01]T09:00;1h",
+                "[2024-01-01, $tomorrow, 2024-01-02, $today-5d..$today, 2030-01-01]",
+                "[2024-01-02, $today-2d..$today, 2024-01-01]#Mon",
+                "[2024-01-01, $today-2d..$today, 2024-06-01, $today-2d..$today, 2030-01-01]",
+                "[2024-01-01, $now-1h..$now, 2030-01-01]"
+        };
+        for (String expr : irParityExprs) {
+            compiledOut.clear();
+            parsedOut.clear();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                compiled.evaluate(compiledOut, jun15);
+            }
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsedOut, parseSink, jun15);
+            Assert.assertEquals(expr, parsedOut, compiledOut);
+        }
+
+        // Trailing static segment that unions down to fit the cumulative cap stays in IR:
+        // 10 intervals before the range + 7 adjacent days after (17 > 16) union to 10 + 1 = 11 <= 16.
+        final String shrinksToFit = "[2024-01-[01..10], $today..$today, 2024-02-[01..07]]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0)) {
+            Assert.assertFalse(shrinksToFit, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(shrinksToFit, parsedOut, compiledOut);
+
+        // Multi-segment static cap overflow falls back to parse-on-evaluation so the IR stays
+        // bounded by maxIntervalsAfterMerge while overlapping or range-absorbed segments still work.
+        final String overlappingSegments = "[2024-01-[01..10]T09:00, $today..$today, 2024-01-[01..10]T09:00]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, overlappingSegments, 0, overlappingSegments.length(), 0)) {
+            Assert.assertTrue(overlappingSegments, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, overlappingSegments, 0, overlappingSegments.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(overlappingSegments, parsedOut, compiledOut);
+        Assert.assertEquals(11, compiledOut.size() / 2);
+
+        final long jan10 = driver.parseFloorLiteral("2025-01-10T12:00:00.000000Z");
+        final String absorbedSegments = "[2025-01-10T[00..08]:00, $today-9d..$today, 2025-01-10T[09..17]:00]";
+        final String bracketError = "Bracket expansion produces too many intervals (max 16)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, absorbedSegments, 0, absorbedSegments.length(), 3)) {
+            Assert.assertTrue(absorbedSegments, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            parsedOut.clear();
+            compiled.evaluate(compiledOut, jan10);
+            IntervalUtils.parseTickExpr(driver, smallLimits, absorbedSegments, 0, absorbedSegments.length(), 3, parsedOut, parseSink, jan10);
+            Assert.assertEquals(absorbedSegments, parsedOut, compiledOut);
+            Assert.assertEquals(1, compiledOut.size() / 2);
+
+            compiledOut.clear();
+            try {
+                compiled.evaluate(compiledOut, jan20);
+                Assert.fail(absorbedSegments + " at jan20");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(bracketError, e.getFlyweightMessage());
+                Assert.assertEquals(3, e.getPosition());
+            }
+        }
+
+        // Single-interval trailing segment (size == 2) tripping the cumulative cap also falls back:
+        // on 2024-01-01, $today covers the 16 minutes so both parser and compiled form succeed with
+        // 2 intervals; on 2025-01-20, $today is the 17th interval and fails with dateRangeError.
+        final long jan1_2024 = driver.parseFloorLiteral("2024-01-01T12:00:00.000000Z");
+        final String singleTailOverflow = "[2024-01-01T[00..15]:00, $today..$today, 2024-02-01]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, singleTailOverflow, 0, singleTailOverflow.length(), 4)) {
+            Assert.assertTrue(singleTailOverflow, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            parsedOut.clear();
+            compiled.evaluate(compiledOut, jan1_2024);
+            IntervalUtils.parseTickExpr(driver, smallLimits, singleTailOverflow, 0, singleTailOverflow.length(), 4, parsedOut, parseSink, jan1_2024);
+            Assert.assertEquals(singleTailOverflow, parsedOut, compiledOut);
+            Assert.assertEquals(2, compiledOut.size() / 2);
+
+            try {
+                compiled.validate(jan20);
+                Assert.fail(singleTailOverflow);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+                Assert.assertEquals(4, e.getPosition());
+            }
+        }
+
+        // Compile-time errors after a multi-segment overflow still fail during compileTickExpr().
+        final String badAfterOverflow = "[2024-01-[01..10]T09:00, $today..$today, 2024-02-[01..10]T09:00, $yesterday..$yesterday, 2024-03-99]";
+        try (CompiledTickExpression ignore = IntervalUtils.compileTickExpr(driver, smallLimits, badAfterOverflow, 0, badAfterOverflow.length(), 0)) {
+            Assert.fail(badAfterOverflow);
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid date: 2024-03-99", e.getFlyweightMessage());
+        }
+
+        // Subsequent valid segment after an earlier multi-segment overflow stays bounded and parses on eval.
+        final String threeSegmentsOverflow = "[2024-01-[01..10]T09:00, $today..$today, 2024-01-[01..10]T09:00, $yesterday..$yesterday, 2024-01-01T09:00]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, threeSegmentsOverflow, 0, threeSegmentsOverflow.length(), 0)) {
+            Assert.assertTrue(threeSegmentsOverflow, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, threeSegmentsOverflow, 0, threeSegmentsOverflow.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(threeSegmentsOverflow, parsedOut, compiledOut);
+    }
+
+    @Test
     public void testCompiledDateRangeMergeCountExactlyWhereLimitCanBeExceeded() throws SqlException {
         // A range merges on each day where the merged and the new intervals together exceed the
         // limit, as only there can their union exceed it. It fails on the first day whose union

@@ -405,10 +405,9 @@ public final class IntervalUtils {
         }
 
         if (durationPartCount < 0 || elemCount < 0) {
-            // The parser rejects a unit that the timestamp driver does not add: where it resolves a
-            // date variable offset, and where it applies a duration, see addDuration(). Such an
-            // expression parses when it evaluates instead, the same way as a bind variable, once
-            // building the IR checked the rest of it.
+            // Fall back to parse-on-evaluation when an offset/duration unit is unknown to the
+            // timestamp driver or static segments split by date variable ranges exceed the
+            // interval cap together, once building the IR checked the rest of the expression.
             return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
         }
 
@@ -453,20 +452,15 @@ public final class IntervalUtils {
             }
         }
 
-        // Phase 7: Mark expressions that parse as bind variables on evaluation while keeping their
-        // IR solely to bound interval counts for the JIT filter, see
-        // CompiledTickExpression.HDR_BOUND_ONLY_BIT:
-        // - a time list with per-slot timezones, whose DST conversion and day filtering run per slot
-        // - a list with a range of date variables between two fixed dates, where the IR moves all
-        //   fixed dates before the range so its interval limit check would count fixed dates after
-        //   the range too
-        if (isBoundOnlyTimeList || (!isBareVar && compileHasRangeBetweenStaticElements(effectiveSeq, elemListLo, elemListHi))) {
+        // Phase 7: Mark time lists with per-slot timezones so evaluate() parses them as bind
+        // variables (running per-slot DST conversion and day filtering) while the IR supplies the
+        // interval bound for the JIT filter, see CompiledTickExpression.HDR_BOUND_ONLY_BIT.
+        if (isBoundOnlyTimeList) {
             irList.setQuick(
                     CompiledTickExpression.IR_HEADER_INDEX,
                     irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
             );
         }
-
         return new CompiledTickExpression(
                 timestampDriver,
                 configuration,
@@ -2337,10 +2331,11 @@ public final class IntervalUtils {
     /**
      * Iterates comma-separated elements within a bracket list. Appends each distinct date variable
      * element to irList, collects the intervals of the static elements with the day filter and the
-     * time zone applied, and writes one STATIC entry per collected interval where the first static
-     * element of the list stands, so that {@link CompiledTickExpression#evaluate} meets the fixed dates
-     * before the date variable elements that follow them, as the parser does. Fails when the distinct
-     * date variable elements times max(1, timeOverrideCount) exceed the interval cap.
+     * time zone applied, and flushes each static segment before the next distinct date variable
+     * range (and at the end of the list) where the first static element of that segment stood, so
+     * {@link CompiledTickExpression#evaluate} meets each fixed date on the same side of every date
+     * variable range as the parser does. Fails when the distinct date variable elements times
+     * max(1, timeOverrideCount) exceed the interval cap.
      *
      * @param isStaticOwnExtent  whether each static element keeps its own extent in UTC, see
      *                           {@link #compileStaticElement}
@@ -2348,7 +2343,7 @@ public final class IntervalUtils {
      *                           the cap, rather than only union to bound the memory, see
      *                           {@link #compileTickExpr}
      * @return number of elements appended, or -1 when a date variable element has an offset unit
-     * that {@code timestampDriver} does not add
+     * that {@code timestampDriver} does not add or static segments across ranges exceed the cap
      */
     private static int compileBracketListElements(
             TimestampDriver timestampDriver,
@@ -2388,8 +2383,10 @@ public final class IntervalUtils {
         long dateVarIntervalCount = 0;
         final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
-        // where the first static element of the list stands among the date variable elements, or -1
+        // where the first static element of the current segment stands among the date variables, or -1
         int staticIrIndex = -1;
+        // total STATIC entries flushed across earlier segments, or -1 after a multi-segment cap overflow
+        int flushedStaticCount = 0;
         int elemCount = 0;
         boolean hasUnknownUnit = false;
         int depth = 0;
@@ -2422,21 +2419,41 @@ public final class IntervalUtils {
                     final int elementLo = irList.size();
                     hasUnknownUnit |= !compileVarElement(timestampDriver, effectiveSeq, es, ee, position, irList);
                     // a RANGE takes two words, a SINGLE_VAR one
-                    final long secondWord = irList.size() - elementLo > 1 ? irList.getQuick(elementLo + 1) : 0;
-                    if (dateVarElements.add(irList.getQuick(elementLo), secondWord)) {
+                    final boolean isRange = irList.size() - elementLo > 1;
+                    final long firstWord = irList.getQuick(elementLo);
+                    final long secondWord = isRange ? irList.getQuick(elementLo + 1) : 0;
+                    if (dateVarElements.add(firstWord, secondWord)) {
                         elemCount++;
                         dateVarIntervalCount += dateVarIntervalsPerElement;
                         if (dateVarIntervalCount > maxIntervalsAfterMerge) {
                             throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
                                     .put(maxIntervalsAfterMerge).put(')');
                         }
+                        // Only a day-iterating range merges and checks the interval limit mid-list;
+                        // a point-in-time range emits a single interval like SINGLE_VAR.
+                        final boolean isDayRange = isRange
+                                && (DateVariableExpr.isDayLevel(firstWord) || DateVariableExpr.isDayLevel(secondWord));
+                        if (isDayRange && staticIntervals.size() > 0) {
+                            irList.setPos(elementLo);
+                            flushedStaticCount = flushStaticIntervals(
+                                    irList,
+                                    staticIntervals,
+                                    staticIrIndex,
+                                    flushedStaticCount,
+                                    maxIntervalsAfterMerge,
+                                    isStaticOwnExtent,
+                                    isStaticCapChecked,
+                                    true,
+                                    position
+                            );
+                            staticIrIndex = -1;
+                            irList.add(firstWord);
+                            irList.add(secondWord);
+                        }
                     } else {
                         irList.setPos(elementLo);
                     }
                 } else {
-                    if (staticIrIndex < 0) {
-                        staticIrIndex = irList.size();
-                    }
                     compileStaticElement(
                             timestampDriver, configuration, effectiveSeq,
                             es, ee, timeLo, timeHi, tzMarkerPos,
@@ -2446,24 +2463,25 @@ public final class IntervalUtils {
                             position, staticIntervals, parseSink, tmp, isStaticOwnExtent
                     );
                     checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, isStaticCapChecked, position);
+                    if (staticIrIndex < 0 && staticIntervals.size() > 0) {
+                        staticIrIndex = irList.size();
+                    }
                 }
                 elementStart = elementEnd + 1;
             }
         }
-        checkStaticIntervalCount(staticIntervals, 0, maxIntervalsAfterMerge, isStaticCapChecked, position);
-        if (staticIntervals.size() > 0) {
-            // the date variable elements after the first static one move behind the STATIC entries
-            final int tailLongs = irList.size() - staticIrIndex;
-            final int staticLongs = staticIntervals.size() / 2 * 3;
-            irList.setPos(irList.size() + staticLongs);
-            irList.arrayCopy(staticIrIndex, staticIrIndex + staticLongs, tailLongs);
-            for (int k = 0, n = staticIntervals.size(), w = staticIrIndex; k < n; k += 2, w += 3) {
-                irList.setQuick(w, CompiledTickExpression.TAG_STATIC);
-                irList.setQuick(w + 1, staticIntervals.getQuick(k));
-                irList.setQuick(w + 2, staticIntervals.getQuick(k + 1));
-            }
-        }
-        return hasUnknownUnit ? -1 : elemCount + staticIntervals.size() / 2;
+        flushedStaticCount = flushStaticIntervals(
+                irList,
+                staticIntervals,
+                staticIrIndex,
+                flushedStaticCount,
+                maxIntervalsAfterMerge,
+                isStaticOwnExtent,
+                isStaticCapChecked,
+                false,
+                position
+        );
+        return hasUnknownUnit || flushedStaticCount < 0 ? -1 : elemCount + flushedStaticCount;
     }
 
     /**
@@ -2614,43 +2632,6 @@ public final class IntervalUtils {
             }
         }
         return lim;
-    }
-
-    /**
-     * Returns whether the bracket list holds a range of date variables, an element that starts with '$'
-     * and holds the range operator, after a static element and before another one, split at the commas
-     * outside brackets and trimmed as {@link #compileBracketListElements} splits it, which has compiled
-     * the list, so no element is empty.
-     */
-    private static boolean compileHasRangeBetweenStaticElements(CharSequence seq, int elemListLo, int elemListHi) {
-        boolean hasStaticElement = false;
-        boolean hasRangeAfterStaticElement = false;
-        int depth = 0;
-        int elementStart = elemListLo;
-        for (int i = elemListLo; i <= elemListHi; i++) {
-            final char c = i < elemListHi ? seq.charAt(i) : ',';
-            if (c == '[') {
-                depth++;
-            } else if (c == ']') {
-                depth--;
-            } else if (c == ',' && depth == 0) {
-                int es = elementStart;
-                while (Chars.isAsciiWhitespace(seq.charAt(es))) {
-                    es++;
-                }
-                assert es < i : "empty element in a compiled date list";
-                if (seq.charAt(es) != '$') {
-                    if (hasRangeAfterStaticElement) {
-                        return true;
-                    }
-                    hasStaticElement = true;
-                } else if (hasStaticElement && findRangeOperator(seq, es, i) >= 0) {
-                    hasRangeAfterStaticElement = true;
-                }
-                elementStart = i + 1;
-            }
-        }
-        return false;
     }
 
     /**
@@ -5066,6 +5047,63 @@ public final class IntervalUtils {
             applyDayFilter(timestampDriver, staticIntervals, lo, runtimeDayFilterMask, true);
         }
         CompiledTickExpression.applyTimezone(timestampDriver, numericTzOffset, tzRules, staticIntervals, lo);
+    }
+
+    // Flushes the static intervals accumulated since the previous date variable range into irList
+    // where the first static element of the segment stood, moving any date variable elements after
+    // it behind them. Returns the updated count of flushed STATIC entries, or -1 when adding this
+    // segment to earlier flushed segments exceeds maxIntervalsAfterMerge (leaving the list to parse
+    // on evaluation, or failing Phase 6 with the interval cap error so it sets HDR_PARSE_FIRST_BIT).
+    private static int flushStaticIntervals(
+            LongList irList,
+            LongList staticIntervals,
+            int staticIrIndex,
+            int flushedStaticCount,
+            int maxIntervalsAfterMerge,
+            boolean isStaticOwnExtent,
+            boolean isStaticCapChecked,
+            boolean isBeforeRange,
+            int position
+    ) throws SqlException {
+        checkStaticIntervalCount(staticIntervals, 0, maxIntervalsAfterMerge, isStaticCapChecked, position);
+        if (staticIntervals.size() == 0) {
+            return flushedStaticCount;
+        }
+        if (flushedStaticCount < 0) {
+            staticIntervals.clear();
+            return -1;
+        }
+        if (isBeforeRange && !isStaticCapChecked && staticIntervals.size() > 2) {
+            // Phase 4 of a calendar list builds window intervals for lenient fallback only: union
+            // overlapping windows before a range so later segments do not trip the cumulative cap.
+            unionBracketExpandedIntervals(staticIntervals, 0);
+        }
+        int segmentCount = staticIntervals.size() / 2;
+        if (flushedStaticCount > 0 && flushedStaticCount + segmentCount > maxIntervalsAfterMerge) {
+            if (staticIntervals.size() > 2) {
+                unionBracketExpandedIntervals(staticIntervals, 0);
+                segmentCount = staticIntervals.size() / 2;
+            }
+            if (flushedStaticCount + segmentCount > maxIntervalsAfterMerge) {
+                staticIntervals.clear();
+                if (isStaticOwnExtent) {
+                    throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
+                            .put(maxIntervalsAfterMerge).put(')');
+                }
+                return -1;
+            }
+        }
+        final int tailLongs = irList.size() - staticIrIndex;
+        final int staticLongs = segmentCount * 3;
+        irList.setPos(irList.size() + staticLongs);
+        irList.arrayCopy(staticIrIndex, staticIrIndex + staticLongs, tailLongs);
+        for (int k = 0, n = staticIntervals.size(), w = staticIrIndex; k < n; k += 2, w += 3) {
+            irList.setQuick(w, CompiledTickExpression.TAG_STATIC);
+            irList.setQuick(w + 1, staticIntervals.getQuick(k));
+            irList.setQuick(w + 2, staticIntervals.getQuick(k + 1));
+        }
+        staticIntervals.clear();
+        return flushedStaticCount + segmentCount;
     }
 
     /**

@@ -65,9 +65,8 @@ import org.jetbrains.annotations.TestOnly;
  * <ul>
  *   <li>SINGLE_VAR (tag 00): 1 long — encoded DateVariableExpr</li>
  *   <li>STATIC (tag 01): 3 longs — tag, lo, hi of an interval of a fixed date, after the day filter
- *   and in UTC; the compiler writes those of all fixed dates where the first fixed date of the list
- *   stands, so a range after it would count the fixed dates after the range too, see
- *   {@link #HDR_BOUND_ONLY_BIT}</li>
+ *   and in UTC; the compiler flushes each static segment before the next date variable range (and
+ *   at the end of the list) where the first static element of that segment stood</li>
  *   <li>RANGE (tag 10): 2 longs — tag+isBusinessDay+startExpr, endExpr</li>
  * </ul>
  * {@link #evaluate} runs the steps of the parser in the same order, and stops at the interval
@@ -80,10 +79,9 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * An expression that the IR cannot represent exactly has no IR: {@link #evaluate} parses it with
  * {@link IntervalUtils#parseTickExpr} instead, the way a bind variable is parsed, so that a
- * literal and a bind variable with the same expression always produce the same intervals. A list
- * whose IR stops at the interval limit elsewhere than the parser, see {@link #HDR_BOUND_ONLY_BIT},
- * parses the same way, and keeps its IR only to bound its intervals, see
- * {@link #getMaxIntervalCount}.
+ * literal and a bind variable with the same expression always produce the same intervals. A time
+ * list whose slots carry their own timezone, see {@link #HDR_BOUND_ONLY_BIT}, parses the same way,
+ * and keeps its IR only to bound its intervals, see {@link #getMaxIntervalCount}.
  * <p>
  * A query that a user runs fails on a range that starts after it ends, on more intervals than
  * the limit, and on an expression without IR that does not parse, except on a range of the EXPIRE
@@ -105,11 +103,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final long TAG_STATIC = 0x4000_0000_0000_0000L;
     // ---- Header (ir[0]) bits that IntervalUtils.compileTickExpr() sets ----
     // evaluate() parses the expression as its bind variable, and the IR only bounds its intervals, see
-    // getMaxIntervalCount(). The compiler sets it for:
-    // - a time list whose slots carry their own timezone, whose DST conversion and day filtering run
-    //   per slot in the parser
-    // - a list with a range of date variables between two fixed dates, where the IR moves all fixed
-    //   dates before the range so its interval limit check would count fixed dates after the range too
+    // getMaxIntervalCount(). The compiler sets it for a time list whose slots carry their own timezone,
+    // whose DST conversion and day filtering run per slot in the parser.
     static final long HDR_BOUND_ONLY_BIT = 1L << 26;
     // evaluate() parses the expression as its bind variable, with the dates of the list keeping their
     // own extent, and evaluates the IR, whose static dates are windows as long as the duration, only

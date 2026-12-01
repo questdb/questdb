@@ -61,20 +61,21 @@ whose fixed dates are windows as long as the duration and sets `parseFirst`:
 `evaluate()` parses the list as its bind variable, and evaluates the IR only
 where the evaluation is lenient and the parse fails.
 
-The compiler sets `boundOnly` for two shapes whose `evaluate()` parses the
-expression as its bind variable while the IR bounds its intervals for the JIT
-filter (see "Interval Count Bound"):
+The compiler sets `boundOnly` for a time list whose slots carry their own
+timezone (e.g. `[$today]T[09:00@Europe/London,10:00@America/New_York]`) over
+single date variables without a tick calendar: `evaluate()` parses the
+expression as its bind variable so DST conversion and day filtering run per
+slot in the parser, while the IR's time-override triples supply each slot's
+timezone to bound its intervals for the JIT filter (see "Interval Count Bound").
 
-- A time list whose slots carry their own timezone (e.g.
-  `[$today]T[09:00@Europe/London,10:00@America/New_York]`) over single date
-  variables without a tick calendar: DST conversion and day filtering run per
-  slot in the parser, and the IR's time-override triples supply each slot's
-  timezone for `getMaxIntervalCount()`.
-- A list with a range of date variables between two static elements: the
-  compiler writes all STATIC entries where the first static element stands, so
-  the IR's interval limit check after each day of the range would count static
-  elements after the range too, which `parseTickExpr()` counts only after the
-  range.
+The compiler flushes each static segment of a list before the next distinct
+day-iterating date variable range (and at the end of the list) where the first
+static element of that segment stood, so each range's interval limit check
+counts only the fixed dates before it, as `parseTickExpr()` does. When static
+segments split by ranges together exceed the interval cap even after unioning
+the overflowing segment, the list falls back to parse-on-evaluation (or
+`parseFirst` in a calendar list) so the IR never holds more than the cap of
+STATIC entries.
 
 `isParsedOnEvaluation()` tells these forms apart from an evaluated IR.
 
@@ -180,10 +181,11 @@ long[2]:  hi  (interval end, fully resolved at compile time)
 
 The compiler applies the time override, the duration, the day filter and the
 timezone to the intervals of the static elements, so each STATIC entry holds an
-interval of a fixed date after the day filter, in UTC. The compiler writes the
-STATIC entries in place of the first static element of the list, among the date
-variable elements. The exchange schedule applies at run time, to the whole
-list.
+interval of a fixed date after the day filter, in UTC. The compiler flushes
+each static segment before the next distinct date variable range (and at the
+end of the list) in place of the first static element of that segment, among
+the date variable elements. The exchange schedule applies at run time, to the
+whole list.
 
 ### RANGE — 2 longs
 
@@ -307,10 +309,10 @@ the parse yields no more intervals than the IR bound.
 2. Append duration parts at `ir[5..5+D)`
 3. Append time override triples at `ir[5+D..5+D+3T)`
 4. Append elements at `ir[5+D+3T..)`: the distinct date variable elements in
-   list order, with the STATIC entries of the list in place of its first
-   static element
+   list order, flushing each static segment in place of its first static
+   element before the next distinct range and at the end of the list
 5. Write the header at `ir[0]` and the counts at `ir[2..5)`, with `boundOnly`
-   for a list with a range of date variables between two static elements
+   for a time list with per-slot timezones
 
 The compiler collects the intervals of the static elements of a list in a
 scratch list before it writes them. Each static element, and each day of a

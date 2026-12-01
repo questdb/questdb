@@ -823,6 +823,37 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         TestUtils.assertEquals(expression, expected, intervalToString(driver, out));
                         Assert.assertTrue(expression + ": capacity " + out.capacity(), out.capacity() <= 2 * (2 * 17 + 128));
                     }
+                    // Multi-segment static own-extent overflow across a range sets HDR_PARSE_FIRST_BIT
+                    // while Phase 4 unions overlapping windows before the range into the fallback IR.
+                    final String multiSegment = "[2025-01-24T[14..18]:[00,30], $today..$today, 2025-01-27T[14..18]:[00,30]]#XNYS;24h";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, multiSegment, 0, multiSegment.length(), 0)) {
+                        Assert.assertTrue(multiSegment, compiled.isParsedOnEvaluation());
+                        // On 2025-01-27, $today absorbs the 10 trailing minutes so parseFirst fits (11 <= 16).
+                        engineJob.setNowAndFixClock(driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z"), driver.getTimestampType());
+                        compiled.init(null, engineJob);
+                        final LongList out = new LongList();
+                        compiled.evaluate(out);
+                        final String expectedFit = intervalToString(driver, expectedIntervals(
+                                driver,
+                                "2025-01-24T14:30:00.000000Z", "2025-01-25T18:31:00.000000Z",
+                                "2025-01-27T14:30:00.000000Z", "2025-01-28T21:00:00.000000Z"
+                        )).toString();
+                        TestUtils.assertEquals(multiSegment + " (fit)", expectedFit, intervalToString(driver, out));
+
+                        // On 2025-01-23, $today absorbs neither static segment so parseFirst exceeds max 16
+                        // and lenient evaluation falls back to the Phase 4 window IR: Jan 27 18:30;24h spills
+                        // into Tue Jan 28's session up to 18:30, which +24h extends to Jan 29 18:30.
+                        engineJob.setNowAndFixClock(driver.parseFloorLiteral("2025-01-23T12:00:00.000000Z"), driver.getTimestampType());
+                        compiled.init(null, engineJob);
+                        out.clear();
+                        compiled.evaluate(out);
+                        final String expectedFallback = intervalToString(driver, expectedIntervals(
+                                driver,
+                                "2025-01-23T14:30:00.000000Z", "2025-01-25T21:00:00.000000Z",
+                                "2025-01-27T14:30:00.000000Z", "2025-01-29T18:30:00.000000Z"
+                        )).toString();
+                        TestUtils.assertEquals(multiSegment + " (fallback)", expectedFallback, intervalToString(driver, out));
+                    }
                 }
             }
         });
