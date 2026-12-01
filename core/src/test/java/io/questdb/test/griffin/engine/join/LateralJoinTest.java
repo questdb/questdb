@@ -4160,6 +4160,677 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralPass3OrderByConflictKeepsOuterRefJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+            execute("CREATE TABLE inner_num (id INT, \"3\" INT)");
+            execute("INSERT INTO inner_num VALUES (1, 10), (1, 20), (2, 30)");
+
+            // Positional ORDER BY ordinal after lifting multiple outer-ref projections (L > E + C)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Positional ORDER BY pointing to an inner column past lifted outer-ref columns
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.a AS x, o.b AS y, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 4
+                    ) lat
+                    ORDER BY o.id, lat.a
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [a]")
+                    .returns("""
+                            id\tx\ty\ta
+                            1\t100\t1000\t3
+                            1\t100\t1000\t5
+                            2\t200\t2000\t1
+                            2\t200\t2000\t9
+                            3\t300\t3000\t4
+                            """);
+
+            // INNER JOIN LATERAL with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    INNER JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat ON true
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Unqualified inner join key with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Single lifted projection (L = 1 <= E + C) must not silently shift ordinal 3 from t.a onto t.b
+            String expectedFirst = """
+                    id\tfa
+                    1\t3
+                    2\t1
+                    3\t4
+                    """;
+            assertQuery("""
+                    SELECT o.id, first(lat.a) fa
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT o.val + 1 AS x, t.id, t.a, t.b
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY t.a DESC
+                    ) lat
+                    GROUP BY o.id
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [a desc]")
+                    .returns(expectedFirst);
+            assertQuery("""
+                    SELECT o.id, first(lat.a) fa
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT o.val + 1 AS x, t.id, t.a, t.b
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    GROUP BY o.id
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [a desc]")
+                    .returns(expectedFirst);
+
+            // Qualified wildcard t.* plus lifted outer-ref columns with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.*, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 6 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Multi-layer lateral body with positional ORDER BY on the outer (branchTop) layer
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, o.val + 1 AS x, o.val + 2 AS y, o.val + 3 AS z
+                        FROM (SELECT t.id FROM inner_t t WHERE t.id = o.id) s
+                        ORDER BY 4 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [z desc]")
+                    .returns("""
+                            id\tx\ty\tz
+                            1\t11\t12\t13
+                            1\t11\t12\t13
+                            2\t21\t22\t23
+                            2\t21\t22\t23
+                            3\t31\t32\t33
+                            """);
+
+            // Named ORDER BY on a mapped outer-ref projection (lifted because another column is unmapped)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY y DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // Expression ORDER BY matching a mapped outer-ref projection (rewritten to alias y by moveOrderByFunctionsIntoOuterSelect)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY o.id + 2 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // Named ORDER BY on a mapped outer-ref alias shadowing inner_t.a must sort by the alias, not inner_t.a
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY a DESC
+                    ) lat
+                    ORDER BY o.id, lat.a
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__0_id+2", "keys: [a desc]")
+                    .returns("""
+                            id\tx\ta
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // Quoted numeric ORDER BY token (parsed as LITERAL "3", rewritten positionally by rewriteOrderByPosition)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y, t."3"
+                        FROM inner_num t
+                        WHERE t.id = o.id
+                        ORDER BY "3" DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            """);
+
+            // Nested LATERAL where inner lateral body lifts outer-ref projections and has positional ORDER BY
+            assertQuery("""
+                    SELECT o1.id, l1.x, l1.y
+                    FROM outer_t o1
+                    CROSS JOIN LATERAL (
+                        SELECT l2.x, l2.y
+                        FROM outer_t o2
+                        CROSS JOIN LATERAL (
+                            SELECT t.id, o1.val + 1 AS x, o2.val + 2 AS y
+                            FROM inner_t t
+                            WHERE t.id = o2.id
+                            ORDER BY 3 DESC
+                        ) l2
+                        WHERE o2.id = o1.id
+                    ) l1
+                    ORDER BY o1.id, l1.x, l1.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3OrderByPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+
+            // 1. Positional ORDER BY with liftable outer-ref projections keeps __qdb_outer_ref__0 and sorts by [y desc]
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id and lat.__qdb_outer_ref__0_val=o.val
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: outer_t
+                                    Hash
+                                        Encode sort
+                                          keys: [y desc]
+                                            VirtualRecord
+                                              functions: [__qdb_outer_ref__0_val+1,__qdb_outer_ref__0_val+2,__qdb_outer_ref__0_id,__qdb_outer_ref__0_val]
+                                                SelectedRecord
+                                                    Hash Join Light
+                                                      condition: __qdb_outer_ref__0_id=t.id
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: inner_t
+                                                        Hash
+                                                            Async Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_val,__qdb_outer_ref__0_id]
+                                                              filter: null
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // 2. Named ORDER BY on a mapped outer-ref projection keeps __qdb_outer_ref__0 and sorts by [y desc]
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY y DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id and lat.__qdb_outer_ref__0_val=o.val
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: outer_t
+                                    Hash
+                                        Encode sort
+                                          keys: [y desc]
+                                            VirtualRecord
+                                              functions: [__qdb_outer_ref__0_val+1,__qdb_outer_ref__0_id+2,__qdb_outer_ref__0_id,__qdb_outer_ref__0_val]
+                                                SelectedRecord
+                                                    Hash Join Light
+                                                      condition: __qdb_outer_ref__0_id=t.id
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: inner_t
+                                                        Hash
+                                                            Async Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_val,__qdb_outer_ref__0_id]
+                                                              filter: null
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // 3. L == 0 (!isAllEqualities via unmapped WHERE only) with positional ORDER BY keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.val
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: o.val<lat.b
+                                    Hash Join Light
+                                      condition: lat.id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                                        Hash
+                                            Encode sort light
+                                              keys: [a desc]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: inner_t
+                            """)
+                    .returns("""
+                            id\tid1\ta
+                            1\t1\t5
+                            3\t3\t4
+                            1\t1\t3
+                            2\t2\t1
+                            """);
+
+            // 4. isAllEqualities with residual predicate and positional ORDER BY keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.id
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id
+                                  filter: lat.__qdb_outer_ref__0_id<lat.b
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: outer_t
+                                    Hash
+                                        Encode sort light
+                                          keys: [a desc]
+                                            SelectedRecord
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: inner_t
+                            """)
+                    .returns("""
+                            id\tid1\ta
+                            2\t2\t9
+                            1\t1\t5
+                            3\t3\t4
+                            1\t1\t3
+                            2\t2\t1
+                            """);
+
+            // 5. Inner sub-query positional ORDER BY below branchTop keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM (
+                            SELECT t.id, t.a
+                            FROM inner_t t
+                            WHERE t.id = o.id
+                            ORDER BY 2 DESC
+                        ) s
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [id,val+1,val+2]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: lat.id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                                        Hash
+                                            SelectedRecord
+                                                Encode sort light
+                                                  keys: [a desc]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: inner_t
+                            """)
+                    .returns("""
+                            id\tx\ty
+                            2\t21\t22
+                            1\t11\t12
+                            3\t31\t32
+                            1\t11\t12
+                            2\t21\t22
+                            """);
+
+            // 6. Named non-lifted ORDER BY with liftable outer-ref projection keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY t.a DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [id,val+1,a]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: lat.id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                                        Hash
+                                            Encode sort light
+                                              keys: [a desc]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: inner_t
+                            """)
+                    .returns("""
+                            id\tx\ta
+                            2\t21\t9
+                            1\t11\t5
+                            3\t31\t4
+                            1\t11\t3
+                            2\t21\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3OrderByPreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+            execute("CREATE TABLE inner_mixed (id INT, \"3abc\" INT)");
+            execute("INSERT INTO inner_mixed VALUES (1, 50), (1, 10), (2, 30)");
+
+            // L == 0 with SELECT * and positional ORDER BY preserves Pass 3 elimination
+            assertQuery("""
+                    SELECT o.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT *
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.val
+                        ORDER BY 3 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("__qdb_outer_ref__", "GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\ta
+                            1\t5
+                            3\t4
+                            1\t3
+                            2\t1
+                            """);
+
+            // L == 0 with multi-layer subquery and positional ORDER BY preserves Pass 3 elimination
+            assertQuery("""
+                    SELECT o.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, s.a
+                        FROM (SELECT t.id, t.a, t.b FROM inner_t t WHERE t.id = o.id AND t.b > o.val) s
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("__qdb_outer_ref__", "GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\ta
+                            1\t5
+                            3\t4
+                            1\t3
+                            2\t1
+                            """);
+
+            // Bare non-lifted column alias in ORDER BY alongside lifted outer-ref column preserves Pass 3 elimination
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY a DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("__qdb_outer_ref__", "GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\tx\ta
+                            2\t21\t9
+                            1\t11\t5
+                            3\t31\t4
+                            1\t11\t3
+                            2\t21\t1
+                            """);
+
+            // Leading-digit non-numeric column name ("3abc") is not treated as an ordinal and preserves Pass 3 elimination
+            assertQuery("""
+                    SELECT o.id, lat.x, lat."3abc"
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t."3abc"
+                        FROM inner_mixed t
+                        WHERE t.id = o.id
+                        ORDER BY "3abc" DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("__qdb_outer_ref__", "GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [3abc desc]")
+                    .returns("""
+                            id\tx\t3abc
+                            1\t11\t10
+                            1\t11\t50
+                            2\t21\t30
+                            """);
+        });
+    }
+
+    @Test
     public void testLateralRequiresSubquery() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

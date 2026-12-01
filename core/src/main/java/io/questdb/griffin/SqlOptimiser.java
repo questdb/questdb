@@ -1018,16 +1018,9 @@ public class SqlOptimiser implements Mutable {
                 CharSequence token = orderBy.getQuick(i).token;
                 // Positional (ORDER BY 5): the projection column's name. Out-of-range or
                 // non-numeric falls through to the name lookup below.
-                final char first = token.charAt(0);
-                if (first >= '0' && first <= '9') {
-                    try {
-                        final int position = Numbers.parseInt(token);
-                        if (position >= 1 && position <= columnCount) {
-                            token = projection.getQuick(position - 1).getName();
-                        }
-                    } catch (NumericException ignore) {
-                        // not a position; fall through to the name lookup
-                    }
+                final int position = parseOrderByPosition(token);
+                if (position >= 1 && position <= columnCount) {
+                    token = projection.getQuick(position - 1).getName();
                 }
                 // Qualified (ORDER BY t.x): the bare name. Single join model (see caller), so the
                 // strip is unambiguous.
@@ -15504,40 +15497,33 @@ public class SqlOptimiser implements Mutable {
                 final ExpressionNode orderBy = orderByNodes.getQuick(i);
                 final CharSequence column = orderBy.token;
 
-                // fast check to rule out an obvious non-numeric
-                char first = column.charAt(0);
-                if (first < '0' || first > '9') {
+                final int position = parseOrderByPosition(column);
+                if (position == Numbers.INT_NULL) {
                     continue;
                 }
-
-                try {
-                    final int position = Numbers.parseInt(column);
-                    if (position < 1 || position > columnCount) {
-                        // it could be out of range, or it could be intended as a column name. let's check for a
-                        // matching column.
-                        if (baseParent.getAliasToColumnMap().get(column) != null) {
-                            continue;
-                        } else {
-                            throw SqlException.$(
-                                            orderBy.position,
-                                            "order column position is out of range [max="
-                                    )
-                                    .put(columnCount)
-                                    .put(']');
-                        }
+                if (position < 1 || position > columnCount) {
+                    // it could be out of range, or it could be intended as a column name. let's check for a
+                    // matching column.
+                    if (baseParent.getAliasToColumnMap().get(column) != null) {
+                        continue;
+                    } else {
+                        throw SqlException.$(
+                                        orderBy.position,
+                                        "order column position is out of range [max="
+                                )
+                                .put(columnCount)
+                                .put(']');
                     }
-                    orderByNodes.setQuick(
-                            i,
-                            expressionNodePool.next().of(
-                                    LITERAL,
-                                    columns.get(position - 1).getName(),
-                                    -1,
-                                    orderBy.position
-                            )
-                    );
-                } catch (NumericException e) {
-                    // fallback when not a valid numeric
                 }
+                orderByNodes.setQuick(
+                        i,
+                        expressionNodePool.next().of(
+                                LITERAL,
+                                columns.get(position - 1).getName(),
+                                -1,
+                                orderBy.position
+                        )
+                );
             }
         }
 
@@ -21012,6 +20998,17 @@ public class SqlOptimiser implements Mutable {
                 && (Chars.equalsIgnoreCase(node.token, "count")
                 || Chars.equalsIgnoreCase(node.token, "count_distinct")
                 || Chars.equalsIgnoreCase(node.token, "approx_count_distinct"));
+    }
+
+    static int parseOrderByPosition(CharSequence token) {
+        if (token == null || token.isEmpty()) {
+            return Numbers.INT_NULL;
+        }
+        final char first = token.charAt(0);
+        if (first < '0' || first > '9') {
+            return Numbers.INT_NULL;
+        }
+        return Numbers.parseIntQuiet(token);
     }
 
     static IQueryModel replaceAndTransferDependents(IQueryModel oldModel, IQueryModel newModel) {

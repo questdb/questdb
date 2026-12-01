@@ -3653,11 +3653,7 @@ class LateralJoinRewriter implements Mutable {
     private boolean hasLiftableOuterRefProjection(IQueryModel branchTop, CharSequence outerRefAlias) {
         final ObjList<QueryColumn> innerCols = branchTop.getBottomUpColumns();
         for (int j = 0, n = innerCols.size(); j < n; j++) {
-            final QueryColumn col = innerCols.getQuick(j);
-            final ExpressionNode ast = col.getAst();
-            if (ast != null
-                    && !(ast.type == ExpressionNode.LITERAL && col.isGenerated())
-                    && hasOuterRefLiteral(ast, outerRefAlias)) {
+            if (isLiftableOuterRefColumn(innerCols.getQuick(j), outerRefAlias)) {
                 return true;
             }
         }
@@ -3698,6 +3694,41 @@ class LateralJoinRewriter implements Mutable {
             }
         }
         return false;
+    }
+
+    private boolean hasOrderByConflictInList(
+            ObjList<ExpressionNode> orderBy,
+            IQueryModel branchTop,
+            CharSequence outerRefAlias
+    ) {
+        for (int i = 0, n = orderBy.size(); i < n; i++) {
+            final ExpressionNode orderCol = orderBy.getQuick(i);
+            if (SqlOptimiser.parseOrderByPosition(orderCol.token) != Numbers.INT_NULL) {
+                return true;
+            }
+            final QueryColumn column = branchTop.getAliasToColumnMap().get(orderCol.token);
+            if (column != null && isLiftableOuterRefColumn(column, outerRefAlias)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // True when branchTop's ORDER BY clause cannot survive liftOuterRefExpressions(): either it
+    // contains a positional ordinal (which shifts or goes out of range once columns are removed
+    // from branchTop) or it names the alias of a lifted column that liftOuterRefExpressions()
+    // removes (including one reading only mapped outer-ref columns). Walks the same projection
+    // chain as SqlOptimiser.rewriteOrderByPosition(branchTop) so an inner sub-query's ORDER BY
+    // below branchTop does not block Pass 3 elimination.
+    private boolean hasOrderByConflictWithLiftedProjection(IQueryModel branchTop, CharSequence outerRefAlias) {
+        IQueryModel base = branchTop;
+        while (base != null && base.getBottomUpColumns().size() > 0) {
+            if (hasOrderByConflictInList(base.getOrderBy(), branchTop, outerRefAlias)) {
+                return true;
+            }
+            base = base.getNestedModel();
+        }
+        return base != null && hasOrderByConflictInList(base.getOrderBy(), branchTop, outerRefAlias);
     }
 
     private boolean hasOuterRefLiteral(ExpressionNode node, CharSequence outerRefAlias) {
@@ -3750,8 +3781,7 @@ class LateralJoinRewriter implements Mutable {
             if (liftedOuterRefAliases.size() > 0 && readsBareLiteralInSet(ast, liftedOuterRefAliases)) {
                 return true;
             }
-            if (!(ast.type == ExpressionNode.LITERAL && col.isGenerated())
-                    && hasOuterRefLiteral(ast, outerRefAlias)) {
+            if (isLiftableOuterRefColumn(col, outerRefAlias)) {
                 hasLifted = true;
                 if (col.getAlias() != null) {
                     liftedOuterRefAliases.add(col.getAlias());
@@ -3781,13 +3811,10 @@ class LateralJoinRewriter implements Mutable {
         }
         for (int j = 0; j < n; j++) {
             final QueryColumn col = cols.getQuick(j);
-            final ExpressionNode ast = col.getAst();
-            if (ast == null
-                    || (ast.type == ExpressionNode.LITERAL && col.isGenerated())
-                    || !hasOuterRefLiteral(ast, outerRefAlias)) {
+            if (!isLiftableOuterRefColumn(col, outerRefAlias)) {
                 continue;
             }
-            if (readsSiblingSelectAlias(ast, j, outerRefAlias)) {
+            if (readsSiblingSelectAlias(col.getAst(), j, outerRefAlias)) {
                 return true;
             }
         }
@@ -4099,6 +4126,13 @@ class LateralJoinRewriter implements Mutable {
             }
         }
         return false;
+    }
+
+    private boolean isLiftableOuterRefColumn(QueryColumn col, CharSequence outerRefAlias) {
+        final ExpressionNode ast = col.getAst();
+        return ast != null
+                && !(ast.type == ExpressionNode.LITERAL && col.isGenerated())
+                && hasOuterRefLiteral(ast, outerRefAlias);
     }
 
     private boolean isLocalSelectAlias(CharSequence columnName, IQueryModel jm) {
@@ -4625,15 +4659,10 @@ class LateralJoinRewriter implements Mutable {
         boolean isOuterWildcard = isWildcard(selectModel.getBottomUpColumns());
         for (int j = innerCols.size() - 1; j >= 0; j--) {
             QueryColumn col = innerCols.getQuick(j);
-            ExpressionNode ast = col.getAst();
-            if (!hasOuterRefLiteral(ast, outerRefAlias)) {
+            if (!isLiftableOuterRefColumn(col, outerRefAlias)) {
                 continue;
             }
-
-            if (ast.type == ExpressionNode.LITERAL && col.isGenerated()) {
-                continue;
-            }
-            ExpressionNode lifted = liftExpression(ast, outerRefAlias, outerRefCols, lateralAlias, branchTop, null);
+            ExpressionNode lifted = liftExpression(col.getAst(), outerRefAlias, outerRefCols, lateralAlias, branchTop, null);
 
             if (isOuterWildcard) {
                 selectModel.addBottomUpColumnIfNotExists(
@@ -7372,8 +7401,9 @@ class LateralJoinRewriter implements Mutable {
         ExpressionNode liftedJoinCriteria = null;
         if (!isAllEqualities) {
             if ((selectModel != null
-                    && isLateralOutputNullable(joinLayer, joinModel, selectModel)
-                    && hasLiftableOuterRefProjection(branchTop, outerRefAlias))
+                    && hasLiftableOuterRefProjection(branchTop, outerRefAlias)
+                    && (isLateralOutputNullable(joinLayer, joinModel, selectModel)
+                    || hasOrderByConflictWithLiftedProjection(branchTop, outerRefAlias)))
                     || hasSiblingSelectAliasConflict(branchTop, outerRefAlias)) {
                 return;
             }
