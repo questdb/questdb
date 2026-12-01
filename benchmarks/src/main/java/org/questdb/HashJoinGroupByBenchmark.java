@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -84,10 +85,12 @@ import java.util.concurrent.TimeUnit;
  *       LIKE filters a build of 500 rows over 50 daily partitions, ten rows each, for a probe of the
  *       fact table's first 10 seconds, an interval scan of about 2,800 rows),
  *       {@code BUILD_LIKE_SPARSE} (the same LIKE and probe over a build of 1,000 rows, one per daily
- *       partition) and {@code BUILD_LIKE_SPARSE_SHORT} (the same LIKE over a build of 100 such rows on a
+ *       partition), {@code BUILD_LIKE_SPARSE_SHORT} (the same LIKE over a build of 100 such rows on a
  *       LONG key, of which it keeps 34, for a probe of the fact table's first 10 rows: at least 0.125 and
  *       under 0.4 times the kept rows, the payload copy ratios of a build in rounds and of a build on the
- *       query thread, so that only a build in rounds copies the payload). {@code SYMBOL_10M_*} join
+ *       query thread, so that only a build in rounds copies the payload) and
+ *       {@code BUILD_DOUBLE_SPARSE_SHORT} (the same build and probe under a DOUBLE comparison that also
+ *       keeps 34 rows, which the JIT compiles unless {@code isJitEnabled} is false). {@code SYMBOL_10M_*} join
  *       on a SYMBOL key fsym, whose SYMBOL column holds 10,000,000 texts, one per row every half second
  *       from 2024-01-01, and 3,000 more rows over the first hour of 2024-03-01, with a dimension of
  *       1,000 of its texts: {@code SYMBOL_10M_INTERVAL_D1K} reads the March hour,
@@ -96,6 +99,8 @@ import java.util.concurrent.TimeUnit;
  *       translates the key through each worker's own cache rather than a cache that the dictionary
  *       sizes, and {@code SYMBOL_10M_FULL} every row.</li>
  *   <li>{@code isFused}: false compiles the query with the fused GROUP BY off, the plan it replaces.</li>
+ *   <li>{@code isJitEnabled}: false compiles the query with the JIT off, as {@code cairo.sql.jit.mode=off}
+ *       does, so that every filter runs interpreted.</li>
  *   <li>{@code workers}: the size of the query worker pool, and the context's worker count.</li>
  *   <li>{@code poolMode}: {@code legacy} runs the reducers on the worker threads; {@code fiber} runs
  *       them on the fibers of a fiber host pool, as the server does by default.</li>
@@ -131,6 +136,9 @@ public class HashJoinGroupByBenchmark {
     @Param({"true"})
     public boolean isFused;
 
+    @Param({"true"})
+    public boolean isJitEnabled;
+
     @Param({"5000000"})
     public long largeDimRows;
 
@@ -141,7 +149,7 @@ public class HashJoinGroupByBenchmark {
     public String poolMode;
 
     @Param({"INT_SMALL", "INT_LARGE", "LEFT", "PROBE_FILTER", "SYMBOL", "STAGED", "COUNT", "BUILD_REGEX", "BUILD_LIKE_TINY",
-            "BUILD_LIKE_SPARSE", "BUILD_LIKE_SPARSE_SHORT", "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL"})
+            "BUILD_LIKE_SPARSE", "BUILD_LIKE_SPARSE_SHORT", "BUILD_DOUBLE_SPARSE_SHORT", "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL"})
     public String shape;
 
     @Param({"8"})
@@ -317,6 +325,9 @@ public class HashJoinGroupByBenchmark {
         createTables(root);
 
         ctx.setParallelHashJoinGroupByEnabled(isFused);
+        if (!isJitEnabled) {
+            ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+        }
         factory = engine.select(sql(), ctx);
         final TextPlanSink planSink = new TextPlanSink();
         planSink.of(factory, ctx);
@@ -355,6 +366,10 @@ public class HashJoinGroupByBenchmark {
                             "WHERE f.ts IN '1970-01-01T00:00:00;10s' GROUP BY f.sym";
             case "BUILD_LIKE_SPARSE_SHORT" ->
                     "SELECT f.sym, count(*) c, sum(d.w) sw FROM fact f LEFT JOIN (SELECT * FROM dsparse100 WHERE s LIKE '%B%') d ON f.k2l = d.kl " +
+                            "WHERE f.ts IN '1970-01-01T00:00:00;36T' GROUP BY f.sym";
+            // dsparse100's w is 0.007 x for x = 1 to 100, so w < 0.2385 keeps x = 1 to 34.
+            case "BUILD_DOUBLE_SPARSE_SHORT" ->
+                    "SELECT f.sym, count(*) c, sum(d.w) sw FROM fact f LEFT JOIN (SELECT * FROM dsparse100 WHERE w < 0.2385) d ON f.k2l = d.kl " +
                             "WHERE f.ts IN '1970-01-01T00:00:00;36T' GROUP BY f.sym";
             // fsym's timestamps step by half a second, so ceil(10,000,000 / 256) = 39,063 rows end at 05:25:31.5.
             case "SYMBOL_10M_INTERVAL_D1K" -> SYMBOL_10M_GROUP_BY + " WHERE f.ts IN '2024-03-01T00' GROUP BY k";
