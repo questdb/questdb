@@ -27,6 +27,7 @@ package io.questdb.cairo.idx;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.vm.api.MemoryMA;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FindVisitor;
@@ -374,6 +375,8 @@ public final class PostingIndexUtils {
     // Eight attempts gives ample slack under heavy seal contention before the
     // function gives up and returns -1.
     private static final int SEAL_TXN_READ_ATTEMPTS = 8;
+    // scanSealedFiles() lists partition directories on the ingestion path, so it reuses one visitor per thread
+    private static final FiberLocal<SealedDirScanner> tlSealedDirScanner = new FiberLocal<>(SealedDirScanner::new);
 
     private PostingIndexUtils() {
     }
@@ -1840,8 +1843,7 @@ public final class PostingIndexUtils {
             SealedFileVisitor visitor
     ) {
         path.trimTo(pathTrimTo);
-        StringSink fileName = Misc.getThreadLocalSink();
-        ff.iterateDir(path.$(), (pUtf8NameZ, type) -> parseSealedDirEntry(pUtf8NameZ, type, fileName, columnName, postingColumnNameTxn, visitor));
+        tlSealedDirScanner.get().scan(ff, path.$(), columnName, postingColumnNameTxn, visitor);
         path.trimTo(pathTrimTo);
     }
 
@@ -2828,6 +2830,32 @@ public final class PostingIndexUtils {
                         (long) newCap * Long.BYTES,
                         MemoryTag.NATIVE_INDEX_READER);
                 efLowMaskedCapacity = newCap;
+            }
+        }
+    }
+
+    private static final class SealedDirScanner implements FindVisitor {
+        private final StringSink fileName = new StringSink();
+        private CharSequence columnName;
+        private long postingColumnNameTxn;
+        private SealedFileVisitor visitor;
+
+        @Override
+        public void onFind(long pUtf8NameZ, int type) {
+            parseSealedDirEntry(pUtf8NameZ, type, fileName, columnName, postingColumnNameTxn, visitor);
+        }
+
+        void scan(FilesFacade ff, LPSZ dir, CharSequence columnName, long postingColumnNameTxn, SealedFileVisitor visitor) {
+            // No visitor scans again from its callbacks, which would overwrite the scan in progress
+            assert this.visitor == null : "nested sealed file scan";
+            this.columnName = columnName;
+            this.postingColumnNameTxn = postingColumnNameTxn;
+            this.visitor = visitor;
+            try {
+                ff.iterateDir(dir, this);
+            } finally {
+                this.columnName = null;
+                this.visitor = null;
             }
         }
     }

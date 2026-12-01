@@ -77,6 +77,10 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
 
     @Override
     public void close() {
+        if (indexWriter != null) {
+            // The column pool outlives the write, and the sink is usually its table writer
+            indexWriter.setPartitionContext(Long.MIN_VALUE, -1L, null);
+        }
         Misc.free(indexWriter);
         upcomingTableTxn = -1L;
         super.close();

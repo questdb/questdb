@@ -138,7 +138,8 @@ public interface FrameColumn extends Closeable {
     /**
      * Posting-index hook: has the column's index writer address the seal purges it records to the partition directory
      * of {@code partitionTimestamp} and {@code partitionNameTxn}, and hand them to {@code sink} at each commit. A null
-     * sink leaves them to be dropped as the writer closes. No-op for column types that do not own an index writer.
+     * sink leaves them to be dropped as the writer closes. Scoped to the open that set it: {@link #close()} drops it.
+     * No-op for column types that do not own an index writer.
      */
     default void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionTimestamp, long partitionNameTxn) {
     }

@@ -696,6 +696,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
             execute("INSERT INTO t VALUES ('2024-01-01T00:00:01', 'a')");
             drainWalQueue();
             assertQuery("SELECT count() FROM t WHERE s = 'a'")
+                    .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .returns("count\n2\n");
@@ -723,9 +724,9 @@ public class IndexBuilderTest extends AbstractCairoTest {
             failBarrier.set(true);
             assertExceptionNoLeakCheck(reindex, -1, "could not open");
             Assert.assertFalse(failBarrier.get());
-            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
             execute(reindex);
-            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
         });
     }
 
@@ -752,7 +753,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
                 final LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), "s", columnNameTxn);
                 Assert.assertTrue(PostingIndexUtils.readSealTxnFromKeyFile(ff, keyFile) > 99);
             }
-            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
         });
     }
 
@@ -765,7 +766,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
             final File dir = partitionDir("t", "2024-01-01");
             Assert.assertTrue(new File(dir, "s.pv." + Long.MAX_VALUE).createNewFile());
             assertExceptionNoLeakCheck("REINDEX TABLE t COLUMN s LOCK EXCLUSIVE", -1, "posting index sealTxn exhausted");
-            assertQuery("SELECT count() FROM t WHERE s = 'a'").expectSize().noRandomAccess().returns("count\n1\n");
+            assertQuery("SELECT count() FROM t WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
         });
     }
 

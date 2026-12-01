@@ -413,7 +413,7 @@ public class PostingIndexResetTest extends AbstractCairoTest {
                 engine.releaseAllWriters();
                 Assert.assertEquals(6, headSealTxn(path, plen));
             }
-            assertQuery("SELECT count() c FROM x WHERE s = 'c'").noRandomAccess().expectSize().returns("c\n1\n");
+            assertQuery("SELECT count() c FROM x WHERE s = 'c'").noLeakCheck().noRandomAccess().expectSize().returns("c\n1\n");
         });
     }
 

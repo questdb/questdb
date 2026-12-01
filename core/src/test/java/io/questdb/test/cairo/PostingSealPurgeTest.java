@@ -58,6 +58,7 @@ import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.FindVisitor;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -78,6 +79,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -358,6 +360,46 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameColumnPoolReleasesClosedWriter() throws Exception {
+        // SQUASH PARTITIONS rewrites a composite partition through frame columns that the engine pools across tables,
+        // and each POSTING column hands its seal purges to the table writer. Once closed, the writer must not stay
+        // reachable through the pool.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "8K");
+        assertMemoryLeak(() -> {
+            engine.resetFrameFactory();
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01', 10_000_000L), 'k' || (x % 4), x FROM long_sequence(8_640)");
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 'k0', 0)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01T12:00:03', 10_000_000L), 'k' || (x % 4), 10_000 + x FROM long_sequence(8)");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t");
+            final long day = MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z");
+            assertTrue("fixture: the backdated rows must make 2024-01-01 composite", isComposite(token, day));
+            engine.releaseAllWriters();
+
+            final WeakReference<TableWriter> writerRef = pooledWriterRef(token);
+            execute("ALTER TABLE t SQUASH PARTITIONS");
+            drainWalQueue();
+            assertFalse("fixture: the squash must rewrite 2024-01-01", isComposite(token, day));
+            engine.releaseAllWriters();
+            assertUnreachable("the closed table writer", writerRef);
+
+            assertQuery("SELECT s, count() c, sum(v) v FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tc\tv
+                            k0\t2163\t9355532
+                            k1\t2162\t9349046
+                            k2\t2162\t9351208
+                            k3\t2162\t9353370
+                            """);
+        });
+    }
+
+    @Test
     public void testJobConstructionCreatesLogTable() throws Exception {
         assertMemoryLeak(() -> {
             if (configuration.disableColumnPurgeJob()) {
@@ -370,6 +412,49 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                 assertFalse("outstanding tasks must not be negative", outstanding < 0);
                 job.run();
             }
+        });
+    }
+
+    @Test
+    public void testNewChainListsPartitionDirectoryOncePerPostingColumn() throws Exception {
+        // A new chain starts past the sealed files its partition directory holds, which takes a listing per POSTING
+        // column. An O3 merge lists its new directory to remove the files a failed compaction swap left there, and
+        // then starts the chain without listing the directory again.
+        final AtomicReference<String> countedDir = new AtomicReference<>();
+        final AtomicInteger listings = new AtomicInteger();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public void iterateDir(LPSZ path, FindVisitor func) {
+                final String dir = countedDir.get();
+                if (dir != null && Utf8s.containsAscii(path, dir)) {
+                    listings.incrementAndGet();
+                }
+                super.iterateDir(path, func);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING, s2 SYMBOL INDEX TYPE POSTING, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01', 1_800_000_000L), 'k' || (x % 4), 'j' || (x % 3), x FROM long_sequence(48)");
+
+            countedDir.set("2024-01-02");
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 'k0', 'j0', 100)");
+            assertEquals("listings of the new partition", 2, listings.getAndSet(0));
+
+            countedDir.set("2024-01-01.");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:01', 'k1', 'j1', 200)");
+            assertEquals("listings of the directory of the O3 merge", 2, listings.getAndSet(0));
+            countedDir.set(null);
+
+            assertQuery("SELECT s, s2, count() c, sum(v) v FROM t WHERE s IN ('k0', 'k1') AND s2 IN ('j0', 'j1') ORDER BY s, s2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\ts2\tc\tv
+                            k0\tj0\t5\t220
+                            k0\tj1\t4\t88
+                            k1\tj0\t4\t108
+                            k1\tj1\t5\t276
+                            """);
         });
     }
 
@@ -1113,6 +1198,7 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                 assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(token));
             }
             assertQuery("SELECT s, count() c FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             s\tc
@@ -1356,6 +1442,7 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
 
     private void assertKeyCountsAndSums() throws Exception {
         assertQuery("SELECT s, count() c, sum(v) v FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")
+                .noLeakCheck()
                 .expectSize()
                 .returns("""
                         s\tc\tv
@@ -1422,6 +1509,7 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                     drainWalQueue();
                 }
                 assertQuery("SELECT s, count() c FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")
+                        .noLeakCheck()
                         .expectSize()
                         .returns("s\tc\nk0\t" + keyCounts[0] + "\nk1\t" + keyCounts[1] + "\nk2\t" + keyCounts[2] + "\nk3\t" + keyCounts[3] + "\n");
             });
@@ -1529,6 +1617,7 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                 assertOnlyLiveSealedFiles("2024-01-01");
             }
             assertQuery("SELECT s, count() c FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             s\tc
@@ -1563,6 +1652,30 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                         .col("c", ColumnType.INT)
                         .timestamp("ts")
         );
+    }
+
+    // Collects garbage until the referent is unreachable, then asserts that it is. A full collection, which
+    // System.gc() runs under the suite's ParallelGC, clears the weak reference of an unreachable object; the retries
+    // cover a request the JVM skipped.
+    private static void assertUnreachable(String what, WeakReference<?> ref) {
+        for (int attempt = 0; attempt < 20 && ref.get() != null; attempt++) {
+            System.gc();
+        }
+        assertNull(what + " is still reachable", ref.get());
+    }
+
+    private static boolean isComposite(TableToken token, long partitionTimestamp) {
+        try (TableReader reader = engine.getReader(token)) {
+            return reader.getGeometry().isComposite(reader.getTxFile().getPartitionIndex(partitionTimestamp));
+        }
+    }
+
+    // A weak reference to the writer the pool hands out for the table, which the next WAL apply uses; no frame of
+    // the caller keeps the writer.
+    private static WeakReference<TableWriter> pooledWriterRef(TableToken token) {
+        try (TableWriter writer = getWriter(token)) {
+            return new WeakReference<>(writer);
+        }
     }
 
     private static PostingSealPurgeTask newPostingSealPurgeTask(
@@ -2110,10 +2223,6 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         writer.commit();
     }
 
-    /**
-     * Runs an action once, when the visibility check of {@link PostingSealPurgeOperator} opens or reads the .pk. The
-     * first open of the .pk in purge() re-reads the head sealTxn; the second is the visibility check.
-     */
     private static final class RecordingPurgeSink implements PostingSealPurgeSink {
         private final LongList handedSealTxns = new LongList();
         private int callCount;
@@ -2128,6 +2237,10 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Runs an action once, when the visibility check of {@link PostingSealPurgeOperator} opens or reads the .pk. The
+     * first open of the .pk in purge() re-reads the head sealTxn; the second is the visibility check.
+     */
     private static final class VisibilityCheckFf extends TestFilesFacadeImpl {
         // at the first read past the header pages, by mapping or by pread
         static final int AT_ENTRY_READ = 1;

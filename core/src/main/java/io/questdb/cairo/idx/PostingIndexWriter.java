@@ -297,6 +297,7 @@ public class PostingIndexWriter implements IndexWriter {
     // chain.updateHeadMaxValue between flushes).
     private long maxValue;
     private long o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+    private boolean o3CtxHasNoFiles;
     private long o3CtxUpcomingTxn = -1L;
     private long packedResidualsAddr;
     private int packedResidualsCapacity;
@@ -1145,7 +1146,22 @@ public class PostingIndexWriter implements IndexWriter {
     // dropped sealTxn would race its still-pending purge. Never 0, which PostingIndexUtils.newChainSealTxn() reserves
     // for the first file of a new chain.
     private long nextSealTxn() {
-        return Math.max(1, chain.peekNextSealTxn());
+        final long nextSealTxn = Math.max(1, chain.peekNextSealTxn());
+        // The chain counts a sealTxn past its head only for a generation that a recovery dropped or that a failed
+        // seal staged and reserved (scheduleStagedOrphanPurge), and never takes it again. The purge queued for its
+        // files may have died with its process, so the files still on disk go to the purge job once more, which
+        // finds nothing to delete when the first purge ran.
+        long sealTxn = chain.getHeadSealTxn() + 1;
+        if (sealTxn < nextSealTxn && chain.hasHead() && partitionPath.size() > 0) {
+            final Path path = Path.getThreadLocal(partitionPath);
+            final int plen = path.size();
+            for (; sealTxn < nextSealTxn; sealTxn++) {
+                if (ff.exists(PostingIndexUtils.valueFileName(path.trimTo(plen), indexName, postingColumnNameTxn, sealTxn))) {
+                    scheduleOrphanPurge(sealTxn);
+                }
+            }
+        }
+        return nextSealTxn;
     }
 
     private void handOffPurges() {
@@ -1455,14 +1471,14 @@ public class PostingIndexWriter implements IndexWriter {
     public void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
         this.partitionTimestamp = partitionTimestamp;
         this.partitionNameTxn = partitionNameTxn;
-        of(path, name, columnNameTxn, false, allowFreshIfMissing);
+        of(path, name, columnNameTxn, false, allowFreshIfMissing, false);
     }
 
     public void of(Path path, CharSequence name, long columnNameTxn, boolean isInit) {
-        of(path, name, columnNameTxn, isInit, false);
+        of(path, name, columnNameTxn, isInit, false, false);
     }
 
-    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing) {
+    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing, boolean hasNoFiles) {
         // close() releases resources but does NOT flush pending add() calls,
         // so the caller must have already committed or sealed. On the
         // TableWriter path this is guaranteed by commit() in switchPartition
@@ -1478,7 +1494,8 @@ public class PostingIndexWriter implements IndexWriter {
         boolean kFdUnassigned = true;
 
         try {
-            if (isInit) {
+            // With the files of the instance just removed, nothing is left to start past: sealTxn 0
+            if (isInit && !hasNoFiles) {
                 this.sealTxn = PostingIndexUtils.newChainSealTxn(ff, path, plen, name, columnNameTxn, replacedSealTxns);
             }
             LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), name, columnNameTxn);
@@ -1623,7 +1640,7 @@ public class PostingIndexWriter implements IndexWriter {
         // o3CtxName mid-call; this method clears them after of() returns.
         long upcomingTxn = o3CtxUpcomingTxn;
         try {
-            of(p, o3CtxName, o3CtxColumnNameTxn, isInit);
+            of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, o3CtxHasNoFiles);
             if (upcomingTxn >= 0) {
                 setNextTxnAtSeal(upcomingTxn);
             }
@@ -1631,6 +1648,7 @@ public class PostingIndexWriter implements IndexWriter {
             o3CtxName.clear();
             o3CtxPartitionPath.clear();
             o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+            o3CtxHasNoFiles = false;
         }
     }
 
@@ -2109,7 +2127,7 @@ public class PostingIndexWriter implements IndexWriter {
                         .$("indexName=").$safe(indexName)
                         .$(", newSealTxn=").$(newSealTxn)
                         .$(']').$();
-                scheduleOrphanPurge(newSealTxn);
+                scheduleStagedOrphanPurge(newSealTxn);
             } else if (sealTxn != newSealTxn) {
                 // Pre-switch failure: the switch never happened, so the chain and
                 // valueMem still reference oldSealTxn. Free the staging map, unlink
@@ -2233,7 +2251,7 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     @Override
-    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
         assert !keyMem.isOpen();
         o3CtxPartitionPath.clear();
         o3CtxPartitionPath.put(path);
@@ -2241,6 +2259,7 @@ public class PostingIndexWriter implements IndexWriter {
         o3CtxName.put(name);
         o3CtxColumnNameTxn = columnNameTxn;
         o3CtxUpcomingTxn = upcomingTxn;
+        o3CtxHasNoFiles = hasNoFiles;
     }
 
     @Override
@@ -5155,12 +5174,9 @@ public class PostingIndexWriter implements IndexWriter {
                     // drain). The chain head is on the old .pv but valueMem on the
                     // staged one, so poison the writer rather than risk a later op
                     // publishing a chain entry at newSealTxn and letting the deferred
-                    // purge delete the live file. The orphan .pv.{newSealTxn} only
-                    // becomes reachable later if a freed+reopened writer REUSES
-                    // newSealTxn and publishes it live; PostingSealPurgeOperator
-                    // re-reads the .pk chain at delete time and abandons the purge
-                    // when a reader above the purge's reader window can see an entry
-                    // that names newSealTxn, so the deferral is safe past reuse.
+                    // purge delete the live file. scheduleStagedOrphanPurge reserves
+                    // newSealTxn in the .pk first, so a freed+reopened writer never
+                    // stages it again.
                     // Poison FIRST, before the LOG record and scheduleOrphanPurge (both
                     // allocate and can throw under heap pressure): a secondary failure
                     // must still leave the half-switched writer poisoned.
@@ -5169,7 +5185,7 @@ public class PostingIndexWriter implements IndexWriter {
                             .$("indexName=").$safe(indexName)
                             .$(", newSealTxn=").$(newSealTxn)
                             .$(']').$();
-                    scheduleOrphanPurge(newSealTxn);
+                    scheduleStagedOrphanPurge(newSealTxn);
                 } else {
                     // Pre-switch: no chain mutation, no mapping survives into the
                     // writer's valueMem swap -- safe to unlink the staging files
@@ -5554,11 +5570,9 @@ public class PostingIndexWriter implements IndexWriter {
                             // the poisoned state, which could append a chain entry at
                             // newSealTxn and let the deferred [0, MAX) purge delete
                             // the now-live .pv.{newSealTxn}. The remaining route --
-                            // a freed+reopened writer REUSING newSealTxn and
-                            // publishing it live -- is closed at delete time:
-                            // PostingSealPurgeOperator re-reads the .pk chain and
-                            // abandons the purge when a reader above the purge's reader
-                            // window can see an entry that names newSealTxn.
+                            // a freed+reopened writer REUSING newSealTxn -- is closed
+                            // by the reservation scheduleStagedOrphanPurge makes in
+                            // the .pk before it queues the purge.
                             // Poison FIRST, before the LOG record and scheduleOrphanPurge
                             // (both allocate and can throw under heap pressure): a secondary
                             // failure must still leave the half-switched writer poisoned.
@@ -5567,7 +5581,7 @@ public class PostingIndexWriter implements IndexWriter {
                                     .$("indexName=").$safe(indexName)
                                     .$(", newSealTxn=").$(newSealTxn)
                                     .$(']').$();
-                            scheduleOrphanPurge(newSealTxn);
+                            scheduleStagedOrphanPurge(newSealTxn);
                         } else {
                             // Not switched: nothing maps the staged files yet, so
                             // free the staging maps, unlink the staged files, and
@@ -6190,6 +6204,31 @@ public class PostingIndexWriter implements IndexWriter {
                 : new PendingSealPurge();
         entry.of(postingColumnNameTxn, orphanSealTxn, 0L, Long.MAX_VALUE, partitionTimestamp, partitionNameTxn);
         pendingPurges.add(entry);
+    }
+
+    // A failed seal staged files at stagedSealTxn, which the chain never counted. peekNextSealTxn() moves only on a
+    // publish, so without a reservation the next seal of the chain, also after a reopen, stages the same sealTxn again
+    // while the purge of these files may still be queued, and the purge job deletes the files of that seal before it
+    // publishes them. The key file counts stagedSealTxn first, durably when a seal would sync its publish. When it
+    // cannot, no purge is queued: the next seal either stages the same sealTxn over the files or, finding it reserved,
+    // queues their purge itself (nextSealTxn()).
+    private void scheduleStagedOrphanPurge(long stagedSealTxn) {
+        try {
+            if (!keyMem.isOpen()) {
+                // a failed remap of the key file closes it
+                throw CairoException.critical(0).put("posting index key file is closed");
+            }
+            chain.reserveSealTxn(keyMem, stagedSealTxn);
+            syncSealFile(keyMem);
+        } catch (Throwable th) {
+            LOG.error().$("could not reserve staged posting index sealTxn, leaving its files to the next seal [indexName=").$safe(indexName)
+                    .$(", postingColumnNameTxn=").$(postingColumnNameTxn)
+                    .$(", sealTxn=").$(stagedSealTxn)
+                    .$(", error=").$(th)
+                    .I$();
+            return;
+        }
+        scheduleOrphanPurge(stagedSealTxn);
     }
 
     /**

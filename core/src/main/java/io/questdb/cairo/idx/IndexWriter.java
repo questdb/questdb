@@ -404,8 +404,11 @@ public interface IndexWriter extends Closeable, Mutable {
      * Default is no-op: BitmapIndexWriter still uses fd-based of() in the
      * O3 path. POSTING overrides to stash these for the path-based open
      * that follows in {@link #openFromO3Context}.
+     *
+     * @param hasNoFiles true when the caller has just removed every file of the column instance from the directory:
+     *                   a new index then needs no directory listing to start past what was there
      */
-    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
     }
 
     /**
