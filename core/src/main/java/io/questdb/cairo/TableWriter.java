@@ -16195,9 +16195,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                                     .put(", rowCount=").put(srcOooBatchRowSize)
                                     .put(']');
                         }
-                        // move over read-only partitions
-                        LOG.critical()
-                                .$("o3 ignoring write on read-only partition [table=").$(tableToken)
+                        // Move over read-only partitions. A materialized view's refresh leaves the read-only
+                        // partitions out of its replace commits, but a seal sequenced after the refresh read the
+                        // view's partitions still applies before the commit, so for a view's replace commit the skip
+                        // is an expected race rather than an incident. Everything else keeps the alarm.
+                        final LogRecord log = isCommitReplaceMode() && tableToken.isMatView() ? LOG.info() : LOG.critical();
+                        log.$("o3 ignoring write on read-only partition [table=").$(tableToken)
                                 .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                                 .$(", numRows=").$(srcOooBatchRowSize)
                                 .$();

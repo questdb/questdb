@@ -34,6 +34,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
 import io.questdb.cairo.mv.MatViewRefreshJob;
@@ -200,6 +201,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
         final Rnd rnd = generateRandom(LOG);
         testMvFuzz(rnd, tableName, mvName, viewSql, mv2Name, view2Sql);
+    }
+
+    @Test
+    public void test2LevelDependencyViewParquetPartitions() throws Exception {
+        // As test2LevelDependencyView(), with partitions of both views converted to Parquet between batches, so that
+        // refreshes write into Parquet partitions and the child's refresh reads them from its parent.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final String mv2Name = testName.getMethodName() + "_mv2";
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by 1h";
+        final String view2Sql = "select min(min) as min, max(max) as max, ts from " + mvName + " sample by 2h";
+        final Rnd rnd = generateRandom(LOG);
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, true, tableName, start, start, mvName, viewSql, mv2Name, view2Sql);
     }
 
     @Test
@@ -811,6 +826,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int mins = 1 + rnd.nextInt(300);
         final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
         testMvFuzz(rnd, tableName, mvName, viewSql);
+    }
+
+    @Test
+    public void testOneViewParquetPartitions() throws Exception {
+        // As testOneView(), with view partitions converted to Parquet between batches, as a storage policy's TO PARQUET
+        // converts them, so that the refreshes of later batches write their replace commits into Parquet partitions.
+        final String tableName = testName.getMethodName();
+        final String mvName = testName.getMethodName() + "_mv";
+        final Rnd rnd = generateRandom(LOG);
+        final int mins = 1 + rnd.nextInt(300);
+        final String viewSql = "select min(c3) as min, max(c3) as max, ts from " + tableName + " sample by " + mins + "m";
+        final long start = MicrosTimestampDriver.floor("2022-02-24T17");
+        testMvFuzz(rnd, true, tableName, start, start, mvName, viewSql);
     }
 
     @Test
@@ -3214,6 +3242,38 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
     }
 
+    // Converts view partitions to Parquet, as a storage policy's TO PARQUET does: the partition nearest to hotTs,
+    // which the later batches write around, and a third of the others. Later refreshes then write their replace
+    // commits into Parquet partitions.
+    private static void convertViewPartitionsToParquet(Rnd rnd, long hotTs, String... mvNamesAndSqls) {
+        final LongList partitionTimestamps = new LongList();
+        for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
+            try (TableWriter writer = getWriter(mvNamesAndSqls[i])) {
+                final long viewHotTs = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType()).fromMicros(hotTs);
+                partitionTimestamps.clear();
+                int hotIndex = -1;
+                for (int p = 0, m = writer.getPartitionCount(); p < m; p++) {
+                    final long partitionTimestamp = writer.getTxWriter().getLogicalPartitionTimestamp(writer.getPartitionTimestamp(p));
+                    if (partitionTimestamps.size() == 0 || partitionTimestamps.getLast() != partitionTimestamp) {
+                        partitionTimestamps.add(partitionTimestamp);
+                        if (hotIndex == -1 || Math.abs(partitionTimestamp - viewHotTs) < Math.abs(partitionTimestamps.getQuick(hotIndex) - viewHotTs)) {
+                            hotIndex = partitionTimestamps.size() - 1;
+                        }
+                    }
+                }
+                for (int p = 0, m = partitionTimestamps.size(); p < m; p++) {
+                    if (p == hotIndex || rnd.nextInt(3) == 0) {
+                        final long partitionTimestamp = partitionTimestamps.getQuick(p);
+                        Assert.assertTrue(writer.convertPartitionNativeToParquet(partitionTimestamp, null, Double.NaN));
+                        LOG.info().$("converted view partition to parquet [view=").$(mvNamesAndSqls[i])
+                                .$(", partitionTs=").$(partitionTimestamp)
+                                .I$();
+                    }
+                }
+            }
+        }
+    }
+
     private static void createMatView(String viewSql, String mvName, boolean deferred) throws SqlException {
         execute("create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") + " as (" + viewSql + ") partition by DAY");
     }
@@ -4199,10 +4259,23 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         testMvFuzz(rnd, baseTableName, start, start, mvNamesAndSqls);
     }
 
+    private void testMvFuzz(Rnd rnd, String baseTableName, long start, long hotTs, String... mvNamesAndSqls) throws Exception {
+        testMvFuzz(rnd, false, baseTableName, start, hotTs, mvNamesAndSqls);
+    }
+
     // The first batch of transactions writes rows over 5 to 14 days from start. Later batches write rows
     // over up to 2 days starting within a day of hotTs, so their incremental refreshes start at various
-    // points around hotTs and revisit buckets that an earlier refresh has already written.
-    private void testMvFuzz(Rnd rnd, String baseTableName, long start, long hotTs, String... mvNamesAndSqls) throws Exception {
+    // points around hotTs and revisit buckets that an earlier refresh has already written. With
+    // isParquetConversion, each later batch first converts view partitions to Parquet, see
+    // convertViewPartitionsToParquet().
+    private void testMvFuzz(
+            Rnd rnd,
+            boolean isParquetConversion,
+            String baseTableName,
+            long start,
+            long hotTs,
+            String... mvNamesAndSqls
+    ) throws Exception {
         assertMemoryLeak(() -> {
             fuzzer.createInitialTableWal(baseTableName, timestampTypes[rnd.nextInt(10) % 2]);
 
@@ -4230,6 +4303,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     } else {
                         // Let the refresh job catch up, so that the next batch gets refreshes of its own.
                         drainWalAndMatViewQueues();
+                        if (isParquetConversion) {
+                            convertViewPartitionsToParquet(rnd, hotTs, mvNamesAndSqls);
+                        }
                         transactions = generateLaterBatch(rnd, baseTableName, hotTs);
                     }
                     baseRowsReplay.replay(transactions);

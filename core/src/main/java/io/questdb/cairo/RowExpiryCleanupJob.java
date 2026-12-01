@@ -95,6 +95,10 @@ import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
  * including any earlier physical split that shares its logical day. Expired rows there stay hidden by the read
  * filter and are reclaimed once that day ages out of the active slot.
  * <p>
+ * <b>Sealed partitions:</b> a logical partition with a read-only, remotely served or delta-active physical part is
+ * never reclaimed either: a storage policy has made it final, see {@link #isPartitionSealed}. The read filter keeps
+ * hiding its expired rows, and the policy's own drop removes it eventually.
+ * <p>
  * <b>Read-filter interaction:</b> the cleanup runs on its own execution context with the read-time row-expiry
  * filter DISABLED ({@code setExpiryReadFilterEnabled(false)}), so the survivor query expresses a scalar WHEN
  * predicate's keep set explicitly without being re-wrapped. Structural KEEP and raw window policies skip
@@ -364,11 +368,28 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
             final long activeLogicalFloor = txReader.getLogicalPartitionTimestamp(
                     reader.getPartitionTimestampByIndex(partitionCount - 1));
             long prevLogicalFloor = Numbers.LONG_NULL;
+            long sealedLogicalFloor = Numbers.LONG_NULL;
             for (int i = 0, n = partitionCount - 1; i < n; i++) {
                 final long physicalPartitionTimestamp = reader.getPartitionTimestampByIndex(i);
                 final long logicalFloor = txReader.getLogicalPartitionTimestamp(physicalPartitionTimestamp);
                 if (logicalFloor == activeLogicalFloor) {
                     continue; // an earlier split of the active logical day; leave the whole active day alone
+                }
+                if (logicalFloor == sealedLogicalFloor) {
+                    continue; // a later split of a sealed logical day
+                }
+                if (isPartitionSealed(txReader, i)) {
+                    // The REPLACE_RANGE acts on the whole logical day, and the apply would skip this part of it,
+                    // so leave the whole day alone. Drop the entry an earlier split of the day has added.
+                    sealedLogicalFloor = logicalFloor;
+                    if (logicalFloor == prevLogicalFloor) {
+                        final int last = partitionFloors.size() - 1;
+                        partitionFloors.setPos(last);
+                        partitionNextFloors.setPos(last);
+                        partitionRowCounts.setPos(last);
+                        partitionContentGenerations.setPos(last);
+                    }
+                    continue;
                 }
                 final long size = txReader.getPartitionSize(i);
                 if (size <= 0) {
@@ -997,6 +1018,20 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
 
     private void initNow() {
         sqlExecutionContext.initNow();
+    }
+
+    /**
+     * Whether the cleanup must leave the partition alone. A storage policy (Enterprise) makes a partition read-only
+     * when it seals it, and leaves it remotely served or delta-active when it evicts it. The WAL apply skips a
+     * read-only partition in a REPLACE_RANGE, so a commit over one does nothing and every sweep would write it
+     * again; a REPLACE_RANGE over a delta-active partition suspends the table; and the survivor scan of a remotely
+     * served one would read it from the object store. The read filter keeps hiding the expired rows such a
+     * partition holds.
+     */
+    private static boolean isPartitionSealed(TxReader txReader, int partitionIndex) {
+        return txReader.isPartitionReadOnly(partitionIndex)
+                || txReader.isPartitionRemotelyServed(partitionIndex)
+                || txReader.isPartitionDeltaActive(partitionIndex);
     }
 
     private static long mixPartitionGeneration(long seed, long nameTxn, long rowCount) {

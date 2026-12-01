@@ -28,6 +28,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.RowExpiryCleanupJob;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
@@ -37,6 +39,7 @@ import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
@@ -49,6 +52,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -65,16 +69,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * The sealed zone: the read-only partitions of a materialized view, which a storage policy seals in Enterprise, are
  * final. The refresh job does not recompute the buckets whose rows sit in them, a full refresh does not truncate a
- * view that has or can get one, and a backfill into one is refused.
+ * view that has or can get one, and a backfill into one is refused. The WAL apply skips them in a replace commit the
+ * same way however it batches the view's transactions, and the row expiry cleanup leaves them alone.
  * <p>
  * The tests seal a view partition the way Enterprise does: with an event in the view's WAL, whose apply sets the
  * partition's read-only flag. The engine of this class applies the event, and says that the view named by
  * {@link #sealableViewName} can get read-only partitions, see {@link CairoEngine#isMatViewSealable(TableToken)}.
- * The sequencer keeps the timestamp range and the row count of each WAL transaction, so the tests can tell which
- * buckets a refresh wrote.
+ * Two more events make a partition delta-active or remotely served, the other states Enterprise's cold storage leaves
+ * a partition in. The sequencer keeps the timestamp range and the row count of each WAL transaction, so the tests can
+ * tell which buckets a refresh wrote.
  */
 @RunWith(Parameterized.class)
 public class MatViewSealedZoneTest extends AbstractCairoTest {
+    // A WAL event type of a downstream distribution, see WalTxnType. Its payload is the timestamp of the partition
+    // that its apply makes delta-active, as Enterprise's PARTITION_DELTA_SWITCH does.
+    private static final byte DELTA_SWITCH_TXN_TYPE = 65;
     private static final String FOUR_DAYS = """
             ts\tsym\tprice
             2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -83,8 +92,12 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             2024-01-04T00:00:00.000000Z\td\t4.0
             """;
     private static final Log LOG = LogFactory.getLog(MatViewSealedZoneTest.class);
-    // A WAL event type of a downstream distribution, see WalTxnType. Its payload is the timestamp of the partition
-    // that its apply makes read-only.
+    // The log line of the WAL apply's skip of a read-only partition, at the given level, for the given table.
+    private static final String READ_ONLY_SKIP_LOG = " %s i\\.q\\.c\\.TableWriter o3 ignoring write on read-only partition \\[table=%s~";
+    // As DELTA_SWITCH_TXN_TYPE, converts the partition to Parquet and marks it as uploaded, so that it reads as
+    // remotely served, as after Enterprise's cold switch, but without the read-only flag.
+    private static final byte REMOTE_SWITCH_TXN_TYPE = 66;
+    // As DELTA_SWITCH_TXN_TYPE, makes the partition read-only, as Enterprise's PARTITION_SEAL does.
     private static final byte SEAL_TXN_TYPE = 64;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
     private static volatile String sealableViewName;
@@ -106,7 +119,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         AbstractCairoTest.engineFactory = configuration -> new CairoEngine(configuration) {
             @Override
             public WalTxnTypeHandler getWalTxnTypeHandler() {
-                return MatViewSealedZoneTest::applySeal;
+                return MatViewSealedZoneTest::applyPartitionEvent;
             }
 
             @Override
@@ -125,6 +138,42 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // wal_transactions() reports the timestamp range and the row count of a transaction only from the chunked
         // sequencer log
         setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 100);
+    }
+
+    @Test
+    public void testBackfillDroppedByLaterSealLogsCritical() throws Exception {
+        // The backfill check reads the view's applied partitions, so a seal that the view's WAL holds but has not
+        // applied lets a backfill into the sealed day through. The seal applies first, and the apply drops the
+        // backfilled row. Unlike a refresh's replace commit, that loses rows a user wrote, so it logs at CRITICAL.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            createBaseAndView();
+            execute("INSERT INTO base VALUES ('i', 9.0, '2024-01-09T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalAndMatViewQueues();
+            appendSeal("price_1h", "2024-01-03");
+            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                drainWalQueue();
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "C", "price_1h")));
+                Assert.assertEquals(0, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "I", "price_1h")));
+            } finally {
+                capture.stop();
+            }
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+        });
     }
 
     @Test
@@ -713,6 +762,273 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReplaceCommitAcrossSealedAndWritablePartitions() throws Exception {
+        // The commit replaces 2024-01-02, which is sealed, and 2024-01-03, with a row in each.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-02",
+                "2024-01-02T00:00:00",
+                "2024-01-04T00:00:00",
+                new String[]{"2024-01-02T05:00:00", "2024-01-03T05:00:00"},
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T05:00:00.000000Z\tx\t101.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\ttrue
+                        2024-01-03\tfalse
+                        2024-01-04\tfalse
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitOverSealedFirstPartition() throws Exception {
+        // The view's first partition is sealed, and the commit replaces it and 2024-01-02, with a row in each.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-01",
+                "2024-01-01T00:00:00",
+                "2024-01-03T00:00:00",
+                new String[]{"2024-01-01T05:00:00", "2024-01-02T05:00:00"},
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T05:00:00.000000Z\tx\t101.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\ttrue
+                        2024-01-02\tfalse
+                        2024-01-03\tfalse
+                        2024-01-04\tfalse
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitOverSealedLastPartition() throws Exception {
+        // The view's last partition is sealed, and the commit replaces it and 2024-01-03, with a row in each. The row
+        // the apply skips is later than every row the view keeps, and does not become the view's max timestamp.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-04",
+                "2024-01-03T00:00:00",
+                "2024-01-05T00:00:00",
+                new String[]{"2024-01-03T05:00:00", "2024-01-04T05:00:00"},
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T05:00:00.000000Z\tx\t100.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\tfalse
+                        2024-01-03\tfalse
+                        2024-01-04\ttrue
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitOverSealedTablePartitionLogsCritical() throws Exception {
+        // A table has no refresh job that keeps its read-only partitions out of a replace commit, so the apply's skip of
+        // one logs at CRITICAL, unlike for a view. The skip itself is the same.
+        assertMemoryLeak(() -> {
+            createBase();
+            insertFourDays("base");
+            drainWalQueue();
+            seal("base", "2024-01-02");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                commitReplaceRange("base", "2024-01-02T00:00:00", "2024-01-04T00:00:00", "2024-01-02T05:00:00", "2024-01-03T05:00:00");
+                drainWalQueue();
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "C", "base")));
+                Assert.assertEquals(0, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "I", "base")));
+            } finally {
+                capture.stop();
+            }
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("base")));
+            assertQuery("base ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-01-01T00:10:00.000000Z
+                    b\t2.0\t2024-01-02T00:10:00.000000Z
+                    x\t101.0\t2024-01-03T05:00:00.000000Z
+                    d\t4.0\t2024-01-04T00:10:00.000000Z
+                    """));
+        });
+    }
+
+    @Test
+    public void testReplaceCommitPastSealedLastPartition() throws Exception {
+        // The view's last partition is sealed, and the commit replaces it and adds 2024-01-05 after it, with a row in
+        // each. The new partition becomes the last one, and its row the view's max timestamp.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-04",
+                "2024-01-04T00:00:00",
+                "2024-01-06T00:00:00",
+                new String[]{"2024-01-04T05:00:00", "2024-01-05T05:00:00"},
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        2024-01-05T05:00:00.000000Z\tx\t101.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\tfalse
+                        2024-01-03\tfalse
+                        2024-01-04\ttrue
+                        2024-01-05\tfalse
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-05T05:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitWithoutRowsOverSealedFirstPartition() throws Exception {
+        // A commit without rows deletes the view's sealed first partition and 2024-01-02. Only 2024-01-02 goes, and the
+        // view's min timestamp stays in the sealed partition.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-01",
+                "2024-01-01T00:00:00",
+                "2024-01-03T00:00:00",
+                new String[0],
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\ttrue
+                        2024-01-03\tfalse
+                        2024-01-04\tfalse
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitWithoutRowsOverSealedLastPartition() throws Exception {
+        // A commit without rows deletes 2024-01-03 and the view's sealed last partition. Only 2024-01-03 goes, and the
+        // view's max timestamp stays in the sealed partition.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-04",
+                "2024-01-03T00:00:00",
+                "2024-01-05T00:00:00",
+                new String[0],
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\tfalse
+                        2024-01-04\ttrue
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testReplaceCommitWithoutRowsOverSealedPartition() throws Exception {
+        // A commit without rows deletes 2024-01-02, which is sealed, and 2024-01-03. Only 2024-01-03 goes.
+        assertMemoryLeak(() -> assertReplaceCommitOverSealedPartition(
+                "2024-01-02",
+                "2024-01-02T00:00:00",
+                "2024-01-04T00:00:00",
+                new String[0],
+                """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """,
+                """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\ttrue
+                        2024-01-04\tfalse
+                        """,
+                "2024-01-01T00:00:00",
+                "2024-01-04T00:00:00"
+        ));
+    }
+
+    @Test
+    public void testRowExpiryCleanupSkipsDeltaActivePartitions() throws Exception {
+        // A replace commit cannot apply over a delta-active partition, so a cleanup commit over one would suspend the
+        // view.
+        assertMemoryLeak(() -> assertRowExpiryCleanupSkipsMarkedPartitions(DELTA_SWITCH_TXN_TYPE, """
+                name\tnumRows\treadOnly\tisParquet\tisRemotelyServed
+                2024-01-01\t2\tfalse\tfalse\tfalse
+                2024-01-02\t2\tfalse\tfalse\tfalse
+                2024-01-03\t1\tfalse\tfalse\tfalse
+                2024-01-04\t1\tfalse\tfalse\tfalse
+                """));
+    }
+
+    @Test
+    public void testRowExpiryCleanupSkipsRemotelyServedPartitions() throws Exception {
+        // The survivor scan of a remotely served partition would read it from the object store.
+        assertMemoryLeak(() -> assertRowExpiryCleanupSkipsMarkedPartitions(REMOTE_SWITCH_TXN_TYPE, """
+                name\tnumRows\treadOnly\tisParquet\tisRemotelyServed
+                2024-01-01\t2\tfalse\ttrue\ttrue
+                2024-01-02\t2\tfalse\ttrue\ttrue
+                2024-01-03\t1\tfalse\tfalse\tfalse
+                2024-01-04\t1\tfalse\tfalse\tfalse
+                """));
+    }
+
+    @Test
+    public void testRowExpiryCleanupSkipsSealedPartitions() throws Exception {
+        // The apply would discard a cleanup commit over a sealed partition, so every sweep would write one again.
+        assertMemoryLeak(() -> assertRowExpiryCleanupSkipsMarkedPartitions(SEAL_TXN_TYPE, """
+                name\tnumRows\treadOnly\tisParquet\tisRemotelyServed
+                2024-01-01\t2\ttrue\tfalse\tfalse
+                2024-01-02\t2\ttrue\tfalse\tfalse
+                2024-01-03\t1\tfalse\tfalse\tfalse
+                2024-01-04\t1\tfalse\tfalse\tfalse
+                """));
+    }
+
+    @Test
+    public void testRowExpiryCleanupSkipsSplitPartitionWithSealedFirstPart() throws Exception {
+        assertRowExpiryCleanupSkipsSplitPartition(true);
+    }
+
+    @Test
+    public void testRowExpiryCleanupSkipsSplitPartitionWithSealedLastPart() throws Exception {
+        assertRowExpiryCleanupSkipsSplitPartition(false);
+    }
+
+    @Test
     public void testSealBetweenClipAndCommitKeepsSealedPartition() throws Exception {
         // The refresh reads the view's read-only partitions before it runs the query. A seal of 2024-01-03 that the
         // view's WAL sequences after the refresh's first commit, before the one that writes 2024-01-03, leaves the
@@ -754,6 +1070,51 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     """);
             assertViewValid("price_1h");
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+        });
+    }
+
+    @Test
+    public void testSealBetweenCoveringReplaceCommitsAppliesAlikeInOneOrManyPasses() throws Exception {
+        // A replace commit A of 2024-01-01, a seal of that day, and a replace commit B of the same day. B covers A, and
+        // the WAL apply skips a commit that a later one covers when it applies both in one pass. Across the seal it must
+        // not: A applies before the seal, and B, after it, leaves the sealed day alone, so A's row is what the day ends
+        // with. One view applies the three transactions one by one, the other in one pass, and both end the same, as a
+        // replica that batches the view's transactions apart from its primary has to.
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW stepwise AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW one_pass AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            insertFourDays("base");
+            drainWalAndMatViewQueues();
+
+            commitReplaceRange("stepwise", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T03:00:00");
+            drainWalQueue();
+            seal("stepwise", "2024-01-01");
+            commitReplaceRange("stepwise", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T04:00:00");
+            drainWalQueue();
+
+            commitReplaceRange("one_pass", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T03:00:00");
+            appendSeal("one_pass", "2024-01-01");
+            commitReplaceRange("one_pass", "2024-01-01T00:00:00", "2024-01-02T00:00:00", "2024-01-01T04:00:00");
+            drainWalQueue();
+
+            for (String view : new String[]{"stepwise", "one_pass"}) {
+                assertViewRows(view, """
+                        ts\tsym\tprice
+                        2024-01-01T03:00:00.000000Z\tx\t100.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """);
+                assertPartitions(view, """
+                        name\treadOnly
+                        2024-01-01\ttrue
+                        2024-01-02\tfalse
+                        2024-01-03\tfalse
+                        2024-01-04\tfalse
+                        """);
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(view)));
+            }
         });
     }
 
@@ -886,27 +1247,181 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         });
     }
 
-    private static void appendSeal(String viewName, long partitionTimestamp) {
-        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName(viewName))) {
-            walWriter.appendCustomEvent(SEAL_TXN_TYPE, mem -> mem.putLong(partitionTimestamp));
+    private static void appendPartitionEvent(String tableName, byte walTxnType, long partitionTimestamp) {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName(tableName))) {
+            walWriter.appendCustomEvent(walTxnType, mem -> mem.putLong(partitionTimestamp));
         }
     }
 
     // Sequences a seal of the view's partition of the given day in the view's WAL, without applying it.
     private void appendSeal(String viewName, String day) {
-        appendSeal(viewName, ts(day + "T00:00:00"));
+        appendPartitionEvent(viewName, SEAL_TXN_TYPE, ts(day + "T00:00:00"));
     }
 
-    // The engine's WalTxnTypeHandler: applies a seal by setting the read-only flag of the partition at the event's
-    // timestamp, and commits the flag with the event's seqTxn, as Enterprise's PARTITION_SEAL does.
-    private static int applySeal(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
-        Assert.assertEquals(SEAL_TXN_TYPE, walTxnType);
+    // The engine's WalTxnTypeHandler: changes the partition at the event's timestamp as the event's type says, and
+    // commits the change with the event's seqTxn, as Enterprise's partition events do.
+    private static int applyPartitionEvent(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
         final long partitionTimestamp = Unsafe.getLong(cursor.getUnknownInfo().getPayloadAddr());
         final TxWriter txWriter = writer.getTxWriter();
-        txWriter.setPartitionReadOnlyByTimestamp(partitionTimestamp, true);
+        switch (walTxnType) {
+            case SEAL_TXN_TYPE -> txWriter.setPartitionReadOnlyByTimestamp(partitionTimestamp, true);
+            case DELTA_SWITCH_TXN_TYPE -> txWriter.setPartitionDeltaActiveByTimestamp(partitionTimestamp);
+            case REMOTE_SWITCH_TXN_TYPE -> {
+                // the cold switch's flags, see TxReader.isPartitionRemotelyServed(); the local copy stays
+                Assert.assertTrue(writer.convertPartitionNativeToParquet(partitionTimestamp, null, Double.NaN));
+                txWriter.setPartitionParquetGenerated(partitionTimestamp, false);
+                txWriter.setPartitionRemoteByTimestamp(partitionTimestamp, true);
+            }
+            default -> Assert.fail("unexpected WAL event type: " + walTxnType);
+        }
         txWriter.bumpPartitionTableVersion();
         writer.commitSeqTxn(seqTxn);
         return 0;
+    }
+
+    // Applies the partition event of the given type to the table's partition of the given day.
+    private void applyPartitionEvent(String tableName, byte walTxnType, String day) {
+        appendPartitionEvent(tableName, walTxnType, ts(day + "T00:00:00"));
+        drainWalQueue();
+    }
+
+    // Seals the view's partition of sealedDay, and writes a replace commit with the given rows straight into the
+    // view's WAL, as a refresh that read the view's partitions before the seal applied does. The apply skips the
+    // sealed partition and applies the commit to the others, and logs the skip at INFO: for a view it is a race,
+    // not an incident. The view's partitions and its min and max timestamps follow the rows it keeps.
+    private void assertReplaceCommitOverSealedPartition(
+            String sealedDay,
+            String lo,
+            String hi,
+            String[] rowTimestamps,
+            String expectedRows,
+            String expectedPartitions,
+            String expectedMinTs,
+            String expectedMaxTs
+    ) throws Exception {
+        createBaseAndView();
+        seal("price_1h", sealedDay);
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            commitReplaceRange("price_1h", lo, hi, rowTimestamps);
+            drainWalQueue();
+            capture.drain();
+            Assert.assertEquals(1, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "I", "price_1h")));
+            Assert.assertEquals(0, capture.countLoggedRE(String.format(READ_ONLY_SKIP_LOG, "C", "price_1h")));
+        } finally {
+            capture.stop();
+        }
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+        assertViewRows("price_1h", expectedRows);
+        assertPartitions("price_1h", expectedPartitions);
+        try (TableReader reader = engine.getReader("price_1h")) {
+            Assert.assertEquals(ts(expectedMinTs), reader.getMinTimestamp());
+            Assert.assertEquals(ts(expectedMaxTs), reader.getMaxTimestamp());
+        }
+        assertViewValid("price_1h");
+    }
+
+    // A passthrough view with EXPIRE ROWS over rows on four days: 2024-01-01 and 2024-01-03 are partly expired,
+    // 2024-01-02 is fully expired, and 2024-01-04 is the active partition, which the cleanup never touches. The event
+    // of the given type marks 2024-01-01 and 2024-01-02, and the cleanup leaves them alone, in every sweep: it compacts
+    // only 2024-01-03, in one commit. Without the skip, each sweep writes a commit for each marked day, which the apply
+    // discards over a read-only partition and which suspends the view over a delta-active one.
+    private void assertRowExpiryCleanupSkipsMarkedPartitions(byte walTxnType, String expectedPartitions) throws Exception {
+        createBase();
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN price < 0");
+        execute("""
+                INSERT INTO base VALUES
+                ('a', -1.0, '2024-01-01T01:00:00.000000Z'), ('a', 1.0, '2024-01-01T02:00:00.000000Z'),
+                ('b', -2.0, '2024-01-02T01:00:00.000000Z'), ('b', -3.0, '2024-01-02T02:00:00.000000Z'),
+                ('c', -4.0, '2024-01-03T01:00:00.000000Z'), ('c', 3.0, '2024-01-03T02:00:00.000000Z'),
+                ('d', 4.0, '2024-01-04T01:00:00.000000Z')
+                """);
+        drainWalAndMatViewQueues();
+        applyPartitionEvent("v", walTxnType, "2024-01-01");
+        applyPartitionEvent("v", walTxnType, "2024-01-02");
+        final long viewTxns = walTxnCount("v");
+
+        runRowExpiryCleanup("v", true);
+        assertViewTxns("v", viewTxns, """
+                minTimestamp\tmaxTimestamp\trowCount
+                2024-01-03T02:00:00.000000Z\t2024-01-03T02:00:00.000000Z\t1
+                """);
+        // the next sweep finds nothing to do
+        runRowExpiryCleanup("v", false);
+        Assert.assertEquals(viewTxns + 1, walTxnCount("v"));
+
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("v")));
+        assertQuery("SELECT name, numRows, readOnly, isParquet, isRemotelyServed FROM table_partitions('v') ORDER BY name")
+                .noLeakCheck()
+                .expectSize()
+                .returns(expectedPartitions);
+        // the read filter hides the expired rows that the marked days keep
+        assertQuery("v ORDER BY ts").timestamp("ts").noLeakCheck().returns(replaceTs("""
+                sym\tprice\tts
+                a\t1.0\t2024-01-01T02:00:00.000000Z
+                c\t3.0\t2024-01-03T02:00:00.000000Z
+                d\t4.0\t2024-01-04T01:00:00.000000Z
+                """));
+    }
+
+    // A passthrough view with EXPIRE ROWS whose 2024-01-01 an out-of-order write splits into two parts, both with
+    // expired rows. With one of the parts read-only, the cleanup leaves the whole day alone, as a replace commit of
+    // the day would replace the writable part only. It compacts 2024-01-02, in one commit. The day keeps fewer rows
+    // than either part holds, so a sweep that counted only the writable part's rows would still compact it.
+    private void assertRowExpiryCleanupSkipsSplitPartition(boolean isFirstPartSealed) throws Exception {
+        // Merge-append folds a backdated write into the partition instead of splitting it.
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+        setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN price < 0");
+            // 1_320 rows a minute apart from 00:00, the first 1_149 expired
+            execute("INSERT INTO base SELECT 'a', x - 1_150, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
+            drainWalAndMatViewQueues();
+            // the out-of-order write splits 2024-01-01 at 20:01, and all its rows are expired
+            execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('c', -1.0, '2024-01-02T01:00:00.000000Z'), ('c', 1.0, '2024-01-02T02:00:00.000000Z'),
+                    ('d', 1.0, '2024-01-03T01:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            assertSplitPartitions("""
+                    minTimestamp\tnumRows\treadOnly
+                    2024-01-01T00:00:00.000000Z\t1201\tfalse
+                    2024-01-01T20:01:00.000000Z\t319\tfalse
+                    2024-01-02T01:00:00.000000Z\t2\tfalse
+                    2024-01-03T01:00:00.000000Z\t1\tfalse
+                    """);
+            final long splitPartTimestamp;
+            try (TableReader reader = engine.getReader("v")) {
+                splitPartTimestamp = reader.getPartitionTimestampByIndex(1);
+            }
+            // the second part starts right after the last row of the first one
+            Assert.assertEquals(ts("2024-01-01T20:00:00") + 1, splitPartTimestamp);
+            appendPartitionEvent("v", SEAL_TXN_TYPE, isFirstPartSealed ? ts("2024-01-01T00:00:00") : splitPartTimestamp);
+            drainWalQueue();
+            final long viewTxns = walTxnCount("v");
+
+            runRowExpiryCleanup("v", true);
+            assertViewTxns("v", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    2024-01-02T02:00:00.000000Z\t2024-01-02T02:00:00.000000Z\t1
+                    """);
+            runRowExpiryCleanup("v", false);
+            Assert.assertEquals(viewTxns + 1, walTxnCount("v"));
+            assertSplitPartitions("""
+                    minTimestamp\tnumRows\treadOnly
+                    2024-01-01T00:00:00.000000Z\t1201\t%s
+                    2024-01-01T20:01:00.000000Z\t319\t%s
+                    2024-01-02T02:00:00.000000Z\t1\tfalse
+                    2024-01-03T01:00:00.000000Z\t1\tfalse
+                    """.formatted(isFirstPartSealed, !isFirstPartSealed));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("v")));
+        });
     }
 
     private void assertFullRefreshKeepsSealedPartition(String refreshLimit) throws Exception {
@@ -951,6 +1466,14 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns(expected);
+    }
+
+    private void assertSplitPartitions(String expected) throws Exception {
+        assertQuery("SELECT minTimestamp, numRows, readOnly FROM table_partitions('v') ORDER BY minTimestamp")
+                .noLeakCheck()
+                .timestamp("minTimestamp")
+                .expectSize()
+                .returns(replaceTs(expected));
     }
 
     private void assertSqlEquals(String actual, String expected) throws Exception {
@@ -1009,6 +1532,34 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns(expected);
+    }
+
+    // Writes a replace commit of [lo, hi) with a row at each of the given timestamps straight into the table's WAL.
+    private void commitReplaceRange(String tableName, String lo, String hi, String... rowTimestamps) {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName(tableName))) {
+            final int symIndex = walWriter.getMetadata().getColumnIndex("sym");
+            final int priceIndex = walWriter.getMetadata().getColumnIndex("price");
+            for (int i = 0; i < rowTimestamps.length; i++) {
+                final TableWriter.Row row = walWriter.newRow(ts(rowTimestamps[i]));
+                row.putSym(symIndex, "x");
+                row.putDouble(priceIndex, 100.0 + i);
+                row.append();
+            }
+            walWriter.commitWithParams(ts(lo), ts(hi), WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
+    }
+
+    // Runs one row expiry cleanup sweep of the view, applies what it wrote, and asserts whether it wrote anything.
+    private static void runRowExpiryCleanup(String viewName, boolean isWorkExpected) {
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final String predicate;
+        try (TableMetadata metadata = engine.getTableMetadata(viewToken)) {
+            predicate = metadata.getExpiryPredicate();
+        }
+        try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+            Assert.assertEquals(isWorkExpected, job.cleanupTable(viewToken, predicate));
+        }
+        drainWalQueue();
     }
 
     private void assertViewValid(String viewName) throws Exception {
@@ -1072,7 +1623,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     // Seals the view's partition with the given name and timestamp through the view's WAL, and applies the seal.
     private void seal(String viewName, String partitionName, long partitionTimestamp) throws Exception {
-        appendSeal(viewName, partitionTimestamp);
+        appendPartitionEvent(viewName, SEAL_TXN_TYPE, partitionTimestamp);
         drainWalQueue();
         assertQuery("SELECT readOnly FROM table_partitions('" + viewName + "') WHERE name = '" + partitionName + "'")
                 .noLeakCheck()
