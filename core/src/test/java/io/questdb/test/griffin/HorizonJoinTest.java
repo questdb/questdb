@@ -3491,7 +3491,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     INSERT INTO pn VALUES
                         ('2024-01-01T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1.0, '1970-01-01T00:00:00.000001Z'),
                         ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', 2.0, '1970-01-01T00:00:00.000002Z'),
-                        ('2024-01-02T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', 3.0, '1970-01-01T00:00:00.000003Z')
+                        ('2024-01-02T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', 3.0, '1970-01-01T00:00:00.000003Z'),
+                        ('2500-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', 4.0, '1970-01-01T00:00:00.000004Z')
                     """);
             execute("""
                     INSERT INTO tn VALUES
@@ -3527,12 +3528,13 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             1\t3.0
                             2\t1.0
                             """);
-            // a TIMESTAMP key next to a TIMESTAMP_NS key
+            // a TIMESTAMP key next to a TIMESTAMP_NS key; pn row 4 holds an out-of-range TIMESTAMP
+            // that __timestamp_key_eq rejects without throwing ImplicitCastException
             assertQuery("SELECT t.id, avg(p.price) FROM tn AS t HORIZON JOIN pn AS p ON (t.t = p.t1 AND t.t = p.t2) " +
                     "RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("slave filter: t1=t2")
+                    .withPlanContaining("slave filter: __timestamp_key_eq(t1,t2)")
                     .returns("""
                             id\tavg
                             1\t2.0

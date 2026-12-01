@@ -10353,6 +10353,127 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinOnKeysSharingColumnMixedTimestampsOutOfRange() throws Exception {
+        // When an outer join merges two ON keys that share a column across mixed TIMESTAMP and
+        // TIMESTAMP_NS columns, the derived outer-join expression must compare them with
+        // __timestamp_key_eq so out-of-range TIMESTAMP rows fail to match and stay NULL-extended
+        // instead of throwing ImplicitCastException.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (id INT, t TIMESTAMP)");
+            execute("""
+                    INSERT INTO tn VALUES
+                        (1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '2500-01-01T00:00:00.000000Z'),
+                        (3, NULL)
+                    """);
+            execute("CREATE TABLE pn (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO pn VALUES
+                        (10, '2024-01-01T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z'),
+                        (20, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (30, '2500-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (40, '1500-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (50, NULL, NULL)
+                    """);
+            execute("CREATE TABLE tn2 (id INT, n TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO tn2 VALUES
+                        (100, '2024-01-01T00:00:00.000000000Z'),
+                        (200, NULL)
+                    """);
+
+            final String expectedLeftMaster = """
+                    id\tid1
+                    10\tnull
+                    20\t1
+                    30\tnull
+                    40\tnull
+                    50\t3
+                    """;
+            final String expectedRightSlave = """
+                    id\tid1
+                    null\t10
+                    null\t30
+                    null\t40
+                    1\t20
+                    3\t50
+                    """;
+            final String expectedFullSlave = """
+                    id\tid1
+                    null\t10
+                    null\t30
+                    null\t40
+                    1\t20
+                    2\tnull
+                    3\t50
+                    """;
+            final String expectedFullMaster = """
+                    id\tid1
+                    null\t2
+                    10\tnull
+                    20\t1
+                    30\tnull
+                    40\tnull
+                    50\t3
+                    """;
+            final String expectedCrossTableLeft = """
+                    id\tid1\tid2
+                    1\t100\t10
+                    1\t100\t20
+                    1\t200\tnull
+                    2\t100\tnull
+                    2\t200\tnull
+                    3\t100\tnull
+                    3\t200\t50
+                    """;
+
+            for (boolean fullFat : new boolean[]{false, true}) {
+                for (String on : new String[]{"p.t1 = t.t AND p.t2 = t.t", "p.t2 = t.t AND p.t1 = t.t"}) {
+                    assertQuery("SELECT p.id, t.id FROM pn AS p LEFT JOIN tn AS t ON (" + on + ") ORDER BY p.id, t.id")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("filter: __timestamp_key_eq(")
+                            .returns(expectedLeftMaster);
+                    assertQuery("SELECT t.id, p.id FROM tn AS t RIGHT JOIN pn AS p ON (" + on + ") ORDER BY t.id, p.id")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("filter: __timestamp_key_eq(")
+                            .returns(expectedRightSlave);
+                    assertQuery("SELECT t.id, p.id FROM tn AS t FULL JOIN pn AS p ON (" + on + ") ORDER BY t.id, p.id")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("filter: __timestamp_key_eq(")
+                            .returns(expectedFullSlave);
+                    assertQuery("SELECT p.id, t.id FROM pn AS p FULL JOIN tn AS t ON (" + on + ") ORDER BY p.id, t.id")
+                            .noLeakCheck()
+                            .fullFatJoins(fullFat)
+                            .withPlanContaining("filter: __timestamp_key_eq(")
+                            .returns(expectedFullMaster);
+                }
+                assertQuery("SELECT t.id, a.id, p.id FROM tn AS t CROSS JOIN tn2 AS a LEFT JOIN pn AS p ON (p.t1 = t.t AND p.t1 = a.n) ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(fullFat)
+                        .withPlanContaining("filter: __timestamp_key_eq(")
+                        .returns(expectedCrossTableLeft);
+            }
+
+            // Fused HashJoinGroupBy over a LEFT JOIN with a derived __timestamp_key_eq outer-join filter
+            assertQuery("SELECT p.id, count(t.id) FROM pn AS p LEFT JOIN tn AS t ON (p.t1 = t.t AND p.t2 = t.t) GROUP BY p.id ORDER BY p.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("__timestamp_key_eq(")
+                    .returns("""
+                            id\tcount
+                            10\t0
+                            20\t1
+                            30\t0
+                            40\t0
+                            50\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testJoinOnKeysSharingColumnMixedTypes() throws Exception {
         // s.s1 is compared with the SYMBOL m.s1 and the VARCHAR m.v, and s.st with the STRING m.st and
         // m.v. The record copier encodes the shared column once, so both key positions compare VARCHAR

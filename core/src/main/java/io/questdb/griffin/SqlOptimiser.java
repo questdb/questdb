@@ -2298,14 +2298,18 @@ public class SqlOptimiser implements Mutable {
                         // the equality would run once per entry of the hash chain of each such row. A LEFT
                         // JOIN keeps one key, because a key of two columns forgoes the specialized maps of a
                         // one-column key, and its cursor evaluates a filter on master columns once per row.
+                        final IQueryModel aModel = parent.getJoinModels().getQuick(ai);
+                        final IQueryModel bModel = parent.getJoinModels().getQuick(bi);
                         if (joinType != IQueryModel.JOIN_LEFT_OUTER
-                                && isFilterEqualToKeyMatch(parent.getJoinModels().getQuick(ai), an, parent.getJoinModels().getQuick(bi), bn)) {
+                                && isFilterEqualToKeyMatch(aModel, an, bModel, bn)) {
                             return;
                         }
                         // Outer joins match on the extra equality without dropping preserved rows. The join
                         // context keeps ao and bo as keys, and the filter push-down rewrites its nodes in
                         // place, so the outer join expression gets its own copies.
-                        ExpressionNode node = makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
+                        final ExpressionNode node = isTimestampPrecisionPair(aModel, an, bModel, bn)
+                                ? makeTimestampKeyEquality(ao, bo)
+                                : makeOperation("=", ExpressionNode.deepClone(expressionNodePool, ao), ExpressionNode.deepClone(expressionNodePool, bo));
                         contextModel.setOuterJoinExpressionClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, contextModel.getOuterJoinExpressionClause(), node));
                     }
                     // mergeContexts drops the parent of the deleted key, and a later merge rebuilds
