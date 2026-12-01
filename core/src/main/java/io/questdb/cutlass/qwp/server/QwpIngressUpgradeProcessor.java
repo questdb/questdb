@@ -25,10 +25,12 @@
 package io.questdb.cutlass.qwp.server;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
 import io.questdb.cutlass.http.HttpConnectionContext;
+import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpException;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRawSocket;
@@ -55,8 +57,11 @@ import io.questdb.std.CharSequenceLongHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 
 import java.nio.charset.StandardCharsets;
@@ -137,15 +142,19 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     // block would leave it null at the time the precomputation runs.
     private static final byte[] HTTP_HEADER_END = "\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
     // Precomputed full 400 Bad Request responses for each handshake validation
-    // error. validateHandshake returns one of the ERROR_ singletons by reference,
-    // and the reject path memcpys the matching response directly into the send
-    // buffer. Replaces a per-reject triple-allocation (reason.getBytes +
-    // Integer.toString + contentLength.getBytes) with a zero-GC lookup so
-    // probe / attack traffic does not produce GC pressure on the connect path.
+    // error and for a malformed X-QWP-Owned-By. validateHandshake returns one of
+    // the ERROR_ singletons by reference, negotiateOwnedBy passes
+    // ERROR_INVALID_OWNED_BY, and the reject path memcpys the matching response
+    // directly into the send buffer. Replaces a per-reject triple-allocation
+    // (reason.getBytes + Integer.toString + contentLength.getBytes) with a zero-GC
+    // lookup so probe / attack traffic does not produce GC pressure on the
+    // connect path.
     private static final byte[] BAD_REQUEST_RESPONSE_CONNECTION_MUST_CONTAIN_UPGRADE =
             precomputeBadRequestResponse(QwpIngressHttpProcessor.ERROR_CONNECTION_MUST_CONTAIN_UPGRADE);
     private static final byte[] BAD_REQUEST_RESPONSE_CROSS_ORIGIN_NOT_ALLOWED =
             precomputeBadRequestResponse(QwpIngressHttpProcessor.ERROR_CROSS_ORIGIN_NOT_ALLOWED);
+    private static final byte[] BAD_REQUEST_RESPONSE_INVALID_OWNED_BY =
+            precomputeBadRequestResponse(QwpIngressHttpProcessor.ERROR_INVALID_OWNED_BY);
     private static final byte[] BAD_REQUEST_RESPONSE_INVALID_SEC_WEBSOCKET_KEY =
             precomputeBadRequestResponse(QwpIngressHttpProcessor.ERROR_INVALID_SEC_WEBSOCKET_KEY);
     private static final byte[] BAD_REQUEST_RESPONSE_INVALID_UPGRADE_HEADER_VALUE =
@@ -165,6 +174,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             WebSocketFrameWriter.headerSize(BROWSER_SERVER_INFO_PAYLOAD_BYTES, false)
                     + BROWSER_SERVER_INFO_PAYLOAD_BYTES;
     private static final String ERROR_DURABLE_ACK_POLL_NOT_NEGOTIATED = "durable ACK poll was not negotiated";
+    private static final byte[] FORBIDDEN_PREFIX =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ".getBytes(StandardCharsets.US_ASCII);
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(QwpIngressUpgradeProcessor.class);
@@ -220,8 +231,13 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     private final HttpFullFatServerConfiguration httpConfiguration;
     // qwp.min.idle.ms.before.writer.release in micros; 0 disables the release.
     private final long idleWriterReleaseMicros;
+    private final boolean isBrowserTlsTerminationEnabled;
     private final int maxResponseContentLength;
-    private final boolean qwpBrowserTlsTerminationEnabled;
+    // Scratch of negotiateOwnedBy(): the X-QWP-Owned-By echo of the 101 response, the owner, and the owner
+    // as UTF-8.
+    private final Utf8StringSink ownedByEchoSink = new Utf8StringSink();
+    private final StringSink ownedBySink = new StringSink();
+    private final Utf8StringSink ownedByUtf8Sink = new Utf8StringSink();
     private final int recvBufferSize;
 
     public QwpIngressUpgradeProcessor(CairoEngine engine, HttpFullFatServerConfiguration httpConfiguration) {
@@ -232,7 +248,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         final LineHttpProcessorConfiguration lineConfiguration = httpConfiguration.getLineHttpProcessorConfiguration();
         this.clock = lineConfiguration.getMicrosecondClock();
         this.idleWriterReleaseMicros = lineConfiguration.getQwpMinIdleMsBeforeWriterRelease() * 1000L;
-        this.qwpBrowserTlsTerminationEnabled = httpConfiguration.isQwpBrowserTlsTerminationEnabled();
+        this.isBrowserTlsTerminationEnabled = httpConfiguration.isBrowserTlsTerminationEnabled();
         this.recvBufferSize = httpConfiguration.getRecvBufferSize();
         // Advertise the effective batch cap, not the QWP protocol ceiling. The
         // HTTP recv buffer is the actual binding constraint on inbound
@@ -272,38 +288,10 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // Slow path: arbitrary reason text (tests, future callers). Builds the
         // response with the customary getBytes / Integer.toString allocations.
         byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
-        String contentLength = String.valueOf(reasonBytes.length);
-        byte[] contentLengthBytes = contentLength.getBytes(StandardCharsets.US_ASCII);
-
-        int requiredSize = badRequestResponseSize(reasonBytes.length);
-
-        if (requiredSize > bufferSize) {
+        if (badRequestResponseSize(reasonBytes.length) > bufferSize) {
             return -1;
         }
-
-        int offset = 0;
-
-        // Write prefix
-        for (byte b : BAD_REQUEST_PREFIX) {
-            Unsafe.putByte(buffer + offset++, b);
-        }
-
-        // Write content length
-        for (byte b : contentLengthBytes) {
-            Unsafe.putByte(buffer + offset++, b);
-        }
-
-        // Write header end
-        for (byte b : HTTP_HEADER_END) {
-            Unsafe.putByte(buffer + offset++, b);
-        }
-
-        // Write body
-        for (byte b : reasonBytes) {
-            Unsafe.putByte(buffer + offset++, b);
-        }
-
-        return offset;
+        return writeTextResponse(buffer, BAD_REQUEST_PREFIX, reasonBytes);
     }
 
     /**
@@ -379,13 +367,20 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     @Override
     public boolean isBrowserCredentialAccepted(HttpConnectionContext context) {
         final HttpRequestHeader requestHeader = context.getRequestHeader();
-        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_ORIGIN))
+        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(HttpConstants.HEADER_ORIGIN))
                 && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
     }
 
     @Override
     public boolean isCrossOriginBrowserUpgrade(HttpConnectionContext context) {
         return QwpIngressHttpProcessor.isCrossOrigin(context.getRequestHeader(), isSecureConnection(context));
+    }
+
+    @Override
+    public boolean isCrossSiteRequestAccepted() {
+        // validateHandshake() admits browser origins by the QWP policy, which
+        // includes the origins listed in qwp.browser.allowed.origins
+        return true;
     }
 
     @Override
@@ -466,30 +461,20 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         byte role = engine.getQwpServerInfoProvider().role();
         byte[] roleBytes = QwpEgressMsgKind.roleNameBytes(role);
         if (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP) {
-            int rejectSize = QwpIngressHttpProcessor.misdirectedRequestWithRoleSize(roleBytes, sessionCookieValueBytes);
-            if (rejectSize > bufferSize) {
-                throw responseDoesNotFitSendBuffer(context.getFd(), "421 ingress role-reject response", bufferSize, rejectSize);
-            }
-            int rejectBytes = QwpIngressHttpProcessor.writeMisdirectedRequestWithRole(
-                    bufferAddr,
-                    bufferSize,
-                    roleBytes,
-                    sessionCookieValueBytes
-            );
-            if (rejectBytes <= 0) {
-                throw responseDoesNotFitSendBuffer(context.getFd(), "421 ingress role-reject response", bufferSize, rejectSize);
-            }
-            // Same deferral rationale as the 400 / 426 paths above: a small
-            // send-fragmentation cap would otherwise drop the second-fragment
-            // send of the 421 body and disconnect the client before it could
-            // see the X-QuestDB-Role header that tells it where to retry.
-            stageReject(context, rejectBytes);
-            LOG.info().$("ingress upgrade rejected by role [fd=").$(context.getFd())
-                    .$(", role=").$(QwpEgressMsgKind.roleName(role)).I$();
+            stageRoleReject(context, bufferAddr, bufferSize, role, sessionCookieValueBytes);
             return;
         }
 
         HttpRequestHeader requestHeader = context.getRequestHeader();
+
+        // Before sizing the 101 response, which echoes the owner. A client that
+        // asked for an owner and got no echo landed on a server that ignored the
+        // request, so it must not count on its tables getting that owner.
+        if (!negotiateOwnedBy(context, requestHeader, bufferAddr, bufferSize, sessionCookieValueBytes)) {
+            return;
+        }
+        final Utf8Sequence ownedByEcho = ownedByEchoSink.size() > 0 ? ownedByEchoSink : null;
+
         Utf8Sequence wsKey = QwpIngressHttpProcessor.getWebSocketKey(requestHeader);
 
         // Read QWP version negotiation headers
@@ -560,7 +545,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         int requiredHandshakeSize = QwpIngressHttpProcessor.responseSize(
                 acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
                 effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
-                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected);
+                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho);
         if (browserServerInfoRequested) {
             requiredHandshakeSize += BROWSER_SERVER_INFO_WS_FRAME_BYTES;
         }
@@ -591,7 +576,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         int bytesWritten = QwpIngressHttpProcessor.writeResponse(
                 bufferAddr, acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
                 effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
-                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected);
+                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho);
         if (bytesWritten <= 0) {
             throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
         }
@@ -858,6 +843,20 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
     @Override
     public void resumeSend(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+        try {
+            resumeSend0(context);
+        } catch (PeerDisconnectedException | PeerIsSlowToReadException | ServerDisconnectException e) {
+            throw e;
+        } catch (Throwable e) {
+            // As in resumeRecv: an unexpected error disconnects, and onConnectionClosed frees the connection's
+            // writers. Escaping, it would leave them checked out. The send path reaches the frame loop through
+            // drainBufferedFrames, so a failed batch commit can throw here.
+            LOG.error().$("WebSocket send error [fd=").$(context.getFd()).$(", error=").$(e).I$();
+            throw ServerDisconnectException.INSTANCE;
+        }
+    }
+
+    private void resumeSend0(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         RejectFlushTracker rejectTracker = REJECT_FLUSH.get(context);
         if (rejectTracker != null && rejectTracker.pendingBytes > 0) {
             // Residual bytes of a 4xx upgrade reject were parked mid-write.
@@ -886,6 +885,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         }
 
         boolean wasAwaitingCloseEcho = state.isAwaitingCloseEcho();
+        // The continuations below finish only what the send buffer holds.
+        finishStagedFrame(context, state);
         switch (state.getSendState()) {
             case QwpIngressProcessorState.SEND_STATE_READY -> {
             }
@@ -1009,10 +1010,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     }
 
     private static int badRequestResponseSize(int reasonByteCount) {
-        return BAD_REQUEST_PREFIX.length
-                + Integer.toString(reasonByteCount).length()
-                + HTTP_HEADER_END.length
-                + reasonByteCount;
+        return textResponseSize(BAD_REQUEST_PREFIX, reasonByteCount);
     }
 
     private static void finalizeHandshake(HttpConnectionContext context, QwpIngressProcessorState state) {
@@ -1023,6 +1021,41 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // Switch to WebSocket protocol -- the framework now routes recvs to
         // resumeRecv (frame parser) instead of HTTP request parsing.
         context.switchProtocol();
+    }
+
+    /**
+     * Finishes a staged frame whose send blocked: first the part the send buffer holds, then
+     * the staged rest. Must run before anything else goes out, so that nothing interleaves
+     * with the frame.
+     */
+    private static void finishStagedFrame(HttpConnectionContext context, QwpIngressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (state.hasStagedFrame()) {
+            context.resumeResponseSend();
+            sendStagedFrame(context, state);
+        }
+    }
+
+    /**
+     * Returns the address to write a server frame of {@code frameSize} bytes to: the send
+     * buffer, or, when the frame does not fit it, the connection's staging memory. An ack
+     * names every table it covers, so it can outgrow a lowered {@code http.send.buffer.size}.
+     */
+    private static long reserveFrame(HttpConnectionContext context, QwpIngressProcessorState state, int frameSize)
+            throws PeerDisconnectedException {
+        final HttpRawSocket rawSocket = context.getRawResponseSocket();
+        if (frameSize <= rawSocket.getBufferSize()) {
+            return rawSocket.getBufferAddress();
+        }
+        try {
+            return state.stageFrame(frameSize);
+        } catch (CairoException e) {
+            LOG.critical().$("cannot stage response frame larger than send buffer [fd=").$(context.getFd())
+                    .$(", frameSize=").$(frameSize)
+                    .$(", bufferSize=").$(rawSocket.getBufferSize())
+                    .$(", error=").$((Throwable) e).I$();
+            throw PeerDisconnectedException.INSTANCE;
+        }
     }
 
     /**
@@ -1058,11 +1091,12 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         return result;
     }
 
-    // Reference-identity switch on the singleton ERROR_ String constants
-    // returned by QwpWebSocketHttpProcessor.validateHandshake. Returns the
-    // pre-built 400 response for known errors, null for arbitrary text. The
-    // returned byte[] is shared and read-only -- copy bytes into the response
-    // buffer, do not mutate.
+    // Returns the pre-built 400 response for an ERROR_ constant that
+    // QwpIngressHttpProcessor.validateHandshake returns, or for
+    // ERROR_INVALID_OWNED_BY of negotiateOwnedBy, and null for any other text.
+    // The switch matches by String equality, not by reference. The returned
+    // byte[] is shared and read-only -- copy bytes into the response buffer,
+    // do not mutate.
     private static byte[] precomputedBadRequestResponse(String validationError) {
         if (validationError == null) {
             return null;
@@ -1072,6 +1106,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     BAD_REQUEST_RESPONSE_CONNECTION_MUST_CONTAIN_UPGRADE;
             case QwpIngressHttpProcessor.ERROR_CROSS_ORIGIN_NOT_ALLOWED ->
                     BAD_REQUEST_RESPONSE_CROSS_ORIGIN_NOT_ALLOWED;
+            case QwpIngressHttpProcessor.ERROR_INVALID_OWNED_BY -> BAD_REQUEST_RESPONSE_INVALID_OWNED_BY;
             case QwpIngressHttpProcessor.ERROR_INVALID_SEC_WEBSOCKET_KEY ->
                     BAD_REQUEST_RESPONSE_INVALID_SEC_WEBSOCKET_KEY;
             case QwpIngressHttpProcessor.ERROR_INVALID_UPGRADE_HEADER_VALUE ->
@@ -1123,6 +1158,46 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         return null;
     }
 
+    /**
+     * Sends the frame of {@code frameSize} bytes written to the address {@link #reserveFrame}
+     * returned: whole from the send buffer, or in pieces when reserveFrame staged it.
+     */
+    private static void sendFrame(HttpConnectionContext context, QwpIngressProcessorState state, int frameSize)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (state.hasStagedFrame()) {
+            sendStagedFrame(context, state);
+        } else {
+            context.getRawResponseSocket().send(frameSize);
+        }
+    }
+
+    /**
+     * Copies the staged frame to the send buffer and sends it, one buffer at a time. When a
+     * send blocks, the send buffer keeps the unsent part of its piece, the rest stays staged,
+     * and the caller parks the send state; {@link #finishStagedFrame} resumes from there.
+     */
+    private static void sendStagedFrame(HttpConnectionContext context, QwpIngressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        final HttpRawSocket rawSocket = context.getRawResponseSocket();
+        while (state.hasStagedFrame()) {
+            final int count = Math.min(rawSocket.getBufferSize(), state.getStagedFrameRemaining());
+            Vect.memcpy(rawSocket.getBufferAddress(), state.getStagedFrameCopyAddress(), count);
+            state.onStagedFrameCopied(count);
+            rawSocket.send(count);
+        }
+    }
+
+    // Stages a 403 Forbidden upgrade rejection with reason as its body. Allocates, which only a rejected upgrade
+    // pays for.
+    private static void stageForbiddenReject(HttpConnectionContext context, long bufferAddr, int bufferSize, String reason) {
+        final byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
+        final int requiredSize = textResponseSize(FORBIDDEN_PREFIX, reasonBytes.length);
+        if (requiredSize > bufferSize) {
+            throw responseDoesNotFitSendBuffer(context.getFd(), "403 forbidden response", bufferSize, requiredSize);
+        }
+        stageReject(context, writeTextResponse(bufferAddr, FORBIDDEN_PREFIX, reasonBytes));
+    }
+
     private static void stageReject(HttpConnectionContext context, int bytesWritten) {
         RejectFlushTracker tracker = REJECT_FLUSH.get(context);
         if (tracker == null) {
@@ -1130,6 +1205,64 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             REJECT_FLUSH.set(context, tracker);
         }
         tracker.pendingBytes = bytesWritten;
+    }
+
+    // Stages a 421 Misdirected Request upgrade rejection that names the node's role in X-QuestDB-Role, which a
+    // client takes for a node that does not accept writes for now: it walks on to the next endpoint and retries.
+    private static void stageRoleReject(
+            HttpConnectionContext context,
+            long bufferAddr,
+            int bufferSize,
+            byte role,
+            byte[] sessionCookieValueBytes
+    ) {
+        final byte[] roleBytes = QwpEgressMsgKind.roleNameBytes(role);
+        final int rejectSize = QwpIngressHttpProcessor.misdirectedRequestWithRoleSize(roleBytes, sessionCookieValueBytes);
+        if (rejectSize > bufferSize) {
+            throw responseDoesNotFitSendBuffer(context.getFd(), "421 ingress role-reject response", bufferSize, rejectSize);
+        }
+        final int rejectBytes = QwpIngressHttpProcessor.writeMisdirectedRequestWithRole(
+                bufferAddr,
+                bufferSize,
+                roleBytes,
+                sessionCookieValueBytes
+        );
+        if (rejectBytes <= 0) {
+            throw responseDoesNotFitSendBuffer(context.getFd(), "421 ingress role-reject response", bufferSize, rejectSize);
+        }
+        // Same deferral rationale as the 400 / 426 paths: a small
+        // send-fragmentation cap would otherwise drop the second-fragment
+        // send of the 421 body and disconnect the client before it could
+        // see the X-QuestDB-Role header that tells it where to retry.
+        stageReject(context, rejectBytes);
+        LOG.info().$("ingress upgrade rejected by role [fd=").$(context.getFd())
+                .$(", role=").$(QwpEgressMsgKind.roleName(role)).I$();
+    }
+
+    private static int textResponseSize(byte[] prefix, int reasonByteCount) {
+        return prefix.length
+                + Integer.toString(reasonByteCount).length()
+                + HTTP_HEADER_END.length
+                + reasonByteCount;
+    }
+
+    // Writes prefix, a status line and headers ending with an open Content-Length header, then the length
+    // and the body. The caller checks that the response fits, see textResponseSize().
+    private static int writeTextResponse(long buffer, byte[] prefix, byte[] reasonBytes) {
+        int offset = 0;
+        for (byte b : prefix) {
+            Unsafe.putByte(buffer + offset++, b);
+        }
+        for (byte b : Integer.toString(reasonBytes.length).getBytes(StandardCharsets.US_ASCII)) {
+            Unsafe.putByte(buffer + offset++, b);
+        }
+        for (byte b : HTTP_HEADER_END) {
+            Unsafe.putByte(buffer + offset++, b);
+        }
+        for (byte b : reasonBytes) {
+            Unsafe.putByte(buffer + offset++, b);
+        }
+        return offset;
     }
 
     /**
@@ -1284,6 +1417,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
     private void drainPendingResponse(HttpConnectionContext context, QwpIngressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException {
+        // The branches below finish only what the send buffer holds.
+        finishStagedFrame(context, state);
         switch (state.getSendState()) {
             case QwpIngressProcessorState.SEND_STATE_READY -> {
             }
@@ -1673,8 +1808,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         byte responseStatus = STATUS_OK;
         String errorMessage = null;
         boolean roleChangeClose = false;
-        // The sequence an error response names: this frame, except when a commit
-        // batch is lost and the client must replay it from its first frame.
+        // The sequence an error response names: this frame, except when the batch itself
+        // fails and the client must replay it from an earlier frame.
         long responseSeq = seq;
 
         boolean deferCommit = false;
@@ -1701,75 +1836,63 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
             boolean isNormalPath = true;
             if (isBatchPending) {
-                final long batchFirstSeq = state.getFirstCommitBatchSequence();
-                // Set when the batch's own commit fails: the client replays from its first frame.
-                boolean isBatchCommitFailed = false;
-                if (state.isOk() && state.isPreparedMessageJoinableToCommitBatch()) {
+                if (state.joinCommitBatch(seq)) {
                     isNormalPath = false;
-                    state.processPreparedJoiningMessage();
-                    if (state.isOk()) {
-                        if (state.addToCommitBatch(seq)) {
-                            isBatched = true;
-                        } else {
-                            // The frame appended fine but the batch's rows are no longer
-                            // what its writer holds: nothing of the batch may be acked.
-                            LOG.error().$("WebSocket commit batch lost after a joining frame [fd=").$(context.getFd())
-                                    .$(", firstSeq=").$(batchFirstSeq)
-                                    .$(", seq=").$(seq).I$();
-                            responseStatus = STATUS_INTERNAL_ERROR;
-                            errorMessage = "commit batch lost";
-                            state.abandonCommitBatch();
-                        }
-                    }
-                } else if (state.isOk()) {
-                    // A boundary: commit the batch before this frame touches the engine,
-                    // then process the frame the normal way. If the commit fails, the
-                    // frame is not processed: the finally's clear() discards it and the
-                    // client replays it with the batch.
-                    isBatchCommitFailed = !state.commitBatch();
-                    isNormalPath = !isBatchCommitFailed;
-                }
-                if (!isBatchCommitFailed && !state.isOk() && state.isCommitBatchPending()) {
-                    // This frame failed with the batch still pending: refused by the live
-                    // gate, malformed, or failed while joining (the appender cancelled its
-                    // block). Commit the batch if it is intact, then answer this frame as
-                    // it would be answered without a batch; otherwise the batch is lost.
-                    isNormalPath = false;
+                    isBatched = true;
+                } else {
+                    // The frame failed or cannot join, and joinCommitBatch rewound its rows.
+                    final boolean isFrameFailed = !state.isOk();
                     final byte frameStatus = responseStatusOf(state);
-                    final String frameError = state.getErrorText();
+                    // Read only for a failed frame: a frame that only cannot join has no error.
+                    final String frameError = isFrameFailed ? state.getErrorText() : null;
                     final boolean isFrameRoleChangeClose = state.isRoleChangeClosePending();
-                    if (state.isCommitBatchIntact()) {
-                        state.clearErrorForBatchSalvage();
-                        isBatchCommitFailed = !state.commitBatch();
-                        if (!isBatchCommitFailed) {
-                            // The watermark is past the batch; this frame gets its own answer.
-                            roleChangeClose = isFrameRoleChangeClose;
-                            errorMessage = frameError;
-                            responseStatus = frameStatus;
-                        }
-                    } else {
-                        // This frame's failure left the batch not intact. Strike this frame,
-                        // retriably: the client replays from its acked watermark, below the
-                        // batch, and the replay normally finds the batch intact and then
-                        // answers this frame with its own status.
+                    if (!state.isCommitBatchIntact()) {
+                        // The frame's failure or its rewind left the writers in doubt, so the
+                        // batch cannot commit. NACK this frame, retriably: the watermark stays
+                        // below the batch, the client replays it, and a failure that recurs
+                        // strikes this frame in the client's poison detector, not the batch's
+                        // first frame.
+                        assert isFrameFailed : "a frame that left the table cache distressed has not failed";
+                        isNormalPath = false;
                         LOG.error().$("WebSocket commit batch lost with a failed frame [fd=").$(context.getFd())
-                                .$(", firstSeq=").$(batchFirstSeq)
+                                .$(", firstSeq=").$(state.getFirstCommitBatchSequence())
                                 .$(", failedSeq=").$(seq)
                                 .$(", error=").$safe(frameError).I$();
                         roleChangeClose = isFrameRoleChangeClose;
                         errorMessage = frameError;
                         responseStatus = STATUS_INTERNAL_ERROR;
                         state.abandonCommitBatch();
+                    } else {
+                        // A boundary: commit the batch before this frame goes on, so that the
+                        // frame is answered as it would be without a batch. If the commit
+                        // fails, the frame is not processed: the finally's clear() discards
+                        // it and the client replays it behind the batch's failed frame.
+                        if (isFrameFailed) {
+                            state.clearFrameErrorForBatchCommit();
+                        }
+                        if (!state.commitBatch()) {
+                            isNormalPath = false;
+                            roleChangeClose = state.isRoleChangeClosePending();
+                            errorMessage = state.getErrorText();
+                            responseStatus = responseStatusOf(state);
+                            responseSeq = state.getCommitBatchFailureSequence();
+                            logCommitBatchFailed(context, state.getFirstCommitBatchSequence(), seq, errorMessage);
+                            state.abandonCommitBatch();
+                        } else if (isFrameFailed) {
+                            // The watermark is past the batch; this frame gets its own answer.
+                            isNormalPath = false;
+                            roleChangeClose = isFrameRoleChangeClose;
+                            errorMessage = frameError;
+                            responseStatus = frameStatus;
+                        }
                     }
                 }
-                if (isBatchCommitFailed) {
-                    roleChangeClose = state.isRoleChangeClosePending();
-                    errorMessage = state.getErrorText();
-                    responseStatus = responseStatusOf(state);
-                    responseSeq = batchFirstSeq;
-                    logCommitBatchFailed(context, batchFirstSeq, seq, errorMessage);
-                    state.abandonCommitBatch();
-                }
+            }
+
+            if (isNormalPath && state.isOk() && !deferCommit && state.joinCommitBatch(seq)) {
+                // No batch was pending: this frame opened one.
+                isNormalPath = false;
+                isBatched = true;
             }
 
             if (isNormalPath) {
@@ -1786,11 +1909,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     // a frame commits through commit(), which clears the rowless
                     // marker, and never opens a commit batch.
                     closesDeferredGroup = state.hasUncommittedDeferredRows() || state.hasWithheldRowlessDeferredFrame();
-                    if (!closesDeferredGroup && state.tryOpenCommitBatch(seq)) {
-                        isBatched = true;
-                    } else {
-                        state.commit();
-                    }
+                    state.commit();
                 }
                 if (state.isOk() && deferCommit) {
                     // Capture BEFORE the refresh below, for the same reason the
@@ -1930,10 +2049,19 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
      * Commits the pending commit batch outside {@link #handleBinaryMessage}'s frame
      * processing (see the commit batch fields of {@link QwpIngressProcessorState} for
      * where) and sends the failure response itself. On success the watermark is past
-     * the batch. On failure the batch's rows are rolled back, the watermark is pinned below its
-     * first frame, and the failure goes out against that frame (the frame the client
-     * replays first, so a deterministic failure keeps striking it), or as the
-     * role-change close; returns false.
+     * the batch. On failure the tables that did not commit are rolled back, the
+     * watermark is pinned below the failed table's first frame, and the failure goes out
+     * against that frame (the frame the client replays first, so a deterministic
+     * failure keeps striking it), or as the role-change close; returns false.
+     * <p>
+     * A failed batch may leave prepared WAL writers (WalWriter.prepareCommit). None of
+     * its exits frees them under the role-switch lock, and every exit frees them: a
+     * failure return abandons the batch here, which distresses the table cache, and the
+     * clear() below discards every writer. An unexpected throw out of commitBatch()
+     * unwinds processWebSocketFrames, whose finally abandons the batch, and reaches the
+     * catch-all of resumeRecv or resumeSend, which disconnects; onConnectionClosed then
+     * clears the state. handleBinaryMessage's boundary commit abandons in its catch and
+     * clears in its finally.
      */
     private boolean commitPendingBatch(HttpConnectionContext context, QwpIngressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
@@ -1941,17 +2069,18 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         if (state.commitBatch()) {
             return true;
         }
+        final long failedSeq = state.getCommitBatchFailureSequence();
         final boolean isRoleChangeClose = state.isRoleChangeClosePending();
         final String errorMessage = state.getErrorText();
         final byte status = responseStatusOf(state);
-        logCommitBatchFailed(context, firstSeq, firstSeq, errorMessage);
+        logCommitBatchFailed(context, firstSeq, failedSeq, errorMessage);
         state.abandonCommitBatch();
-        // Rolls the batch's rows back and frees the distressed cache.
+        // Rolls back the tables the batch did not commit and frees the distressed cache.
         state.clear();
         if (isRoleChangeClose) {
             roleChangeCloseWithUploadGrace(context, state, errorMessage);
         } else {
-            rejectFrame(context, state, firstSeq, status, errorMessage);
+            rejectFrame(context, state, failedSeq, status, errorMessage);
         }
         return false;
     }
@@ -2411,7 +2540,67 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     }
 
     private boolean isSecureConnection(HttpConnectionContext context) {
-        return context.getSocket().isTlsSessionStarted() || qwpBrowserTlsTerminationEnabled;
+        return context.getSocket().isTlsSessionStarted() || isBrowserTlsTerminationEnabled;
+    }
+
+    /**
+     * Names the owner of the tables and columns this connection auto-creates, when the upgrade request
+     * asks for one, see {@link QwpIngressHttpProcessor#decodeOwnedBy} and
+     * {@link SecurityContext#setAutoCreateOwner}. Checking the owner now lets a client that may not name it
+     * fail at connect instead of at the first table it creates: a malformed name answers 400 Bad Request, and
+     * a refused one 403 Forbidden, also when this server cannot set an owner at all. A refusal holds on every
+     * node a client may walk to, and a client walking several endpoints takes a 403, unlike a 400, for an
+     * answer that holds across the cluster, not for a node still failing over.
+     * <p>
+     * A read-only refusal is the exception: it comes from a node that a demote in place turned read-only after
+     * the role check of {@link #onHeadersReady}, and it holds only until a primary is back. It answers the 421
+     * that the role check now gives, which sends the client on to the next endpoint, as it does a client that
+     * names no owner, whose first write gets the role-change close.
+     *
+     * @return false when the upgrade was rejected, with the reject response staged; otherwise
+     * {@link #ownedByEchoSink} holds the {@code X-QWP-Owned-By} echo, empty when the request named no owner
+     */
+    private boolean negotiateOwnedBy(
+            HttpConnectionContext context,
+            HttpRequestHeader requestHeader,
+            long bufferAddr,
+            int bufferSize,
+            byte[] sessionCookieValueBytes
+    ) {
+        ownedByEchoSink.clear();
+        if (!QwpIngressHttpProcessor.decodeOwnedBy(requestHeader, ownedByUtf8Sink, ownedBySink)) {
+            LOG.error().$("WebSocket upgrade names a malformed owner [fd=").$(context.getFd()).I$();
+            // a precomputed response, so a malformed owner allocates nothing
+            final int bytesWritten = writeBadRequestResponse(bufferAddr, bufferSize, QwpIngressHttpProcessor.ERROR_INVALID_OWNED_BY);
+            if (bytesWritten < 0) {
+                throw responseDoesNotFitSendBuffer(context.getFd(), "400 bad request response", bufferSize, BAD_REQUEST_RESPONSE_INVALID_OWNED_BY.length);
+            }
+            stageReject(context, bytesWritten);
+            return false;
+        }
+        if (ownedBySink.length() == 0) {
+            return true;
+        }
+        try {
+            context.getSecurityContext().setAutoCreateOwner(ownedBySink);
+        } catch (CairoException e) {
+            if (e.isReadOnlyAccessRefusal()) {
+                // The security context turned replica-side after the role check: the node is read-only now.
+                stageRoleReject(context, bufferAddr, bufferSize, QwpEgressMsgKind.ROLE_REPLICA, sessionCookieValueBytes);
+                return false;
+            }
+            LOG.error().$("WebSocket upgrade owner refused [fd=").$(context.getFd())
+                    .$(", owner=").$safe(ownedBySink)
+                    .$(", error=").$safe(e.getFlyweightMessage())
+                    .I$();
+            stageForbiddenReject(context, bufferAddr, bufferSize, "owned_by refused: " + e.getFlyweightMessage());
+            return false;
+        }
+        QwpIngressHttpProcessor.encodeOwnedBy(ownedByUtf8Sink, ownedByEchoSink);
+        LOG.info().$("WebSocket connection names the owner of the tables and columns it auto-creates [fd=").$(context.getFd())
+                .$(", owner=").$safe(ownedBySink)
+                .I$();
+        return true;
     }
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
@@ -2921,30 +3110,19 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             throws PeerDisconnectedException, PeerIsSlowToReadException {
         assert state.isSendReady() : "trySendAck called in wrong state";
 
-        HttpRawSocket rawSocket = context.getRawResponseSocket();
-        long bufferAddr = rawSocket.getBufferAddress();
-        int bufferSize = rawSocket.getBufferSize();
-
         int payloadLen = state.computeAckPayloadSize();
         int frameSize = WebSocketFrameWriter.headerSize(payloadLen, false) + payloadLen;
-
-        if (frameSize > bufferSize) {
-            // Buffer capacity too small for even a single ACK frame
-            LOG.critical().$("Buffer too small for ACK response [fd=").$(context.getFd())
-                    .$(", required=").$(frameSize)
-                    .$(", bufferSize=").$(bufferSize).I$();
-            throw PeerDisconnectedException.INSTANCE;
-        }
+        long frameAddr = reserveFrame(context, state, frameSize);
 
         long sequence = state.getHighestProcessedSequence();
-        int headerLen = WebSocketFrameWriter.writeBinaryFrameHeader(bufferAddr, payloadLen);
-        long writeAddr = bufferAddr + headerLen;
+        int headerLen = WebSocketFrameWriter.writeBinaryFrameHeader(frameAddr, payloadLen);
+        long writeAddr = frameAddr + headerLen;
         Unsafe.putByte(writeAddr, STATUS_OK);
         Unsafe.putLong(writeAddr + 1, sequence);
         QwpIngressProcessorState.writeTableSeqTxnEntries(writeAddr + 9, state.getPendingAckSeqTxns());
 
         try {
-            rawSocket.send(headerLen + payloadLen);
+            sendFrame(context, state, frameSize);
             state.onAckSent(sequence);
             LOG.debug().$("Sent cumulative ACK [fd=").$(context.getFd()).$(", upTo=").$(sequence).I$();
         } catch (PeerIsSlowToReadException e) {
@@ -3003,25 +3181,16 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             CharSequenceLongHashMap progress,
             int payloadLen
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        HttpRawSocket rawSocket = context.getRawResponseSocket();
-        long bufferAddr = rawSocket.getBufferAddress();
-        int bufferSize = rawSocket.getBufferSize();
-
         int frameSize = WebSocketFrameWriter.headerSize(payloadLen, false) + payloadLen;
-        if (frameSize > bufferSize) {
-            LOG.critical().$("Buffer too small for durable ACK response [fd=").$(context.getFd())
-                    .$(", required=").$(frameSize)
-                    .$(", bufferSize=").$(bufferSize).I$();
-            throw PeerDisconnectedException.INSTANCE;
-        }
+        long frameAddr = reserveFrame(context, state, frameSize);
 
-        int headerLen = WebSocketFrameWriter.writeBinaryFrameHeader(bufferAddr, payloadLen);
-        long writeAddr = bufferAddr + headerLen;
+        int headerLen = WebSocketFrameWriter.writeBinaryFrameHeader(frameAddr, payloadLen);
+        long writeAddr = frameAddr + headerLen;
         Unsafe.putByte(writeAddr, status);
         QwpIngressProcessorState.writeTableSeqTxnEntries(writeAddr + 1, progress);
 
         try {
-            rawSocket.send(headerLen + payloadLen);
+            sendFrame(context, state, frameSize);
             state.onDurableAckSent();
             LOG.debug().$("Sent durable ACK [fd=").$(context.getFd())
                     .$(", status=").$(status)

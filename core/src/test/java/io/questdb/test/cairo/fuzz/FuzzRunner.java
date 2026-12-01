@@ -27,26 +27,41 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DebugUtils;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3ParquetCounters;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.O3PartitionPurgeJob;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.PartitionCompactionRequestQueue;
 import io.questdb.cairo.PartitionCompactionScanJob;
+import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
@@ -57,12 +72,12 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
-import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -83,17 +98,21 @@ import io.questdb.test.fuzz.FuzzAddCoveringIndexOperation;
 import io.questdb.test.fuzz.FuzzChangeColumnTypeOperation;
 import io.questdb.test.fuzz.FuzzConvertPartitionToNativeOperation;
 import io.questdb.test.fuzz.FuzzConvertPartitionToParquetOperation;
+import io.questdb.test.fuzz.FuzzDetachAttachPartitionOperation;
 import io.questdb.test.fuzz.FuzzDropCreateTableOperation;
 import io.questdb.test.fuzz.FuzzDropIndexOperation;
+import io.questdb.test.fuzz.FuzzInsertOperation;
 import io.questdb.test.fuzz.FuzzTransaction;
 import io.questdb.test.fuzz.FuzzTransactionGenerator;
 import io.questdb.test.fuzz.FuzzTransactionOperation;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -101,6 +120,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -108,6 +128,28 @@ import java.util.function.Supplier;
 import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
 
 public class FuzzRunner {
+    // How applyNonWal() recovers from a planted allocate() failure, see setIoFailuresOnAllocate().
+    // ABANDON_ROW leaves the failed row in progress for the newRow() of the next row to cancel, as CSV import does after
+    // a failed append() and ILP UDP after a line it cannot put, writes the row again and goes on with the transaction.
+    public static final int IO_FAILURE_RECOVERY_ABANDON_ROW = 3;
+    // CANCEL_ROW cancels the failed row, as ILP TCP, CSV import with SKIP_ROW and INSERT do, writes the row again and
+    // goes on with the transaction.
+    public static final int IO_FAILURE_RECOVERY_CANCEL_ROW = 2;
+    // POOL returns the writer to the pool, which rolls it back or, when that fails, closes it, and runs the transaction
+    // again. It is the recovery from a failure that distressed the writer.
+    public static final int IO_FAILURE_RECOVERY_POOL = 0;
+    // ROLLBACK cancels the failed row and rolls the writer back, as CSV import with SKIP_ALL does, and runs the
+    // transaction again.
+    public static final int IO_FAILURE_RECOVERY_ROLLBACK = 1;
+    // Where a planted allocate() failure lands, see ioFailureShapeOf(). OTHER is outside the row of an insert: a commit
+    // or another operation, after which applyNonWal() runs the transaction again.
+    public static final int IO_FAILURE_SHAPE_OTHER = 0;
+    // the partition switch of newRow(): the files of the new partition
+    public static final int IO_FAILURE_SHAPE_PARTITION_SWITCH = 2;
+    // a put of a value into a column file or a symbol map, or a NULL that append() writes
+    public static final int IO_FAILURE_SHAPE_ROW_VALUE = 3;
+    // the designated timestamp, which newRow() writes first
+    public static final int IO_FAILURE_SHAPE_TIMESTAMP = 1;
     public final static int MAX_WAL_APPLY_TIME_PER_TABLE_CEIL = 250;
     public static final String TXN_ZERO_SYMBOL_COLUMN = "sym0";
     protected static final Log LOG = LogFactory.getLog(AbstractFuzzTest.class);
@@ -130,16 +172,36 @@ public class FuzzRunner {
     // the table that convertNoSentinelValues() converts every value of a type without a NULL sentinel in
     private static final String NO_SENTINEL_VALUES_TABLE = "fuzz_no_sentinel_values";
     private static final long OPEN_RETRY_TIMEOUT_MILLIS = 10_000;
+    private static final int[] PARTITION_BY_MINUTES = {
+            PartitionBy.MINUTE_5, PartitionBy.MINUTE_10, PartitionBy.MINUTE_15, PartitionBy.MINUTE_20, PartitionBy.MINUTE_30
+    };
     // Columns a covering index on sym2 / sym_top may INCLUDE; sym_top's add the column-top columns.
     private static final String[] SYM2_INCLUDE_CANDIDATES = {"c1", "c2", "c3", "rnd_str", "bool1"};
     private static final String[] SYM_TOP_INCLUDE_CANDIDATES = {"c1", "c3", "bool1", "long_top", "str_top"};
+    // what cancels a row that applyNonWal() leaves in progress, see rowCancelStepAfter()
+    private static final int ROW_CANCEL_STEP_COMMIT = 2;
+    private static final int ROW_CANCEL_STEP_NEW_ROW = 1;
+    private static final int ROW_CANCEL_STEP_NONE = 0;
     // the largest local row id stands for the partition size line of a snapshot
     private static final long ROW_ID_PARTITION_SIZE = Rows.toLocalRowID(-1L);
     private static final int SNAPSHOT_SAMPLE_ROWS = 16;
     private static final int SNAPSHOT_TAIL_ROWS = 16;
+    private static final String TABLE_WRITER_CLASS_NAME = TableWriter.class.getName();
+    // the class of the row that TableWriter.newRow() returns
+    private static final String TABLE_WRITER_ROW_CLASS_NAME = TableWriter.class.getName() + "$RowImpl";
+    // the rows that applyNonWal() left in progress, see setAbandonedRowsEnabled()
+    private final ObjList<AbandonedRow> abandonedRows = new ObjList<>();
     private final TableSequencerAPI.TableSequencerCallback checkNoSuspendedTablesRef;
+    // Prepared commits that the WAL apply paths abandoned and sequenced, see commitWal() and rollbackWal().
+    private final AtomicInteger abandonedPreparedCommitCount = new AtomicInteger();
+    private final AtomicInteger sequencedPreparedCommitCount = new AtomicInteger();
+    private final AtomicLong noopCommitsDuringParquetRebuild = new AtomicLong();
     // the native conversions of every value of a type without a NULL sentinel, by source type and target type
     private final Map<String, Map<String, String>> noSentinelConversions = new HashMap<>();
+    // the planted IO failures that applyNonWal() observed, with the recovery it picked for each
+    private final ObjList<IoFailureRecovery> ioFailureRecoveries = new ObjList<>();
+    // the purge log faults planted, by kind: those of the column purge log, then those of the posting seal purge log
+    private final AtomicIntegerArray plantedPurgeLogFaults = new AtomicIntegerArray(2 * FailureFileFacade.TableFailureKind.values().length);
     private final Map<TableReader, ReaderSnapshot> readerSnapshots = Collections.synchronizedMap(new IdentityHashMap<>());
     // the columns the generator widened from a type without a NULL sentinel, see setNoSentinelWideningChecked()
     private final ObjHashSet<String> widenedColumns = new ObjHashSet<>();
@@ -156,28 +218,65 @@ public class FuzzRunner {
     private double colTypeChangeProb;
     private boolean createWalAsParquet;
     private double dataAddProb;
+    private double detachAttachProb;
     private double dropIndexProb;
+    private double dropNewestPartitionsProb;
     private CairoEngine engine;
     private double equalTsRowsProb;
     private FailureFileFacade ff;
     private int fuzzRowCount;
     private boolean hasApplySeeds;
+    private boolean hasPoolColumnPurgeJob;
+    // an insert of the transaction that applyNonWal() runs had the pending failure of the row path armed, and one
+    // of them counted it down, see applyInsertArmed()
+    private boolean hasRowFailureCountedDown;
     private int ioFailureCount;
     private int ioFailureCreatedCount;
+    // the file whose allocate() calls the share ioFailureFileNameShare of the planted IO failures fail, see
+    // setIoFailuresOnAllocate()
+    private String ioFailureFileName;
+    private double ioFailureFileNameShare;
+    // places the allocate() failures of applyNonWal() and picks their recoveries, see setIoFailuresOnAllocate()
+    private Rnd ioFailureRnd;
+    // the planted failures that fired and that the engine handled itself, so that no call of applyNonWal() threw
+    private int ioFailuresAbsorbed;
+    private int ioFailuresObserved;
+    private boolean isAbandonedRowsEnabled;
+    private boolean isIoFailureOnAllocate;
     private boolean isNoSentinelTypeChangeEnabled;
     private boolean isNoSentinelWideningChecked;
     private boolean isO3;
+    private boolean isPartitionByPinned;
+    private boolean isRowFailureArmed;
+    private boolean isScanningTablesDuringParallelApply;
     private double notSetProb;
     private double nullSetProb;
     private int parallelWalCount;
     private long parquetConversionRequestHint = Long.MIN_VALUE;
     private double parquetConversionRequestProb;
+    private int partitionBy = PartitionBy.DAY;
     private double partitionDropProb;
     private double partitionToNativeProb;
     private double partitionToParquetProb;
+    // the recovery that applyInsert() picked for the failure it rethrows to applyNonWal(), or -1, and where the failure
+    // landed
+    private int pendingIoFailureRecovery = -1;
+    private int pendingIoFailureShape;
+    // ff.failureGenerated() when applyNonWal() last accounted for a planted failure
+    private int plantedFailuresSeen;
+    // The chance that a WAL commit or rollback goes through WalWriter.prepareCommit(); 0 keeps the plain path.
+    private double preparedCommitProb;
+    // the chance that a run of the column purge job of an apply meets a fault of its log, and that one is planted for
+    // the posting seal purge job of a worker pool, see plantPurgeLogFault()
+    private double purgeLogFaultProb;
+    // the draws of the purge log faults: off the apply Rnd, so that a seed replays the same applies with or without them
+    private Rnd purgeLogFaultRnd;
     private double queryProb;
     private double replaceInsertProb;
     private double rollbackProb;
+    // the allocate() calls of the inserts of applyNonWal() left before a planted failure fires, or 0, see
+    // plantAllocateFailure()
+    private int rowFailureCountdown;
     private long s0;
     private long s1;
     private double setParquetEncodingProb;
@@ -237,8 +336,8 @@ public class FuzzRunner {
     public void after() {
         readerSnapshots.clear();
         if (this.s0 != 0 || this.s1 != 0) {
-            LOG.info().$("random seeds: ").$(s0).$("L, ").$(s1).$('L').$();
-            System.out.printf("random seeds: %dL, %dL%n", s0, s1);
+            LOG.info().$("RNG state after warm-up: ").$(s0).$("L, ").$(s1).$('L').$();
+            System.out.printf("RNG state after warm-up: %dL, %dL%n", s0, s1);
         }
     }
 
@@ -293,9 +392,10 @@ public class FuzzRunner {
 
             if (waitApply) {
                 int applyThreadCount = Math.max(fuzzTransactions.size(), 4);
+                final AtomicInteger runningApplyThreads = new AtomicInteger(applyThreadCount);
                 for (int thread = 0; thread < applyThreadCount; thread++) {
                     final Rnd threadApplyRnd = new Rnd(rnd.getSeed0(), rnd.getSeed1());
-                    Thread applyThread = new Thread(() -> runApplyThread(done, errors, threadApplyRnd));
+                    Thread applyThread = new Thread(() -> runApplyThread(done, runningApplyThreads, errors, threadApplyRnd));
                     applyThread.start();
                     applyThreads.add(applyThread);
                 }
@@ -303,6 +403,12 @@ public class FuzzRunner {
                 Thread purgeJobThread = new Thread(() -> runWalPurgeJob(done, errors));
                 purgeJobThread.start();
                 applyThreads.add(purgeJobThread);
+
+                if (isScanningTablesDuringParallelApply) {
+                    Thread scanThread = new Thread(() -> runVarcharAsciiFlagScans(runningApplyThreads, errors, tableNameBase, tableCount, multiTable));
+                    scanThread.start();
+                    applyThreads.add(scanThread);
+                }
 
                 Thread compactionJobThread = new Thread(() -> runPartitionCompactionJob(done, errors));
                 compactionJobThread.start();
@@ -355,6 +461,7 @@ public class FuzzRunner {
     }
 
     public void applyNonWal(ObjList<FuzzTransaction> transactions, String tableName, Rnd reloadRnd) {
+        removeRowsReplacedByTransactions(transactions, tableName);
         TableWriter writer = TestUtils.getWriter(engine, tableName);
         TableReader rdr1 = getReader(tableName);
         TableReader rdr2 = getReader(tableName);
@@ -366,10 +473,17 @@ public class FuzzRunner {
 
         calculateReplaceRanges(transactions);
 
-        try (O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1)) {
+        try (
+                O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1);
+                ColumnPurgeJob columnPurgeJob = openColumnPurgeJob()
+        ) {
             int transactionSize = transactions.size();
             Rnd rnd = newApplyRnd();
-            int failuresObserved = 0;
+            plantedFailuresSeen = 0;
+            rowFailureCountdown = 0;
+            isRowFailureArmed = false;
+            hasRowFailureCountedDown = false;
+            pendingIoFailureRecovery = -1;
             for (int i = 0; i < transactionSize; i++) {
                 if (writer == null) {
                     // A prior transaction's IO-failure recovery could not re-acquire the writer: a re-armed
@@ -379,12 +493,16 @@ public class FuzzRunner {
                     // throws from here.
                     writer = TestUtils.getWriter(engine, tableName);
                 }
-                if (ioFailureCreatedCount < ioFailureCount && failuresObserved == ff.failureGenerated()) {
-                    // Maybe it's time to plant an IO failure
-                    int nextFailureInTransactions = (transactions.size() - i) / (ioFailureCount - ioFailureCreatedCount);
-                    if (nextFailureInTransactions == 0 || rnd.nextInt(nextFailureInTransactions) == 0) {
-                        ff.setToFailAfter(rnd.nextInt((int) (writer.getColumnCount() * 1.5)));
-                        ioFailureCreatedCount++;
+                if (ioFailureCreatedCount < ioFailureCount && plantedFailuresSeen == ff.failureGenerated()) {
+                    if (isIoFailureOnAllocate) {
+                        plantAllocateFailure(writer, transactionSize - i);
+                    } else {
+                        // Maybe it's time to plant an IO failure
+                        int nextFailureInTransactions = (transactions.size() - i) / (ioFailureCount - ioFailureCreatedCount);
+                        if (nextFailureInTransactions == 0 || rnd.nextInt(nextFailureInTransactions) == 0) {
+                            ff.setToFailAfter(rnd.nextInt((int) (writer.getColumnCount() * 1.5)));
+                            ioFailureCreatedCount++;
+                        }
                     }
                 }
 
@@ -401,6 +519,23 @@ public class FuzzRunner {
                     int size = transaction.operationList.size();
                     for (int operationIndex = 0; operationIndex < size; operationIndex++) {
                         FuzzTransactionOperation operation = transaction.operationList.getQuick(operationIndex);
+                        if (isAbandonedRowsEnabled && operation instanceof FuzzInsertOperation insertOperation) {
+                            final int rowCancelStep = rowCancelStepAfter(transaction, operationIndex);
+                            if (rowCancelStep != ROW_CANCEL_STEP_NONE) {
+                                if (insertOperation.applyAbandoningCancelledRow(rnd, writerCopy, transaction.getNoCommitIntervals())) {
+                                    abandonedRows.add(new AbandonedRow(
+                                            writerCopy.hasO3() && writerCopy.getO3RowCount() == 0,
+                                            !writerCopy.hasO3() && writerCopy.size() == 1,
+                                            rowCancelStep == ROW_CANCEL_STEP_COMMIT
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                        if (isIoFailureOnAllocate && operation instanceof FuzzInsertOperation insertOperation) {
+                            applyInsert(insertOperation, writerCopy, transaction.getNoCommitIntervals(), rnd);
+                            continue;
+                        }
                         // Non-wal tables don't support replace range commits
                         // we simulate it by excluding from the commit all the rows that will be replaced
                         // in the future commits.
@@ -427,19 +562,53 @@ public class FuzzRunner {
                                 writer = TestUtils.getWriter(engine, tableName);
                             }
                         }
+                        assertColumnVersionsOnDisk(writer);
                     }
                 } catch (CairoException | CairoError e) {
                     boolean housekeeping = (e instanceof CairoException) && ((CairoException) e).isHousekeeping();
                     int failures = ff.failureGenerated();
-                    if (failures > failuresObserved) {
-                        failuresObserved = failures;
+                    if (failures > plantedFailuresSeen) {
+                        plantedFailuresSeen = failures;
+                        ioFailuresObserved++;
                         LOG.info().$("expected IO failure observed: ").$((Throwable) e).$();
-                        writer = Misc.free(writer);
+                        final int shape;
+                        final int recovery;
+                        if (pendingIoFailureRecovery != -1) {
+                            // applyInsert() checked the writer after the failure and picked the recovery
+                            shape = pendingIoFailureShape;
+                            recovery = pendingIoFailureRecovery;
+                            pendingIoFailureRecovery = -1;
+                        } else {
+                            shape = IO_FAILURE_SHAPE_OTHER;
+                            recovery = isIoFailureOnAllocate && ioFailureRnd.nextBoolean() ? IO_FAILURE_RECOVERY_ROLLBACK : IO_FAILURE_RECOVERY_POOL;
+                        }
+                        boolean isWriterKept = false;
+                        // a transaction that reopens the writer or recreates the table leaves no writer to keep
+                        if (recovery == IO_FAILURE_RECOVERY_ROLLBACK && writer != null && writer == writerCopy && !writer.isDistressed()
+                                && !(transaction.operationList.size() > 0 && transaction.operationList.getQuick(0) instanceof FuzzDropCreateTableOperation)) {
+                            try {
+                                writer.rollback();
+                                isWriterKept = true;
+                            } catch (CairoException | CairoError rollbackFailure) {
+                                if (shape != IO_FAILURE_SHAPE_OTHER) {
+                                    // applyInsert() cancelled the failed row, and nothing else of the transaction failed
+                                    throw new AssertionError(ioFailureContext(shape, recovery) + ": rollback failed", rollbackFailure);
+                                }
+                                // e.g. a commit that failed part way
+                                LOG.info().$("kept writer could not roll back: ").$((Throwable) rollbackFailure).$();
+                            }
+                        }
+                        ioFailureRecoveries.add(new IoFailureRecovery(ff.getFailureStack(), shape, recovery, isWriterKept));
+                        if (!isWriterKept) {
+                            writer = Misc.free(writer);
+                        }
 
                         transaction = transactions.getQuick(i);
 
                         try {
-                            writer = TestUtils.getWriter(engine, tableName);
+                            if (writer == null) {
+                                writer = TestUtils.getWriter(engine, tableName);
+                            }
                         } catch (CairoException ex) {
                             if (ex.isTableDoesNotExist() && transaction.operationList.get(0) instanceof FuzzDropCreateTableOperation dropCreateTableOperation) {
                                 // Table is dropped, but failed to recreate.
@@ -463,11 +632,14 @@ public class FuzzRunner {
                 }
 
                 try {
-                    purgeAndReloadReaders(reloadRnd, rdr1, rdr2, purgeJob, reloadProbability);
+                    rdr1 = openIfClosed(rdr1, tableName);
+                    rdr2 = openIfClosed(rdr2, tableName);
+                    purgeAndReloadReaders(reloadRnd, rdr1, rdr2, purgeJob, columnPurgeJob, reloadProbability);
                 } catch (CairoException | CairoError e) {
                     int failures = ff.failureGenerated();
-                    if (failures > failuresObserved) {
-                        failuresObserved = failures;
+                    if (failures > plantedFailuresSeen) {
+                        plantedFailuresSeen = failures;
+                        ioFailuresObserved++;
                         LOG.info().$("expected IO failure observed: ").$((Throwable) e).$();
                         readerSnapshots.remove(rdr1);
                         readerSnapshots.remove(rdr2);
@@ -482,8 +654,35 @@ public class FuzzRunner {
                         throw e;
                     }
                 }
+
+                if (isIoFailureOnAllocate && ff.failureGenerated() > plantedFailuresSeen) {
+                    // The engine handled the failure itself, as it does for a _meta.swp file that it cannot create:
+                    // it tries the next name. Account for the failure, so that the next one is planted. A failure in
+                    // the row of an insert must not go unnoticed: the row would lose a value.
+                    final int shape = ioFailureShapeOf(ff.getFailureStack());
+                    if (shape != IO_FAILURE_SHAPE_OTHER) {
+                        throw new AssertionError(ioFailureContext(shape, -1) + ": no call threw");
+                    }
+                    LOG.info().$("absorbed IO failure [stack=").$(Arrays.toString(ff.getFailureStack())).I$();
+                    plantedFailuresSeen = ff.failureGenerated();
+                    ioFailuresAbsorbed++;
+                }
+                if (rowFailureCountdown > 0 && isRowFailureArmed && !hasRowFailureCountedDown) {
+                    // The inserts of the transaction allocated nothing: out-of-order rows go to memory, and the O3
+                    // commit writes the files. The failure counts every allocate() call from now on.
+                    ff.setToFailAfter(rowFailureCountdown);
+                    rowFailureCountdown = 0;
+                }
+                isRowFailureArmed = false;
+                hasRowFailureCountedDown = false;
             }
+            runColumnPurgeJob(columnPurgeJob);
         } finally {
+            if (isIoFailureOnAllocate) {
+                logIoFailureRecoveries();
+            }
+            rowFailureCountdown = 0;
+            pendingIoFailureRecovery = -1;
             // Don't mess simulating failures anymore, we are done here.
             ff.clearFailures();
             Misc.free(rdr1);
@@ -507,8 +706,11 @@ public class FuzzRunner {
             }
 
             Rnd tempRnd = newApplyRnd();
+            // A stream of its own, so that the draws of applyRnd and tempRnd stay as without prepared commits.
+            final Rnd prepareRnd = new Rnd(tempRnd.getSeed0() ^ 0x5DEECE66DL, tempRnd.getSeed1());
             for (int i = 0, n = transactions.size(); i < n; i++) {
-                WalWriter writer = writers.getQuick(applyRnd.nextPositiveInt() % walWriterCount);
+                final int activeWriterIndex = applyRnd.nextPositiveInt() % walWriterCount;
+                WalWriter writer = writers.getQuick(activeWriterIndex);
                 writer.goActive();
                 FuzzTransaction transaction = transactions.getQuick(i);
                 for (int operationIndex = 0; operationIndex < transaction.operationList.size(); operationIndex++) {
@@ -526,7 +728,7 @@ public class FuzzRunner {
                     }
                 } else {
                     if (transaction.rollback) {
-                        writer.rollback();
+                        writers.setQuick(activeWriterIndex, rollbackWal(writer, prepareRnd));
                     } else {
                         if (transaction.hasReplaceRange()) {
                             writer.commitWithParams(
@@ -535,7 +737,7 @@ public class FuzzRunner {
                                     WAL_DEDUP_MODE_REPLACE_RANGE
                             );
                         } else {
-                            writer.commit();
+                            commitWal(writer, prepareRnd);
                         }
                     }
                 }
@@ -557,6 +759,109 @@ public class FuzzRunner {
             drainWalQueue(applyRnd, tableName);
         }
         Assert.assertFalse("Table is suspended", engine.getTableSequencerAPI().isSuspended(tableToken));
+    }
+
+    /**
+     * Applies the transactions to a WAL table through {@code walWriterCount} WAL writers, failing
+     * the {@code failAfterCalls}-th file system call of the WAL apply, counted once the table writer
+     * is open. Unlike {@link #applyNonWal}, this faults the table under test, not the oracle. Then
+     * resumes WAL, finishes the apply and asserts the table is not suspended. The engine must run
+     * on {@link #getFileFacade()}. {@code Integer.MAX_VALUE} applies without a failure.
+     *
+     * @return the number of file system calls the armed apply made once the table writer was
+     * open, to size the next failure
+     */
+    public long applyWalWithIoFailure(ObjList<FuzzTransaction> transactions, String tableName, int walWriterCount, Rnd applyRnd, int failAfterCalls) {
+        final TableToken tableToken = engine.verifyTableName(tableName);
+        applyToWal(transactions, tableName, walWriterCount, applyRnd);
+        Assert.assertSame("the engine must run on the failure facade", ff, engine.getConfiguration().getFilesFacade());
+        // ApplyWal2TableJob takes this writer from the pool, so the failure below lands on the apply and
+        // never on the writer open. A failure there hits pre-existing writer-open bugs that are not what
+        // this harness tests: a failed length() of _meta truncates _meta to 0 bytes, and a failed
+        // length() of _cv leaks its fd and mapping.
+        try (TableWriter ignored = engine.getWriter(tableToken, "open before the armed WAL apply")) {
+            // close() returns the writer to the pool, idle and open
+        }
+        ff.clearFailures();
+        ff.setToFailAfter(failAfterCalls);
+        final long calls;
+        final boolean isFired;
+        try {
+            try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0)) {
+                final CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
+                //noinspection StatementWithEmptyBody
+                while (walApplyJob.run() || checkWalTransactionsJob.run()) {
+                }
+            }
+        } finally {
+            calls = (long) failAfterCalls - ff.getOsCallsCount();
+            isFired = ff.failureGenerated() > 0;
+            ff.clearFailures();
+        }
+        final boolean isSuspended = engine.getTableSequencerAPI().isSuspended(tableToken);
+        if (isFired) {
+            ioFailuresObserved++;
+            LOG.info().$("expected IO failure observed on WAL apply [table=").$(tableToken)
+                    .$(", walWriterCount=").$(walWriterCount)
+                    .$(", failAfterCalls=").$(failAfterCalls)
+                    .$(", suspended=").$(isSuspended)
+                    .I$();
+        }
+        if (isSuspended) {
+            Assert.assertTrue("table suspended without an injected IO failure", isFired);
+            try {
+                engine.execute("ALTER TABLE \"" + tableToken.getTableName() + "\" RESUME WAL", sqlExecutionContext);
+            } catch (SqlException e) {
+                throw new RuntimeException(e);
+            }
+        }
+        drainWalQueue(applyRnd, tableName);
+        Assert.assertFalse("Table is suspended", engine.getTableSequencerAPI().isSuspended(tableToken));
+        return calls;
+    }
+
+    /**
+     * Reads every covering index of {@code tableName} back through its covered values: each key's covering lookup must
+     * equal the same lookup with covering disabled and a scan that reads no index.
+     */
+    public void assertCoveredValuesMatchUnindexed(String tableName) throws SqlException {
+        final ObjList<String> indexedSymbolColumns = new ObjList<>();
+        try (TableReader reader = getReader(tableName)) {
+            final TableReaderMetadata metadata = reader.getMetadata();
+            for (int columnIndex = 0, n = metadata.getColumnCount(); columnIndex < n; columnIndex++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(columnIndex)) && metadata.isColumnIndexed(columnIndex)) {
+                    indexedSymbolColumns.add(metadata.getColumnName(columnIndex));
+                }
+            }
+        }
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (int i = 0, n = indexedSymbolColumns.size(); i < n; i++) {
+                checkCoveredValueScan(compiler, tableName, indexedSymbolColumns.getQuick(i), true);
+            }
+        }
+    }
+
+    /**
+     * Holds the index of every indexed SYMBOL column of the table against scans that read no index: for each distinct
+     * key, up to {@link #MAX_COVERED_KEYS_CHECKED} of them, {@code WHERE sym = key} must return through the index the
+     * rows a full scan returns. Unlike {@link #assertRandomIndexes}, it needs no second table, so it can check a table
+     * that no other table mirrors, such as one a checkpoint restore just left.
+     */
+    public void assertIndexesMatchScans(String tableName) throws SqlException {
+        final ObjList<String> indexedColumnNames = new ObjList<>();
+        try (TableReader reader = getReader(tableName)) {
+            final TableReaderMetadata metadata = reader.getMetadata();
+            for (int columnIndex = 0, n = metadata.getColumnCount(); columnIndex < n; columnIndex++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(columnIndex)) && metadata.isColumnIndexed(columnIndex)) {
+                    indexedColumnNames.add(metadata.getColumnName(columnIndex));
+                }
+            }
+        }
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (int i = 0, n = indexedColumnNames.size(); i < n; i++) {
+                checkIndexAgainstScan(compiler, tableName, indexedColumnNames.getQuick(i));
+            }
+        }
     }
 
     public void assertRandomIndexes(String tableNameNoWal, String tableNameWal, Rnd rnd) throws SqlException {
@@ -679,21 +984,36 @@ public class FuzzRunner {
                 backfillProb,
                 isNoSentinelTypeChangeEnabled,
                 isNoSentinelWideningChecked,
-                widenedColumns
+                widenedColumns,
+                detachAttachProb,
+                dropNewestPartitionsProb
         );
     }
 
+    /**
+     * As {@link #generateTransactions(String, Rnd, long, long)}, over {@code partitionCount}
+     * days from {@code start} (microseconds).
+     */
     public ObjList<FuzzTransaction> generateTransactions(String tableName, Rnd rnd, long start) {
-        long end = start + partitionCount * Micros.DAY_MICROS;
+        long end = start + partitionCount * getPartitionDurationMicros();
         return generateTransactions(tableName, rnd, start, end);
     }
 
+    /**
+     * As {@link #generateTransactions(String, Rnd, long, long)}, over {@code partitionCount}
+     * days from 2022-02-24T17:00.
+     */
     public ObjList<FuzzTransaction> generateTransactions(String tableName, Rnd rnd) throws NumericException {
-        long start = MicrosTimestampDriver.floor("2022-02-24T17");
-        long end = start + partitionCount * Micros.DAY_MICROS;
+        long start = getTransactionStartMicros();
+        long end = start + partitionCount * getPartitionDurationMicros();
         return generateTransactions(tableName, rnd, start, end);
     }
 
+    /**
+     * Generates a transaction list for the table with timestamps in [start, end], given in
+     * microseconds whatever the table's timestamp type. The list itself uses the table's unit,
+     * so a TIMESTAMP_NS table receives the same instants as a TIMESTAMP one.
+     */
     public ObjList<FuzzTransaction> generateTransactions(String tableName, Rnd rnd, long start, long end) {
         TableToken tableToken = engine.verifyTableName(tableName);
         // getTableMetadata reloads the table _meta and hits the same transient read timeout as a reader
@@ -705,8 +1025,70 @@ public class FuzzRunner {
         }
     }
 
-    public FilesFacade getFileFacade() {
+    public ObjList<AbandonedRow> getAbandonedRows() {
+        return abandonedRows;
+    }
+
+    public FailureFileFacade getFileFacade() {
         return ff;
+    }
+
+    // the faults of a kind that the runs planted on the column purge log, or on the posting seal purge log, and that fired
+    public int getFiredPurgeLogFaultCount(boolean isPostingSealLog, FailureFileFacade.TableFailureKind kind) {
+        return ff.getTableFailuresFired(isPostingSealLog ? postingSealPurgeLogTableName() : columnPurgeLogTableName(), kind);
+    }
+
+    public ObjList<IoFailureRecovery> getIoFailureRecoveries() {
+        return ioFailureRecoveries;
+    }
+
+    /**
+     * The IO failures that applyNonWal() planted that fired and that the engine handled itself, see
+     * {@link #setIoFailuresOnAllocate}.
+     */
+    public int getIoFailuresAbsorbed() {
+        return ioFailuresAbsorbed;
+    }
+
+    /**
+     * The IO failures this runner planted that fired, on the non-WAL oracle and on WAL apply.
+     */
+    public int getIoFailuresObserved() {
+        return ioFailuresObserved;
+    }
+
+    /**
+     * The commits that left a parquet partition unchanged - dedup re-sends identical to it, and replace ranges that
+     * held none of its rows - which WAL apply landed between a requested parquet rebuild's build and its swap. See
+     * {@link #requestParquetConversionDuringApply}.
+     */
+    public long getNoopCommitsDuringParquetRebuild() {
+        return noopCommitsDuringParquetRebuild.get();
+    }
+
+    public int getPartitionBy() {
+        return partitionBy;
+    }
+
+    /**
+     * Returns the length of one partition of the fuzz tables in microseconds. The fuzz generates
+     * transactions over {@code partitionCount} partitions of this length.
+     */
+    public long getPartitionDurationMicros() {
+        return MicrosTimestampDriver.INSTANCE.approxPartitionDuration(partitionBy);
+    }
+
+    /**
+     * Returns how many partitions of the fuzz tables fit in a day. The fuzz spaces the rows by it, so that
+     * the tables hold about as many partitions as with DAY partitions, whatever the partitioning.
+     */
+    public long getPartitionsPerDay() {
+        return Micros.DAY_MICROS / getPartitionDurationMicros();
+    }
+
+    // the faults of a kind that the runs planted on the column purge log, or on the posting seal purge log
+    public int getPlantedPurgeLogFaultCount(boolean isPostingSealLog, FailureFileFacade.TableFailureKind kind) {
+        return plantedPurgeLogFaults.get(purgeLogFaultIndex(isPostingSealLog, kind));
     }
 
     public int getTimestampType() {
@@ -717,9 +1099,29 @@ public class FuzzRunner {
         return transactionCount;
     }
 
-    public void purgeAndReloadReaders(Rnd reloadRnd, TableReader rdr1, TableReader rdr2, O3PartitionPurgeJob purgeJob, double realoadThreashold) {
+    /**
+     * Returns where the generated transactions start by default: 17:00 of the first day of the initial
+     * rows for DAY partitions, and as many partitions into the initial rows for shorter partitions.
+     */
+    public long getTransactionStartMicros() throws NumericException {
+        return MicrosTimestampDriver.floor("2022-02-24") + Micros.HOUR_MICROS * 17 / getPartitionsPerDay();
+    }
+
+    public boolean isCreateWalAsParquet() {
+        return createWalAsParquet;
+    }
+
+    public void purgeAndReloadReaders(
+            Rnd reloadRnd,
+            TableReader rdr1,
+            TableReader rdr2,
+            O3PartitionPurgeJob purgeJob,
+            @Nullable ColumnPurgeJob columnPurgeJob,
+            double realoadThreashold
+    ) {
         if (reloadRnd.nextDouble() < realoadThreashold) {
             purgeJob.run();
+            runColumnPurgeJob(columnPurgeJob);
             reloadReader(reloadRnd, rdr1, "1");
             reloadReader(reloadRnd, rdr2, "2");
         }
@@ -738,6 +1140,17 @@ public class FuzzRunner {
         }
     }
 
+    /**
+     * When true, applyNonWal() leaves a row that the fuzz cancels in progress instead - neither appended nor
+     * cancelled, as ILP UDP leaves the row of a line with a value it cannot put - when the next newRow() of its
+     * transaction or the commit cancels it; before a rollback or a reopen it still cancels the row. The WAL applies
+     * cancel every such row. Off by default; it draws nothing more from the Rnd of the apply, so a seed repeats the
+     * rest of its run either way.
+     */
+    public void setAbandonedRowsEnabled(boolean isAbandonedRowsEnabled) {
+        this.isAbandonedRowsEnabled = isAbandonedRowsEnabled;
+    }
+
     public void setBackfillProb(double backfillProb) {
         this.backfillProb = backfillProb;
     }
@@ -748,6 +1161,20 @@ public class FuzzRunner {
      */
     public void setCreateWalAsParquet(boolean createWalAsParquet) {
         this.createWalAsParquet = createWalAsParquet;
+    }
+
+    /**
+     * The number of prepared commits the WAL apply paths abandoned since this runner was created.
+     */
+    public int getAbandonedPreparedCommitCount() {
+        return abandonedPreparedCommitCount.get();
+    }
+
+    /**
+     * The number of prepared commits the WAL apply paths sequenced since this runner was created.
+     */
+    public int getSequencedPreparedCommitCount() {
+        return sequencedPreparedCommitCount.get();
     }
 
     public void setFuzzCounts(
@@ -796,6 +1223,14 @@ public class FuzzRunner {
         this.partitionCount = partitionCount;
         this.parallelWalCount = parallelWalCount;
         this.ioFailureCount = ioFailureCount;
+    }
+
+    /**
+     * Sends a share of the WAL commits and rollbacks through {@link WalWriter#prepareCommit()}: a commit then
+     * sequences the prepared record, a rollback abandons it and replaces the writer.
+     */
+    public void setPreparedCommitProbability(double preparedCommitProb) {
+        this.preparedCommitProb = preparedCommitProb;
     }
 
     public void setFuzzProbabilities(
@@ -981,12 +1416,60 @@ public class FuzzRunner {
     }
 
     /**
+     * Makes the generator detach a partition and attach it back, with a TRUNCATE, a DROP of the newest partitions or,
+     * on the non-WAL table, a column renamed away and back between the two at times, see
+     * {@link FuzzDetachAttachPartitionOperation}. The test names the detached copy as
+     * ATTACH looks for it, with {@code cairo.attach.partition.suffix} set to {@code .detached}, and takes no replace
+     * commits. Every setFuzzProbabilities() call keeps it.
+     */
+    public void setDetachAttachProbability(double detachAttachProb) {
+        this.detachAttachProb = detachAttachProb;
+    }
+
+    /**
      * Makes the generator drop the index of a symbol column, and index it again with BITMAP or a POSTING
      * kind five times in eight, see {@link FuzzDropIndexOperation}. Every setFuzzProbabilities() call
      * keeps it.
      */
     public void setDropIndexProbability(double dropIndexProb) {
         this.dropIndexProb = dropIndexProb;
+    }
+
+    /**
+     * Makes the generator drop every partition from the day taking writes, or the one before it, on, or every partition
+     * there is, and write the dropped days again, see FuzzTransactionGenerator.generateSet(). Every
+     * setFuzzProbabilities() call keeps it.
+     */
+    public void setDropNewestPartitionsProbability(double dropNewestPartitionsProb) {
+        this.dropNewestPartitionsProb = dropNewestPartitionsProb;
+    }
+
+    /**
+     * Tells the applies that a worker pool runs a {@link ColumnPurgeJob}. A pool job that fails to save a purge gives
+     * the purge log up until it reopens it, and keeps draining the queue meanwhile, so the purge log cannot tell.
+     */
+    public void setHasPoolColumnPurgeJob(boolean hasPoolColumnPurgeJob) {
+        this.hasPoolColumnPurgeJob = hasPoolColumnPurgeJob;
+    }
+
+    /**
+     * Makes the IO failures that applyNonWal() plants fail allocate() calls only: the allocation of disk space for
+     * the next page of a column file or of a symbol map, or for the files that a partition switch opens.
+     * <p>
+     * Two in three failures count the allocate() calls of inserts only, so that they land in the row of an insert:
+     * in its designated timestamp, its partition switch or a value. The others count every allocate() call, those of
+     * commits included. With a file name, the share fileNameShare of the failures, from 0 to 1, count the allocate()
+     * calls of the files of that name only, e.g. ts.d for the designated timestamp column, whose page switches are
+     * few among those of all columns. After a failure in a row, applyNonWal() checks the writer: a failed designated
+     * timestamp or value leaves it usable and as before the row, a failed partition switch distresses it. Then it
+     * recovers as the users of the writer do, see IO_FAILURE_RECOVERY_*, and checks the writer again. ioFailureRnd
+     * places the failures and picks the recoveries, and the apply draws nothing more from its own Rnd.
+     */
+    public void setIoFailuresOnAllocate(Rnd ioFailureRnd, @Nullable String fileName, double fileNameShare) {
+        this.isIoFailureOnAllocate = true;
+        this.ioFailureRnd = ioFailureRnd;
+        this.ioFailureFileName = fileName;
+        this.ioFailureFileNameShare = fileNameShare;
     }
 
     /**
@@ -1059,11 +1542,52 @@ public class FuzzRunner {
 
     /**
      * Per WAL apply step of {@link #applyWal}, the probability of asking {@link PartitionCompactionScanJob} to convert
-     * a random partition to parquet, with WAL apply landing between the conversion's build and its swap - see
-     * {@link #requestParquetConversionDuringApply}. 0, the default, draws nothing from the apply seed.
+     * a random partition to parquet, or to rebuild it when it is parquet already, with WAL apply landing between the
+     * request's build and its swap - see {@link #requestParquetConversionDuringApply}. 0, the default, draws nothing
+     * from the apply seed.
      */
     public void setParquetConversionRequestProb(double parquetConversionRequestProb) {
         this.parquetConversionRequestProb = parquetConversionRequestProb;
+    }
+
+    /**
+     * Sets the partitioning of the tables the runner creates, DAY, HOUR or a sub-hour size. Without it,
+     * {@link #generateRandom(Log)} picks one from the seeds. Call it before or after generateRandom(),
+     * for example to replay pinned seeds with the partitioning they were found with.
+     */
+    public void setPartitionBy(int partitionBy) {
+        assert partitionBy == PartitionBy.DAY || partitionBy == PartitionBy.HOUR || PartitionBy.isMinutePartitioned(partitionBy);
+        this.partitionBy = partitionBy;
+        this.isPartitionByPinned = true;
+    }
+
+    /**
+     * Plants a fault on the posting seal purge log, with the purge log fault chance, for the PostingSealPurgeJob of a
+     * worker pool that starts, whose first write opens a partition of its log, see {@link #setPurgeLogFaultProbability}
+     */
+    public void plantPostingSealPurgeLogFault() {
+        plantPurgeLogFault(true);
+    }
+
+    /**
+     * Plants a one-shot fault on the purge logs with this chance before each run of the column purge job of an apply:
+     * the failure of a page allocation or of a file open in a partition of the log, which the append of a row, the
+     * reopen of the log writer or the mark of a completed purge meets. The column purge log fault fires only in that
+     * run of the job of the apply, so this plants none when a worker pool runs the job. The posting seal purge log fault
+     * stays until the next write of a {@link PostingSealPurgeJob} to its log, not the direct persist of a TableWriter,
+     * meets it, or the next fault replaces it. The draws use a Rnd of their own, from the seeds.
+     * <p>
+     * No fault targets the commit of a log, which allocates disk space only as it grows the mapping of _txn: a log needs
+     * that only past dozens of monthly partitions, more with larger pages, and a run stamps the rows of the logs with
+     * the clock, within a month or two. ColumnPurgeJobTest and PostingSealPurgeTest step the clock month by month to
+     * fail those commits.
+     */
+    public void setPurgeLogFaultProbability(double purgeLogFaultProb, long seed0, long seed1) {
+        this.purgeLogFaultProb = purgeLogFaultProb;
+        this.purgeLogFaultRnd = new Rnd(seed0, seed1);
+        LOG.info().$("purge log fault seeds: ").$(seed0).$("L, ").$(seed1).$('L').$();
+        ff.watchTable(columnPurgeLogTableName());
+        ff.watchTable(postingSealPurgeLogTableName());
     }
 
     /**
@@ -1072,6 +1596,15 @@ public class FuzzRunner {
      */
     public void setTimestampType(int timestampType) {
         this.timestampType = timestampType;
+    }
+
+    /**
+     * Makes the parallel WAL apply read every table over and over while it runs and check each VARCHAR value's
+     * ASCII flag against its bytes. Comparing the tables once the apply is over cannot replace it: an in-place
+     * update of a Parquet partition left a wrong flag that the next rewrite of the partition corrected.
+     */
+    public void setScanningTablesDuringParallelApply(boolean isScanningTablesDuringParallelApply) {
+        this.isScanningTablesDuringParallelApply = isScanningTablesDuringParallelApply;
     }
 
     /**
@@ -1085,6 +1618,13 @@ public class FuzzRunner {
         this.engine = engine;
         this.sqlExecutionContext = sqlExecutionContext;
         this.ff = new FailureFileFacade(engine.getConfiguration().getFilesFacade());
+    }
+
+    // the rows of the writer, those of its transaction and its max timestamp are as before the failed row
+    private static void assertRowState(String context, TableWriter writer, long rowCount, long uncommittedRowCount, long maxTimestamp) {
+        Assert.assertEquals(context + ": rows", rowCount, writer.size());
+        Assert.assertEquals(context + ": uncommitted rows", uncommittedRowCount, writer.getUncommittedRowCount());
+        Assert.assertEquals(context + ": max timestamp", maxTimestamp, writer.getMaxTimestamp());
     }
 
     // the first line that differs between two printed results, with the header line
@@ -1107,12 +1647,62 @@ public class FuzzRunner {
         return timestampType == ColumnType.TIMESTAMP_NANO ? "data_temp_ns" : "data_temp";
     }
 
+    // what an assertion about a planted IO failure prints: where it landed and the recovery, -1 for none yet
+    private static String ioFailureContext(int shape, int recovery) {
+        return "IO failure [at=" + ioFailureShapeName(shape) + ", recovery=" + ioFailureRecoveryName(recovery) + ']';
+    }
+
+    private static String ioFailureRecoveryName(int recovery) {
+        return switch (recovery) {
+            case IO_FAILURE_RECOVERY_POOL -> "pool";
+            case IO_FAILURE_RECOVERY_ROLLBACK -> "rollback";
+            case IO_FAILURE_RECOVERY_CANCEL_ROW -> "cancel_row";
+            case IO_FAILURE_RECOVERY_ABANDON_ROW -> "abandon_row";
+            default -> "none";
+        };
+    }
+
+    private static String ioFailureShapeName(int shape) {
+        return switch (shape) {
+            case IO_FAILURE_SHAPE_TIMESTAMP -> "timestamp";
+            case IO_FAILURE_SHAPE_PARTITION_SWITCH -> "partition_switch";
+            case IO_FAILURE_SHAPE_ROW_VALUE -> "row_value";
+            default -> "other";
+        };
+    }
+
+    // Where a planted allocate() failure landed, by the stack of the call it failed. The designated timestamp and the
+    // partition switch are steps of newRow(); a value, or a NULL that append() writes, is a step of the row it started.
+    private static int ioFailureShapeOf(StackTraceElement[] failureStack) {
+        if (failureStack != null) {
+            for (StackTraceElement frame : failureStack) {
+                if (TABLE_WRITER_CLASS_NAME.equals(frame.getClassName())) {
+                    switch (frame.getMethodName()) {
+                        case "updateMaxTimestamp":
+                            return IO_FAILURE_SHAPE_TIMESTAMP;
+                        case "switchPartition":
+                            return IO_FAILURE_SHAPE_PARTITION_SWITCH;
+                        default:
+                            break;
+                    }
+                } else if (TABLE_WRITER_ROW_CLASS_NAME.equals(frame.getClassName())) {
+                    return IO_FAILURE_SHAPE_ROW_VALUE;
+                }
+            }
+        }
+        return IO_FAILURE_SHAPE_OTHER;
+    }
+
     // the text printSql() shows for a NULL of the type
     private static String nullTextOf(int columnType) {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> "null";
             default -> "";
         };
+    }
+
+    private static int purgeLogFaultIndex(boolean isPostingSealLog, FailureFileFacade.TableFailureKind kind) {
+        return (isPostingSealLog ? FailureFileFacade.TableFailureKind.values().length : 0) + kind.ordinal();
     }
 
     /**
@@ -1154,10 +1744,175 @@ public class FuzzRunner {
         return "TYPE POSTING EF";
     }
 
+    /**
+     * Picks the partitioning of the fuzz tables: DAY half the time, HOUR 15 in 100, else a sub-hour size.
+     */
+    private static int randomPartitionBy(Rnd rnd) {
+        final int pick = rnd.nextInt(100);
+        if (pick < 50) {
+            return PartitionBy.DAY;
+        }
+        if (pick < 65) {
+            return PartitionBy.HOUR;
+        }
+        return PARTITION_BY_MINUTES[rnd.nextInt(PARTITION_BY_MINUTES.length)];
+    }
+
+    // What cancels a row that the insert at operationIndex leaves in progress: the newRow() of a later insert of the
+    // transaction, or the commit. None when a step of another kind comes first, or when the transaction ends with a
+    // rollback, which distresses a writer that holds a row in progress, or a reopen.
+    private static int rowCancelStepAfter(FuzzTransaction transaction, int operationIndex) {
+        final LongList excludedTsIntervals = transaction.getNoCommitIntervals();
+        for (int i = operationIndex + 1, n = transaction.operationList.size(); i < n; i++) {
+            if (!(transaction.operationList.getQuick(i) instanceof FuzzInsertOperation insertOperation)) {
+                return ROW_CANCEL_STEP_NONE;
+            }
+            // an insert of an excluded timestamp calls no newRow()
+            if (excludedTsIntervals == null || !IntervalUtils.isInIntervals(excludedTsIntervals, insertOperation.getTimestamp())) {
+                return ROW_CANCEL_STEP_NEW_ROW;
+            }
+        }
+        return transaction.rollback || transaction.reopenTable ? ROW_CANCEL_STEP_NONE : ROW_CANCEL_STEP_COMMIT;
+    }
+
     private static String timestampToString(TimestampDriver driver, long timestamp) {
         StringSink tsSink = new StringSink();
         driver.append(tsSink, timestamp);
         return tsSink.toString();
+    }
+
+    private void applyFollowUpList(
+            FollowUpList followUp,
+            String tableNameNoWal,
+            String tableNameWal,
+            String tableNameWal2,
+            String timestampColumnName,
+            Rnd rnd
+    ) throws Exception {
+        final ObjList<FuzzTransaction> transactions = followUp.prepare(tableNameNoWal, tableNameWal, tableNameWal2);
+        try {
+            // applyNonWal removes the rows the list's replace commits delete from what the three
+            // tables already hold, see removeRowsReplacedByTransactions.
+            applyNonWal(transactions, tableNameNoWal, rnd);
+            assertMinMaxTimestamp(sqlExecutionContext, tableNameNoWal);
+            applyWal(transactions, tableNameWal, 1, rnd);
+            applyWalParallel(transactions, tableNameWal2, rnd);
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                assertMinMaxTimestamp(sqlExecutionContext, tableNameWal);
+                assertMinMaxTimestamp(sqlExecutionContext, tableNameWal2);
+                TestUtils.assertSqlCursors(compiler, sqlExecutionContext, tableNameNoWal, tableNameWal, LOG);
+                assertRandomIndexes(tableNameNoWal, tableNameWal, rnd);
+                TestUtils.assertSqlCursors(compiler, sqlExecutionContext, tableNameNoWal, tableNameWal2, LOG);
+                assertRandomIndexes(tableNameNoWal, tableNameWal2, rnd);
+            }
+
+            assertCounts(tableNameWal, timestampColumnName);
+            assertCounts(tableNameNoWal, timestampColumnName);
+            assertStringColDensity(tableNameWal);
+            Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        } finally {
+            Misc.freeObjListAndClear(transactions);
+        }
+    }
+
+    // Applies an insert of applyNonWal(), with the planted failure armed for its allocate() calls when one of the row
+    // path is pending. When a planted failure fires in its row, checks the writer, then recovers as drawn: with
+    // CANCEL_ROW and ABANDON_ROW, writes the row again and returns, so that the transaction goes on; with ROLLBACK and
+    // POOL, or when the failure distressed the writer, rethrows, so that applyNonWal() runs the transaction again.
+    private void applyInsert(FuzzInsertOperation insertOperation, TableWriter writer, LongList excludedTsIntervals, Rnd rnd) {
+        final long rowCountBefore = writer.size();
+        final long uncommittedRowCountBefore = writer.getUncommittedRowCount();
+        final long maxTimestampBefore = writer.getMaxTimestamp();
+        try {
+            applyInsertArmed(insertOperation, writer, excludedTsIntervals, rnd);
+        } catch (CairoException | CairoError e) {
+            if (ff.failureGenerated() == plantedFailuresSeen) {
+                throw e;
+            }
+            final int shape = ioFailureShapeOf(ff.getFailureStack());
+            final TableWriter.Row failedRow = insertOperation.takeFailedRow();
+            final String failure = ioFailureContext(shape, -1);
+            switch (shape) {
+                case IO_FAILURE_SHAPE_TIMESTAMP -> {
+                    // newRow() takes back the row whose designated timestamp it could not write
+                    Assert.assertNull(failure, failedRow);
+                    Assert.assertFalse(failure, writer.isDistressed());
+                    assertRowState(failure, writer, rowCountBefore, uncommittedRowCountBefore, maxTimestampBefore);
+                }
+                case IO_FAILURE_SHAPE_PARTITION_SWITCH -> {
+                    // the writer must not commit what a switch that failed part way left
+                    Assert.assertNull(failure, failedRow);
+                    Assert.assertTrue(failure, writer.isDistressed());
+                }
+                case IO_FAILURE_SHAPE_ROW_VALUE -> {
+                    Assert.assertNotNull(failure, failedRow);
+                    Assert.assertFalse(failure, writer.isDistressed());
+                }
+                default -> {
+                    // no expectation, e.g. the first row of an empty table, which opens its partition
+                }
+            }
+            final int recovery;
+            if (writer.isDistressed()) {
+                recovery = IO_FAILURE_RECOVERY_POOL;
+            } else if (shape == IO_FAILURE_SHAPE_OTHER) {
+                recovery = ioFailureRnd.nextBoolean() ? IO_FAILURE_RECOVERY_ROLLBACK : IO_FAILURE_RECOVERY_POOL;
+            } else {
+                recovery = ioFailureRnd.nextInt(4);
+            }
+            final String context = ioFailureContext(shape, recovery);
+            if (failedRow != null && (recovery == IO_FAILURE_RECOVERY_CANCEL_ROW || recovery == IO_FAILURE_RECOVERY_ROLLBACK)) {
+                // As ILP TCP, CSV import and INSERT do, right after the failed put, when the disk is still full: the
+                // cancel must need no disk space, so it must map no page that the files lack.
+                ff.setDiskFullOnCurrentThread(true);
+                try {
+                    failedRow.cancel();
+                } catch (Throwable th) {
+                    throw new AssertionError(context + ": cancel failed on a full disk", th);
+                } finally {
+                    ff.setDiskFullOnCurrentThread(false);
+                }
+                Assert.assertFalse(context, writer.isDistressed());
+                assertRowState(context, writer, rowCountBefore, uncommittedRowCountBefore, maxTimestampBefore);
+            }
+            if (recovery == IO_FAILURE_RECOVERY_POOL || recovery == IO_FAILURE_RECOVERY_ROLLBACK) {
+                pendingIoFailureShape = shape;
+                pendingIoFailureRecovery = recovery;
+                throw e;
+            }
+            plantedFailuresSeen = ff.failureGenerated();
+            ioFailuresObserved++;
+            LOG.info().$("expected IO failure observed, the transaction goes on [recovery=").$(context)
+                    .$(", ex=").$((Throwable) e).I$();
+            // The planted failure fires once, so the row goes in now. With ABANDON_ROW, the newRow() of the row cancels
+            // the failed row first.
+            final int appendedRowCount = insertOperation.applyRow(rnd, writer, excludedTsIntervals) == FuzzInsertOperation.ROW_APPENDED ? 1 : 0;
+            Assert.assertFalse(context, writer.isDistressed());
+            Assert.assertEquals(context + ": rows", rowCountBefore + appendedRowCount, writer.size());
+            Assert.assertEquals(context + ": uncommitted rows", uncommittedRowCountBefore + appendedRowCount, writer.getUncommittedRowCount());
+            ioFailureRecoveries.add(new IoFailureRecovery(ff.getFailureStack(), shape, recovery, true));
+        }
+    }
+
+    // applies the insert with the pending failure of the row path armed for the allocate() calls of this thread, the
+    // only calls that count it down: those of commits and of other operations do not
+    private void applyInsertArmed(FuzzInsertOperation insertOperation, TableWriter writer, LongList excludedTsIntervals, Rnd rnd) {
+        if (rowFailureCountdown == 0) {
+            insertOperation.applyRow(rnd, writer, excludedTsIntervals);
+            return;
+        }
+        ff.setToFailAfterOnCurrentThread(rowFailureCountdown);
+        isRowFailureArmed = true;
+        try {
+            insertOperation.applyRow(rnd, writer, excludedTsIntervals);
+        } finally {
+            final int callsLeft = Math.max(ff.getOsCallsCount(), 0);
+            hasRowFailureCountedDown |= callsLeft < rowFailureCountdown;
+            rowFailureCountdown = callsLeft;
+            // disarmed: the count goes below zero, which never fires
+            ff.setToFailAfterOnCurrentThread(0);
+        }
     }
 
     // applies the transactions of run to the WAL table with one WAL writer, drains the WAL, and empties run
@@ -1205,6 +1960,27 @@ public class FuzzRunner {
         }
     }
 
+    /**
+     * A writer works from the _cv records it caches, while readers, and the writer itself after a reopen, read _cv
+     * from disk. A change to the cached records that commit() does not write puts the two apart, and they then
+     * disagree on which partitions hold a column: rows the writer stores read as NULL. After a commit or a rollback,
+     * the cached records must be the ones on disk.
+     */
+    private void assertColumnVersionsOnDisk(TableWriter writer) {
+        final TableToken token = writer.getTableToken();
+        try (Path path = new Path(); ColumnVersionReader onDisk = new ColumnVersionReader()) {
+            path.of(engine.getConfiguration().getDbRoot()).concat(token).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+            // a facade of its own keeps the read off the fault injection of the engine's facade
+            onDisk.ofRO(TestFilesFacadeImpl.INSTANCE, path.$());
+            onDisk.readSafe(engine.getConfiguration().getMillisecondClock(), engine.getConfiguration().getSpinLockTimeout());
+            final LongList cached = writer.columnVersionReader().getCachedColumnVersionList();
+            if (!cached.equals(onDisk.getCachedColumnVersionList())) {
+                Assert.fail("the writer's _cv records are not on disk [table=" + token.getTableName()
+                        + ", writer=" + cached + ", disk=" + onDisk.getCachedColumnVersionList() + ']');
+            }
+        }
+    }
+
     private void assertMinMaxTimestamp(SqlExecutionContext sqlExecutionContext, String tableName) throws Exception {
         // No memory usage check: it reads process-wide memory counters, and the shared pool's purge jobs run
         // alongside these queries, so their scratch buffers would count as the cursor's
@@ -1240,6 +2016,33 @@ public class FuzzRunner {
         }
     }
 
+    /**
+     * {@link #assertColumnVersionsOnDisk} for the writer the WAL apply returned to the pool. A writer that is not in
+     * the pool, or that an apply job of the worker pool holds, goes unchecked: a writer opened for the check reads
+     * _cv from disk.
+     */
+    private void assertPooledWriterColumnVersionsOnDisk(String tableName) {
+        final TableToken token = engine.getTableTokenIfExists(tableName);
+        if (token == null) {
+            return;
+        }
+        final WriterPool.Entry entry = engine.getWriterPoolEntries().get(token.getDirName());
+        if (entry == null || entry.getTableToken() == null || entry.getOwnerThread() != -1) {
+            return;
+        }
+        final TableWriter writer;
+        try {
+            writer = engine.getWriter(token, "fuzz _cv check");
+        } catch (EntryUnavailableException e) {
+            return;
+        }
+        try {
+            assertColumnVersionsOnDisk(writer);
+        } finally {
+            writer.close();
+        }
+    }
+
     private LongList calculateReplaceRanges(ObjList<FuzzTransaction> transactions) {
         // If transactions have the replace ranges set
         // then we do not commit in between the ranges that are replaced
@@ -1253,7 +2056,9 @@ public class FuzzRunner {
                 transaction.setNoCommitIntervals(excludedIntervals);
                 if (transaction.hasReplaceRange()) {
                     var before = excludedIntervals;
-                    excludedIntervals = unionIntervals(excludedIntervals, transaction.getReplaceLoTs(), transaction.getReplaceHiTs());
+                    // WAL's replace hi is exclusive (TableWriter.processWalCommitDedupReplace), while
+                    // these intervals are closed, so the last replaced timestamp is hi - 1.
+                    excludedIntervals = unionIntervals(excludedIntervals, transaction.getReplaceLoTs(), transaction.getReplaceHiTs() - 1);
                     // We must create new copy of excluded intervals otherwise
                     // all transactions will point to the same object
                     assert before != excludedIntervals;
@@ -1403,7 +2208,8 @@ public class FuzzRunner {
     private void checkCoveredValueScan(
             SqlCompiler compiler,
             String tableName,
-            String symbolColumnName
+            String symbolColumnName,
+            boolean isEveryKeyComparedUnindexed
     ) throws SqlException {
         final StringSink projection = new StringSink();
         if (!buildCoveredProjection(tableName, symbolColumnName, projection)) {
@@ -1427,11 +2233,52 @@ public class FuzzRunner {
             // a plan that reads no index.
             assertCoveredCursors(compiler, tableName, symbolColumnName, projection,
                     " where \"" + symbolColumnName + "\" = " + (value.isEmpty() ? "null" : "'" + value + "'"),
-                    value.isEmpty());
+                    isEveryKeyComparedUnindexed || value.isEmpty());
         }
         if (checked == MAX_COVERED_KEYS_CHECKED) {
             LOG.info().$("covered value check capped at ").$(MAX_COVERED_KEYS_CHECKED)
                     .$(" keys [table=").$safe(tableName).$(", column=").$safe(symbolColumnName).I$();
+        }
+    }
+
+    // Compares, key by key, the rows an equality filter on the indexed column reads through the index with those it
+    // reads from a scan that uses no index. Each comparison is a single-key equality, which both plans emit in the
+    // same order. The keys come from a scan too: a DISTINCT over a posting index reads them from that index, and so
+    // would never name a key the index lost. They come off the cursor rather than its printout, where the empty
+    // string, a key of its own, reads the same as NULL.
+    private void checkIndexAgainstScan(SqlCompiler compiler, String tableName, String symbolColumnName) throws SqlException {
+        final ObjList<String> keys = new ObjList<>();
+        try (
+                RecordCursorFactory factory = compiler.compile(
+                        "select /*+ no_index */ distinct \"" + symbolColumnName + "\" a from " + tableName + " order by 1",
+                        sqlExecutionContext
+                ).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                final CharSequence key = record.getSymA(0);
+                keys.add(key != null ? key.toString() : null);
+            }
+        }
+        final StringSink plan = new StringSink();
+        int checked = 0;
+        for (int i = 0, n = keys.size(); i < n && checked < MAX_COVERED_KEYS_CHECKED; i++) {
+            final String key = keys.getQuick(i);
+            if (key != null && key.indexOf('\'') >= 0) {
+                continue; // a quote would need escaping; skip this key
+            }
+            checked++;
+            final String whereClause = " where \"" + symbolColumnName + "\" = " + (key != null ? "'" + key + "'" : "null");
+            final String indexed = "select * from " + tableName + whereClause;
+            plan.clear();
+            TestUtils.printSql(compiler, sqlExecutionContext, "explain " + indexed, plan);
+            Assert.assertTrue(
+                    "index not chosen for " + indexed + ", plan was:\n" + plan,
+                    Chars.contains(plan, "on: " + symbolColumnName)
+            );
+            LOG.info().$("checking index against scan: ").$safe(indexed).I$();
+            TestUtils.assertSqlCursors(compiler, sqlExecutionContext, "select /*+ no_index */ * from " + tableName + whereClause, indexed, LOG);
         }
     }
 
@@ -1456,7 +2303,7 @@ public class FuzzRunner {
             // Now let's do backward order assertion
             String orderBy = " order by " + tsColumnName + " desc";
             TestUtils.assertSqlCursors(compiler, sqlExecutionContext, expectedTableName + indexedWhereClause + orderBy + limit, actualTableName + indexedWhereClause + orderBy + limit, LOG);
-            checkCoveredValueScan(compiler, actualTableName, symbolColumnName);
+            checkCoveredValueScan(compiler, actualTableName, symbolColumnName, false);
             checkCoveredNullScanOverInterval(compiler, actualTableName, symbolColumnName, tsColumnName, rnd, recordCount);
         }
     }
@@ -1750,7 +2597,7 @@ public class FuzzRunner {
                 if (sym2Include == null) {
                     sink.put(", index(sym2 ").put(sym2IndexType).put(")");
                 }
-                sink.put(" timestamp(ts) partition by DAY BYPASS WAL");
+                sink.put(" timestamp(ts) partition by ").put(PartitionBy.toString(partitionBy)).put(" BYPASS WAL");
                 engine.execute(sink, sqlExecutionContext);
             }
             addInitialColumns(tableName, schemaRnd, sym2IndexType, sym2Include);
@@ -1777,7 +2624,7 @@ public class FuzzRunner {
                     "create atomic table " + dataTempTableName + " as (" +
                             "select x as c1, " +
                             " rnd_symbol('AB', 'BC', 'CD') c2, " +
-                            " " + tsSequence + "('2022-02-24'::" + ColumnType.nameOf(timestampType) + ", " + driver.fromSeconds(1) + "L) ts, " +
+                            " " + tsSequence + "('2022-02-24'::" + ColumnType.nameOf(timestampType) + ", " + driver.fromSeconds(1) / getPartitionsPerDay() + "L) ts, " +
                             " rnd_symbol('DE', null, 'EF', 'FG') sym2," +
                             " cast(x as int) c3," +
                             " rnd_bin() c4," +
@@ -1805,7 +2652,7 @@ public class FuzzRunner {
                 engine.execute(
                         "create atomic table " + tableName + " as (" +
                                 "select * from " + dataTempTableName +
-                                ")" + (sym2Include == null ? ", index(sym2 " + sym2IndexType + ")" : "") + " timestamp(ts) partition by DAY " + tail,
+                                ")" + (sym2Include == null ? ", index(sym2 " + sym2IndexType + ")" : "") + " timestamp(ts) partition by " + PartitionBy.toString(partitionBy) + " " + tail,
                         sqlExecutionContext
                 );
             }
@@ -1846,7 +2693,7 @@ public class FuzzRunner {
         // with sym2Include, addInitialColumns() adds the covering index of sym2 after the rows
         engine.execute(
                 "create atomic table " + tableName + " as (select c1, c2, ts, sym2, c3, c4, c5, rnd_str, bool1 from " + dataTempTableName + " where c1 < 0)"
-                        + (sym2Include == null ? ", index(sym2 " + sym2IndexType + ")" : "") + " timestamp(ts) partition by DAY " + tail,
+                        + (sym2Include == null ? ", index(sym2 " + sym2IndexType + ")" : "") + " timestamp(ts) partition by " + PartitionBy.toString(partitionBy) + " " + tail,
                 sqlExecutionContext
         );
         engine.execute("alter table " + tableName + " add column " + TXN_ZERO_SYMBOL_COLUMN + " symbol", sqlExecutionContext);
@@ -1912,6 +2759,8 @@ public class FuzzRunner {
         }
 
         final Rnd tempRnd = newApplyRnd();
+        // A stream of its own, so that the draws of tempRnd stay as without prepared commits.
+        final Rnd prepareRnd = new Rnd(tempRnd.getSeed0() ^ 0x5DEECE66DL, tempRnd.getSeed1());
         return new Thread(() -> {
             int opIndex;
 
@@ -1983,7 +2832,12 @@ public class FuzzRunner {
                     } else {
                         if (transaction.rollback) {
                             assert !transaction.hasReplaceRange();
-                            walWriter.rollback();
+                            final WalWriter next = rollbackWal(walWriter, prepareRnd);
+                            if (next != walWriter) {
+                                synchronized (writers) {
+                                    writers.setQuick(writerIndex, next);
+                                }
+                            }
                         } else {
                             if (transaction.hasReplaceRange()) {
                                 walWriter.commitWithParams(
@@ -1993,7 +2847,7 @@ public class FuzzRunner {
                                 );
                                 increment = true;
                             } else {
-                                walWriter.commit();
+                                commitWal(walWriter, prepareRnd);
                             }
                         }
                     }
@@ -2029,6 +2883,7 @@ public class FuzzRunner {
         final Rnd drainRnd = new Rnd(applyRnd.getSeed0(), applyRnd.getSeed1());
         try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0);
              O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1);
+             ColumnPurgeJob columnPurgeJob = openColumnPurgeJob();
              PartitionCompactionScanJob compactionJob = new PartitionCompactionScanJob(engine);
              TableReader rdr1 = getReaderWithRetries(tableName, null);
              TableReader rdr2 = getReaderWithRetries(tableName, null)
@@ -2045,14 +2900,17 @@ public class FuzzRunner {
                 if (!walApplyJob.run() && !checkWalTransactionsJob.run()) {
                     break;
                 }
+                assertPooledWriterColumnVersionsOnDisk(tableName);
                 committedAtRelease = forceReleaseTableWriter(drainRnd, tableTokenBucket, committedAtRelease);
-                purgeAndReloadReaders(drainRnd, rdr1, rdr2, purgeJob, 0.25);
+                purgeAndReloadReaders(drainRnd, rdr1, rdr2, purgeJob, columnPurgeJob, 0.25);
             }
             // This path is the ONLY compaction coverage for single-writer tables driven through
             // applyWal() -> applyToWal() (walWriterCount=1 never goes through
             // applyManyWalParallel()'s waitApply thread pool below), so it needs its own sweep,
             // not just the threaded one.
             compactionJob.drain(0);
+            runColumnPurgeJob(columnPurgeJob);
+            assertPooledWriterColumnVersionsOnDisk(tableName);
         }
     }
 
@@ -2127,7 +2985,12 @@ public class FuzzRunner {
         applySeed0 = rnd.nextLong();
         applySeed1 = rnd.nextLong();
         hasApplySeeds = true;
-        log.info().$("fuzz designated timestamp type: ").$(ColumnType.nameOf(timestampType)).$();
+        if (!isPartitionByPinned) {
+            // a separate Rnd, so the draws of rnd that follow do not change with the partitioning
+            partitionBy = randomPartitionBy(new Rnd(applySeed1, applySeed0));
+        }
+        log.info().$("fuzz designated timestamp type: ").$(ColumnType.nameOf(timestampType))
+                .$(", partition by: ").$(PartitionBy.toString(partitionBy)).$();
     }
 
     // Every apply path (non-WAL, WAL, parallel WAL threads) gets an Rnd with the same seeds,
@@ -2142,6 +3005,53 @@ public class FuzzRunner {
         return false;
     }
 
+    // Commits the writer's rows, through a prepared commit when prepareRnd draws one: the prepare, a segment roll that
+    // the prepared writer refuses, then the commit that sequences the record and the group flush it left due.
+    private void commitWal(WalWriter writer, Rnd prepareRnd) {
+        if (!isPreparedCommitDrawn(writer, prepareRnd)) {
+            writer.commit();
+            return;
+        }
+        writer.prepareCommit();
+        if (prepareRnd.nextBoolean()) {
+            try {
+                writer.rollSegment();
+                Assert.fail("a prepared writer must refuse a segment roll");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "while a WAL commit is prepared");
+            }
+            Assert.assertTrue(writer.isCommitPrepared());
+        }
+        writer.commit();
+        writer.flushDueGroupCommit();
+        sequencedPreparedCommitCount.incrementAndGet();
+    }
+
+    private boolean isPreparedCommitDrawn(WalWriter writer, Rnd prepareRnd) {
+        return preparedCommitProb > 0
+                && prepareRnd.nextDouble() < preparedCommitProb
+                && writer.getUncommittedRowCount() > 0
+                && !writer.isInColumnarWrite();
+    }
+
+    // Rolls the writer's rows back, or, when prepareRnd draws a prepared commit, prepares them and abandons the
+    // prepared commit, which distresses the writer: the pool discards it and the caller takes the returned writer.
+    private WalWriter rollbackWal(WalWriter writer, Rnd prepareRnd) {
+        if (!isPreparedCommitDrawn(writer, prepareRnd)) {
+            writer.rollback();
+            return writer;
+        }
+        writer.prepareCommit();
+        writer.rollback();
+        Assert.assertTrue(writer.isDistressed());
+        final TableToken tableToken = writer.getTableToken();
+        writer.close();
+        abandonedPreparedCommitCount.incrementAndGet();
+        final WalWriter next = engine.getWalWriter(tableToken);
+        next.goActive();
+        return next;
+    }
+
     private Rnd newApplyRnd() {
         if (!hasApplySeeds) {
             // The test did not call generateRandom(), draw the seeds from a fresh random
@@ -2151,6 +3061,83 @@ public class FuzzRunner {
             hasApplySeeds = true;
         }
         return new Rnd(applySeed0, applySeed1);
+    }
+
+    /**
+     * Opens the column purge job of an apply, or returns null when another job drains the queue, which takes one
+     * consumer: the job of a worker pool, see {@link #setHasPoolColumnPurgeJob}, or a job that holds the purge log.
+     */
+    private @Nullable ColumnPurgeJob openColumnPurgeJob() {
+        if (hasPoolColumnPurgeJob) {
+            return null;
+        }
+        try {
+            return new ColumnPurgeJob(engine);
+        } catch (EntryUnavailableException e) {
+            return null;
+        } catch (SqlException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Returns the reader, or a fresh one in place of a closed one: a pooled reader that fails to go passive in
+     * close() is closed and dropped from the pool.
+     */
+    private @Nullable TableReader openIfClosed(@Nullable TableReader reader, String tableName) {
+        if (reader == null || reader.isOpen()) {
+            return reader;
+        }
+        readerSnapshots.remove(reader);
+        return getReader(tableName);
+    }
+
+    // the planted failures of applyNonWal() by where they landed and how it recovered, see setIoFailuresOnAllocate()
+    private void logIoFailureRecoveries() {
+        final StringSink summary = new StringSink();
+        for (int shape = IO_FAILURE_SHAPE_OTHER; shape <= IO_FAILURE_SHAPE_ROW_VALUE; shape++) {
+            for (int recovery = IO_FAILURE_RECOVERY_POOL; recovery <= IO_FAILURE_RECOVERY_ABANDON_ROW; recovery++) {
+                int count = 0;
+                for (int i = 0, n = ioFailureRecoveries.size(); i < n; i++) {
+                    final IoFailureRecovery ioFailureRecovery = ioFailureRecoveries.getQuick(i);
+                    if (ioFailureRecovery.shape == shape && ioFailureRecovery.recovery == recovery) {
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    if (summary.length() > 0) {
+                        summary.put(' ');
+                    }
+                    summary.put(ioFailureShapeName(shape)).put('/').put(ioFailureRecoveryName(recovery)).put('=').put(count);
+                }
+            }
+        }
+        LOG.info().$("planted IO failures [observed=").$(ioFailuresObserved)
+                .$(", absorbed=").$(ioFailuresAbsorbed)
+                .$(", recoveries=").$(summary)
+                .I$();
+    }
+
+    // Plants the next allocate() failure of applyNonWal(), unless one is pending, at a pace that spreads the failures
+    // left over the transactions left. Two in three count only the allocate() calls of inserts, see applyInsertArmed(),
+    // the others every allocate() call.
+    private void plantAllocateFailure(TableWriter writer, int transactionsLeft) {
+        if (rowFailureCountdown > 0 || ff.isArmed()) {
+            return;
+        }
+        final int nextFailureInTransactions = transactionsLeft / (ioFailureCount - ioFailureCreatedCount);
+        if (nextFailureInTransactions == 0 || ioFailureRnd.nextInt(nextFailureInTransactions) == 0) {
+            // the files of one name make a few allocate() calls per transaction, those of all columns about one each
+            final String fileName = ioFailureFileName != null && ioFailureRnd.nextDouble() < ioFailureFileNameShare ? ioFailureFileName : null;
+            final int callCount = 1 + ioFailureRnd.nextInt(fileName != null ? 3 : Math.max(1, (int) (writer.getColumnCount() * 1.5)));
+            ff.setAllocateOnly(true, fileName);
+            if (ioFailureRnd.nextInt(3) > 0) {
+                rowFailureCountdown = callCount;
+            } else {
+                ff.setToFailAfter(callCount);
+            }
+            ioFailureCreatedCount++;
+        }
     }
 
     private String printReaderRows(TableReader reader, LongList rowIds) {
@@ -2221,13 +3208,93 @@ public class FuzzRunner {
     }
 
     /**
-     * Asks the compaction job to convert a random partition of {@code tableName} to parquet, and runs WAL apply in
-     * the window between the conversion's build, off a reader snapshot, and its swap: the moment the build's reader
-     * goes back to the pool, a pool listener applies up to three WAL apply steps before the job publishes the swap.
-     * The swap must then refuse a partition the apply changed, or it installs data the apply has overwritten - a
-     * DEDUP upsert whose O3 split was squashed back in place keeps the name txn and the row count. Half the time
-     * the drain's readers are released first, since a reader pinning the partition keeps the squash off it, and
-     * half the time the partition is the one {@link #setParquetConversionRequestHint} names.
+     * Removes from a non-WAL oracle table the pre-existing rows that a replace commit in
+     * {@code transactions} deletes on the WAL table: every row with lo &lt;= ts &lt; hi of the
+     * commitWithParams range. Rows the list itself writes before the replace are handled by
+     * {@link #calculateReplaceRanges}, which never inserts them.
+     * <p>
+     * Removing the rows up front, rather than at the replace, gives the same final table since
+     * nothing in the list can bring them back. That assumes no TTL: pre-deleting the newest rows
+     * lowers the max timestamp, which changes what an earlier TTL commit evicts. The multi-list
+     * callers run with TTL off. The removal rewrites the table through a side table only when a
+     * range holds an existing row, so a single-list caller pays one count query.
+     */
+    private void removeRowsReplacedByTransactions(ObjList<FuzzTransaction> transactions, String tableName) {
+        final LongList ranges = new LongList();
+        for (int i = 0, n = transactions.size(); i < n; i++) {
+            final FuzzTransaction transaction = transactions.getQuick(i);
+            // Same selection as calculateReplaceRanges and applyToWal: a rolled back transaction
+            // never reaches commitWithParams.
+            if (!transaction.rollback && transaction.hasReplaceRange()) {
+                ranges.add(transaction.getReplaceLoTs(), transaction.getReplaceHiTs());
+            }
+        }
+        if (ranges.size() == 0) {
+            return;
+        }
+
+        final String tsColumnName;
+        try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName(tableName))) {
+            tsColumnName = metadata.getColumnName(metadata.getTimestampIndex());
+        }
+        // The raw long compares in the table's own timestamp unit, the unit of the replace bounds.
+        final StringSink inRanges = new StringSink();
+        for (int i = 0, n = ranges.size(); i < n; i += 2) {
+            if (i > 0) {
+                inRanges.put(" OR ");
+            }
+            inRanges.put("(\"").put(tsColumnName).put("\"::LONG >= ").put(ranges.getQuick(i))
+                    .put(" AND \"").put(tsColumnName).put("\"::LONG < ").put(ranges.getQuick(i + 1))
+                    .put(')');
+        }
+
+        try {
+            final long replacedRowCount;
+            try (
+                    RecordCursorFactory factory = engine.select(
+                            "SELECT count() FROM \"" + tableName + "\" WHERE " + inRanges,
+                            sqlExecutionContext
+                    );
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                replacedRowCount = cursor.getRecord().getLong(0);
+            }
+            if (replacedRowCount == 0) {
+                return;
+            }
+
+            LOG.info().$("oracle removes rows replaced by a later list [table=").$safe(tableName)
+                    .$(", rows=").$(replacedRowCount)
+                    .$(", ranges=").$(ranges.size() / 2)
+                    .I$();
+            final String survivors = tableName + "_replace_survivors";
+            engine.execute(
+                    "CREATE TABLE \"" + survivors + "\" AS (SELECT * FROM \"" + tableName + "\" WHERE NOT (" + inRanges + "))",
+                    sqlExecutionContext
+            );
+            try {
+                engine.execute("TRUNCATE TABLE \"" + tableName + '"', sqlExecutionContext);
+                engine.execute("INSERT INTO \"" + tableName + "\" SELECT * FROM \"" + survivors + '"', sqlExecutionContext);
+            } finally {
+                engine.execute("DROP TABLE \"" + survivors + '"', sqlExecutionContext);
+            }
+        } catch (SqlException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Asks the compaction job to convert a random partition of {@code tableName} to parquet, or to rebuild it when it
+     * is parquet already, and runs WAL apply in the window between the request's build, off a reader snapshot, and
+     * its swap: the moment the build's reader goes back to the pool, a pool listener applies up to three WAL apply
+     * steps before the job publishes the swap. The swap must then refuse a partition the apply changed, or it installs
+     * data the apply has overwritten - a DEDUP upsert whose O3 split was squashed back in place keeps the name txn and
+     * the row count. A rebuild that carries the partition's index files over as hard links shares them with the live
+     * directory, so a commit in the window that leaves the partition unchanged, and so passes the swap's staleness
+     * check, must not write them; {@link #getNoopCommitsDuringParquetRebuild} counts those commits. Half the time the
+     * drain's readers are released first, since a reader pinning the partition keeps the squash off it, and half the
+     * time the partition is the one {@link #setParquetConversionRequestHint} names.
      */
     private void requestParquetConversionDuringApply(
             Rnd applyRnd,
@@ -2239,6 +3306,7 @@ public class FuzzRunner {
     ) {
         final TableToken tableToken = engine.verifyTableName(tableName);
         final long logicalPartitionTimestamp;
+        final boolean isParquetRebuild;
         try (TableReader reader = getReaderWithRetries(tableName, null)) {
             assert reader != null;
             final TxReader txFile = reader.getTxFile();
@@ -2253,16 +3321,23 @@ public class FuzzRunner {
             } else {
                 logicalPartitionTimestamp = txFile.getLogicalPartitionTimestamp(partitionTimestamp);
             }
+            // A parquet partition is never converted again; the job rebuilds it instead when it is not compact.
+            final int partitionIndex = txFile.getPartitionIndex(logicalPartitionTimestamp);
+            isParquetRebuild = partitionIndex > -1 && txFile.isPartitionParquet(partitionIndex);
         }
         final int applySteps = 1 + applyRnd.nextInt(3);
         if (applyRnd.nextBoolean()) {
             rdr1.goPassive();
             rdr2.goPassive();
         }
-        if (!engine.getPartitionCompactionRequestQueue().tryRequestParquetConversion(tableToken, logicalPartitionTimestamp)) {
+        final PartitionCompactionRequestQueue requestQueue = engine.getPartitionCompactionRequestQueue();
+        final boolean isRequested = isParquetRebuild
+                ? requestQueue.tryRequest(tableToken, logicalPartitionTimestamp)
+                : requestQueue.tryRequestParquetConversion(tableToken, logicalPartitionTimestamp);
+        if (!isRequested) {
             return;
         }
-        LOG.info().$("fuzz parquet conversion request during WAL apply [table=").$(tableToken)
+        LOG.info().$("fuzz parquet ").$(isParquetRebuild ? "rebuild" : "conversion").$(" request during WAL apply [table=").$(tableToken)
                 .$(", logicalPartitionTimestamp=").$(logicalPartitionTimestamp)
                 .$(", applySteps=").$(applySteps)
                 .I$();
@@ -2293,8 +3368,14 @@ public class FuzzRunner {
                 // The build's reader just went passive and the swap is not published yet.
                 final Thread applier = new Thread(() -> {
                     try {
+                        final long noopCommitsBefore = O3ParquetCounters.getDedupIdenticalCount() + O3ParquetCounters.getReplaceNoopCount();
                         for (int i = 0; i < applySteps; i++) {
                             walApplyJob.run();
+                        }
+                        if (isParquetRebuild) {
+                            noopCommitsDuringParquetRebuild.addAndGet(
+                                    O3ParquetCounters.getDedupIdenticalCount() + O3ParquetCounters.getReplaceNoopCount() - noopCommitsBefore
+                            );
                         }
                     } catch (Throwable th) {
                         errors.add(th);
@@ -2318,7 +3399,7 @@ public class FuzzRunner {
         }
     }
 
-    private void runApplyThread(AtomicInteger done, ConcurrentLinkedQueue<Throwable> errors, Rnd applyRnd) {
+    private void runApplyThread(AtomicInteger done, AtomicInteger runningApplyThreads, ConcurrentLinkedQueue<Throwable> errors, Rnd applyRnd) {
         try {
             ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
             int i = 0;
@@ -2345,6 +3426,98 @@ public class FuzzRunner {
         } finally {
             Path.clearThreadLocals();
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
+            runningApplyThreads.decrementAndGet();
+        }
+    }
+
+    /**
+     * Runs the column purge job, which purges the column versions that the queue holds and no reader uses. The job
+     * swallows the failures of its file operations, so it does not run while a planted failure is pending: the failure
+     * belongs to the operation it was planted for. A purge log fault, see {@link #setPurgeLogFaultProbability}, fires
+     * only in this run of the job.
+     */
+    private void runColumnPurgeJob(@Nullable ColumnPurgeJob columnPurgeJob) {
+        plantPurgeLogFault(true);
+        if (columnPurgeJob != null && !ff.isArmed()) {
+            final boolean isPlanted = plantPurgeLogFault(false);
+            columnPurgeJob.run();
+            if (isPlanted) {
+                ff.disarmTableFailure(columnPurgeLogTableName());
+            }
+        }
+    }
+
+    private String columnPurgeLogTableName() {
+        return engine.getConfiguration().getSystemTableNamePrefix() + "column_versions_purge_log";
+    }
+
+    // Plants a one-shot fault on a purge log, with the purge log fault chance, and returns whether it did. The fault
+    // fires only in a write of the job of that log, not in the direct persist of a TableWriter.
+    private boolean plantPurgeLogFault(boolean isPostingSealLog) {
+        if (purgeLogFaultProb == 0) {
+            return false;
+        }
+        final FailureFileFacade.TableFailureKind kind;
+        synchronized (purgeLogFaultRnd) {
+            if (purgeLogFaultRnd.nextDouble() >= purgeLogFaultProb) {
+                return false;
+            }
+            kind = FailureFileFacade.TableFailureKind.values()[purgeLogFaultRnd.nextInt(FailureFileFacade.TableFailureKind.values().length)];
+        }
+        if (isPostingSealLog) {
+            ff.armTableFailure(postingSealPurgeLogTableName(), kind, PostingSealPurgeJob.class.getName(), "persistReadyTasksDirect");
+        } else {
+            ff.armTableFailure(columnPurgeLogTableName(), kind, ColumnPurgeJob.class.getName(), null);
+        }
+        plantedPurgeLogFaults.incrementAndGet(purgeLogFaultIndex(isPostingSealLog, kind));
+        return true;
+    }
+
+    private String postingSealPurgeLogTableName() {
+        return engine.getConfiguration().getSystemTableNamePrefix() + "posting_seal_purge_log";
+    }
+
+    /**
+     * Scans the tables for VARCHAR values flagged ASCII that are not, while the apply threads run: a later commit can
+     * rewrite the partition and correct a wrong flag before the run ends. The apply threads drain the WAL after the
+     * writers finish, so the scans go on until the last of them exits, and then scan the tables once more.
+     */
+    private void runVarcharAsciiFlagScans(
+            AtomicInteger runningApplyThreads,
+            ConcurrentLinkedQueue<Throwable> errors,
+            String tableNameBase,
+            int tableCount,
+            boolean multiTable
+    ) {
+        try (SqlExecutionContextImpl scanContext = new SqlExecutionContextImpl(engine, 1)) {
+            scanContext.with(AllowAllSecurityContext.INSTANCE);
+            while (errors.isEmpty()) {
+                // read before the round: a round that starts after the last apply thread exits sees every commit
+                final boolean isLastRound = runningApplyThreads.get() == 0;
+                for (int i = 0; i < tableCount; i++) {
+                    final String tableName = multiTable ? getWalParallelApplyTableName(tableNameBase, i) : tableNameBase;
+                    try (
+                            RecordCursorFactory factory = engine.select(tableName, scanContext);
+                            RecordCursor cursor = factory.getCursor(scanContext)
+                    ) {
+                        final RecordMetadata metadata = factory.getMetadata();
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            TestUtils.assertVarcharAsciiCompliance(metadata, record);
+                        }
+                    } catch (SqlException | CairoException | TableReferenceOutOfDateException e) {
+                        // a concurrent DDL, a dropped table or a busy reader: the next round reads the table again
+                    }
+                }
+                if (isLastRound) {
+                    break;
+                }
+                Os.sleep(1);
+            }
+        } catch (Throwable e) {
+            errors.add(e);
+        } finally {
+            Path.clearThreadLocals();
         }
     }
 
@@ -2371,7 +3544,10 @@ public class FuzzRunner {
         // another worker fails first; this lets the open give up instead of stranding the thread.
         BooleanSupplier isRunOver = () -> done.get() != 0 || !errors.isEmpty();
         try {
-            try (O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1)) {
+            try (
+                    O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1);
+                    ColumnPurgeJob columnPurgeJob = openColumnPurgeJob()
+            ) {
                 int forceReloadNum = forceReaderReload.get();
                 for (int i = 0; i < tableCount; i++) {
                     String tableNameWal = multiTable ? getWalParallelApplyTableName(tableNameBase, i) : tableNameBase;
@@ -2398,15 +3574,17 @@ public class FuzzRunner {
                         }
                     }
                     int reader = runRnd.nextInt(tableCount);
-                    purgeAndReloadReaders(runRnd, readers.get(reader * 2), readers.get(reader * 2 + 1), purgeJob, 0.25);
+                    purgeAndReloadReaders(runRnd, readers.get(reader * 2), readers.get(reader * 2 + 1), purgeJob, columnPurgeJob, 0.25);
                     Os.sleep(50);
                 }
+                runColumnPurgeJob(columnPurgeJob);
             }
         } catch (Throwable e) {
             errors.add(e);
         } finally {
             Misc.freeObjList(readers);
             Path.clearThreadLocals();
+            Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
         }
     }
 
@@ -2586,6 +3764,14 @@ public class FuzzRunner {
     }
 
     protected void runFuzz(String tableName, Rnd rnd) throws Exception {
+        runFuzz(tableName, rnd, null);
+    }
+
+    /**
+     * Same as {@link #runFuzz(String, Rnd)}, then, when {@code followUp} is not null, applies a
+     * second transaction list to the same three tables and verifies them again.
+     */
+    protected void runFuzz(String tableName, Rnd rnd, @Nullable FollowUpList followUp) throws Exception {
         String tableNameWal = tableName + "_wal";
         String tableNameWal2 = tableName + "_wal_parallel";
         String tableNameNoWal = tableName + "_nonwal";
@@ -2641,6 +3827,9 @@ public class FuzzRunner {
             assertStringColDensity(tableNameWal);
             Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
 
+            if (followUp != null) {
+                applyFollowUpList(followUp, tableNameNoWal, tableNameWal, tableNameWal2, timestampColumnName, rnd);
+            }
         } finally {
             Misc.freeObjListAndClear(transactions);
         }
@@ -2716,6 +3905,56 @@ public class FuzzRunner {
         }
     }
 
+    /**
+     * A second transaction list for {@link #runFuzz(String, Rnd, FollowUpList)}, applied to all
+     * three tables after the first one is verified. {@code prepare} may first change the tables
+     * identically, e.g. convert the partitions the second list targets.
+     */
+    @FunctionalInterface
+    public interface FollowUpList {
+        ObjList<FuzzTransaction> prepare(String tableNameNoWal, String tableNameWal, String tableNameWalParallel) throws Exception;
+    }
+
     private record ReaderSnapshot(String dirName, long txn, LongList rowIds, String rows) {
+    }
+
+    /**
+     * A row that applyNonWal() left in progress, see {@link #setAbandonedRowsEnabled(boolean)}: what the row was, and
+     * what cancels it.
+     */
+    public static class AbandonedRow {
+        // the first out-of-order row of its transaction
+        public final boolean isFirstO3Row;
+        // the commit of the transaction cancels the row; otherwise the newRow() of the next row does
+        public final boolean isFollowedByCommit;
+        // the only row of the table
+        public final boolean isOnlyRow;
+
+        AbandonedRow(boolean isFirstO3Row, boolean isOnlyRow, boolean isFollowedByCommit) {
+            this.isFirstO3Row = isFirstO3Row;
+            this.isOnlyRow = isOnlyRow;
+            this.isFollowedByCommit = isFollowedByCommit;
+        }
+    }
+
+    /**
+     * A planted IO failure that applyNonWal() observed: the stack of the call it failed, where it landed, and how the
+     * apply recovered, see {@link #setIoFailuresOnAllocate}.
+     */
+    public static class IoFailureRecovery {
+        public final StackTraceElement[] failureStack;
+        // the writer went on: with the transaction after CANCEL_ROW or ABANDON_ROW, or with its next try after ROLLBACK
+        public final boolean isWriterKept;
+        // IO_FAILURE_RECOVERY_*
+        public final int recovery;
+        // IO_FAILURE_SHAPE_*
+        public final int shape;
+
+        IoFailureRecovery(StackTraceElement[] failureStack, int shape, int recovery, boolean isWriterKept) {
+            this.failureStack = failureStack;
+            this.shape = shape;
+            this.recovery = recovery;
+            this.isWriterKept = isWriterKept;
+        }
     }
 }

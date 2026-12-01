@@ -1315,6 +1315,42 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestByIndexedSkipsOlderIndexes() throws Exception {
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    // The newer partitions hold every key, including NULL,
+                    // so the query must not open the first partition's index.
+                    if (Utf8s.containsAscii(name, "1970-01-01")
+                            && (Utf8s.endsWithAscii(name, ".k") || Utf8s.endsWithAscii(name, ".v"))) {
+                        return -1;
+                    }
+                    return TestFilesFacadeImpl.INSTANCE.openRO(name);
+                }
+            };
+
+            execute("CREATE TABLE t AS (" +
+                    "SELECT " +
+                    "x, " +
+                    "rnd_symbol('a', 'b', null) s, " +
+                    "timestamp_sequence(0, 60*60*1000*1000L)::" + timestampType.getTypeName() + " ts " +
+                    "FROM long_sequence(49)" +
+                    "), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY");
+
+            String suffix = getTimestampSuffix(timestampType.getTypeName());
+            assertQuery("SELECT ts, x, s FROM t LATEST ON ts PARTITION BY s")
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Async index backward scan on: s")
+                    .returns("ts\tx\ts\n" +
+                            "1970-01-02T22:00:00.000000" + suffix + "\t47\tb\n" +
+                            "1970-01-02T23:00:00.000000" + suffix + "\t48\ta\n" +
+                            "1970-01-03T00:00:00.000000" + suffix + "\t49\t\n");
+        });
+    }
+
+    @Test
     public void testLatestByIndexedSymbolFilterNotDropped() throws Exception {
         // A WHERE predicate over an INDEXED SYMBOL combined with LATEST ON ... PARTITION BY
         // a non-symbol key used to be silently dropped. WhereClauseParser extracted the
@@ -2012,12 +2048,11 @@ public class LatestByTest extends AbstractCairoTest {
 
     @Test
     public void testLatestByOverGenerateSeriesDescending() throws Exception {
-        // A negative step makes the base scan descend. A table-function leaf has no nested model, so
-        // generateLatestBy() has no ORDER BY to inspect and must leave orderedByTimestampAsc unset: the
-        // cursor then stores and compares timestamps instead of trusting the scan order. The rows alone
-        // cannot prove that - PARTITION BY generate_series keys on the timestamp itself, so every key
-        // holds exactly one row and both map builds agree - hence the plan assertion, which goes red the
-        // moment the nested == null path starts claiming ascending order.
+        // A negative step makes the base scan descend, so generateLatestBy() must leave
+        // orderedByTimestampAsc unset: the cursor then stores and compares timestamps instead of
+        // trusting the scan order. The rows alone cannot prove that - PARTITION BY generate_series keys
+        // on the timestamp itself, so every key holds exactly one row and both map builds agree - hence
+        // the plan assertion, which goes red the moment a descending base counts as ascending.
         assertQuery(
                 """
                         SELECT * FROM generate_series(
@@ -2268,6 +2303,58 @@ public class LatestByTest extends AbstractCairoTest {
                     .timestamp("version")
                     .expectSize()
                     .returns(expected);
+        });
+    }
+
+    @Test
+    public void testLatestByOverWrappedDescendingSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName() + ", k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00', 'A', 1), ('2024-01-01T00:00', 'B', 2), ('2024-01-01T01:00', 'A', 3), ('2024-01-01T01:00', 'B', 4)");
+            final String expected = replaceTimestampSuffix1("""
+                    ts\tk\tv
+                    2024-01-01T01:00:00.000000Z\tA\t3
+                    2024-01-01T01:00:00.000000Z\tB\t4
+                    """, timestampType.getTypeName());
+            for (boolean parallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelGroupByEnabled(parallel);
+                assertQuery("SELECT * FROM (SELECT * FROM (SELECT * FROM t ORDER BY ts DESC)) LATEST ON ts PARTITION BY k ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining("LatestBy light order_by_timestamp: false")
+                        .returns(expected);
+                final String[] plan = parallel
+                        ? new String[]{"LatestBy\n", "Materialize", "Stream Group By", "backward scan"}
+                        : new String[]{"LatestBy light order_by_timestamp: false"};
+                assertQuery("SELECT * FROM (SELECT * FROM (SELECT ts, k, sum(v) v FROM t SAMPLE BY 1h ORDER BY ts DESC)) LATEST ON ts PARTITION BY k ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining(plan)
+                        .returns(expected);
+            }
+            assertQuery("SELECT * FROM (SELECT * FROM (SELECT * FROM t ORDER BY ts)) LATEST ON ts PARTITION BY k ORDER BY ts, k")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: true")
+                    .returns(expected);
+
+            execute("CREATE TABLE t2 (ts " + timestampType.getTypeName() + ", ts2 " + timestampType.getTypeName() + ", k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t2 VALUES
+                        ('2024-01-01T00:00', '2024-01-01T03:00', 'A', 1), ('2024-01-01T00:00', '2024-01-01T02:00', 'B', 2),
+                        ('2024-01-01T01:00', '2024-01-01T01:00', 'A', 3), ('2024-01-01T01:00', '2024-01-01T00:00', 'B', 4)""");
+            assertQuery("SELECT k, v FROM (SELECT * FROM (SELECT * FROM t2)) LATEST ON ts2 PARTITION BY k ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns("""
+                            k\tv
+                            A\t1
+                            B\t2
+                            """);
         });
     }
 

@@ -31,6 +31,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.LongList;
@@ -41,8 +42,14 @@ import io.questdb.std.CarrierLocal;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.TestRecord;
+import org.jetbrains.annotations.Nullable;
 
 public class FuzzInsertOperation implements FuzzTransactionOperation, QuietCloseable {
+    // what applyRow() did with the row
+    public static final int ROW_ABANDONED = 3;
+    public static final int ROW_APPENDED = 0;
+    public static final int ROW_CANCELLED = 1;
+    public static final int ROW_SKIPPED = 2;
     public final static int[] SUPPORTED_COLUMN_TYPES = new int[]{
             ColumnType.INT,
             ColumnType.LONG,
@@ -74,6 +81,7 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
         return array;
     });
     private static final CarrierLocal<TestRecord.ArrayBinarySequence> tlBinSeq = new CarrierLocal<>(TestRecord.ArrayBinarySequence::new);
+    private static final CarrierLocal<Decimal256> tlDecimal = new CarrierLocal<>(Decimal256::new);
     private static final CarrierLocal<IntList> tlIntList = new CarrierLocal<>(IntList::new);
     private static final CarrierLocal<Utf8StringSink> tlUtf8 = new CarrierLocal<>(Utf8StringSink::new);
     private final double cancelRows;
@@ -84,6 +92,8 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
     private final double strLen;
     private final String[] symbols;
     private final long timestamp;
+    // the row that the last apply left in progress when a put or append() threw, see takeFailedRow()
+    private TableWriter.Row failedRow;
 
     public FuzzInsertOperation(
             long seed1,
@@ -118,8 +128,69 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
 
     @Override
     public boolean apply(Rnd rnd, CairoEngine engine, TableWriterAPI tableWriter, int virtualTimestampIndex, LongList excludedTsIntervals) {
+        applyRow0(rnd, tableWriter, virtualTimestampIndex, excludedTsIntervals, false);
+        return false;
+    }
+
+    /**
+     * Applies the operation to the writer of a non-WAL table, and leaves the row that {@link #apply} cancels in
+     * progress instead: neither appended nor cancelled, as ILP UDP leaves the row of a line with a value it cannot
+     * put. The next newRow() or commit() of the writer cancels it.
+     *
+     * @return true when the row stays in progress
+     */
+    public boolean applyAbandoningCancelledRow(Rnd rnd, TableWriter writer, LongList excludedTsIntervals) {
+        return applyRow0(rnd, writer, -1, excludedTsIntervals, true) == ROW_ABANDONED;
+    }
+
+    /**
+     * Applies the operation to the writer of a non-WAL table, as {@link #apply} does, and tells what it did with the
+     * row. When a put or append() throws, the row stays in progress, neither appended nor cancelled, and
+     * {@link #takeFailedRow()} returns it, so that the caller can recover as a user of the writer does.
+     *
+     * @return {@link #ROW_APPENDED}, {@link #ROW_CANCELLED}, or {@link #ROW_SKIPPED} for a timestamp in an excluded
+     * interval
+     */
+    public int applyRow(Rnd rnd, TableWriter writer, LongList excludedTsIntervals) {
+        return applyRow0(rnd, writer, -1, excludedTsIntervals, false);
+    }
+
+    @Override
+    public void close() {
+        failedRow = null;
+    }
+
+    public double getNullSet() {
+        return nullSet;
+    }
+
+    public int getStrLen() {
+        return (int) strLen;
+    }
+
+    public String[] getSymbols() {
+        return symbols;
+    }
+
+    public long getTimestamp() {
+        return timestamp;
+    }
+
+    /**
+     * The row that the last apply left in progress when a put or append() threw, or null when it threw none, or
+     * when newRow() threw: a failed newRow() leaves no row. Forgets the row.
+     */
+    @Nullable
+    public TableWriter.Row takeFailedRow() {
+        final TableWriter.Row row = failedRow;
+        failedRow = null;
+        return row;
+    }
+
+    private int applyRow0(Rnd rnd, TableWriterAPI tableWriter, int virtualTimestampIndex, LongList excludedTsIntervals, boolean isCancelledRowAbandoned) {
+        failedRow = null;
         if (excludedTsIntervals != null && IntervalUtils.isInIntervals(excludedTsIntervals, timestamp)) {
-            return false;
+            return ROW_SKIPPED;
         }
 
         rnd.reset(this.s1, this.s0);
@@ -131,7 +202,25 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
         final TestRecord.ArrayBinarySequence binarySequence = tlBinSeq.get();
         final Utf8StringSink utf8StringSink = tlUtf8.get();
 
-        TableWriter.Row row = tableWriter.newRow(timestamp);
+        final TableWriter.Row row = tableWriter.newRow(timestamp);
+        try {
+            return applyRowValues(rnd, row, metadata, tempList, binarySequence, utf8StringSink, virtualTimestampIndex, isCancelledRowAbandoned);
+        } catch (Throwable th) {
+            failedRow = row;
+            throw th;
+        }
+    }
+
+    private int applyRowValues(
+            Rnd rnd,
+            TableWriter.Row row,
+            RecordMetadata metadata,
+            IntList tempList,
+            TestRecord.ArrayBinarySequence binarySequence,
+            Utf8StringSink utf8StringSink,
+            int virtualTimestampIndex,
+            boolean isCancelledRowAbandoned
+    ) {
         // this is hack for populating a table without designated timestamp
         if (virtualTimestampIndex != -1) {
             row.putTimestamp(virtualTimestampIndex, timestamp);
@@ -166,31 +255,14 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
         }
 
         if (columnCount < metadata.getColumnCount()) {
+            if (isCancelledRowAbandoned) {
+                return ROW_ABANDONED;
+            }
             row.cancel();
-        } else {
-            row.append();
+            return ROW_CANCELLED;
         }
-        return false;
-    }
-
-    @Override
-    public void close() {
-    }
-
-    public double getNullSet() {
-        return nullSet;
-    }
-
-    public int getStrLen() {
-        return (int) strLen;
-    }
-
-    public String[] getSymbols() {
-        return symbols;
-    }
-
-    public long getTimestamp() {
-        return timestamp;
+        row.append();
+        return ROW_APPENDED;
     }
 
     private int nextVariableColumnLen(Rnd rnd) {
@@ -252,11 +324,36 @@ public class FuzzInsertOperation implements FuzzTransactionOperation, QuietClose
                 break;
 
             case ColumnType.LONG256:
-                if (!isNull) {
+                if (isNull) {
                     row.putLong256(columnIndex, Long256Impl.NULL_LONG256);
                 } else {
                     row.putLong256(columnIndex, rnd.nextLong(), rnd.nextLong(), rnd.nextLong(), rnd.nextLong());
                 }
+                break;
+
+            case ColumnType.DECIMAL8:
+            case ColumnType.DECIMAL16:
+            case ColumnType.DECIMAL32:
+            case ColumnType.DECIMAL64:
+            case ColumnType.DECIMAL128:
+            case ColumnType.DECIMAL256:
+                Decimal256 decimal = tlDecimal.get();
+                if (isNull) {
+                    decimal.ofNull();
+                } else {
+                    decimal.of(0, 0, 0, 0, ColumnType.getDecimalScale(type));
+                    // Include zero and the declared precision's boundary alongside random values.
+                    int shape = rnd.nextInt(8);
+                    if (shape != 0) {
+                        for (int digit = 0, precision = ColumnType.getDecimalPrecision(type); digit < precision; digit++) {
+                            decimal.addPowerOfTenMultiple(digit, shape == 1 ? 9 : rnd.nextInt(10));
+                        }
+                    }
+                    if (rnd.nextBoolean()) {
+                        decimal.negate();
+                    }
+                }
+                row.putDecimal(columnIndex, decimal);
                 break;
 
             case ColumnType.DOUBLE:

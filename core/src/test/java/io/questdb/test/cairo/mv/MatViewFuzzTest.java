@@ -28,14 +28,18 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -46,12 +50,14 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.cairo.fuzz.AbstractFuzzTest;
 import io.questdb.test.fuzz.FuzzTransaction;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class MatViewFuzzTest extends AbstractFuzzTest {
     // Two hours of fuzz data that NOT BETWEEN reads and view queries exclude.
@@ -65,6 +71,14 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             "2024-03-01T00:00:00.000000Z",
             "2022-05-01T00:00:00.000000Z"
     );
+    // Daylight saving time changes, in UTC, of the time zones in periodTimeZones: the clock moves forward at the first
+    // of each pair and back at the second. Australia/Lord_Howe moves its clock by half an hour.
+    private static final ObjList<String> periodDstChanges = new ObjList<>(
+            "2022-03-13T07:00:00.000000Z", "2022-11-06T06:00:00.000000Z",
+            "2022-03-27T01:00:00.000000Z", "2022-10-30T01:00:00.000000Z",
+            "2022-10-01T15:30:00.000000Z", "2022-04-02T15:00:00.000000Z"
+    );
+    private static final ObjList<String> periodTimeZones = new ObjList<>("America/New_York", "Europe/Berlin", "Australia/Lord_Howe");
     private static final String[] timestampTypes = new String[]{"timestamp", "timestamp_ns"};
     // None of these time zones changes its UTC offset within two weeks of the monthStarts.
     private static final ObjList<String> timeZones = new ObjList<>("Europe/Berlin", "Asia/Kolkata", "America/Sao_Paulo");
@@ -588,12 +602,58 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         Assert.assertTrue("no view with NOT BETWEEN in 100 draws", notBetweenCount > 0);
     }
 
+    // A period view records the end of the last complete period. The clock of the fuzz only moves forward, so a refresh
+    // never records an end after it: the period that ends there has not ended yet.
+    private static void checkPeriodHiNotAheadOfClock(
+            MatViewTimerJob timerJob,
+            ObjHashSet<TableToken> tableTokens,
+            AtomicReference<String> periodHiAheadOfClock
+    ) {
+        engine.getTableTokens(tableTokens, false);
+        for (int i = 0, n = tableTokens.size(); i < n; i++) {
+            final TableToken viewToken = tableTokens.get(i);
+            final MatViewState state = viewToken.isMatView() ? engine.getMatViewStateStore().getViewState(viewToken) : null;
+            if (state == null) {
+                continue;
+            }
+            final long periodHi = state.getLastPeriodHi();
+            if (periodHi == Numbers.LONG_NULL) {
+                continue;
+            }
+            final long periodHiUs = state.getViewDefinition().getBaseTableTimestampDriver().toMicros(periodHi);
+            // The refresh read the clock before it recorded the end, so read the clock after the end. The timer threads
+            // move the clock under the lock of the timer job.
+            final long nowUs;
+            synchronized (timerJob) {
+                nowUs = currentMicros;
+            }
+            if (periodHiUs > nowUs) {
+                periodHiAheadOfClock.compareAndSet(
+                        null,
+                        viewToken.getTableName() + " recorded the period end " + Micros.toUSecString(periodHiUs)
+                                + " at " + Micros.toUSecString(nowUs)
+                );
+            }
+        }
+    }
+
     private static void createMatView(String viewSql, String mvName, boolean deferred) throws SqlException {
         execute("create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") + " as (" + viewSql + ") partition by DAY");
     }
 
-    private static void createPeriodMatView(String viewSql, String mvName, int interval, char intervalUnit, boolean deferred) throws SqlException {
-        execute("create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") + " period (length " + interval + intervalUnit + ") as (" + viewSql + ") partition by DAY");
+    private static void createPeriodMatView(
+            String viewSql,
+            String mvName,
+            int interval,
+            char intervalUnit,
+            @Nullable String timeZone,
+            boolean deferred
+    ) throws SqlException {
+        execute(
+                "create materialized view " + mvName + " refresh immediate " + (deferred ? "deferred" : "") +
+                        " period (length " + interval + intervalUnit + (timeZone != null ? " time zone '" + timeZone + "'" : "") +
+                        ") as (" + viewSql + ") partition by DAY"
+        );
     }
 
     private static void createTimerMatView(String viewSql, String mvName, long start, int interval, char intervalUnit, boolean deferred) throws SqlException {
@@ -675,12 +735,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             long start,
             long end,
             int interval,
-            char intervalUnit
+            char intervalUnit,
+            @Nullable String timeZone
     ) throws SqlException {
         // create empty initial table as we want the timestamps to be in the [start, end] interval
         fuzzer.createInitialTableWal(tableNameBase, 0);
         final boolean deferred = rnd.nextBoolean();
-        createPeriodMatView(viewSql, matViewName, interval, intervalUnit, deferred);
+        createPeriodMatView(viewSql, matViewName, interval, intervalUnit, timeZone, deferred);
 
         ObjList<FuzzTransaction> transactions = fuzzer.generateTransactions(tableNameBase, rnd, start, end);
 
@@ -797,8 +858,24 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             default -> throw new IllegalStateException("unexpected unit: " + lengthUnit);
         };
 
-        final long start = MicrosTimestampDriver.floor("2022-01-02T03");
-        final long end = start + (1 + rnd.nextInt(10)) * periodLengthMicros;
+        final long dataLength = (1 + rnd.nextInt(10)) * periodLengthMicros;
+        // Half of the runs put the periods in a time zone, and the base rows around one of its daylight saving time
+        // changes.
+        final String timeZone;
+        final long start;
+        if (rnd.nextBoolean()) {
+            final int change = rnd.nextInt(periodDstChanges.size());
+            timeZone = periodTimeZones.getQuick(change / 2);
+            start = MicrosTimestampDriver.floor(periodDstChanges.getQuick(change)) - rnd.nextLong(dataLength);
+        } else {
+            timeZone = null;
+            start = MicrosTimestampDriver.floor("2022-01-02T03");
+        }
+        LOG.info().$("period view fuzz [length=").$(length).$(lengthUnit)
+                .$(", timeZone=").$(timeZone)
+                .$(", start=").$ts(MicrosTimestampDriver.INSTANCE, start)
+                .I$();
+        final long end = start + dataLength;
         final long clockJumpLimit = Math.min(end, start + SPIN_LOCK_TIMEOUT);
         currentMicros = start;
 
@@ -808,10 +885,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final MatViewTimerJob timerJob = new MatViewTimerJob(engine);
         final ObjList<Thread> refreshJobs = new ObjList<>();
         final int refreshJobCount = 1 + rnd.nextInt(4);
+        final AtomicReference<String> periodHiAheadOfClock = new AtomicReference<>();
 
         try {
             for (int i = 0; i < refreshJobCount; i++) {
-                refreshJobs.add(startTimerJob(i, stop, rnd, timerJob, periodLengthMicros, clockJumpLimit));
+                refreshJobs.add(startTimerJob(i, stop, rnd, timerJob, periodLengthMicros, clockJumpLimit, periodHiAheadOfClock));
             }
 
             final int sampleByInterval = 1 + rnd.nextInt(length);
@@ -819,7 +897,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 String tableNameBase = testTableName + "_" + i;
                 String tableNameMv = tableNameBase + "_mv";
                 String viewSql = "select min(c3), max(c3), ts from " + tableNameBase + " sample by " + sampleByInterval + lengthUnit;
-                ObjList<FuzzTransaction> transactions = createTransactionsAndPeriodMv(rnd, tableNameBase, tableNameMv, viewSql, start, end, length, lengthUnit);
+                ObjList<FuzzTransaction> transactions = createTransactionsAndPeriodMv(rnd, tableNameBase, tableNameMv, viewSql, start, end, length, lengthUnit, timeZone);
                 fuzzTransactions.add(transactions);
                 viewSqls.add(viewSql);
             }
@@ -830,11 +908,13 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         } finally {
             stopAndJoinJobs(stop, refreshJobs);
         }
+        Assert.assertNull(periodHiAheadOfClock.get());
 
         drainWalQueue();
         fuzzer.checkNoSuspendedTables();
 
-        currentMicros = Math.max(end, currentMicros) + periodLengthMicros;
+        // Where the clock moves back, a period in a time zone lasts up to an hour longer.
+        currentMicros = Math.max(end, currentMicros) + periodLengthMicros + (timeZone != null ? Micros.HOUR_MICROS : 0);
         drainMatViewTimerQueue(timerJob);
         drainWalAndMatViewQueues();
         fuzzer.checkNoSuspendedTables();
@@ -890,7 +970,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
         try {
             for (int i = 0; i < refreshJobCount; i++) {
-                refreshJobs.add(startTimerJob(i, stop, rnd, timerJob, clockJump, clockJumpLimit));
+                refreshJobs.add(startTimerJob(i, stop, rnd, timerJob, clockJump, clockJumpLimit, null));
             }
 
             for (int i = 0; i < tableCount; i++) {
@@ -1012,22 +1092,29 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         return th;
     }
 
+    // Unless periodHiAheadOfClock is null, the job checks after each refresh that no view recorded a period end after
+    // the clock, and keeps the first one that did there.
     private Thread startTimerJob(
             int workerId,
             AtomicBoolean stop,
             Rnd outsideRnd,
             MatViewTimerJob timerJob,
             long clockJump,
-            long clockJumpLimit
+            long clockJumpLimit,
+            @Nullable AtomicReference<String> periodHiAheadOfClock
     ) {
         final Rnd rnd = new Rnd(outsideRnd.nextLong(), outsideRnd.nextLong());
         final Thread th = new Thread(
                 () -> {
                     try {
                         try (MatViewRefreshJob refreshJob = new MatViewRefreshJob(workerId, engine, 0)) {
+                            final ObjHashSet<TableToken> tableTokens = new ObjHashSet<>();
                             while (!stop.get()) {
                                 drainMatViewTimerQueue(timerJob);
                                 refreshJob.run();
+                                if (periodHiAheadOfClock != null) {
+                                    checkPeriodHiNotAheadOfClock(timerJob, tableTokens, periodHiAheadOfClock);
+                                }
                                 Os.sleep(rnd.nextInt(10));
                                 if (rnd.nextBoolean()) {
                                     // Try to move the clock one jump forward.

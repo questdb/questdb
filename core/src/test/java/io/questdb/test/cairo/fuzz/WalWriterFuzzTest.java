@@ -29,12 +29,12 @@ import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
-import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -107,6 +107,9 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     private final Set<String> txnZeroRunRefusedPurges = ConcurrentHashMap.newKeySet();
     private boolean existingFilesParanoia;
     private boolean fsAllowsMixedIO;
+    // whether the purge job after the fuzz run of runTxnZeroCoveredSymbolFuzz() replays the purge log as a version
+    // before partition_timestamp_raw wrote it, see eraseRawPartitionTimestamps()
+    private boolean isTxnZeroRunPurgeLogLegacy;
     private long txnZeroRunPurgeTasksConsumed = -1;
     private long txnZeroRunPurgeTasksLogged = -1;
     private int txnZeroRunSkippedRefusedPurgeFileCount;
@@ -320,6 +323,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     public void testConvertPartitionToParquet() throws Exception {
         Rnd rnd = generateRandom(LOG);
         setTestParams(rnd);
+        setRndParquetRewriteGate(rnd);
 
         setFuzzProbabilities(
                 0.01,
@@ -337,8 +341,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 0.5,
                 0.01, // truncateProb: rare, so the days behind the active one outlive several conversions
                 0.0,
-                0.05, // setTtlProb: rare, for the same reason
-                0.00,
+                0.05, // setTtlProb: rare, for the same reason; replace also stops at the SET TTL iteration
+                0.1, // replaceProb
                 0,
                 0.1,
                 0.1,
@@ -350,7 +354,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         setFuzzProperties(rnd);
         setRndConvertedDayShapeProperties(rnd, fuzzer);
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, getRndSmallParquetRowGroupSize(rnd));
-        runFuzz(rnd);
+        fuzzer.setScanningTablesDuringParallelApply(true);
+        runParquetFuzz(rnd, false);
     }
 
     /**
@@ -414,7 +419,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 0.0, // truncateProb
                 0.0,
                 0.0, // setTtlProb
-                0.0, // replaceProb: a replace commit is not supported over a parquet partition
+                0.0, // replaceProb
                 0,
                 0.05,
                 0.05,
@@ -434,6 +439,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         Rnd rnd = generateRandom(LOG);
         setTestParams(rnd);
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, getRndSmallParquetRowGroupSize(rnd));
+        setRndParquetRewriteGate(rnd);
         setCreateWalAsParquet(true);
 
         setFuzzProbabilities(
@@ -452,8 +458,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 0.0, // partitionToNativeProb — disabled
                 0.1,
                 0.0,
-                0.8,
-                0.00,
+                0.3, // setTtlProb: replace stops at the SET TTL iteration
+                0.1, // replaceProb
                 0,
                 0.01,
                 0.1,
@@ -461,13 +467,35 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 0.0 // setTableFormatProb — disabled
         );
         setFuzzCounts(rnd.nextBoolean(), 10_000, 300, 20, 10, 1000, 100, 3);
-        runFuzz(rnd);
+        runParquetFuzz(rnd, true);
+    }
+
+    /**
+     * Detaches partitions and attaches them back, with a TRUNCATE or a DROP of the newest partitions between the two at
+     * times, and drops the newest partitions to write them again, among columns that come and go. Each of them moves
+     * the partition a column was added at, which tells the readers and the writer whether a partition without a
+     * column-top record holds the column. Between the two, the non-WAL table can also rename a column away and back,
+     * which moves the column's file version on in the attached partitions only.
+     */
+    @Test
+    public void testDetachAttachPartitionFuzz() throws Exception {
+        runDetachAttachPartitionFuzz(false);
+    }
+
+    /**
+     * As testDetachAttachPartitionFuzz, with CONVERT PARTITION, so that a parquet partition is detached and attached
+     * back too.
+     */
+    @Test
+    public void testDetachAttachPartitionFuzzParquet() throws Exception {
+        runDetachAttachPartitionFuzz(true);
     }
 
     @Test
     public void testConvertPartitionToParquetWithCoveringIndex() throws Exception {
         Rnd rnd = generateRandom(LOG);
         setTestParams(rnd);
+        setRndParquetRewriteGate(rnd);
 
         setFuzzProbabilities(
                 0.01,
@@ -485,8 +513,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 0.5,
                 0.01, // truncateProb: rare, so the days behind the active one outlive several conversions
                 0.0,
-                0.05, // setTtlProb: rare, for the same reason
-                0.00,
+                0.05, // setTtlProb: rare, for the same reason; replace also stops at the SET TTL iteration
+                0.1, // replaceProb
                 0,
                 0.01,
                 0.1,
@@ -498,7 +526,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         setFuzzProperties(rnd);
         setRndConvertedDayShapeProperties(rnd, fuzzer);
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, getRndSmallParquetRowGroupSize(rnd));
-        runFuzz(rnd);
+        runParquetFuzz(rnd, false);
     }
 
     @Test
@@ -542,18 +570,22 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
 
     @Test
     public void testConvertPartitionToParquetWithCoveringIndexOnTxnZeroSymbolFuzz() throws Exception {
-        runTxnZeroCoveredSymbolRandomFuzz(generateRandom(LOG), null, null, 1);
+        // the run draws first whether the purge job after the run replays the purge log as a version before
+        // partition_timestamp_raw wrote it
+        final Rnd rnd = generateRandom(LOG);
+        runTxnZeroCoveredSymbolRandomFuzz(rnd, null, null, 1, rnd.nextBoolean());
     }
 
     @Test
-    public void testConvertPartitionToParquetWithCoveringIndexOnTxnZeroSymbolLostPurgeLog() throws Exception {
+    public void testConvertPartitionToParquetWithCoveringIndexOnTxnZeroSymbolPurgeLogOpenFailure() throws Exception {
         // Pins a run of the fuzz test above where an IO failure hits the purge job as it saves a purge in
-        // its log. The job saves no purge after that, so the purge job after the run cannot replay the
-        // deferred purges of the WAL tables: the check before VACUUM TABLE skips, and the check after VACUUM
-        // TABLE proves VACUUM removes the files. In the original run an IO failure that the fuzz plants for
-        // the non-WAL writer hit the purge job by chance; here the fuzz plants none, and the files facade
-        // below fails the first file the purge job opens in a partition of its log, which is the first
-        // save, in every run. The fuzz test drew the default symbol index type from other seeds.
+        // its log. The job reopens the log in the same run and writes the purges it holds back to it, so
+        // the purge job after the run replays every deferred purge of the WAL tables, and the check before
+        // VACUUM TABLE runs. The log can then hold a purge twice, which the count of logged purges counts
+        // once. In the original run an IO failure that the fuzz plants for the non-WAL writer hit the
+        // purge job by chance; here the fuzz plants none, and the files facade below fails the first file
+        // the purge job opens in a partition of its log, which is the first save, in every run. The fuzz
+        // test drew the default symbol index type from other seeds.
         final AtomicBoolean isPurgeLogOpenFailed = new AtomicBoolean();
         replayPinnedSeedsWithoutVacuum();
         runTxnZeroCoveredSymbolRandomFuzz(
@@ -568,13 +600,34 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                         return super.openRW(name, opts);
                     }
                 },
-                0
+                0,
+                false
         );
         Assert.assertTrue(isPurgeLogOpenFailed.get());
-        Assert.assertTrue(
-                txnZeroRunPurgeTasksLogged + " < " + txnZeroRunPurgeTasksConsumed,
-                txnZeroRunPurgeTasksLogged < txnZeroRunPurgeTasksConsumed
-        );
+        Assert.assertEquals(txnZeroRunPurgeTasksConsumed, txnZeroRunPurgeTasksLogged);
+    }
+
+    @Test
+    public void testConvertPartitionToParquetWithCoveringIndexOnTxnZeroSymbolSubMicroSplitPartition() throws Exception {
+        // Pins a run of the fuzz test above on TIMESTAMP_NS tables that defers the column purges past the run. An O3
+        // split named a partition of the non-WAL table 2022-02-27T093239-229558942.98, and DROP COLUMN c2 left files
+        // there. The purge log kept that timestamp in microseconds only, and the purge job after the run looked for
+        // the files in a directory that does not exist. The fuzz test drew the default symbol index type from other
+        // seeds. The fuzz plants no IO failure: one that hit the purge job would lose the purge log, and the check
+        // before VACUUM TABLE would skip. The seeds were found on DAY partitions.
+        fuzzer.setPartitionBy(PartitionBy.DAY);
+        runTxnZeroCoveredSymbolRandomFuzz(generateRandom(LOG, 2414605847469761L, 1794246069604L), "POSTING EF", null, 0, false);
+        Assert.assertEquals(txnZeroRunPurgeTasksConsumed, txnZeroRunPurgeTasksLogged);
+    }
+
+    @Test
+    public void testConvertPartitionToParquetWithCoveringIndexOnTxnZeroSymbolSubMicroSplitPartitionLegacyPurgeLog() throws Exception {
+        // The run above, with a purge log as a version before partition_timestamp_raw left it: its rows keep the
+        // timestamp of the split partition 2022-02-27T093239-229558942.98 of the non-WAL table in microseconds only,
+        // and the purge job after the run locates the partition in a snapshot of the table.
+        fuzzer.setPartitionBy(PartitionBy.DAY);
+        runTxnZeroCoveredSymbolRandomFuzz(generateRandom(LOG, 2414605847469761L, 1794246069604L), "POSTING EF", null, 0, true);
+        Assert.assertEquals(txnZeroRunPurgeTasksConsumed, txnZeroRunPurgeTasksLogged);
     }
 
     @Test
@@ -586,7 +639,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         // default symbol index type from other seeds. The fuzz plants no IO failure: one that hit the purge
         // job would lose the purge log, and the check before VACUUM TABLE would skip.
         replayPinnedSeedsWithoutVacuum();
-        runTxnZeroCoveredSymbolRandomFuzz(generateRandom(LOG, 101024978098573L, 9175392298475L), "POSTING DELTA", null, 0);
+        runTxnZeroCoveredSymbolRandomFuzz(generateRandom(LOG, 101024978098573L, 9175392298475L), "POSTING DELTA", null, 0, false);
         Assert.assertEquals(txnZeroRunPurgeTasksConsumed, txnZeroRunPurgeTasksLogged);
         // instance 0 of sym0 in partition 2022-02-26 (name txn 53) of the non-WAL table, whose index DROP
         // INDEX dropped before DROP PARTITION of 2022-02-27
@@ -637,6 +690,90 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         setFuzzProperties(rnd);
         node1.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_TXN_COUNT, -1);
         runFuzz(rnd);
+    }
+
+    @Test
+    public void testNonWalAbandonedRows() throws Exception {
+        // The non-WAL apply leaves the rows that the fuzz cancels in progress, as ILP UDP leaves the row of a line with a
+        // value it cannot put, and the next newRow() or the commit cancels them. Out-of-order writes over several
+        // partitions of tables that start empty: the cancel of the first out-of-order row of a transaction, and of the
+        // only row of a table, changes the path of the next row. The non-WAL table must still match the WAL tables.
+        Rnd rnd = generateRandom(LOG);
+        setTestParams(rnd);
+
+        setFuzzProbabilities(
+                0.3,
+                0.1,
+                0.1,
+                0.05,
+                0.02,
+                0.02,
+                0.02,
+                0.01,
+                1.0,
+                0.01,
+                0.01,
+                0.0,
+                0.0,
+                0.05,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+        );
+        // no planted IO failure
+        fuzzer.setFuzzCounts(true, 50_000, 100, 20, 10, 1000, 0, 3 + rnd.nextInt(8), -1, 0);
+        fuzzer.setAbandonedRowsEnabled(true);
+        runFuzz(rnd);
+    }
+
+    @Test
+    public void testNonWalIoFailuresAtPageSwitches() throws Exception {
+        // Column files grow by pages of the smallest size, and the IO failures planted in the non-WAL apply fail
+        // allocate() calls. Two in three count the calls of inserts only, so that they land in the row of an insert:
+        // on a page switch of a column file, the designated timestamp's first, or on the files of a new partition.
+        // After each failure, the apply checks the writer and recovers as a user of the writer does: it cancels the
+        // failed row, as ILP TCP, CSV import and INSERT do, or leaves it for the next row to cancel, as CSV import
+        // after a failed append() and ILP UDP do, then writes the row again and goes on with the transaction; or it
+        // rolls the writer back, or returns it to the pool, and runs the transaction again. Then it checks the writer
+        // again, and the non-WAL table must still match the WAL tables.
+        Rnd rnd = generateRandom(LOG);
+        setTestParams(rnd);
+        // after setTestParams(), which can set the test up again
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+
+        setFuzzProbabilities(
+                0.01,
+                0.01,
+                0.01,
+                0.1,
+                0.02,
+                0.02,
+                0.02,
+                0.0,
+                1.0,
+                0.01,
+                0.01,
+                0.0,
+                0.0,
+                0.01,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+        );
+        // Three in four runs write in order, through newRow(), whose files the failures hit. Out-of-order rows go to
+        // memory, so the failures of the other runs hit the O3 commit. Without type changes, the no-sentinel setting
+        // only makes the generator write in order.
+        final boolean isInOrder = rnd.nextInt(4) > 0;
+        fuzzer.setNoSentinelTypeChangeEnabled(isInOrder);
+        fuzzer.setFuzzCounts(!isInOrder && rnd.nextBoolean(), 50_000, 50, 20, 10, 1000, 100, 3 + rnd.nextInt(8), -1, 5 + rnd.nextInt(6));
+        // a third of the failures fail the designated timestamp column only, the first value of each row
+        fuzzer.setIoFailuresOnAllocate(new Rnd(rnd.nextLong(), rnd.nextLong()), "ts.d", 1.0 / 3);
+        runFuzz(rnd);
+        Assert.assertTrue("no planted IO failure fired", fuzzer.getIoFailuresObserved() > 0);
     }
 
     @Test
@@ -933,6 +1070,30 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         setRandomAppendPageSize(rnd);
         setFuzzProperties(rnd);
         fullRandomFuzz(rnd);
+    }
+
+    @Test
+    public void testWalWriteFullRandomWithPurgeLogFaults() throws Exception {
+        // Pins a run of the fuzz test above with a fault planted on the column purge log before each run of the purge
+        // job of an apply: without a worker pool, the applies run purge jobs of their own. The job of the non-WAL apply
+        // cannot allocate a page for the first purge it logs, purges without the log, and reopens the log in the same
+        // run. The tables still match, and nothing leaks. Which faults fire after that depends on timing, such as the
+        // retry delays of the log and of the purges: FuzzRunnerTest#testPurgeLogFaultShapesFire pins that every kind
+        // fires. The fuzz test drew the default symbol index type from other seeds. The seeds were found on DAY
+        // partitions, from before the fuzz picked the partitioning.
+        fuzzer.setPartitionBy(PartitionBy.DAY);
+        Rnd rnd = generateRandom(LOG, 7691099080043588L, 1795450685756L);
+        setTestParams(rnd);
+
+        setRandomAppendPageSize(rnd);
+        setFuzzProperties(rnd);
+        // after setTestParams(), which can set the test up again, with another default symbol index type and a new
+        // files facade
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "BITMAP");
+        fuzzer.setPurgeLogFaultProbability(1, 7691099082681958L, 1795450685759L);
+        fullRandomFuzz(rnd);
+        final int firedCount = fuzzer.getFiredPurgeLogFaultCount(false, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
+        Assert.assertTrue("page allocation faults fired on the column purge log: " + firedCount, firedCount > 0);
     }
 
     @Test
@@ -1324,12 +1485,10 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     private void addPurgesWithChangedTruncateVersion(String tableName, Set<String> purges) throws SqlException {
         final TableToken tableToken = engine.verifyTableName(tableName);
         final long truncateVersion;
-        final int timestampType;
         try (TableReader reader = getReader(tableName)) {
             truncateVersion = reader.getTxFile().getTruncateVersion();
-            timestampType = reader.getMetadata().getTimestampType();
         }
-        final String sql = "SELECT partition_timestamp, partition_name_txn, column_name, column_version FROM \""
+        final String sql = "SELECT partition_timestamp_raw, partition_name_txn, column_name, column_version FROM \""
                 + configuration.getSystemTableNamePrefix() + "column_versions_purge_log\" WHERE table_name = '"
                 + tableToken.getDirName() + "' AND table_id = " + tableToken.getTableId() + " AND truncate_version <> " + truncateVersion;
         try (
@@ -1340,7 +1499,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             while (cursor.hasNext()) {
                 final String key = refusedPurgeKey(
                         tableToken.getDirName(),
-                        ColumnType.getTimestampDriver(timestampType).fromMicros(record.getTimestamp(0)),
+                        record.getLong(0),
                         record.getLong(1),
                         record.getSymA(2),
                         record.getLong(3)
@@ -1357,10 +1516,12 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
 
     /**
      * The number of purges in the purge log. The purge job of the fuzz run truncates the log when it
-     * starts, and saves one row per partition of each purge.
+     * starts, and saves one row per partition of each purge, one purge per column and table txn. A job
+     * that reopens its log after a failure writes the purges it holds back at new timestamps, so a purge
+     * can be in the log twice: it counts once.
      */
     private long countPurgeLogTasks() throws SqlException {
-        final String sql = "SELECT count() FROM (SELECT DISTINCT ts, table_name, column_name, updated_txn FROM \""
+        final String sql = "SELECT count() FROM (SELECT DISTINCT table_name, table_id, column_name, truncate_version, updated_txn FROM \""
                 + configuration.getSystemTableNamePrefix() + "column_versions_purge_log\")";
         try (
                 RecordCursorFactory factory = select(sql);
@@ -1369,6 +1530,22 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             Assert.assertTrue(cursor.hasNext());
             return cursor.getRecord().getLong(0);
         }
+    }
+
+    /**
+     * Erases partition_timestamp_raw of the rows of tableName in the purge log, as a version before the column wrote
+     * them, so the purge job after the run locates their partitions in a snapshot of the table. The rows that the job
+     * may refuse keep the column, see {@link #addPurgesWithChangedTruncateVersion}: the job reports a refused entry
+     * with the partition timestamp it read, and the check before VACUUM TABLE skips the files of those entries.
+     */
+    private void eraseRawPartitionTimestamps(String tableName) throws SqlException {
+        final TableToken tableToken = engine.verifyTableName(tableName);
+        final long truncateVersion;
+        try (TableReader reader = getReader(tableName)) {
+            truncateVersion = reader.getTxFile().getTruncateVersion();
+        }
+        execute("UPDATE \"" + configuration.getSystemTableNamePrefix() + "column_versions_purge_log\" SET partition_timestamp_raw = NULL WHERE table_name = '"
+                + tableToken.getDirName() + "' AND table_id = " + tableToken.getTableId() + " AND truncate_version = " + truncateVersion);
     }
 
     /**
@@ -1440,10 +1617,9 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         txnZeroRunRefusedPurges.clear();
         node1.getConfigurationOverrides().setColumnPurgeTruncateRefusalListener((task, offset) -> {
             final LongList info = task.getUpdatedColumnInfo();
-            final TimestampDriver driver = task.getTimestampTypeDriver();
             final String key = refusedPurgeKey(
                     task.getTableToken().getDirName(),
-                    driver.fromMicros(driver.toMicros(info.getQuick(offset + ColumnPurgeTask.OFFSET_PARTITION_TIMESTAMP))),
+                    info.getQuick(offset + ColumnPurgeTask.OFFSET_PARTITION_TIMESTAMP),
                     info.getQuick(offset + ColumnPurgeTask.OFFSET_PARTITION_NAME_TXN),
                     task.getColumnName(),
                     info.getQuick(offset + ColumnPurgeTask.OFFSET_COLUMN_VERSION)
@@ -1489,6 +1665,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     // runs they pin.
     private void replayPinnedSeedsWithoutVacuum() {
         fuzzer.setVacuumProbability(0);
+        // the seeds were found on DAY partitions, from before the fuzz picked the partitioning
+        fuzzer.setPartitionBy(PartitionBy.DAY);
     }
 
     private void runConvertSplitAndCompositeNoSentinelWideningFuzz(Rnd rnd) throws Exception {
@@ -1554,7 +1732,8 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             Rnd rnd,
             String defaultSymbolIndexType,
             FilesFacade filesFacade,
-            int ioFailureCount
+            int ioFailureCount,
+            boolean isLegacyPurgeLog
     ) throws Exception {
         setTestParams(rnd);
         if (filesFacade != null) {
@@ -1606,7 +1785,15 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             LOG.info().$("deferring column purges past the fuzz run").$();
             node1.setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY, Micros.DAY_MICROS);
         }
-        runTxnZeroCoveredSymbolFuzz(rnd);
+        if (isLegacyPurgeLog) {
+            LOG.info().$("replaying the purge log without partition_timestamp_raw").$();
+        }
+        isTxnZeroRunPurgeLogLegacy = isLegacyPurgeLog;
+        try {
+            runTxnZeroCoveredSymbolFuzz(rnd);
+        } finally {
+            isTxnZeroRunPurgeLogLegacy = false;
+        }
     }
 
     /**
@@ -1636,9 +1823,11 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             final String tableNameNoWal = tableName + "_nonwal";
             final String[] walTableNames = {tableName + "_wal", tableName + "_wal_parallel"};
             // The purge job of the fuzz run takes a purge off the queue and then saves it in the purge log.
-            // An IO failure that the fuzz plants for the non-WAL writer can hit the log instead, and the job
-            // saves no purge after that, so the purge job after the run, which stands for a restart, cannot
-            // replay the purges it did not save.
+            // An IO failure that the fuzz plants for the non-WAL writer can hit the log instead. The job then
+            // writes the purges it holds back to the log when it reopens it, at once after the first failure
+            // and then on its retry schedule, which can leave a purge in the log twice. Only a failure that
+            // lasts to the end of the run loses purges, which the purge job after the run, standing for a
+            // restart, cannot replay.
             final long purgeTasksConsumed = engine.getMessageBus().getColumnPurgeSubSeq().current() - purgeTasksConsumedBeforeRun;
             final long purgeTasksLogged = countPurgeLogTasks();
             Assert.assertTrue(purgeTasksLogged + " > " + purgeTasksConsumed, purgeTasksLogged <= purgeTasksConsumed);
@@ -1649,6 +1838,12 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
             addPurgesWithChangedTruncateVersion(tableNameNoWal, purgesWithChangedTruncateVersion);
             for (String walTableName : walTableNames) {
                 addPurgesWithChangedTruncateVersion(walTableName, purgesWithChangedTruncateVersion);
+            }
+            if (isTxnZeroRunPurgeLogLegacy) {
+                eraseRawPartitionTimestamps(tableNameNoWal);
+                for (String walTableName : walTableNames) {
+                    eraseRawPartitionTimestamps(walTableName);
+                }
             }
             purgeColumnVersions();
             if (purgeTasksLogged == purgeTasksConsumed) {
@@ -1861,6 +2056,60 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
                 .$(", deadMinSize=").$(deadMinSize)
                 .$(", tableDeadThreshold=").$(tableDeadThreshold)
                 .I$();
+    }
+
+    private void runDetachAttachPartitionFuzz(boolean isParquet) throws Exception {
+        Rnd rnd = generateRandom(LOG);
+        setTestParams(rnd);
+        // the detach/attach fuzz copies on DETACH, see questdb-enterprise#1575; set after setTestParams(), which can
+        // set the test up again with a new files facade
+        fuzzer.getFileFacade().setDetachCopied(true);
+        // the detached copy takes the name ATTACH looks for, so a WAL table applies a DETACH and the ATTACH after it
+        // in one go
+        node1.setProperty(PropertyKey.CAIRO_ATTACH_PARTITION_SUFFIX, TableUtils.DETACHED_DIR_MARKER);
+        setFuzzProbabilities(
+                0.01,
+                0.01,
+                0.01,
+                0.1,
+                0.1, // colAddProb: the added columns are what the partition operations move
+                0.05,
+                0.05,
+                0.05,
+                1.0,
+                0.01,
+                0.05,
+                isParquet ? 0.2 : 0.0,
+                isParquet ? 0.1 : 0.0,
+                0.02,
+                0.0,
+                0.0, // setTtlProb: TTL drops the days a DETACH picks
+                0.0, // replaceProb: a run that detaches takes no replace commits
+                0.0,
+                0.05
+        );
+        fuzzer.setDetachAttachProbability(0.1);
+        fuzzer.setDropNewestPartitionsProbability(0.03);
+        // several days, so that a DETACH has days behind the active one to pick
+        setFuzzCounts(rnd.nextBoolean(), 10_000, 300, 20, 10, 1000, 100, 3 + rnd.nextInt(6));
+        setFuzzProperties(rnd);
+        if (isParquet) {
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, getRndSmallParquetRowGroupSize(rnd));
+        }
+        runFuzz(rnd);
+    }
+
+    /**
+     * Runs the fuzz and logs the parquet O3 paths it took. With isAllParquet (FORMAT PARQUET),
+     * every partition is parquet from its first write, so the run must write parquet O3.
+     */
+    private void runParquetFuzz(Rnd rnd, boolean isAllParquet) throws Exception {
+        final O3ParquetPathCounts counts = new O3ParquetPathCounts();
+        runFuzz(rnd);
+        counts.log(LOG, getTestName());
+        if (isAllParquet) {
+            Assert.assertTrue("no parquet O3 ran: " + counts, counts.getWritten() > 0);
+        }
     }
 
     private void setTestParams(Rnd rnd) throws Exception {

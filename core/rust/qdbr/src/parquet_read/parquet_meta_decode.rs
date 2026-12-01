@@ -132,6 +132,19 @@ struct PreparedChunk {
     col_len: usize,
     is_all_null: bool,
     col_top: usize,
+    /// Every value of the chunk is ASCII, by the chunk's own flag.
+    is_ascii: bool,
+}
+
+impl PreparedChunk {
+    /// The column info to decode this chunk with: the column's, with the ASCII flag the chunk
+    /// adds for itself.
+    fn col_info(&self, mut col_info: QdbMetaCol) -> QdbMetaCol {
+        if self.is_ascii {
+            col_info.ascii = Some(true);
+        }
+        col_info
+    }
 }
 
 /// Resolve the decode-time column type from the sidecar's stored column type
@@ -237,8 +250,7 @@ fn prepare_column_meta<'a>(
 
     let col_desc = parquet_meta_reader.column_descriptor(column_idx)?;
     let col_type_code = col_desc.col_type;
-    let sidecar_column_type = ColumnType::new_raw(col_type_code)
-        .ok_or_else(|| fmt_err!(InvalidType, "unknown column type code: {}", col_type_code))?;
+    let sidecar_column_type = ColumnType::try_from(col_type_code)?;
 
     let (column_type, original_column_type) =
         resolve_decode_column_type(sidecar_column_type, to_column_type, column_idx)?;
@@ -258,7 +270,13 @@ fn prepare_column_meta<'a>(
     } else {
         None
     };
-    let ascii = if flags.is_ascii() { Some(true) } else { None };
+    // The header flag covers the whole column, but only in a snapshot that still vouches for
+    // it; prepare_chunk() reads the flag each chunk carries for itself.
+    let ascii = if flags.is_ascii() && parquet_meta_reader.is_header_ascii_valid() {
+        Some(true)
+    } else {
+        None
+    };
 
     let col_info = QdbMetaCol {
         id: None,
@@ -322,6 +340,7 @@ fn prepare_chunk(
         col_len,
         is_all_null,
         col_top,
+        is_ascii: chunk.flags().is_ascii(),
     })
 }
 
@@ -339,7 +358,7 @@ fn prepare_column<'a>(
     let meta = prepare_column_meta(parquet_meta_reader, column_idx, to_column_type, col_count)?;
     let chunk = prepare_chunk(rg_block, column_idx)?;
     Ok(PreparedColumn {
-        col_info: meta.col_info,
+        col_info: chunk.col_info(meta.col_info),
         compression: chunk.compression,
         descriptor: meta.descriptor,
         num_values: chunk.num_values,
@@ -568,7 +587,7 @@ pub fn decode_row_group_range(
                 chunk.compression,
                 meta.descriptor.clone(),
                 chunk.num_values,
-                meta.col_info,
+                chunk.col_info(meta.col_info),
                 0,
                 chunk.num_values as usize,
                 meta.column_name,
@@ -1052,6 +1071,96 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn decode_invalid_sidecar_column_type() -> ParquetResult<()> {
+        for code in [-1, 0, 255] {
+            let mut writer = ParquetMetaWriter::new();
+            writer.add_column("x", 0, code, ColumnFlags::new(), 0, PHYS_INT64, 0, 0);
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(1);
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.num_values = 1;
+            rg.set_column_chunk(0, chunk)?;
+            writer.add_row_group(rg);
+            let (pm_bytes, file_size) = writer.finish()?;
+            let reader = ParquetMetaReader::from_file_size(&pm_bytes, file_size)?;
+            let tas = crate::allocator::TestAllocatorState::new();
+            let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let col_pairs = [(0, ColumnType::new(ColumnTypeTag::Long, 0))];
+            // Type validation must precede accessing page bytes on both mmap and
+            // buffered (remote) reads, including filtered and multi-group reads.
+            for is_buffered in [false, true] {
+                let source = || {
+                    if is_buffered {
+                        ColumnChunkSource::Buffers(&[0, 0])
+                    } else {
+                        ColumnChunkSource::File(&[0])
+                    }
+                };
+                let err =
+                    decode_row_group(&mut ctx, &mut bufs, source(), &reader, &col_pairs, 0, 0, 1)
+                        .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+                let err = decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    1,
+                    &[0],
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+                let err = decode_row_group_filtered::<true>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    1,
+                    &[0],
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+            }
+            let err = decode_row_group_range(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::File(&[0]),
+                &reader,
+                &col_pairs,
+                0,
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("column type") || err.to_string().contains("column tag"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn decode_single_timestamp_column() -> ParquetResult<()> {
         let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
             build_matched_parquet_meta(10)?;
@@ -1356,6 +1465,7 @@ mod tests {
             strided_timestamp_16: false,
             designated_timestamp_ascending: true,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
 
         let partition = Partition { table: "test".to_string(), columns: vec![col] };
@@ -1435,6 +1545,7 @@ mod tests {
             strided_timestamp_16: false,
             designated_timestamp_ascending: true,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
         let int_col = Column {
             name: "v",
@@ -1450,6 +1561,7 @@ mod tests {
             strided_timestamp_16: false,
             designated_timestamp_ascending: false,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
 
         let partition = Partition {
@@ -1866,6 +1978,7 @@ mod tests {
             strided_timestamp_16: false,
             designated_timestamp_ascending: true,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
         let short_col = Column {
             name: "v",
@@ -1881,6 +1994,7 @@ mod tests {
             strided_timestamp_16: false,
             designated_timestamp_ascending: false,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
 
         let partition = Partition {
@@ -2050,6 +2164,7 @@ mod tests {
                     strided_timestamp_16: false,
                     designated_timestamp_ascending: true,
                     parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+                    dense_symbol_dictionary: false,
                 };
                 let value_col = Column {
                     name: "v",
@@ -2065,6 +2180,7 @@ mod tests {
                     strided_timestamp_16: false,
                     designated_timestamp_ascending: false,
                     parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+                    dense_symbol_dictionary: false,
                 };
                 row_group.push(Partition {
                     table: "test".to_string(),
@@ -2115,13 +2231,17 @@ mod tests {
     fn decoded_values(bufs: &RowGroupBuffers, to_type: ColumnType) -> Vec<Option<i64>> {
         let data = bufs.column_bufs[0].data_vec.as_slice();
         if to_type.tag() == ColumnTypeTag::Int {
-            data.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
                 .map(|v| (v != i32::MIN).then_some(v as i64))
                 .collect()
         } else {
-            data.chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            data.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .map(|v| (v != i64::MIN).then_some(v))
                 .collect()
         }
