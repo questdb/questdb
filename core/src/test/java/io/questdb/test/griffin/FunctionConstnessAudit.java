@@ -103,7 +103,7 @@ public final class FunctionConstnessAudit {
      */
     public static final String[][] UNBUILDABLE = {
             {"cast(Su)", "no text casts to BINARY: the overload exists to report that"},
-            {"test_worker_clone(TD)", "a test arms it on its own thread before it compiles"},
+            {"test_worker_clone(TD)", "it builds only in dev mode, on a thread a test armed before it compiles"},
             {"import_files()", "the test configuration sets no copy root"},
             {"glob(s)", "the test configuration sets no copy root"}
     };
