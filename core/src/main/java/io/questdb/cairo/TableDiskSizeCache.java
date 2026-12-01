@@ -360,11 +360,8 @@ public class TableDiskSizeCache {
             }
 
             final long now = clock.getTicks();
-            if (partition.size > -1) {
-                if (now - partition.measuredAt < expiryAge(ttl, txReader.getPartitionTimestampByIndex(index))) {
-                    return partition.size;
-                }
-                partition.forget();
+            if (partition.size > -1 && now - partition.measuredAt < expiryAge(ttl, txReader.getPartitionTimestampByIndex(index))) {
+                return partition.size;
             }
             if (partition.unchangedSince == UNSET) {
                 partition.unchangedSince = now;

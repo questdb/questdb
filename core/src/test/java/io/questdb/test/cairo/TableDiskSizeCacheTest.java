@@ -100,8 +100,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(isMergeAppend));
         // two row groups in a Parquet partition, so that a merge updates the file in place
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
-        // an hour after the files of the test, which no directory time can pass
-        setCurrentMicros((System.currentTimeMillis() + 3_600_000L) * 1000L);
+        setCurrentMicros(System.currentTimeMillis() * 1000L);
     }
 
     @Test
@@ -540,13 +539,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 if (isMergeAppend && !scenario.isWal) {
                     continue;
                 }
-                for (boolean isWarm : new boolean[]{false, true}) {
-                    final int[] stepCounts = run(ff, scenario, isWarm, 0, 0);
+                for (CacheState cacheState : CacheState.values()) {
+                    final int[] stepCounts = run(ff, scenario, cacheState, 0, 0);
                     for (int step = 1; step <= stepCounts[0]; step++) {
-                        run(ff, scenario, isWarm, step, 0);
+                        run(ff, scenario, cacheState, step, 0);
                     }
                     for (int step = 1; step <= stepCounts[1]; step++) {
-                        run(ff, scenario, isWarm, 0, step);
+                        run(ff, scenario, cacheState, 0, step);
                     }
                 }
             }
@@ -562,24 +561,43 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             createDailyTable("x", false);
             engine.releaseAllWriters();
             final long before = settle("x");
-
             try (Path path = new Path()) {
                 growFile(tableDir(path, "x").concat("2024-01-02").concat("v.d"), 4096);
             }
-            // no size expires before half the TTL
-            advanceClock(30_000_000L - 1);
-            ff.clearWalks();
-            Assert.assertEquals(before, measureDiskSize("x"));
-            assertSealedWalks(ff);
-            // every size expires by the TTL and is measured afresh
-            advanceClock(30_000_001L);
+
+            // each size expires at its own age between half the TTL and the TTL
+            final ObjList<String> sealedDirNames = sealedPartitionDirNames();
+            final int[] expirySeconds = new int[sealedDirNames.size()];
+            final long settledAt = currentMicros;
+            for (int second = 29; second <= 61; second++) {
+                setCurrentMicros(settledAt + second * 1_000_000L);
+                ff.clearWalks();
+                final long reported = measureDiskSize("x");
+                if (second < 30) {
+                    Assert.assertEquals(before, reported);
+                }
+                for (int i = 0, n = sealedDirNames.size(); i < n; i++) {
+                    if (expirySeconds[i] == 0 && ff.countWalks(sealedDirNames.getQuick(i)) > 0) {
+                        expirySeconds[i] = second;
+                    }
+                }
+            }
+            int earliest = Integer.MAX_VALUE;
+            int latest = 0;
+            for (int expirySecond : expirySeconds) {
+                Assert.assertTrue(expirySecond >= 30 && expirySecond <= 60);
+                earliest = Math.min(earliest, expirySecond);
+                latest = Math.max(latest, expirySecond);
+            }
+            Assert.assertTrue("the sizes expire together", earliest < latest);
             Assert.assertEquals(before + 4096, assertDiskSize("x"));
-            assertSettled(ff, PARTITIONS);
+            assertWalks(ff);
 
             // a configuration reload applies to the sizes cached before it
             setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 20_000);
-            advanceClock(20_000_000L);
-            assertSettled(ff, PARTITIONS);
+            advanceClock(60_000_000L);
+            assertWalks(ff, PARTITIONS);
+            assertWalks(ff);
             setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
             advanceClock(120_000_000L);
             assertWalks(ff);
@@ -855,12 +873,16 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     // as a cancelled one does; or the operation runs whole at the given file step of a call. With both 0, a call before
     // the operation counts the steps of both. Then asserts that every call reports the size of x, and that once settled
     // a call walks no partition but the last.
-    private int[] run(CacheFilesFacade ff, Scenario scenario, boolean isWarm, int operationStep, int callStep) throws Exception {
-        final String run = scenario.name + (isWarm ? ", warm" : ", cold") + ", operation step " + operationStep + ", call step " + callStep;
+    private int[] run(CacheFilesFacade ff, Scenario scenario, CacheState cacheState, int operationStep, int callStep) throws Exception {
+        final String run = scenario.name + ", " + cacheState + ", operation step " + operationStep + ", call step " + callStep;
         try {
             scenario.create.run();
-            if (isWarm) {
-                settle("x");
+            switch (cacheState) {
+                case WAIT_PASSED -> {
+                    measureDiskSize("x");
+                    advanceClock(WINDOW_MICROS);
+                }
+                case SETTLED -> settle("x");
             }
             final String dirName = token("x").getDirName();
             ff.watch(dirName);
@@ -1282,6 +1304,16 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private void watch(String dirName) {
             watchedDirMarker = dirName != null ? Files.SEPARATOR + dirName + Files.SEPARATOR : null;
         }
+    }
+
+    // what the cache holds of x when the operation starts
+    private enum CacheState {
+        // nothing
+        COLD,
+        // the partitions of one call, with the wait over and no size kept: the next call keeps what it measures
+        WAIT_PASSED,
+        // the size of every partition but the last
+        SETTLED
     }
 
     // Drops a table from another thread the first time a query opens the table's _txn file.

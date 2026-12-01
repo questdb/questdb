@@ -80,7 +80,6 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private final CairoEngine engine;
     private final StringSink nameSink = new StringSink();
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
-    // allocated by the first query that reads a disk size
     private DirectUtf8StringList dirNames;
     private Path path;
     private TxReader txReader;
