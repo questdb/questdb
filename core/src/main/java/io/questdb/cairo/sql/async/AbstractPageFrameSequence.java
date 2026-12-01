@@ -219,7 +219,9 @@ abstract class AbstractPageFrameSequence {
                 : interruptionReason);
     }
 
-    void enterReducerCancellationScope() {
+    // The circuit breaker belongs to the owner's thread, so only the owner records it as the scope's cancellation
+    // source, and only where its progress wait would check it too.
+    void enterReducerCancellationScope(boolean isOwner) {
         final CancellationBinding cancellationBinding = SuspensionScope.getCancellationBindingScratch();
         getCircuitBreaker().copyCancelledFlagTo(cancellationBinding);
         final AtomicBoolean cancelledFlag = cancellationBinding.getFlag();
@@ -237,6 +239,7 @@ abstract class AbstractPageFrameSequence {
                 supplementalCancellationSignal,
                 supplementalCancellationSignalGeneration
         );
+        SuspensionScope.enterCancellationSource(isOwner && !isUninterruptible() ? getCircuitBreaker() : null);
     }
 
     FiberEventWaitQueue getProgressWaitQueue() {

@@ -1512,8 +1512,11 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                 ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                 : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
         if (isFiberSuspendable) {
-            enterReducerCancellationScope();
+            enterReducerCancellationScope(true);
         }
         try {
             LOG.debug()
@@ -1553,6 +1556,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         previousSupplementalCancellationSignal,
                         previousSupplementalCancellationSignalGeneration
                 );
+                SuspensionScope.enterCancellationSource(previousCancellationSource);
             } else {
                 SuspensionScope.restoreMode(suspensionScope, previousMode);
             }

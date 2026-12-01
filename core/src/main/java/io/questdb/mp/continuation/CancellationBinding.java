@@ -240,9 +240,11 @@ public final class CancellationBinding {
 
     /**
      * The cancellation face of a query circuit breaker, visible to the fiber runtime without
-     * a cairo dependency. Installed per connection fiber via
-     * {@link SuspensionScope#enterCancellationSource}; waits built outside a reduce scope
-     * resolve the current cancelled flag from it at wait-build time.
+     * a cairo dependency. {@link SuspensionScope#enterCancellationSource} installs it on the
+     * fiber that owns the breaker: a connection fiber installs its own, and a reduce scope
+     * installs the query's breaker on the query owner's fiber and none on any other fiber.
+     * A wait built on that fiber may therefore check it on each wake; a wait built outside
+     * a reduce scope also resolves the current cancelled flag from it at wait-build time.
      */
     public interface Source {
 
