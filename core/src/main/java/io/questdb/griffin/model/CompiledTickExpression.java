@@ -291,18 +291,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
-    // The size of the list at which a date range merges the intervals after mergedEnd into the merged
-    // ones before it, see emitRange(): once the new intervals are as many as the merged ones, and at
-    // least the merge threshold, or, where the interval limit applies, once both together exceed it.
-    private static long nextMergeSize(int outStart, int mergedEnd, int mergeThreshold, int maxIntervals, boolean isLimitChecked) {
-        final int mergedCount = (mergedEnd - outStart) / 2;
-        final long batchSize = mergedEnd + 2L * Math.max(mergeThreshold, mergedCount);
-        if (isLimitChecked) {
-            return Math.min(batchSize, mergedEnd + 2L * ((long) maxIntervals - mergedCount + 1));
-        }
-        return batchSize;
-    }
-
     /**
      * Evaluates the tick expression with the given "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. For callers that
@@ -886,12 +874,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
         // Iterate the days of the range, and clip their intervals to the endpoint that is a point
         // in time, if any. A whole-day endpoint covers its entire day. Like the parser, run the
-        // steps of each day on its intervals before any merge. The parser merges all intervals so
-        // far after each day once they are as many as the merge threshold, and fails on the first
-        // day whose union holds more intervals than the limit. A union holds no more intervals than
+        // steps of each day on its intervals before any merge. A union holds no more intervals than
         // the merged and the new ones together, and the limit exceeds the threshold, so only a day
-        // where they together exceed the limit can fail, and the parser merges on each such day.
-        // The range merges on such a day too, which fails on the same day as the parser, and
+        // where they together exceed the limit can fail. Both emitRange() and the parser merge on
+        // each such day via IntervalUtils.nextRangeMergeSize(), failing on the exact same day, and
         // otherwise once the new intervals are as many as the merged ones, and at least the
         // threshold. That bounds memory, and keeps days that land before many merged intervals
         // from moving them on every day. Only the intervals after mergedEnd are new to a merge: the
@@ -905,7 +891,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outStart + 2L * mergeThreshold;
-        long mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+        long mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
         long currentDay = timestampDriver.startOfDay(start, 0);
         long endDay = timestampDriver.startOfDay(end, 0);
         while (currentDay <= endDay) {
@@ -927,7 +913,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             assert countUnsortedMerge(out, mergedEnd);
             rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
             mergedEnd = out.size();
-            mergeSize = nextMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+            mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
             currentDay = timestampDriver.addDays(currentDay, 1);
         }
         return mergedEnd;

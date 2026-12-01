@@ -8841,6 +8841,115 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeIncrementalMergeAdaptiveBatching() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        // 2026-06-15 is a Monday -> [$today - 3500d..$today]#Mon yields 501 Mondays (1,002 intervals)
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final CairoConfiguration max16kConfig = intervalLimitConfiguration(256, 16384);
+        final CairoConfiguration max4kConfig = intervalLimitConfiguration(256, 4096);
+
+        final String expr500Tz = "[$today - 500d..$today]T[09:00@America/New_York, 10:00@Asia/Tokyo]";
+        final String expr3500Mon = "[$today - 3500d..$today]T[09:00@-05:00, 10:00@+09:00]#Mon";
+        final String expr3200 = "[$today - 3200d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String exprReverseTwoRanges = "[$today + 1d..$today + 400d, $today - 400d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String exprCrossDayWrap = "[$today - 500d..$today]T[20:00@UTC, 01:00@+09:00]";
+
+        // Exact batch merge counts: merges occur at 256, 512, 1024, ... intervals (never per day
+        // and never on days filtered out by #Mon)
+        assertParsedDateVarRangeMatchesUnmerged(configuration, expr500Tz, mondayNow, 1002, 514, 514);
+        assertParsedDateVarRangeMatchesUnmerged(configuration, expr3500Mon, mondayNow, 1002, 514, 514);
+        assertParsedDateVarRangeMatchesUnmerged(max16kConfig, expr3200, mondayNow, 6402, 4104, 4104);
+
+        // Reverse-order second range lands before the first range's merged intervals; doubling
+        // batches keep total merge work linear in the interval count
+        assertParsedDateVarRangeMatchesUnmerged(max4kConfig, exprReverseTwoRanges, mondayNow, 1602, 1, 3200);
+
+        // Cross-day timezone wrap: day d's 01:00@+09:00 (d-1 16:00Z) sorts before day d-1's 20:00@UTC
+        assertParsedDateVarRangeMatchesUnmerged(configuration, exprCrossDayWrap, mondayNow, 1002, 1, 600);
+
+        // Non-zero outSizeBeforeExpansion: pre-existing intervals in out must stay untouched
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr500Tz, 0, expr500Tz.length(), 0, expected, sink, mondayNow);
+        out.clear();
+        out.add(10L, 20L);
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, expr500Tz, 0, expr500Tz.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+        Assert.assertEquals(expected.size() + 2, out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expected.getQuick(i), out.getQuick(i + 2));
+        }
+    }
+
+    @Test
+    public void testDateVariableRangeIncrementalMergeLimitAndNestedRanges() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Exact cap boundary at default threshold=256, max=1024 (1,024 succeeds, 1,026 fails)
+        final String atCap = "[$today - 511d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String overCap = "[$today - 512d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        assertParsedDateVarRangeMatchesUnmerged(configuration, atCap, mondayNow, 1024, 1028, 1028);
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, overCap, 0, overCap.length(), 0, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+        // Threshold=1 boundary (including 1-interval day 1) and exact limit at max=4
+        final CairoConfiguration thr1Max4 = intervalLimitConfiguration(1, 4);
+        final String expr4 = "[$today..$today + 3d]T[09:00@UTC]";
+        final String expr5 = "[$today..$today + 4d]T[09:00@UTC]";
+        assertParsedDateVarRangeMatchesUnmerged(thr1Max4, expr4, mondayNow, 4, 1, 20);
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr1Max4, expr5, 0, expr5.length(), 0, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 4)");
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+        // Overlapping durations that collapse to 1 interval across multiple batched merges stay within max=4
+        final CairoConfiguration thr2Max4 = intervalLimitConfiguration(2, 4);
+        final String collapsing = "[$today..$today + 10d]T[09:00@UTC];48h";
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max4, collapsing, mondayNow, 1, 1, 40);
+
+        // Nested merge ranges: hasOwnMergeRange == true (range-level timezone + bracketed time suffix)
+        // and hasOwnMergeRange == false (bracketed time suffix triggering mid-day mergeIncrementally
+        // that updates mergeRange.mergedLim and collapses intervals mid-day)
+        final CairoConfiguration thr2Max100 = intervalLimitConfiguration(2, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max100, "[$today - 20d..$today@America/New_York]T[09,10]:[00,30]", mondayNow, 84, 1, 400);
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max100, "[$today - 20d..$today]T[09,10]:[00,30];2h", mondayNow, 21, 0, 200);
+
+        // Unlimited checks (checks = 0, used by background engine jobs): succeeds past max=1024
+        final String overCapUnlimited = "[$today - 600d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final LongList expectedUnlimited = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, overCapUnlimited, 0, overCapUnlimited.length(), 0, expectedUnlimited, sink, mondayNow, 0);
+        final long countBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, overCapUnlimited, 0, overCapUnlimited.length(), 0, out, sink, mondayNow, 0);
+        final long mergeDelta = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - countBefore;
+        Assert.assertEquals(1202, out.size() / 2);
+        Assert.assertEquals(expectedUnlimited.size(), out.size());
+        for (int i = 0, n = expectedUnlimited.size(); i < n; i++) {
+            Assert.assertEquals(expectedUnlimited.getQuick(i), out.getQuick(i));
+        }
+        Assert.assertEquals(1028L, mergeDelta);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariableRangeInMixedList() throws SqlException {
         // Range as part of a larger date list
         // [$yesterday..$tomorrow, 2026-02-01] - range + static date
@@ -8957,6 +9066,39 @@ public class TickExprTest {
                 "[$today-2d..$today, $today+10d..$today+12d]",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableRangeNegativeDurationCrossingMidnightDayFilter() throws SqlException {
+        // Negative duration starting at 01:00 shifts interval lo back to the prior evening (22:00).
+        // Under #Sun, Monday's 01:00;-3h starts on Sunday 22:00 and must survive day filtering
+        // across both default and small merge thresholds.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final String expr = "[$today - 14d..$today]T[01:00@UTC, 10:00@UTC]#Sun;-3h";
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, expected, sink, mondayNow);
+        // 2026-06-01 (Mon), 2026-06-08 (Mon), 2026-06-15 (Mon) at 01:00;-3h -> Sunday 22:00 (3 intervals)
+        // plus 2026-06-07 (Sun) and 2026-06-14 (Sun) at 10:00;-3h -> Sunday 07:00 (2 intervals)
+        Assert.assertEquals(5, expected.size() / 2);
+        for (CairoConfiguration cfg : new CairoConfiguration[]{configuration, mergeThreshold2Configuration}) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), 0, out, sink, mondayNow);
+            Assert.assertEquals(expected.size(), out.size());
+            for (int i = 0, n = expected.size(); i < n; i++) {
+                Assert.assertEquals(expected.getQuick(i), out.getQuick(i));
+            }
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, mondayNow);
+                Assert.assertEquals(expected.size(), out.size());
+                for (int i = 0, n = expected.size(); i < n; i++) {
+                    Assert.assertEquals(expected.getQuick(i), out.getQuick(i));
+                }
+            }
+        }
     }
 
     @Test
@@ -14529,6 +14671,59 @@ public class TickExprTest {
     private void assertParsedAtEveryCheckLevel(String expected, String expression, long now) throws SqlException {
         for (int checks : TICK_CHECK_LEVELS) {
             assertParsed(expected, expression, now, checks);
+        }
+    }
+
+    /**
+     * Asserts that parsing and evaluating {@code expression} under {@code cfg} produces bit-for-bit
+     * identical intervals to a single-pass unmerged parse, yields {@code expectedIntervalCount}
+     * intervals, runs on the parse-on-evaluation path when compiled, and keeps the incremental
+     * date-variable-range merge count within {@code [minMergeCount, maxMergeCount]}.
+     */
+    private void assertParsedDateVarRangeMatchesUnmerged(
+            CairoConfiguration cfg,
+            String expression,
+            long now,
+            int expectedIntervalCount,
+            long minMergeCount,
+            long maxMergeCount
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expression, 0, expression.length(), 0, expected, sink, now);
+        Assert.assertEquals(expression, expectedIntervalCount, expected.size() / 2);
+
+        // 1. Direct parseTickExpr() path (bind variables)
+        final long parseCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, cfg, expression, 0, expression.length(), 0, out, sink, now);
+        final long parseMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseCountBefore;
+        Assert.assertEquals(expression, expected.size(), out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expression + " [" + i + "]", expected.getQuick(i), out.getQuick(i));
+        }
+        Assert.assertTrue(
+                expression + " parse mergeCount=" + parseMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
+                parseMergeCount >= minMergeCount && parseMergeCount <= maxMergeCount
+        );
+
+        // 2. CompiledTickExpression parse-on-evaluation path (SQL literals)
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expression, 0, expression.length(), 0)) {
+            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
+            final long evalCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+            out.clear();
+            compiled.evaluate(out, now);
+            final long evalMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - evalCountBefore;
+            Assert.assertEquals(expression, expected.size(), out.size());
+            for (int i = 0, n = expected.size(); i < n; i++) {
+                Assert.assertEquals(expression + " eval[" + i + "]", expected.getQuick(i), out.getQuick(i));
+            }
+            Assert.assertTrue(
+                    expression + " eval mergeCount=" + evalMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
+                    evalMergeCount >= minMergeCount && evalMergeCount <= maxMergeCount
+            );
         }
     }
 

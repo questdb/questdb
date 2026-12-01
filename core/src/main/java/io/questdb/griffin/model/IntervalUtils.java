@@ -130,6 +130,11 @@ public final class IntervalUtils {
     private static final FiberLocal<StringSink> tlSink2 = new FiberLocal<>(StringSink::new);
     // the intervals of the time part of a date list that validateTimeSuffix() parses and drops
     private static final FiberLocal<LongList> tlTimeSuffixIntervals = new FiberLocal<>(LongList::new);
+    // Test-only observability: the intervals that the incremental merges of
+    // expandDateVariableRange() sorted, merged, moved or compared, see
+    // getDateVarRangeMergeIntervalCountForTesting(). Tests read it on the thread that parsed or
+    // evaluated and assert on deltas, so a plain static suffices.
+    private static long dateVarRangeMergeIntervalCount;
     // Test-only observability: the intervals that the merges of the own extents of the dates of a list
     // with a tick calendar and a duration sorted, merged, moved or compared, see
     // getStaticOwnExtentMergeIntervalCountForTesting(). Tests read it on the thread that compiled or
@@ -620,6 +625,16 @@ public final class IntervalUtils {
             case ColumnType.TIMESTAMP_NANO -> ColumnType.INTERVAL_TIMESTAMP_NANO;
             default -> ColumnType.UNDEFINED;
         };
+    }
+
+    /**
+     * Returns the number of intervals that the incremental merges of {@link #expandDateVariableRange}
+     * sorted, merged, moved or compared since the class loaded. Capture it before a parse or an
+     * evaluation on the same thread and assert on the delta afterwards.
+     */
+    @TestOnly
+    public static long getDateVarRangeMergeIntervalCountForTesting() {
+        return dateVarRangeMergeIntervalCount;
     }
 
     /**
@@ -4535,6 +4550,11 @@ public final class IntervalUtils {
         boolean hasDay = false;
         boolean elemTzValidated = false;
         boolean rangeGlobalTzUsed = false;
+        final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
+        final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        final boolean isLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
+        // below the threshold, the days only append their intervals
+        final long mergeThresholdSize = outSizeBeforeExpansion + 2L * mergeThreshold;
 
         while (currentTimestamp <= endTimestamp) {
             // Safety check: addDays always advances the timestamp, so this should never trigger
@@ -4737,19 +4757,33 @@ public final class IntervalUtils {
                 stepsPool.release(daySteps);
             }
 
-            // Incremental merge: when interval count exceeds threshold, merge to bound memory
-            // This prevents unbounded growth from large ranges like [$today..$today+10000d]. The steps
-            // above already ran on this day's intervals, so the union joins finished intervals.
-            int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
-            if (intervalCount >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
-                unionBracketExpandedIntervals(out, outSizeBeforeExpansion);
-                mergeRange.merged(out);
-                // Check if we still exceed max limit after merging
-                intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
-                int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-                if ((checks & TICK_CHECK_INTERVAL_LIMIT) != 0 && intervalCount > maxIntervalsAfterMerge) {
-                    throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
-                            .put(maxIntervalsAfterMerge).put(')');
+            // Incremental merge: batch newly appended intervals with the same adaptive schedule as
+            // CompiledTickExpression.emitRange() and union only the appended tail via
+            // unionAppendedIntervals(). Days that emit no intervals leave out.size() == mergedEnd
+            // and skip merging, while any day where merged + new intervals could exceed the cap
+            // still merges and fails on the exact same day.
+            assert mergeRange.mergeBase == outSizeBeforeExpansion;
+            final int mergedEnd = mergeRange.mergedLim;
+            if (out.size() > mergedEnd && out.size() >= mergeThresholdSize) {
+                final long mergeSize = nextRangeMergeSize(
+                        outSizeBeforeExpansion,
+                        mergedEnd,
+                        mergeThreshold,
+                        maxIntervalsAfterMerge,
+                        isLimitChecked
+                );
+                if (out.size() >= mergeSize) {
+                    if (out.size() > outSizeBeforeExpansion + 2) {
+                        dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+                    }
+                    mergeRange.merged(out);
+                    if (isLimitChecked) {
+                        int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
+                        if (intervalCount > maxIntervalsAfterMerge) {
+                            throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
+                                    .put(maxIntervalsAfterMerge).put(')');
+                        }
+                    }
                 }
             }
 
@@ -6932,6 +6966,19 @@ public final class IntervalUtils {
         if (pieceSize > 0) {
             unionBracketExpandedIntervals(intervals, startIndex);
         }
+    }
+
+    // The size of the list at which a date range merges the intervals after mergedEnd into the merged
+    // ones before it, see expandDateVariableRange() and CompiledTickExpression.emitRange(): once the
+    // new intervals are as many as the merged ones, and at least the merge threshold, or, where the
+    // interval limit applies, once both together exceed it.
+    static long nextRangeMergeSize(int outStart, int mergedEnd, int mergeThreshold, int maxIntervals, boolean isLimitChecked) {
+        final int mergedCount = (mergedEnd - outStart) / 2;
+        final long batchSize = mergedEnd + 2L * Math.max(mergeThreshold, mergedCount);
+        if (isLimitChecked) {
+            return Math.min(batchSize, mergedEnd + 2L * ((long) maxIntervals - mergedCount + 1));
+        }
+        return batchSize;
     }
 
     static void replaceHiLoInterval(long lo, long hi, short operation, LongList out) {
