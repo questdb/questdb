@@ -307,7 +307,7 @@ public class QwpEgressPageFramePrefetchTest extends AbstractCairoTest {
             defs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
         }
         final QwpResultBatchBuffer buffer = state.getBatchBuffer();
-        buffer.beginBatch(defs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+        buffer.beginBatch(defs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict(), state.isBinaryValueOmissionRequested());
         return buffer;
     }
 

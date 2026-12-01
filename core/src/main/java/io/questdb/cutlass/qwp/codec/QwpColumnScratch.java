@@ -874,6 +874,16 @@ final class QwpColumnScratch implements QuietCloseable {
         }
     }
 
+    /**
+     * BINARY under {@code QUERY_FLAG_OMIT_BINARY_VALUES}: records a non-NULL
+     * value without its bytes. Its end offset is the start of the next value,
+     * so it goes out zero bytes long.
+     */
+    void appendEmptyBinary() {
+        recordStringOffset();
+        markNonNullAndAdvanceRow();
+    }
+
     void appendFloat(float v) {
         ensureValuesCapacity(valuesPos + 4);
         Unsafe.putFloat(valuesAddr + valuesPos, v);

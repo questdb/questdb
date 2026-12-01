@@ -69,7 +69,8 @@ import java.util.Arrays;
  * {@code QUERY_FLAG_MAX_ROWS} and {@code QUERY_FLAG_DESIGNATED_TIMESTAMP},
  * which give a QWP client what /exec reports: the error position, the timings
  * and JIT use, the size of a result it pages through, and the result's
- * designated timestamp.
+ * designated timestamp; and {@code QUERY_FLAG_OMIT_BINARY_VALUES}, which leaves
+ * the bytes of BINARY values out, as /exec does.
  * <p>
  * The tests drive the raw wire and decode the server's frames here, so they pin
  * the bytes of each trailer and also send requests a correct client never
@@ -83,9 +84,17 @@ import java.util.Arrays;
  * parked sends.
  */
 public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
+    private static final String BINARY_SQL = "SELECT id, b, v FROM qd_bin";
+    // the BINARY values of qd_bin, in id order: three bytes, NULL, an empty
+    // value and one byte
+    private static final byte[][] BINARY_VALUES = {{1, 2, 3}, null, {}, {(byte) 0xFF}};
+    private static final int BINARY_VALUE_BYTES = 4;
     private static final int DESIGNATED_TIMESTAMP = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
     private static final int DETAILS = QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS;
+    private static final int OMIT_BINARY_VALUES = QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
+    // the VARCHAR values of qd_bin, in id order
+    private static final String[] VARCHAR_VALUES = {"a", "b", null, "d"};
     private static final int WINDOW = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
 
     @Test
@@ -706,6 +715,147 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     }
 
     @Test
+    public void testOmitBinaryValuesDoesNotLeakToNextQuery() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                createBinaryTable(serverMain);
+                assertBinaryRows(conn.query(1, BINARY_SQL, OMIT_BINARY_VALUES, 0, 0), true);
+
+                // a statement and an error in between ignore the flag
+                ExecDone created = conn.query(2, "CREATE TABLE qd_other (x LONG)", OMIT_BINARY_VALUES, 0, 0).execDone();
+                Assert.assertEquals(CompiledQuery.CREATE_TABLE, created.opType);
+                created.assertEnd();
+                QueryError failed = conn.query(3, "SELECT b FROM qd_missing", OMIT_BINARY_VALUES, 0, 0).queryError();
+                Assert.assertEquals("[14] table does not exist [table=qd_missing]", failed.message);
+                failed.assertEnd();
+
+                // the same SQL without the flag gets the values, and with the flag
+                // again goes without them
+                assertBinaryRows(conn.query(4, BINARY_SQL, 0, 0, 0), false);
+                assertBinaryRows(conn.query(5, BINARY_SQL, OMIT_BINARY_VALUES, 0, 0), true);
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesKeepsTheLayout() throws Exception {
+        // The flag empties the non-NULL BINARY values and changes nothing else:
+        // the batch is shorter by the bytes of the values, the other columns
+        // and the NULLs stay, and the trailers the request asks for follow.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                createBinaryTable(serverMain);
+                final Response full = conn.query(1, BINARY_SQL, 0, 0, 0);
+                assertBinaryRows(full, false);
+                final Response omitted = conn.query(2, BINARY_SQL, OMIT_BINARY_VALUES, 0, 0);
+                assertBinaryRows(omitted, true);
+                Assert.assertEquals(1, full.batches);
+                Assert.assertEquals(1, omitted.batches);
+                Assert.assertEquals("the batch loses the bytes of the values, and nothing else",
+                        full.batchBytes - BINARY_VALUE_BYTES, omitted.batchBytes);
+
+                // through a row window, behind the other trailers; rows 1 and 2
+                // hold the NULL and the empty value
+                final Response windowed = conn.query(3, BINARY_SQL,
+                        OMIT_BINARY_VALUES | DETAILS | WINDOW | DESIGNATED_TIMESTAMP, 1, 2);
+                assertSequence(windowed.longs, 1, 2);
+                Assert.assertEquals(2, windowed.binaries.size());
+                Assert.assertNull(windowed.binaries.getQuick(0));
+                Assert.assertArrayEquals(new byte[0], windowed.binaries.getQuick(1));
+                Assert.assertEquals("b", windowed.strings.getQuick(0));
+                Assert.assertNull(windowed.strings.getQuick(1));
+                final ResultEnd end = windowed.resultEnd();
+                Assert.assertEquals(2, end.totalRows);
+                Assert.assertEquals(BINARY_VALUES.length, end.readRowCount());
+                end.readStats();
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, end.readDesignatedTimestamp());
+                end.assertEnd();
+
+                // the bytes of a non-empty value, through the same window, again
+                final Response windowedFull = conn.query(4, BINARY_SQL, WINDOW, 3, 1);
+                assertSequence(windowedFull.longs, 3, 1);
+                Assert.assertArrayEquals(BINARY_VALUES[3], windowedFull.binaries.getQuick(0));
+                windowedFull.resultEnd().assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesOfStreamingQuerySurvivesRejectedRequest() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection(maxBatchRows(7))) {
+                // a third of the values NULL
+                serverMain.execute("CREATE TABLE qd_blobs (id LONG, b BINARY, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_blobs SELECT x, rnd_bin(1, 32, 2), x::TIMESTAMP FROM long_sequence(100)");
+                serverMain.awaitTable("qd_blobs");
+                final LongList lengths = conn.query(1, "SELECT length(b) FROM qd_blobs", 0, 0, 0).longs;
+
+                // the query streams one batch, then waits for credit
+                conn.send(QwpWireTestFixtures.buildQueryRequest(2, "SELECT id, b FROM qd_blobs", 1, OMIT_BINARY_VALUES, 0, 0));
+                final Response r = new Response();
+                conn.readBatch(r, 2);
+                Assert.assertEquals(7, r.longs.size());
+
+                // a second request while it waits, which asks for the values, is
+                // rejected before it runs
+                conn.send(QwpWireTestFixtures.buildQueryRequest(3, "SELECT id, b FROM qd_blobs", 0, 0, 0, 0));
+                final QueryError rejected = conn.readResponse(3).queryError();
+                Assert.assertEquals("Phase 1 egress supports a single in-flight query per connection", rejected.message);
+                rejected.assertEnd();
+
+                // the first query sends the rest of its values empty too
+                conn.send(QwpWireTestFixtures.buildCreditFrame(2, 1 << 20));
+                conn.readResponse(2, r);
+                assertSequence(r.longs, 1, 100);
+                assertBinaryValuesOmitted(lengths, r);
+                final ResultEnd end = r.resultEnd();
+                Assert.assertEquals(100, end.totalRows);
+                end.assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesSendsNoValueBytes() throws Exception {
+        // 100 values of 64 KiB, 6.25 MiB in all: the whole result streams in
+        // fewer bytes than one of them takes, through page frames read forwards
+        // and backwards, and through a filter's RecordCursor
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                serverMain.execute("CREATE TABLE qd_blobs (id LONG, b BINARY, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_blobs SELECT x, rnd_bin(65_536, 65_536, 0), x::TIMESTAMP FROM long_sequence(100)");
+                serverMain.awaitTable("qd_blobs");
+                serverMain.assertSql("SELECT count(), sum(length(b)) FROM qd_blobs", "count\tsum\n100\t6553600\n");
+
+                final String[] queries = {
+                        "SELECT id, b FROM qd_blobs",
+                        "SELECT id, b FROM qd_blobs ORDER BY ts DESC",
+                        "SELECT id, b FROM qd_blobs WHERE id % 2 = 0",
+                };
+                final long[][] ids = {{1, 1, 100}, {100, -1, 100}, {2, 2, 50}};
+                for (int q = 0; q < queries.length; q++) {
+                    final Response r = conn.query(q + 1, queries[q], OMIT_BINARY_VALUES, 0, 0);
+                    final String msg = queries[q];
+                    Assert.assertEquals(msg, ids[q][2], r.longs.size());
+                    for (int i = 0, n = r.longs.size(); i < n; i++) {
+                        Assert.assertEquals(msg, ids[q][0] + i * ids[q][1], r.longs.getQuick(i));
+                        Assert.assertArrayEquals(msg, new byte[0], r.binaries.getQuick(i));
+                    }
+                    Assert.assertEquals(msg, 0, r.binaryValueBytes);
+                    Assert.assertTrue(msg + " took " + r.batchBytes + " bytes", r.batchBytes < 65_536);
+                    final ResultEnd end = r.resultEnd();
+                    Assert.assertEquals(msg, ids[q][2], end.totalRows);
+                    end.assertEnd();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testQueryErrorPositionFollowsTruncatedMessage() throws Exception {
         // The message is cut at a character boundary to fit its cap; the position
         // still follows it, in the 4 bytes the caller reserves past the cap.
@@ -1275,7 +1425,8 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
-                QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+                QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES
         );
     }
 
@@ -1381,6 +1532,48 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 }
             }
         });
+    }
+
+    /**
+     * Asserts the rows of {@link #BINARY_SQL} over {@code qd_bin}, a query
+     * without trailers: the ids and VARCHAR values as inserted, and the BINARY
+     * values too, or every one of them empty but the NULL when
+     * {@code isOmitted}.
+     */
+    private static void assertBinaryRows(Response r, boolean isOmitted) {
+        assertSequence(r.longs, 0, BINARY_VALUES.length);
+        Assert.assertEquals(BINARY_VALUES.length, r.strings.size());
+        Assert.assertEquals(BINARY_VALUES.length, r.binaries.size());
+        for (int i = 0; i < BINARY_VALUES.length; i++) {
+            Assert.assertEquals("row " + i, VARCHAR_VALUES[i], r.strings.getQuick(i));
+            final byte[] expected = isOmitted && BINARY_VALUES[i] != null ? new byte[0] : BINARY_VALUES[i];
+            Assert.assertArrayEquals("row " + i, expected, r.binaries.getQuick(i));
+        }
+        Assert.assertEquals(isOmitted ? 0 : BINARY_VALUE_BYTES, r.binaryValueBytes);
+        final ResultEnd end = r.resultEnd();
+        Assert.assertEquals(BINARY_VALUES.length, end.totalRows);
+        end.assertEnd();
+    }
+
+    /**
+     * Asserts that each BINARY value of {@code r} is NULL where
+     * {@code lengths}, what length() reads of it, is -1, and empty everywhere
+     * else, and that there are both.
+     */
+    private static void assertBinaryValuesOmitted(LongList lengths, Response r) {
+        Assert.assertEquals(lengths.size(), r.binaries.size());
+        int nulls = 0;
+        for (int i = 0, n = lengths.size(); i < n; i++) {
+            final byte[] value = r.binaries.getQuick(i);
+            if (lengths.getQuick(i) == -1) {
+                Assert.assertNull("row " + i, value);
+                nulls++;
+            } else {
+                Assert.assertArrayEquals("row " + i, new byte[0], value);
+            }
+        }
+        Assert.assertEquals(0, r.binaryValueBytes);
+        Assert.assertTrue("NULLs: " + nulls, nulls > 0 && nulls < lengths.size());
     }
 
     private static void assertDistinctBits(int... bits) {
@@ -1494,6 +1687,21 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         };
     }
 
+    /**
+     * A WAL table {@code qd_bin} of {@link #BINARY_VALUES} and
+     * {@link #VARCHAR_VALUES}, with ids 0 to 3 in timestamp order.
+     */
+    private static void createBinaryTable(TestServerMain serverMain) {
+        serverMain.execute("CREATE TABLE qd_bin (id LONG, b BINARY, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.execute("""
+                INSERT INTO qd_bin VALUES
+                    (0, from_base64('AQID'), 'a', 0::TIMESTAMP),
+                    (1, NULL, 'b', 1::TIMESTAMP),
+                    (2, from_base64(''), NULL, 2::TIMESTAMP),
+                    (3, from_base64('/w=='), 'd', 3::TIMESTAMP)""");
+        serverMain.awaitTable("qd_bin");
+    }
+
     private static String maxBatchRows(int rows) {
         return "X-QWP-Max-Batch-Rows: " + rows + "\r\n";
     }
@@ -1543,13 +1751,18 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     }
 
     /**
-     * Frames of one query: the LONG values of a single-column result and the
-     * terminator.
+     * Frames of one query: the LONG values of column 0, the values of the first
+     * VARCHAR and the first BINARY column, and the terminator.
      */
     private static final class Response {
+        final ObjList<byte[]> binaries = new ObjList<>();
         final LongList longs = new LongList();
         final ObjList<String> strings = new ObjList<>();
+        // the bytes of the RESULT_BATCH frames
+        long batchBytes;
         int batches;
+        // the value bytes of the BINARY columns
+        long binaryValueBytes;
         byte[] columnTypes;
         byte[] terminator;
 
@@ -1701,8 +1914,8 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
 
         /**
          * Decodes a raw RESULT_BATCH: prelude, delta symbol dictionary, then the
-         * table block, whose rows are collected when the result is a single LONG
-         * column.
+         * table block, whose rows are collected when its columns are LONG,
+         * VARCHAR and BINARY.
          */
         private static void decodeBatch(byte[] frame, Response r, long requestId) {
             Assert.assertEquals("compression is not negotiated", 0, frame[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_ZSTD);
@@ -1723,8 +1936,9 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 }
             }
             r.batches++;
+            r.batchBytes += frame.length;
             for (byte type : r.columnTypes) {
-                if (type != QwpConstants.TYPE_LONG && type != QwpConstants.TYPE_VARCHAR) {
+                if (type != QwpConstants.TYPE_LONG && type != QwpConstants.TYPE_VARCHAR && type != QwpConstants.TYPE_BINARY) {
                     // the rows of other shapes are not decoded; only their count is checked
                     for (int row = 0; row < rows; row++) {
                         r.longs.add(Numbers.LONG_NULL);
@@ -1733,12 +1947,15 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 }
             }
             // each column: null flag, optional bitmap, then the non-NULL values;
-            // column 0, when LONG, lands in longs and the first VARCHAR column
-            // in strings, NULLs included
+            // column 0, when LONG, lands in longs, the first VARCHAR column in
+            // strings and the first BINARY column in binaries, NULLs included
             int firstVarcharColumn = -1;
+            int firstBinaryColumn = -1;
             for (int c = r.columnTypes.length - 1; c > -1; c--) {
                 if (r.columnTypes[c] == QwpConstants.TYPE_VARCHAR) {
                     firstVarcharColumn = c;
+                } else if (r.columnTypes[c] == QwpConstants.TYPE_BINARY) {
+                    firstBinaryColumn = c;
                 }
             }
             for (int c = 0; c < r.columnTypes.length; c++) {
@@ -1763,20 +1980,29 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                         if (c == 0) {
                             r.longs.add(value);
                         }
-                    } else if (c == firstVarcharColumn) {
-                        String value = null;
+                    } else if (c == firstVarcharColumn || c == firstBinaryColumn) {
+                        byte[] value = null;
                         if (!isNull) {
                             final int lo = new WireReader(frame, valuesStart + 4 * dense).i32();
                             final int hi = new WireReader(frame, valuesStart + 4 * (dense + 1)).i32();
-                            value = new String(frame, heapStart + lo, hi - lo, StandardCharsets.UTF_8);
+                            value = Arrays.copyOfRange(frame, heapStart + lo, heapStart + hi);
                             dense++;
                         }
-                        r.strings.add(value);
+                        if (c == firstVarcharColumn) {
+                            r.strings.add(value != null ? new String(value, StandardCharsets.UTF_8) : null);
+                        } else {
+                            r.binaries.add(value);
+                        }
                     }
                 }
-                if (r.columnTypes[c] == QwpConstants.TYPE_VARCHAR) {
+                if (r.columnTypes[c] == QwpConstants.TYPE_VARCHAR || r.columnTypes[c] == QwpConstants.TYPE_BINARY) {
+                    // the last of the (N + 1) offsets is the size of the values
+                    final int valueBytes = new WireReader(frame, valuesStart + 4 * nonNullCount).i32();
+                    if (r.columnTypes[c] == QwpConstants.TYPE_BINARY) {
+                        r.binaryValueBytes += valueBytes;
+                    }
                     rd.pos = valuesStart;
-                    rd.skip(4 * (nonNullCount + 1) + new WireReader(frame, valuesStart + 4 * nonNullCount).i32());
+                    rd.skip(4 * (nonNullCount + 1) + valueBytes);
                 }
             }
             Assert.assertEquals("bytes left after the last column", 0, rd.remaining());

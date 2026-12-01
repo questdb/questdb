@@ -71,6 +71,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
             Assert.assertEquals(100, state.getQueryClientWaitNanos());
             Assert.assertTrue(state.isDesignatedTimestampRequested());
             Assert.assertEquals(2, state.getQueryDesignatedTimestamp());
+            Assert.assertTrue(state.isBinaryValueOmissionRequested());
 
             clock.ticks = 5_000;
             state.beginQuery();
@@ -169,7 +170,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                     QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION,
                     QwpEgressMsgKind.QUERY_FLAG_STATS,
                     QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
-                    QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+                    QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                    QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES
             };
             for (int set : flags) {
                 state.setQueryDetails(set | QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, Long.MAX_VALUE);
@@ -178,15 +180,17 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, state.isRowCountRequested());
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, state.isRowCountPending());
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, state.isDesignatedTimestampRequested());
+                Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, state.isBinaryValueOmissionRequested());
             }
             // the row-window bits, the reserved timeout bit and unknown bits
             // request none of the details
             state.setQueryDetails(QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
-                    | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | 0x100, 5);
+                    | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | 0x200, 5);
             Assert.assertFalse(state.isErrorPositionRequested());
             Assert.assertFalse(state.isStatsRequested());
             Assert.assertFalse(state.isRowCountRequested());
             Assert.assertFalse(state.isDesignatedTimestampRequested());
+            Assert.assertFalse(state.isBinaryValueOmissionRequested());
             Assert.assertEquals(5, state.getRowWindowRemaining());
         }
     }
@@ -383,7 +387,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
     private static int allDetailFlags() {
         return QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION | QwpEgressMsgKind.QUERY_FLAG_STATS
                 | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
-                | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+                | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     }
 
     private static void assertNoDetails(QwpEgressProcessorState state) {
@@ -393,6 +397,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
         Assert.assertFalse(state.isRowCountPending());
         Assert.assertFalse(state.isDesignatedTimestampRequested());
         Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, state.getQueryDesignatedTimestamp());
+        Assert.assertFalse(state.isBinaryValueOmissionRequested());
         Assert.assertFalse(state.isQueryJitCompiled());
         Assert.assertEquals(0, state.getQueryCompileNanos());
         Assert.assertEquals(0, state.getQueryCountNanos());

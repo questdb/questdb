@@ -53,8 +53,9 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS} and
-     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP}. Clients set those bits only when
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS},
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. Clients set those bits only when
      * this bit is set: a server without it ignores them and answers with the
      * baseline frames.
      */
@@ -149,6 +150,16 @@ public final class QwpEgressMsgKind {
      * schema. Ignored by statements that do not produce rows.
      */
     public static final int QUERY_FLAG_MAX_ROWS = 0x40;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave the bytes of BINARY values out
+     * of the result, as /exec does, which sends every BINARY value as
+     * {@code []}. Every {@code RESULT_BATCH} of the query then carries each
+     * non-NULL BINARY value as an empty one, and a NULL as NULL: the column keeps
+     * its null bitmap and its {@code (N + 1)} offsets, all of them zero, and has
+     * no value bytes. The server neither copies nor sends the bytes. Ignored by
+     * statements that do not produce rows.
+     */
+    public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: reset the SYMBOL dict before this
      * query, scoping it to the query rather than the connection. Reuses the

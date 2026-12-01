@@ -1124,6 +1124,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES}.
+     */
+    public boolean isBinaryValueOmissionRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES) != 0;
+    }
+
+    /**
      * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}.
      */
     public boolean isDesignatedTimestampRequested() {

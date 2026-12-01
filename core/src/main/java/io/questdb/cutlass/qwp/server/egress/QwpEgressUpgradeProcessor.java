@@ -133,7 +133,9 @@ import org.jetbrains.annotations.TestOnly;
  * size of the whole result set, a row window to page through it, and the
  * result's designated timestamp column. The answers ride as trailers on
  * {@code QUERY_ERROR}, {@code RESULT_END} and {@code EXEC_DONE}; a request
- * without those bits gets the baseline frames.
+ * without those bits gets the baseline frames. Another bit of that family,
+ * {@code QUERY_FLAG_OMIT_BINARY_VALUES}, leaves the bytes of BINARY values out
+ * of the {@code RESULT_BATCH} frames, as /exec does.
  * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
@@ -2382,7 +2384,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // partially filled and re-running beginBatch would clear them.
             final boolean hasCarriedRows = batchBuffer.getRowCount() > 0;
             if (!hasCarriedRows) {
-                batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+                batchBuffer.beginBatch(
+                        columnDefs,
+                        state.getStreamingSymbolTableSource(),
+                        state.getConnSymbolDict(),
+                        state.isBinaryValueOmissionRequested()
+                );
             }
             // Effective cap = server MAX clamped against any client preference
             // set during the handshake. Read once per batch so a later config

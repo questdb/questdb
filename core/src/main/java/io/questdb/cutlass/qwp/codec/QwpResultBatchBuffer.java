@@ -107,6 +107,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     // emit -- without it the partial-emit binary search re-walks the column list
     // on every probe.
     private int inlineSchemaBytes;
+    // QUERY_FLAG_OMIT_BINARY_VALUES of the query the batch belongs to: BINARY
+    // cells append as empty values, without their bytes.
+    private boolean isBinaryValueOmitted;
     private int physicalRowCount;
     private int[] qdbTypesArr = EMPTY_INTS;
     private QwpColumnScratch[] scratchesArr = EMPTY_SCRATCHES;
@@ -370,14 +373,19 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      * doesn't expose a table for a given column, or exposes one that does not answer
      * {@link SymbolTable#supportsKeyValueAccess()}, {@code appendRow} falls back to
      * {@code record.getSymA} and the connection dictionary's bytes-keyed dedup.
+     * With {@code isBinaryValueOmitted}, the query's
+     * {@code QUERY_FLAG_OMIT_BINARY_VALUES}, every non-NULL BINARY cell appends
+     * as an empty value, without its bytes.
      */
     public void beginBatch(
             ObjList<QwpEgressColumnDef> columns,
             SymbolTableSource symbolTables,
-            QwpEgressConnSymbolDict connDict
+            QwpEgressConnSymbolDict connDict,
+            boolean isBinaryValueOmitted
     ) {
         this.columns = columns;
         this.columnCount = columns.size();
+        this.isBinaryValueOmitted = isBinaryValueOmitted;
         this.physicalRowCount = 0;
         this.startRow = 0;
         this.connDict = connDict;
@@ -464,6 +472,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         startRow = 0;
         columnCount = 0;
         inlineSchemaBytes = 0;
+        isBinaryValueOmitted = false;
         batchDeltaStart = 0;
         batchDeltaWireBytesAtStart = 0;
     }
@@ -576,6 +585,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         columnCount = 0;
         columns = null;
         inlineSchemaBytes = 0;
+        isBinaryValueOmitted = false;
         batchDeltaStart = 0;
         batchDeltaWireBytesAtStart = 0;
     }
@@ -1004,9 +1014,15 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 break;
             }
             case QwpConstants.TYPE_BINARY: {
+                // An omitted value takes getBin() too, to tell NULL apart:
+                // getBinLen() can disagree with it, as rnd_bin() decides NULL
+                // in getBin() alone.
                 io.questdb.std.BinarySequence bin = record.getBin(ci);
                 if (bin == null) {
                     scratch.appendNull();
+                } else if (isBinaryValueOmitted) {
+                    // the value goes out empty: its bytes are neither copied nor sent
+                    scratch.appendEmptyBinary();
                 } else {
                     long len = bin.length();
                     // Per-row BINARY length is encoded as the offset delta in a uint32 array,
