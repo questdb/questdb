@@ -16,6 +16,12 @@ inside a tool call, pi keeps its prompt cache warm; a session that ends its
 turn and is woken later by a background helper loses the cache and pays to
 rebuild it.
 
+Leave `cwd` out of every call. pi looks an agent up in the nearest
+`.pi/agents/` at or above the call's `cwd`, so a `review-reader`,
+`risk-assessor` or `review-pr-runner` launched from the state directory fails
+with `Unknown agent`. Without a `cwd`, every helper starts in the repository,
+and its task names the state files by absolute path.
+
 Every agent of the run thinks at max, except the review's discovery agents:
 review-pr runs them as `review-reader` (`.pi/agents/review-reader.md`) at its default,
 high, because they only read code. The builtin `worker` and the `review-reader`
