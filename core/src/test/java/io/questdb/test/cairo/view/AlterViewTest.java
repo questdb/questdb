@@ -25,7 +25,18 @@
 package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.SqlException;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AlterViewTest extends AbstractViewTest {
 
@@ -146,6 +157,53 @@ public class AlterViewTest extends AbstractViewTest {
                     "]," +
                     "\"timestampIndex\":-1" +
                     "}");
+        });
+    }
+
+    @Test
+    public void testAlterViewFailingToWriteTheDefinitionKeepsTheStorageError() throws Exception {
+        // A failure to write the definition file reaches the caller as the storage error it is, not as an error in
+        // the statement. ALTER VIEW recorded the definition in the view's WAL before, and the WAL apply writes it.
+        final AtomicBoolean isWriteFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, ViewDefinition.VIEW_DEFINITION_FILE_NAME) && isWriteFailing.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createTableWithRows("x");
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            final String viewSql = "SELECT a, a * 2 b FROM x";
+            isWriteFailing.set(true);
+            try {
+                execute("ALTER VIEW v AS (" + viewSql + ")");
+                Assert.fail("expected the write of the definition to fail");
+            } catch (SqlException e) {
+                Assert.fail("the storage error became an error in the statement: " + e.getFlyweightMessage());
+            } catch (CairoException e) {
+                Assert.assertFalse(e.isAuthorizationError());
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-write [file=");
+                TestUtils.assertContains(e.getFlyweightMessage(), ViewDefinition.VIEW_DEFINITION_FILE_NAME + ']');
+            }
+            Assert.assertFalse(isWriteFailing.get());
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+
+            drainWalAndViewQueues();
+            assertViewDefinition("v", viewSql, "x");
+            assertViewDefinitionFile("v", viewSql);
+            assertQuery("SELECT * FROM v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            1\t2
+                            2\t4
+                            """);
         });
     }
 

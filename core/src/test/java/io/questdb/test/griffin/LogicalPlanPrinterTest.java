@@ -98,6 +98,22 @@ public class LogicalPlanPrinterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testScanThroughView() throws Exception {
+        assertQuery("SELECT sym FROM v WHERE price > 1")
+                .ddl(TRADES, "CREATE VIEW v AS (SELECT sym, price FROM trades)")
+                .assertsLogicalPlan("""
+                        Project
+                          columns: [sym]
+                          Filter
+                            predicate: price > 1
+                            Scan
+                              table: trades
+                              view: v
+                              columns: [sym, price]
+                        """);
+    }
+
+    @Test
     public void testUnionWindow() throws Exception {
         assertQuery("""
                 SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY ts DESC) rn FROM trades

@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.view;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -34,8 +35,10 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.ObjList;
 import io.questdb.test.cairo.security.NoSystemAdminSecurityContext;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -86,6 +89,115 @@ public class ViewAuthorizationTest extends AbstractViewTest {
 
             // the denial happened before the definition was replaced
             assertEquals(sqlBefore, getView1DefinitionSql());
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerReadsTableOnTheAuthorityOfTheView() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL INDEX, s SYMBOL, i INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('1970-01-01T00:00:00', 'k1', 's1', 1, 1.0),
+                    ('1970-01-01T01:00:00', 'k2', 's2', 2, 2.0),
+                    ('1970-01-01T02:00:00', 'k1', 's1', 1, 3.0),
+                    ('1970-01-02T00:00:00', 'k2', 's1', 2, 4.0)
+                    """);
+            execute("CREATE TABLE d (ts TIMESTAMP, p SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO d VALUES ('1970-01-01T00:00:00', 'p1'), ('1970-01-01T01:00:00', 'p2'), ('1970-01-02T00:00:00', 'p1')");
+            final String[][] views = {
+                    {
+                            "SELECT * FROM t WHERE ts IN '1970-01-01' LATEST ON ts PARTITION BY s",
+                            """
+                            ts\tk\ts\ti\tv
+                            1970-01-01T01:00:00.000000Z\tk2\ts2\t2\t2.0
+                            1970-01-01T02:00:00.000000Z\tk1\ts1\t1\t3.0
+                            """
+                    },
+                    {
+                            "SELECT * FROM t LATEST ON ts PARTITION BY k",
+                            """
+                            ts\tk\ts\ti\tv
+                            1970-01-01T02:00:00.000000Z\tk1\ts1\t1\t3.0
+                            1970-01-02T00:00:00.000000Z\tk2\ts1\t2\t4.0
+                            """
+                    },
+                    {
+                            "SELECT * FROM t LATEST ON ts PARTITION BY s, k",
+                            """
+                            ts\tk\ts\ti\tv
+                            1970-01-01T01:00:00.000000Z\tk2\ts2\t2\t2.0
+                            1970-01-01T02:00:00.000000Z\tk1\ts1\t1\t3.0
+                            1970-01-02T00:00:00.000000Z\tk2\ts1\t2\t4.0
+                            """
+                    },
+                    {
+                            "SELECT * FROM t LATEST ON ts PARTITION BY i",
+                            """
+                            ts\tk\ts\ti\tv
+                            1970-01-01T02:00:00.000000Z\tk1\ts1\t1\t3.0
+                            1970-01-02T00:00:00.000000Z\tk2\ts1\t2\t4.0
+                            """
+                    },
+                    {
+                            "SELECT DISTINCT p FROM d",
+                            """
+                            p
+                            p1
+                            p2
+                            """
+                    },
+                    {
+                            "SELECT DISTINCT p FROM d WHERE ts IN '1970-01-02'",
+                            """
+                            p
+                            p1
+                            """
+                    },
+            };
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                for (int i = 0; i < views.length; i++) {
+                    final String viewName = "v" + i;
+                    execute("CREATE VIEW " + viewName + " AS (" + views[i][0] + ")");
+                    drainViewQueue();
+                    final String sql = "SELECT * FROM " + viewName + " ORDER BY 1";
+                    final String timestamp = views[i][1].startsWith("ts\t") ? "ts" : null;
+                    assertQuery(sql).timestamp(timestamp).expectSize().noLeakCheck().returns(views[i][1]);
+                    assertQuery(sql).timestamp(timestamp).expectSize().withContext(denyContext).noLeakCheck().returns(views[i][1]);
+                    assertQuery("SELECT * FROM (" + views[i][0] + ") ORDER BY 1")
+                            .withContext(denyContext)
+                            .noLeakCheck()
+                            .failsWith("permission denied [table=");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReadOfViewReplacedByTableAsTheReadOpensReportsTheView() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (b INT)");
+            execute("INSERT INTO w VALUES (1)");
+            createTableWithRows("x");
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            final ReplacingSecurityContext securityContext = new ReplacingSecurityContext("w", "DROP VIEW v", "CREATE TABLE v (a INT)");
+            final String sql = "SELECT * FROM w CROSS JOIN v";
+            try (
+                    SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext);
+                    RecordCursorFactory factory = engine.select(sql, context)
+            ) {
+                securityContext.arm();
+                try (RecordCursor ignore = factory.getCursor(context)) {
+                    fail("expected the read of v to find no view of the name");
+                } catch (SqlException e) {
+                    assertEquals(sql.indexOf(" v") + 1, e.getPosition());
+                    TestUtils.assertEquals("view does not exist [view=v]", e.getFlyweightMessage());
+                }
+                assertTrue(securityContext.isRun());
+            }
+            assertQuery(sql).noRandomAccess().noLeakCheck().returns("b\ta\n");
         });
     }
 
@@ -159,6 +271,42 @@ public class ViewAuthorizationTest extends AbstractViewTest {
             }
         }
         return count;
+    }
+
+    // Runs the statements once, as the first read of the table after arm() asks for its columns.
+    private static final class ReplacingSecurityContext extends AllowAllSecurityContext {
+        private final String[] statements;
+        private final String tableName;
+        private boolean isArmed;
+        private boolean isRun;
+
+        private ReplacingSecurityContext(String tableName, String... statements) {
+            this.tableName = tableName;
+            this.statements = statements;
+        }
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            if (isArmed && tableName.equals(tableToken.getTableName())) {
+                isArmed = false;
+                try {
+                    for (String statement : statements) {
+                        execute(statement);
+                    }
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+                isRun = true;
+            }
+        }
+
+        private void arm() {
+            isArmed = true;
+        }
+
+        private boolean isRun() {
+            return isRun;
+        }
     }
 
     /**

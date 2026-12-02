@@ -4513,6 +4513,37 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAlterViewCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
+        // A policy change that lands as ALTER VIEW checks its permission, after the compile, makes ALTER VIEW compile
+        // the SELECT once more and record the view again, under the policy in force.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            execute("CREATE VIEW v1 AS SELECT k, v FROM mv");
+            drainWalAndMatViewQueues();
+            final AtomicInteger generationCount = new AtomicInteger();
+            final AtomicInteger alterCheckCount = new AtomicInteger();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeAlterView(TableToken tableToken) {
+                    if (alterCheckCount.getAndIncrement() == 0) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(generationCount::incrementAndGet);
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv", context);
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals(2, generationCount.get());
+            assertEquals(2, alterCheckCount.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("v\tk\n9.0\tB\n");
+        });
+    }
+
+    @Test
     public void testViewDefinitionCompiledAgainReportsErrorsAtTheirPositionInTheStatement() throws Exception {
         // The compile of the SELECT that CREATE VIEW runs again, when the policy epoch moves as it records the view,
         // checks the views the SELECT expanded and reports an error at its position in the statement, as the first

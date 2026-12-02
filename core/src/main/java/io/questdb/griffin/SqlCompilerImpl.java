@@ -4800,7 +4800,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 binder.setViewDefinitionCompile(viewDependencies != null);
                 try {
                     compileExecutionModel0(executionContext, model);
-                    if (viewDependencies != null && model.getModelType() == ExecutionModel.QUERY) {
+                    if (viewDependencies != null) {
+                        // parseViewSql() accepts a query only
+                        assert model.getModelType() == ExecutionModel.QUERY;
                         collectViewDependencies(viewDependencies);
                     }
                 } finally {
