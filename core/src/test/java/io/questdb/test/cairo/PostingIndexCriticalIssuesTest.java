@@ -5935,20 +5935,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
-    /**
-     * Concurrent-read integration test for the parquet reseal value-file reclaim
-     * (deferParquetPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
-     * Background threads continuously query the posting index on a parquet
-     * partition while the main thread repeatedly O3-rewrites it under a tiny
-     * spill budget, so every rewrite drives commitDense -> seal -> a deferred
-     * purge. The 'A' count (rows are only added) must stay monotonic, never below
-     * the initial 2010, with no reader crash -- the reclaim is scoreboard-gated,
-     * so it must never delete a .pv a reader still resolves. The trailing
-     * single-.pv assertion (after a purge-job pass with nothing pinned) guards
-     * against the reclaim regressing into a leak across many rewrites; the
-     * deterministic counterpart is
-     * testConvertToParquetPostingResealSpillDoesNotLeakValueFile.
-     */
     @Test
     public void testParquetLastTransitionPublishesPostingSealPurgesLeftInOutbox() throws Exception {
         // the suite turns merge-append on; the writer holds the native partition and its indexers open only on the production default
@@ -6008,6 +5994,20 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * Concurrent-read integration test for the parquet reseal value-file reclaim
+     * (deferParquetPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
+     * Background threads continuously query the posting index on a parquet
+     * partition while the main thread repeatedly O3-rewrites it under a tiny
+     * spill budget, so every rewrite drives commitDense -> seal -> a deferred
+     * purge. The 'A' count (rows are only added) must stay monotonic, never below
+     * the initial 2010, with no reader crash -- the reclaim is scoreboard-gated,
+     * so it must never delete a .pv a reader still resolves. The trailing
+     * single-.pv assertion (after a purge-job pass with nothing pinned) guards
+     * against the reclaim regressing into a leak across many rewrites; the
+     * deterministic counterpart is
+     * testConvertToParquetPostingResealSpillDoesNotLeakValueFile.
+     */
     @Test
     public void testParquetPostingSpillConcurrentReadFuzz() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);

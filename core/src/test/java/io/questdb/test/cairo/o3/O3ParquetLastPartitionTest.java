@@ -47,12 +47,11 @@ import org.junit.Before;
 import org.junit.Test;
 
 /**
- * Once a parquet partition becomes the last one, the writer has no partition to append
- * into. Before the fix it kept the previous native last partition open with append offsets
- * that later mid-partition O3 appends (which write through their own file descriptors)
- * silently outgrew, and the next truncating close of the writer trimmed every column file
- * back to ceilPageSize(staleOffset), discarding the appended rows. A reader or column type
- * converter that then mapped the committed row count faulted past the shortened file.
+ * Once a parquet partition becomes the last one, the writer closes the native partition it held
+ * open, so that later mid-partition O3 appends (which write through their own file descriptors)
+ * cannot outgrow append offsets that a truncating close of the writer would cut the files back to.
+ * The close also trims the append pages the writer pre-allocated there. The two
+ * ...SurvivesWriterClose tests guard the first part and the ...Trims... tests the second.
  * <p>
  * The O3 append tests make the day-1 partition native, grow it from 500 to 8,692 rows through
  * the mid-partition O3 append while a parquet day-2 partition is the last one, close the
@@ -122,7 +121,7 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParquetLastTransitionCrashKeepsPersistedWalLag() throws Exception {
+    public void testParquetLastTransitionCrashReappliesTrimmedWalLag() throws Exception {
         final CrashImageFilesFacade ff = new CrashImageFilesFacade();
         assertMemoryLeak(ff, () -> {
             // the apply job ejects after every transaction, and the ejection persists the WAL lag in _txn
@@ -153,6 +152,8 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
 
             // stop the process and restart it from the crash image
             releaseInactive(engine);
+            // the image's _txn still lists the 1,000 lag rows, while the transition close has trimmed day 1's files
+            // to its one committed row: on 4 KiB pages that cuts most of the lag rows
             ff.restoreImage();
             Assert.assertEquals("crash image must predate the _txn commit", 1_000, persistedLagRowCount("x"));
             engine.notifyWalTxnCommitted(token);
@@ -220,6 +221,50 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetLastTransitionTrimsNativePartitionNonWal() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+            execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE x SET TYPE BYPASS WAL");
+            // SET TYPE takes effect on the next engine load
+            engine.releaseInactive();
+            engine.load();
+
+            // past the parquet last partition: the writer opens a native 2022-02-27
+            execute("INSERT INTO x VALUES ('2022-02-27T00:00:00', 2)");
+            // the O3 commit merges its first row into parquet 2022-02-26 and creates 2022-02-28, which is born
+            // parquet and replaces the open native 2022-02-27 as the last partition
+            execute("INSERT INTO x VALUES ('2022-02-26T05:00:00', 3), ('2022-02-28T00:00:00', 4)");
+
+            assertQuery("SELECT name, isParquet FROM table_partitions('x')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            name\tisParquet
+                            2022-02-26\ttrue
+                            2022-02-27\tfalse
+                            2022-02-28\ttrue
+                            """);
+            // the commit did not write into 2022-02-27, so only the transition close can trim its append page
+            Assert.assertEquals(Files.ceilPageSize(Long.BYTES), columnFileLength("x", "2022-02-27T00:00:00.000000Z", "a"));
+            engine.releaseInactive();
+            assertQuery("x")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ta
+                            2022-02-26T00:00:00.000000Z\t1
+                            2022-02-26T05:00:00.000000Z\t3
+                            2022-02-27T00:00:00.000000Z\t2
+                            2022-02-28T00:00:00.000000Z\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testParquetLastTransitionWithBitmapIndexAsyncCommit() throws Exception {
         assertParquetLastTransitionWithBitmapIndex("async");
     }
@@ -231,6 +276,9 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
 
     @Test
     public void testParquetLastTransitionWithMergeAppendKeepsRows() throws Exception {
+        // A table with merge-append on from its creation never opens columns[], so this test does not reach the
+        // transition close. It guards that the transition keeps every row when merge-append is on, as it is in
+        // the test suite.
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, a LONG, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -260,7 +308,7 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
         execute("INSERT INTO x SELECT timestamp_sequence('2022-02-25T10:00:00', 1_000_000L), x, 's' || x FROM long_sequence(8_192)");
         drainWalQueue();
 
-        // pool closes the writer: doClose -> freeColumns(true) -> MemoryCMARWImpl.close(true)
+        // pool closes the writer: doClose -> freeColumns(true) -> the truncating close of every column memory
         engine.releaseInactive();
 
         long length = columnFileLength("x", "2022-02-25T00:00:00.000000Z", "a");
@@ -314,6 +362,11 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("count\n2\n");
+            assertQuery("SELECT count() FROM x WHERE sym = 'a'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n1\n");
         });
     }
 

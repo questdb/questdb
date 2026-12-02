@@ -3776,7 +3776,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         // returns before openPartition() re-syncs partitionTimestampHi, which still names
                         // the partition this drop removed. Same fixup as dropPartitionByExactTimestamp.
                         partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(maxTimestamp);
-                        // the parquet partition cannot take in-order appends, see isLastPartitionParquetRow()
+                        // a parquet last partition cannot take in-order appends, see isLastPartitionParquetRow(); for a composite one
+                        // newRowOpenPartition() takes the same path as before
                         rowAction = ROW_ACTION_OPEN_PARTITION;
                     }
                 }
@@ -8308,9 +8309,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     /**
      * Closes columns[] when the last partition became append-blocked while the writer still maps the native
-     * partition before it. Nothing reopens that partition for append, so the close trims the append pages
-     * the writer pre-allocated, as o3ConsumePartitionUpdateSink() does for a last partition that a commit
-     * appended to and demoted.
+     * partition before it. Nothing appends to that partition through columns[] while another partition is the
+     * last one, so the close trims the append pages the writer pre-allocated, as o3ConsumePartitionUpdateSink()
+     * does for a last partition that a commit appended to and demoted.
      * <p>
      * The trim size comes from txWriter, not from the append memories, so a stale memory offset cannot cut
      * committed rows. The trim does not keep WAL lag rows the writer stored after them: this commit has merged
@@ -8318,8 +8319,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * its transactions again from the WAL, see discardWalLag().
      * <p>
      * The close does not truncate when the open files are not the version _txn lists (another name txn, or
-     * a partition that turned parquet, composite or delta-active), nor on a merge-append table, where the executor writes
-     * through its own mappings and the row count is not the files' extent.
+     * a partition that turned parquet, composite or delta-active), nor on a merge-append table, where the
+     * executor writes through its own mappings and the row count is not the files' extent.
      */
     private void closeActivePartitionBehindAppendBlockedLast() {
         final int openPartitionRawIndex = txWriter.findAttachedPartitionRawIndexByLoTimestamp(lastOpenPartitionTs);
@@ -11025,7 +11026,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     setAppendPosition(newTransientRowCount, false);
                 } else {
                     partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(nextMaxTimestamp);
-                    // the parquet partition cannot take in-order appends, see isLastPartitionParquetRow()
+                    // a parquet last partition cannot take in-order appends, see isLastPartitionParquetRow(); for a composite one
+                    // newRowOpenPartition() takes the same path as before
                     rowAction = ROW_ACTION_OPEN_PARTITION;
                 }
             } else {
@@ -12516,7 +12518,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // sidecars. The native path below assumes native column files; for a
         // Parquet partition the covering seal would dereference a null FilesFacade.
         // Non-WAL tables get one too, e.g. after SET TYPE BYPASS WAL or after dropping the native
-        // partition in front of a Parquet one.
+        // partition that follows a Parquet one.
         final int lastPartitionIndex = txWriter.getPartitionCount() - 1;
         if (lastPartitionIndex >= 0 && txWriter.isPartitionParquet(lastPartitionIndex)) {
             try {
@@ -14108,8 +14110,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // the O3 buffer of a STRING or BINARY column, or o3TimestampSetter() for the O3 buffer of the designated
             // timestamp (fixed-size, VARCHAR and array columns allocate nothing before it). Take the start back whole,
             // so that the writer stays in order and usable and no row is in progress: the masterRef bump of
-            // newRow0(), and the switch to O3 mode once made; before it, clearO3() changes nothing. Left in progress,
-            // the row would make rollback() distress the writer, as it does for a row whose put failed, and before
+            // newRow0() or newRowOpenPartition(), and the switch to O3 mode once made; before it, clearO3() changes
+            // nothing. Left in progress, the row would make rollback() distress the writer, as it does for a row
+            // whose put failed, and before
             // o3MasterRef is set, commit() would cancel it as an in-order row, which drops the last row that txWriter
             // did count.
             masterRef--;

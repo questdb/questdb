@@ -1466,11 +1466,10 @@ public class O3SquashPartitionTest extends AbstractCairoTest {
 
     @Test
     public void testSquashIntoConvertedPartitionBehindParquetLastThenO3Merge() throws Exception {
-        // Converting the last partition to parquet leaves lastOpenPartitionTs on 2020-02-04. Once
-        // 2020-02-04 is native again, the squash of an O3 split opens it in the writer behind the
-        // parquet 2020-02-05, and a later O3 merge supersedes the version the writer holds.
-        // finishO3Commit must release that version without trimming it to the merged row count:
-        // the trim would truncate s.d and v.d under a reader that still reads that version.
+        // 2020-02-04 turns parquet and back to native while parquet 2020-02-05 is the last partition. An O3 insert
+        // then splits 2020-02-04 and the same commit squashes the split back in, and a later O3 merge rewrites
+        // 2020-02-04 while a reader still holds the version from before the merge. The reader must read that
+        // version to its end, and the merge must not suspend the table.
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             Overrides overrides = node1.getConfigurationOverrides();

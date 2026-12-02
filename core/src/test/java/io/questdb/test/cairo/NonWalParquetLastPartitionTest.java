@@ -139,6 +139,32 @@ public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInOrderInsertAtParquetLastPartitionEnd() throws Exception {
+        assertMemoryLeak(() -> {
+            createParquetTableAndBypassWal();
+
+            // the last microsecond of the day still belongs to the parquet partition
+            execute("INSERT INTO t VALUES ('2022-02-26T23:59:59.999999', 2)");
+            execute("INSERT INTO t VALUES ('2022-02-27T00:00:00', 3)");
+
+            assertQuery("t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2022-02-26T00:00:00.000000Z\t1
+                            2022-02-26T23:59:59.999999Z\t2
+                            2022-02-27T00:00:00.000000Z\t3
+                            """);
+            assertPartitions("""
+                    2022-02-26\ttrue
+                    2022-02-27\tfalse
+                    """);
+        });
+    }
+
+    @Test
     public void testInOrderInsertWithIndexesAfterBypassWal() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -181,30 +207,22 @@ public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
             // the parquet last partition holds exactly one row
             createParquetTableAndBypassWal();
 
-            // A client retries the INSERT. The server may accept or reject the row,
-            // but neither attempt may destroy the row that is already committed.
-            for (int attempt = 0; attempt < 2; attempt++) {
-                try {
-                    execute("INSERT INTO t VALUES ('2022-02-26T01:00:00', 2)");
-                } catch (Throwable ignore) {
-                }
-            }
+            // a client retries the INSERT: both attempts commit, and neither may replace the partition
+            execute("INSERT INTO t VALUES ('2022-02-26T01:00:00', 2)");
+            execute("INSERT INTO t VALUES ('2022-02-26T01:00:00', 2)");
 
-            assertQuery("SELECT ts, v FROM t WHERE v = 1")
+            assertQuery("t")
                     .noLeakCheck()
                     .timestamp("ts")
+                    .expectSize()
                     .returns("""
                             ts\tv
                             2022-02-26T00:00:00.000000Z\t1
+                            2022-02-26T01:00:00.000000Z\t2
+                            2022-02-26T01:00:00.000000Z\t2
                             """);
+            assertPartitions("2022-02-26\ttrue\n");
         });
-    }
-
-    private static void bypassWalAndRestart() throws Exception {
-        execute("ALTER TABLE t SET TYPE BYPASS WAL");
-        // SET TYPE takes effect on the next engine load
-        engine.releaseInactive();
-        engine.load();
     }
 
     @Test
@@ -218,7 +236,21 @@ public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
                     2022-02-26T03:00:00.000000Z\t3
                     2022-02-27T00:00:00.000000Z\t2
                     """);
+            assertQuery("SELECT name, isParquet FROM table_partitions('t') WHERE name = '2022-02-26'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            name\tisParquet
+                            2022-02-26\ttrue
+                            """);
         });
+    }
+
+    private static void bypassWalAndRestart() throws Exception {
+        execute("ALTER TABLE t SET TYPE BYPASS WAL");
+        // SET TYPE takes effect on the next engine load
+        engine.releaseInactive();
+        engine.load();
     }
 
     private static void createParquetTableAndBypassWal() throws Exception {
