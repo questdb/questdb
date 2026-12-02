@@ -775,7 +775,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         // A block may not create a column while its table holds batch rows.
                         final boolean isAppended;
                         try {
-                            isAppended = walAppender.appendToWalStreaming(securityContext, block, entry.tud, false, schemaEnabled);
+                            isAppended = walAppender.appendToWalStreaming(securityContext, block, entry.tud, false);
                         } finally {
                             captureSchemaFeedback(entry.tud);
                         }
@@ -829,8 +829,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         walWriter.markSavepoint();
                         newTableWriter = walWriter;
                         try {
-                            // Stale wire types: see processPreparedMessage().
-                            walAppender.appendToWalStreaming(securityContext, block, tud, true, schemaEnabled);
+                            walAppender.appendToWalStreaming(securityContext, block, tud, true);
                         } finally {
                             captureSchemaFeedback(tud);
                         }
@@ -840,7 +839,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         addCommitBatchEntry(tud, walWriter, seq, blockRows);
                     } else {
                         // Rowless: appends nothing, as on the normal path.
-                        walAppender.appendToWalStreaming(securityContext, block, tud, true, schemaEnabled);
+                        walAppender.appendToWalStreaming(securityContext, block, tud, true);
                         captureSchemaFeedback(tud);
                     }
                 }
@@ -1959,9 +1958,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
                 try {
-                    // Only a sender that negotiated schema support encodes a column's type, so
-                    // only its frames carry the old type of a column that changed type.
-                    walAppender.appendToWalStreaming(securityContext, tableBlock, tud, true, schemaEnabled);
+                    walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
                 } finally {
                     captureSchemaFeedback(tud);
                 }

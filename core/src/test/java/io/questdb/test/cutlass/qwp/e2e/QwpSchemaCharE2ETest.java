@@ -247,6 +247,50 @@ public class QwpSchemaCharE2ETest extends AbstractQwpWebSocketTest {
         });
     }
 
+    @Test
+    public void testCharWireToStringAndVarcharPreservesNonAscii() throws Exception {
+        runInContext(port -> {
+            execute("create table char_to_string (k long, c string, ts timestamp) timestamp(ts) partition by day wal");
+            execute("create table char_to_varchar (k long, c varchar, ts timestamp) timestamp(ts) partition by day wal");
+            try (WebSocketClient client = connectLegacyClient(port); QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+                long seq = 0;
+                for (String table : new String[]{"char_to_string", "char_to_varchar"}) {
+                    try (QwpTableBuffer buf = new QwpTableBuffer(table)) {
+                        QwpTableBuffer.ColumnBuffer ids = buf.getOrCreateColumn("k", QwpConstants.TYPE_LONG, true);
+                        QwpTableBuffer.ColumnBuffer chars = buf.getOrCreateColumn("c", QwpConstants.TYPE_CHAR, true);
+                        QwpTableBuffer.ColumnBuffer ts = buf.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP);
+                        char[] values = {'a', 'é', '中'};
+                        for (int i = 0; i < values.length; i++) {
+                            ids.addLong(i);
+                            chars.addShort((short) values[i]);
+                            ts.addLong(i + 1L);
+                            buf.nextRow();
+                        }
+                        ids.addLong(values.length);
+                        chars.addNull();
+                        ts.addLong(values.length + 1L);
+                        buf.nextRow();
+                        int length = encoder.encode(buf);
+                        client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
+                        assertOk(client, seq++);
+                    }
+                }
+            }
+            drainWalQueue();
+            String expected = """
+                    k\tc\tlen
+                    0\ta\t1
+                    1\té\t1
+                    2\t中\t1
+                    3\t\t-1
+                    """;
+            assertQuery("select k, c, length(c) len from char_to_string order by k")
+                    .noLeakCheck().expectSize().returns(expected);
+            assertQuery("select k, c, length(c) len from char_to_varchar order by k")
+                    .noLeakCheck().expectSize().returns(expected);
+        });
+    }
+
     private void assertStored(String table, int[] chars, boolean[] nulls) throws Exception {
         try (RecordCursorFactory factory = select("select value, value is null from " + table + " order by ts");
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

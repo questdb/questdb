@@ -45,16 +45,8 @@ import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveRespo
 /**
  * Pins which wire types the server converts into which column types.
  * <p>
- * A sender that asked for no schema encodes each setter's own type. That type says
- * nothing about the column, so the server converts it exactly as it did before
- * schema-aware ingestion and rejects every other pair, whatever the column's history.
- * <p>
- * A schema-aware sender encodes the column's type. After ALTER COLUMN TYPE its
- * frames in flight and in store-and-forward carry the column's old type, which the
- * server converts as the ALTER converted the rows already in the table; see
- * {@link QwpSchemaStaleAlterE2ETest}. Those conversions assume the wire type was
- * the column's type, so the server applies them only on a connection that
- * negotiated schema support.
+ * The server enforces the same wire-type conversion matrix on every connection,
+ * whether or not the client negotiated schema support, and rejects every other pair.
  */
 public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
     private static final String[] COLUMN_TYPES = {
@@ -70,89 +62,65 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
             "true", "7", "1.5", "a", "1.2.3.4", "11111111-2222-3333-4444-555555555555",
             "1970-01-02T00:00:00.000Z", "2024-02-29T12:34:56.789123Z", "0x01", "sp05"
     };
-    // Each wire type with the column types that take it from any connection, the
-    // conversions the server had before schema-aware ingestion, and the column types
-    // that take it on a connection with schema support only, as a stale wire type.
+    // Each wire type with the column types that take it.
     private static final Wire[] WIRES = {
             new Wire("BOOLEAN", QwpConstants.TYPE_BOOLEAN, false, 1, (c, i) -> c.addBoolean(true),
-                    "BOOLEAN, " + NUMBERS + ", STRING, VARCHAR",
-                    "DATE, TIMESTAMP, TIMESTAMP_NS, SYMBOL"),
+                    "BOOLEAN, " + NUMBERS + ", STRING, VARCHAR"),
             new Wire("BYTE", QwpConstants.TYPE_BYTE, false, 1, (c, i) -> c.addByte((byte) 7),
-                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS,
-                    "BOOLEAN"),
+                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS),
             new Wire("SHORT", QwpConstants.TYPE_SHORT, false, 1, (c, i) -> c.addShort((short) 7),
-                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS,
-                    "BOOLEAN"),
+                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS),
             new Wire("INT", QwpConstants.TYPE_INT, true, 1, (c, i) -> c.addInt(7),
-                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, IPV4, " + DECIMALS,
-                    "BOOLEAN"),
+                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, IPV4, " + DECIMALS),
             new Wire("LONG", QwpConstants.TYPE_LONG, true, 1, (c, i) -> c.addLong(7),
-                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS,
-                    "BOOLEAN"),
+                    NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, " + DECIMALS),
             new Wire("FLOAT", QwpConstants.TYPE_FLOAT, true, 1, (c, i) -> c.addFloat(7),
-                    NUMBERS + ", STRING, VARCHAR, SYMBOL, " + DECIMALS,
-                    "BOOLEAN, DATE, TIMESTAMP, TIMESTAMP_NS"),
+                    NUMBERS + ", STRING, VARCHAR, SYMBOL, " + DECIMALS),
             new Wire("DOUBLE", QwpConstants.TYPE_DOUBLE, true, 1, (c, i) -> c.addDouble(7),
-                    NUMBERS + ", STRING, VARCHAR, SYMBOL, " + DECIMALS,
-                    "BOOLEAN, DATE, TIMESTAMP, TIMESTAMP_NS"),
+                    NUMBERS + ", STRING, VARCHAR, SYMBOL, " + DECIMALS),
             new Wire("CHAR", QwpConstants.TYPE_CHAR, false, 1, (c, i) -> c.addShort((short) 'a'),
-                    "STRING, VARCHAR, CHAR",
-                    "SYMBOL"),
+                    "STRING, VARCHAR, CHAR"),
             new Wire("DATE", QwpConstants.TYPE_DATE, true, 1, (c, i) -> c.addLong(7),
-                    "DATE, STRING, VARCHAR",
-                    "BOOLEAN, " + NUMBERS + ", TIMESTAMP, TIMESTAMP_NS, SYMBOL"),
+                    "DATE, STRING, VARCHAR"),
             new Wire("TIMESTAMP", QwpConstants.TYPE_TIMESTAMP, true, 1, (c, i) -> c.addLong(7),
-                    "TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR",
-                    "BOOLEAN, " + NUMBERS + ", DATE, SYMBOL"),
+                    "TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR"),
             new Wire("TIMESTAMP_NANOS", QwpConstants.TYPE_TIMESTAMP_NANOS, true, 1, (c, i) -> c.addLong(7),
-                    "TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR",
-                    "BOOLEAN, " + NUMBERS + ", DATE, SYMBOL"),
+                    "TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR"),
             new Wire("IPv4", QwpConstants.TYPE_IPv4, true, 1, (c, i) -> c.addIPv4(0x01020304),
-                    "STRING, VARCHAR, IPV4",
-                    "SYMBOL"),
+                    "STRING, VARCHAR, IPV4"),
             new Wire("UUID", QwpConstants.TYPE_UUID, true, 1, (c, i) -> c.addUuid(0x1111111122223333L, 0x4444555555555555L),
-                    "STRING, VARCHAR, UUID",
-                    "SYMBOL"),
+                    "STRING, VARCHAR, UUID"),
             new Wire("LONG256", QwpConstants.TYPE_LONG256, true, 1, (c, i) -> c.addLong256(1, 2, 3, 4),
-                    "STRING, VARCHAR, LONG256",
-                    ""),
+                    "STRING, VARCHAR, LONG256"),
             new Wire("GEOHASH", QwpConstants.TYPE_GEOHASH, true, 1, (c, i) -> c.addGeoHash(0b1010_1010_1010_1010_1010L, 20),
-                    "STRING, VARCHAR, GEOHASH(4c)",
-                    ""),
+                    "STRING, VARCHAR, GEOHASH(4c)"),
             new Wire("DECIMAL64", QwpConstants.TYPE_DECIMAL64, true, 1, (c, i) -> c.addDecimal64(new Decimal64(15, 1)),
-                    "STRING, VARCHAR, " + DECIMALS,
-                    "FLOAT, DOUBLE"),
+                    "STRING, VARCHAR, " + DECIMALS),
             new Wire("DECIMAL128", QwpConstants.TYPE_DECIMAL128, true, 1, (c, i) -> c.addDecimal128(Decimal128.fromLong(15, 1)),
-                    "STRING, VARCHAR, " + DECIMALS,
-                    "FLOAT, DOUBLE"),
+                    "STRING, VARCHAR, " + DECIMALS),
             new Wire("DECIMAL256", QwpConstants.TYPE_DECIMAL256, true, 1, (c, i) -> c.addDecimal256(Decimal256.fromLong(15, 1)),
-                    "STRING, VARCHAR, " + DECIMALS,
-                    "FLOAT, DOUBLE"),
+                    "STRING, VARCHAR, " + DECIMALS),
             new Wire("SYMBOL", QwpConstants.TYPE_SYMBOL, true, TEXT.length, (c, i) -> c.addSymbol(TEXT[i]),
-                    "STRING, VARCHAR, SYMBOL",
-                    "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, IPV4, UUID, CHAR"),
+                    "STRING, VARCHAR, SYMBOL"),
             new Wire("VARCHAR", QwpConstants.TYPE_VARCHAR, true, TEXT.length, (c, i) -> c.addString(TEXT[i]),
                     "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, UUID, CHAR, "
-                            + DECIMALS + ", LONG256, GEOHASH(4c), BINARY",
-                    "IPV4"),
+                            + DECIMALS + ", LONG256, GEOHASH(4c), BINARY"),
             // The server reads a BINARY value as text wherever it parses text. The
             // bytes below are no text any column type takes, so only the NULL row
             // shows those pairs.
             new Wire("BINARY", QwpConstants.TYPE_BINARY, true, 1, (c, i) -> c.addBinary(new byte[]{1, 2}),
-                    "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, UUID, " + DECIMALS + ", LONG256, GEOHASH(4c), BINARY",
-                    ""),
+                    "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, UUID, " + DECIMALS + ", LONG256, GEOHASH(4c), BINARY"),
             new Wire("DOUBLE_ARRAY", QwpConstants.TYPE_DOUBLE_ARRAY, true, 1, (c, i) -> c.addDoubleArray(new double[]{1.5, 2.5}),
-                    "DOUBLE[]",
-                    ""),
+                    "DOUBLE[]"),
     };
 
     @Test
-    public void testConnectionWithSchemaSupportAlsoTakesStaleWireTypes() throws Exception {
+    public void testConnectionWithSchemaSupport() throws Exception {
         assertWireTypeMatrix(true);
     }
 
     @Test
-    public void testConnectionWithoutSchemaSupportTakesLegacyWireTypesOnly() throws Exception {
+    public void testConnectionWithoutSchemaSupport() throws Exception {
         assertWireTypeMatrix(false);
     }
 
@@ -205,8 +173,7 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
                                 storedCount++;
                             }
                         }
-                        boolean isExpected = wire.legacyColumnTypes.contains(columnType)
-                                || (isSchemaSupported && wire.staleColumnTypes.contains(columnType));
+                        boolean isExpected = wire.columnTypes.contains(columnType);
                         if (isTaken != isExpected) {
                             failures.add(wire.name + " -> " + columnType + (isTaken ? ": taken" : ": rejected"));
                         }
@@ -228,12 +195,9 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static final class Wire {
+        private final List<String> columnTypes;
         private final boolean hasNullBitmap;
-        private final List<String> legacyColumnTypes;
         private final String name;
-        // Column types that take the wire type as a stale one: the old type of a
-        // column that ALTER COLUMN TYPE changed.
-        private final List<String> staleColumnTypes;
         private final byte type;
         private final int valueCount;
         private final ValueWriter writer;
@@ -244,16 +208,14 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
                 boolean hasNullBitmap,
                 int valueCount,
                 ValueWriter writer,
-                String legacyColumnTypes,
-                String staleColumnTypes
+                String columnTypes
         ) {
             this.name = name;
             this.type = type;
             this.hasNullBitmap = hasNullBitmap;
             this.valueCount = valueCount;
             this.writer = writer;
-            this.legacyColumnTypes = Arrays.asList(legacyColumnTypes.split(", "));
-            this.staleColumnTypes = Arrays.asList(staleColumnTypes.split(", "));
+            this.columnTypes = Arrays.asList(columnTypes.split(", "));
         }
     }
 }
