@@ -83,6 +83,7 @@ import io.questdb.network.Net;
 import io.questdb.network.NetworkError;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
+import io.questdb.network.NicLocality;
 import io.questdb.network.SelectFacade;
 import io.questdb.network.SelectFacadeImpl;
 import io.questdb.std.Chars;
@@ -92,6 +93,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.GenericLexer;
+import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
@@ -99,6 +101,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -3164,6 +3167,44 @@ public class PropServerConfiguration implements ServerConfiguration {
         return Long.MAX_VALUE;
     }
 
+    // The index in socketCpus of the CPU socket that receives the network traffic of the split
+    // pools' servers, when NicLocality proves which one does and the pools' workers together fit
+    // its allowed CPUs, or -1. Logs the outcome: a fallback to -1 leaves the setting that asked for
+    // the confinement without effect, so it logs as an advisory.
+    private int findNicSocket(CpuTopology topology, ObjList<SplitNetworkPool> splits, int[][] socketCpus, int[] socketIds) {
+        final IntList bindAddresses = new IntList();
+        int workerCount = 0;
+        for (int i = 0, n = splits.size(); i < n; i++) {
+            final SplitNetworkPool split = splits.getQuick(i);
+            bindAddresses.addAll(split.bindAddresses());
+            workerCount += split.workerCount();
+        }
+        final NicLocality.Result nic = new NicLocality(topology).read(bindAddresses);
+        if (!nic.isProven()) {
+            final String reason = nic.getReason();
+            log.advisory().$("worker groups not confined to the NIC's CPU socket: ").$(reason).$();
+            return -1;
+        }
+        final String nicDescription = nic.getDescription();
+        final int socketId = nic.getSocketId();
+        for (int socket = 0; socket < socketIds.length; socket++) {
+            if (socketIds[socket] == socketId) {
+                final int cpuCount = socketCpus[socket].length;
+                if (workerCount > cpuCount) {
+                    log.advisory().$("worker groups not confined to the NIC's CPU socket: the split pools' ").$(workerCount)
+                            .$(" workers exceed its ").$(cpuCount).$(" allowed CPUs [nics=").$(nicDescription).I$();
+                    return -1;
+                }
+                log.info().$("worker groups confined to the NIC's CPU socket: the split pools' ").$(workerCount)
+                        .$(" workers fit its ").$(cpuCount).$(" allowed CPUs [nics=").$(nicDescription).I$();
+                return socket;
+            }
+        }
+        log.advisory().$("worker groups not confined to the NIC's CPU socket: socket ").$(socketId)
+                .$(" has none of the allowed CPUs [nics=").$(nicDescription).I$();
+        return -1;
+    }
+
     private int getCommitMode(Properties properties, @Nullable Map<String, String> env, ConfigPropertyKey key, String defaultMode) throws ServerConfigurationException {
         final String commitMode = getString(properties, env, key, defaultMode);
 
@@ -3308,6 +3349,12 @@ public class PropServerConfiguration implements ServerConfiguration {
         return properties.getProperty(key.getPropertyPath()) != null;
     }
 
+    // Logs that network.worker.groups.nic.local leaves the worker groups where they are, and why.
+    private void logNicLocalNoEffect(@Nullable String reason) {
+        final String nicLocalKey = PropertyKey.NETWORK_WORKER_GROUPS_NIC_LOCAL.getPropertyPath();
+        log.advisory().$(nicLocalKey).$(" has no effect: ").$(reason).$();
+    }
+
     // Logs that the shared network pool's group count doesn't reach an enabled server that runs on
     // a pool of its own, unless that pool has a group count of its own.
     private void logOwnPoolNotSplit(
@@ -3324,6 +3371,16 @@ public class PropServerConfiguration implements ServerConfiguration {
             log.advisory().$(label).$(" workers not split: ").$(sharedGroupsKey)
                     .$(" doesn't reach ").$(poolDescription).$(", which ").$(groupsKeyPath).$(" splits").$();
         }
+    }
+
+    // Logs that a split pool's groups run on all the allowed CPUs, and why.
+    private void logUnpinned(SplitNetworkPool split, @Nullable String reason, boolean isWarning, String layoutDescription) {
+        final String label = split.label();
+        final int groupCount = split.groupCount();
+        (isWarning ? log.advisory() : log.info())
+                .$(label).$(" workers split into ").$(groupCount)
+                .$(" groups without CPU pinning: ").$(reason)
+                .$(" [layout=").$(layoutDescription).I$();
     }
 
     private void parseMatViewRefreshBlockList(String value) {
@@ -3358,23 +3415,26 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
     }
 
-    // Runs a network pool's groups, a multiple of the CPU socket count, on the CPUs of their CPU
-    // sockets: the first groupCount / socketCount groups on the first CPU socket, and so on.
+    // Runs a split pool's groups, a multiple of socketCount, on the CPUs of the socketCount CPU
+    // sockets of socketCpus that start at firstSocket: the first groupCount / socketCount groups on
+    // the first of these CPU sockets, and so on.
     private void pinNetworkGroups(
-            NetworkPoolGroups pool,
-            String label,
-            int workerCount,
-            int groupCount,
+            SplitNetworkPool split,
             int[][] socketCpus,
-            int[] socketIds
+            int[] socketIds,
+            int firstSocket,
+            int socketCount,
+            String placement
     ) {
-        final int groupsPerSocket = groupCount / socketCpus.length;
+        final int workerCount = split.workerCount();
+        final int groupCount = split.groupCount();
+        final int groupsPerSocket = groupCount / socketCount;
         final int[][] groupCpus = new int[groupCount][];
         // for example "group 0 workers 0-94 on CPUs 0-95 (socket 0), group 1 workers 95-189 on CPUs 96-191 (socket 1)"
         final StringBuilder groups = new StringBuilder();
         int firstWorker = 0;
         for (int g = 0; g < groupCount; g++) {
-            final int socket = g / groupsPerSocket;
+            final int socket = firstSocket + g / groupsPerSocket;
             groupCpus[g] = socketCpus[socket];
             int lastWorker = firstWorker;
             while (lastWorker + 1 < workerCount && WorkerPool.getGroup(lastWorker + 1, groupCount, workerCount) == g) {
@@ -3389,9 +3449,60 @@ public class PropServerConfiguration implements ServerConfiguration {
                     .append(" (socket ").append(socketIds[socket]).append(')');
             firstWorker = lastWorker + 1;
         }
-        pool.setGroups(groupCount, groupCpus);
+        split.pool().setGroups(groupCount, groupCpus);
+        final String label = split.label();
         final String groupsText = groups.toString();
-        log.info().$(label).$(" workers split by CPU socket: ").$(groupsText).$();
+        log.info().$(label).$(" workers split ").$(placement).$(": ").$(groupsText).$();
+    }
+
+    // Places the groups of the split pools on CPUs. On a layout of several CPU sockets that passes
+    // the checks of CpuTopology, the groups of a pool that divide evenly over the CPU sockets run on
+    // their CPU socket's CPUs, which shortens the hand-offs between a dispatcher's workers. With
+    // isNicLocal, the groups of all the split pools instead run on the CPU socket that
+    // receives the network traffic, when NicLocality proves which one does and the pools' workers
+    // together fit its allowed CPUs: the workers then handle each packet on the CPU socket that
+    // received it, at the cost of the other CPU sockets' CPUs, memory bandwidth and caches. Groups
+    // on any other layout, one CPU socket included, run on all the allowed CPUs: the gain comes from
+    // the extra dispatchers, which pay off on one CPU socket too.
+    private void pinNetworkPools(@Nullable CpuTopology topology, ObjList<SplitNetworkPool> splits, boolean isNicLocal) {
+        if (splits.size() == 0) {
+            if (isNicLocal) {
+                // without a topology, worker groups don't apply
+                logNicLocalNoEffect(topology == null
+                        ? "it applies on Linux only"
+                        : "no network pool splits into groups without a worker affinity");
+            }
+            return;
+        }
+        // splitNetworkPool() splits no pool without a topology
+        assert topology != null;
+        final CpuTopology.Layout layout = topology.read();
+        final int[][] socketCpus = layout.getSocketCpus();
+        final int[] socketIds = layout.getSocketIds();
+        final String description = layout.getDescription();
+        if (socketCpus == null) {
+            if (isNicLocal) {
+                logNicLocalNoEffect(layout.getRefusal());
+            }
+            for (int i = 0, n = splits.size(); i < n; i++) {
+                logUnpinned(splits.getQuick(i), layout.getRefusal(), layout.isRefusalWarning(), description);
+            }
+            return;
+        }
+        // a layout lists the socket ids exactly when it lists the sockets' CPUs
+        assert socketIds != null;
+        final int nicSocket = isNicLocal ? findNicSocket(topology, splits, socketCpus, socketIds) : -1;
+        for (int i = 0, n = splits.size(); i < n; i++) {
+            final SplitNetworkPool split = splits.getQuick(i);
+            final int groupCount = split.groupCount();
+            if (nicSocket >= 0) {
+                pinNetworkGroups(split, socketCpus, socketIds, nicSocket, 1, "on the NIC's CPU socket");
+            } else if (groupCount % socketCpus.length == 0) {
+                pinNetworkGroups(split, socketCpus, socketIds, 0, socketCpus.length, "by CPU socket");
+            } else {
+                logUnpinned(split, groupCount + " groups don't divide evenly over " + socketCpus.length + " sockets", true, description);
+            }
+        }
     }
 
     // Splits each network pool whose group count is above 1 and that hosts an enabled server, and
@@ -3406,19 +3517,34 @@ public class PropServerConfiguration implements ServerConfiguration {
         final String ilpDisabledReason = !lineTcpEnabled
                 ? PropertyKey.LINE_TCP_ENABLED.getPropertyPath() + "=false"
                 : isReadOnlyInstance ? "ILP/TCP doesn't run on a read-only instance" : null;
+        final boolean isNicLocal = getBoolean(properties, env, PropertyKey.NETWORK_WORKER_GROUPS_NIC_LOCAL, false);
+        final CpuTopology topology = createCpuTopology();
+        // the split pools that pinNetworkPools() places on CPUs
+        final ObjList<SplitNetworkPool> splits = new ObjList<>();
         if (sharedGroupCount > 1) {
-            final boolean isHostingServer = (httpDisabledReason == null && httpWorkerCount < 1)
-                    || (pgDisabledReason == null && pgWorkerCount < 1)
-                    || (ilpDisabledReason == null && lineTcpIOWorkerCount < 1);
-            if (isHostingServer) {
+            // the bind addresses of the servers that the shared network pool hosts
+            final IntList bindAddresses = new IntList();
+            if (httpDisabledReason == null && httpWorkerCount < 1) {
+                bindAddresses.add(httpNetBindIPv4Address);
+            }
+            if (pgDisabledReason == null && pgWorkerCount < 1) {
+                bindAddresses.add(pgNetBindIPv4Address);
+            }
+            if (ilpDisabledReason == null && lineTcpIOWorkerCount < 1) {
+                bindAddresses.add(lineTcpNetBindIPv4Address);
+            }
+            if (bindAddresses.size() > 0) {
                 splitNetworkPool(
+                        topology,
+                        splits,
                         sharedWorkerPoolNetworkConfiguration,
                         "network",
                         PropertyKey.SHARED_NETWORK_WORKER_GROUPS,
                         sharedGroupCount,
                         sharedWorkerPoolNetworkConfiguration.sharedWorkerCount,
                         sharedWorkerPoolNetworkConfiguration.sharedWorkerAffinity,
-                        PropertyKey.SHARED_NETWORK_WORKER_AFFINITY
+                        PropertyKey.SHARED_NETWORK_WORKER_AFFINITY,
+                        bindAddresses
                 );
             } else {
                 log.advisory().$("network workers not split: the shared network pool hosts no HTTP, PostgreSQL wire or ILP/TCP server").$();
@@ -3429,6 +3555,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             logOwnPoolNotSplit("ilpio", "the ILP/TCP server's own IO pool", ilpDisabledReason, lineTcpIOWorkerCount, ilpGroupCount, PropertyKey.LINE_TCP_IO_WORKER_GROUPS);
         }
         splitDedicatedPool(
+                topology,
+                splits,
                 (PropHttpServerConfiguration) httpServerConfiguration,
                 "http",
                 "the HTTP server",
@@ -3438,9 +3566,12 @@ public class PropServerConfiguration implements ServerConfiguration {
                 httpWorkerCount,
                 PropertyKey.HTTP_WORKER_COUNT,
                 httpWorkerAffinity,
-                PropertyKey.HTTP_WORKER_AFFINITY
+                PropertyKey.HTTP_WORKER_AFFINITY,
+                httpNetBindIPv4Address
         );
         splitDedicatedPool(
+                topology,
+                splits,
                 pgConfiguration,
                 "pgwire",
                 "the PostgreSQL wire server",
@@ -3450,9 +3581,12 @@ public class PropServerConfiguration implements ServerConfiguration {
                 pgWorkerCount,
                 PropertyKey.PG_WORKER_COUNT,
                 pgWorkerAffinity,
-                PropertyKey.PG_WORKER_AFFINITY
+                PropertyKey.PG_WORKER_AFFINITY,
+                pgNetBindIPv4Address
         );
         splitDedicatedPool(
+                topology,
+                splits,
                 lineTcpIOWorkerPoolConfiguration,
                 "ilpio",
                 "ILP/TCP",
@@ -3462,8 +3596,10 @@ public class PropServerConfiguration implements ServerConfiguration {
                 lineTcpIOWorkerCount,
                 PropertyKey.LINE_TCP_IO_WORKER_COUNT,
                 lineTcpIOWorkerAffinity,
-                PropertyKey.LINE_TCP_IO_WORKER_AFFINITY
+                PropertyKey.LINE_TCP_IO_WORKER_AFFINITY,
+                lineTcpNetBindIPv4Address
         );
+        pinNetworkPools(topology, splits, isNicLocal);
     }
 
     private int readNetworkGroupCount(Properties properties, @Nullable Map<String, String> env, PropertyKey key) throws ServerConfigurationException {
@@ -3487,6 +3623,8 @@ public class PropServerConfiguration implements ServerConfiguration {
 
     // Splits a server's own pool when its group count is above 1, or logs why the count has no effect.
     private void splitDedicatedPool(
+            @Nullable CpuTopology topology,
+            ObjList<SplitNetworkPool> splits,
             NetworkPoolGroups pool,
             String label,
             String serverName,
@@ -3496,7 +3634,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             int workerCount,
             PropertyKey workerCountKey,
             @Nullable int[] affinity,
-            PropertyKey affinityKey
+            PropertyKey affinityKey,
+            int bindAddress
     ) {
         if (groupCount < 2) {
             return;
@@ -3513,28 +3652,29 @@ public class PropServerConfiguration implements ServerConfiguration {
                     .$(" splits").$();
             return;
         }
-        splitNetworkPool(pool, label, groupsKey, groupCount, workerCount, affinity, affinityKey);
+        final IntList bindAddresses = new IntList();
+        bindAddresses.add(bindAddress);
+        splitNetworkPool(topology, splits, pool, label, groupsKey, groupCount, workerCount, affinity, affinityKey, bindAddresses);
     }
 
     // Splits a network pool into requestedGroupCount worker groups, so that each server on it gets
     // one dispatcher per group, and logs the outcome. Each group needs MIN_NETWORK_GROUP_WORKERS
     // workers, so a pool too small for the requested count gets fewer groups, and no pool gets more
-    // than MAX_NETWORK_GROUP_COUNT. On a layout of several
-    // CPU sockets that passes the checks of CpuTopology, groups that divide evenly over the CPU
-    // sockets run on their CPU socket's CPUs. Groups on any other layout, one CPU socket included,
-    // run on all the allowed CPUs: the gain comes from the extra dispatchers, which pay off on one
-    // CPU socket too.
+    // than MAX_NETWORK_GROUP_COUNT. A pool whose workers have no affinity set joins splits, for
+    // pinNetworkPools() to place its groups on CPUs; bindAddresses are those of the servers it hosts.
     private void splitNetworkPool(
+            @Nullable CpuTopology topology,
+            ObjList<SplitNetworkPool> splits,
             NetworkPoolGroups pool,
             String label,
             PropertyKey groupsKey,
             int requestedGroupCount,
             int workerCount,
             @Nullable int[] affinity,
-            PropertyKey affinityKey
+            PropertyKey affinityKey,
+            IntList bindAddresses
     ) {
         final String groupsKeyPath = groupsKey.getPropertyPath();
-        final CpuTopology topology = createCpuTopology();
         if (topology == null) {
             log.advisory().$(label).$(" workers not split: ").$(groupsKeyPath)
                     .$(" applies on Linux only, where SO_REUSEPORT spreads connections over the groups' listeners").$();
@@ -3570,26 +3710,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 }
             }
         }
-        final CpuTopology.Layout layout = topology.read();
-        final int[][] socketCpus = layout.getSocketCpus();
-        final int[] socketIds = layout.getSocketIds();
-        final String unpinnedReason;
-        final boolean isUnpinnedWarning;
-        if (socketCpus == null || socketIds == null) {
-            unpinnedReason = layout.getRefusal();
-            isUnpinnedWarning = layout.isRefusalWarning();
-        } else if (groupCount % socketCpus.length != 0) {
-            unpinnedReason = groupCount + " groups don't divide evenly over " + socketCpus.length + " sockets";
-            isUnpinnedWarning = true;
-        } else {
-            pinNetworkGroups(pool, label, workerCount, groupCount, socketCpus, socketIds);
-            return;
-        }
-        final String description = layout.getDescription();
-        (isUnpinnedWarning ? log.advisory() : log.info())
-                .$(label).$(" workers split into ").$(groupCount)
-                .$(" groups without CPU pinning: ").$(unpinnedReason)
-                .$(" [layout=").$(description).I$();
+        splits.add(new SplitNetworkPool(pool, label, workerCount, groupCount, bindAddresses));
     }
 
     private void validateHttpConnectionLimits(
@@ -4639,6 +4760,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         public boolean isSensitive() {
             return false;
         }
+    }
+
+    // a network pool split into groups, which pinNetworkPools() places on CPUs
+    private record SplitNetworkPool(
+            NetworkPoolGroups pool,
+            String label,
+            int workerCount,
+            int groupCount,
+            IntList bindAddresses
+    ) {
     }
 
     public record ValidationResult(boolean isError, String message) {
