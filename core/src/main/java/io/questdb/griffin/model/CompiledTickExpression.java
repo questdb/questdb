@@ -1453,6 +1453,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outStart + 2L * mergeThreshold;
         long mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+        int coalesceIdx = -1;
         long currentDay = startDay;
         while (currentDay <= endDay) {
             currentDay = emitRangeUntilMerge(
@@ -1473,10 +1474,29 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (currentDay > endDay) {
                 break;
             }
+            if (mergeSize == mergedEnd + 2
+                    && out.size() == mergedEnd + 2
+                    && coalesceIdx >= outStart
+                    && coalesceIdx + 2 < mergedEnd
+                    && IntervalUtils.joinsInterval(out, coalesceIdx, mergedEnd)) {
+                // out[mergedEnd..mergedEnd+2) extends an already-merged interval in [outStart, mergedEnd),
+                // so keeping it as the sole unmerged slot cannot exceed maxIntervals and lets
+                // emitRangeUntilMerge() coalesce subsequent contiguous days in place.
+                mergeSize = mergedEnd + 4L;
+                final long nextDay = timestampDriver.addDays(currentDay, 1);
+                assert nextDay > currentDay : "Date range iteration wrapped";
+                currentDay = nextDay;
+                continue;
+            }
+            final long lastLo = out.getQuick(out.size() - 2);
             assert countUnsortedMerge(out, mergedEnd);
             rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
             mergedEnd = out.size();
+            assert mergedEnd > outStart;
             mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+            coalesceIdx = mergeSize == mergedEnd + 2
+                    ? IntervalUtils.findIntervalIndex(out, outStart, mergedEnd, lastLo)
+                    : -1;
             final long nextDay = timestampDriver.addDays(currentDay, 1);
             assert nextDay > currentDay : "Date range iteration wrapped";
             currentDay = nextDay;

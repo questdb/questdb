@@ -906,6 +906,262 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledDateRangeMergeAtMaxIntervalsBeforeTail() throws SqlException {
+        // When preceding static dates fill the list to maxIntervals (1,024), nextRangeMergeSize()
+        // returns mergedEnd + 2. A following contiguous range that lands before the merged tail
+        // must defer its single joining unmerged interval so emitRangeUntilMerge() coalesces
+        // subsequent days in O(1) instead of running per-day binary-search merges.
+        final TimestampDriver driver = timestampType.getDriver();
+        // 2026-06-01 is a Monday
+        final long now = driver.parseFloorLiteral("2026-06-01T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2026, 6, 1);
+        final long dayTicks = driver.fromDays(1);
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final StringSink parseSink = new StringSink();
+        final LongList expected = new LongList();
+        final LongList parsed = new LongList();
+
+        // 1. 1,023 disjoint dates from 2200-01-01 + $today..$today+10000d (range lands before merged tail)
+        final StringBuilder sb = new StringBuilder("[");
+        final LongList futureDates = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates.size() < 2 * 1_023; d = d.plusDays(2)) {
+            if (futureDates.size() > 0) {
+                sb.append(',');
+            }
+            sb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates.add(ds, ds + dayTicks - 1);
+        }
+        final String beforeTail1023 = sb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates);
+        assertDateRangeMergeCount(configuration, beforeTail1023, now, expected, 1_024);
+
+        long parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, beforeTail1023, 0, beforeTail1023.length(), 0, parsed, parseSink, now);
+        long parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded parse merge ops, got " + parseOps, parseOps <= 1_100);
+
+        // 2. Range landing in the middle of merged (exercises both binary-search branches of findIntervalIndex)
+        final StringBuilder midSb = new StringBuilder("[");
+        final LongList pastDates500 = new LongList();
+        for (LocalDate d = LocalDate.of(2000, 1, 1); pastDates500.size() < 2 * 500; d = d.plusDays(2)) {
+            if (pastDates500.size() > 0) {
+                midSb.append(',');
+            }
+            midSb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            pastDates500.add(ds, ds + dayTicks - 1);
+        }
+        final LongList futureDates523 = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates523.size() < 2 * 523; d = d.plusDays(2)) {
+            midSb.append(',').append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates523.add(ds, ds + dayTicks - 1);
+        }
+        final String middle1023 = midSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.addAll(pastDates500);
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates523);
+        assertDateRangeMergeCount(configuration, middle1023, now, expected, 1_024);
+
+        // 3. Control: 1,023 disjoint dates from 2000-01-01 (range lands at tail)
+        final StringBuilder tailSb = new StringBuilder("[");
+        final LongList pastDates = new LongList();
+        for (LocalDate d = LocalDate.of(2000, 1, 1); pastDates.size() < 2 * 1_023; d = d.plusDays(2)) {
+            if (pastDates.size() > 0) {
+                tailSb.append(',');
+            }
+            tailSb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            pastDates.add(ds, ds + dayTicks - 1);
+        }
+        final String afterTail1023 = tailSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.addAll(pastDates);
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        assertDateRangeMergeCount(configuration, afterTail1023, now, expected, 1_024);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, afterTail1023, 0, afterTail1023.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded tail parse merge ops, got " + parseOps, parseOps <= 300);
+
+        // 4. 1,024 static dates where Day 0 overlaps the earliest date (stays at maxIntervals)
+        final String overlap1024 = "[2026-06-01," + beforeTail1023.substring(1);
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates);
+        assertDateRangeMergeCount(configuration, overlap1024, now, expected, 1_025);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, overlap1024, 0, overlap1024.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded overlap parse merge ops, got " + parseOps, parseOps <= 100);
+
+        // 5. Upper-neighbor collision: deferred unmerged interval crosses 2026-06-05 without
+        // corrupting the merged prefix [outStart, mergedEnd)
+        final StringBuilder neighborSb = new StringBuilder("[2026-06-05");
+        final LongList futureDates1022 = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates1022.size() < 2 * 1_022; d = d.plusDays(2)) {
+            neighborSb.append(',').append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates1022.add(ds, ds + dayTicks - 1);
+        }
+        final String neighborExpr = neighborSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates1022);
+        assertDateRangeMergeCount(configuration, neighborExpr, now, expected, 1_024);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, neighborExpr, 0, neighborExpr.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded neighbor parse merge ops, got " + parseOps, parseOps <= 1_100);
+
+        // 6. Overlapping durations (;25h, ;-25h), named DST zone (@America/New_York), and clipped range
+        final String[] variantExprs = {
+                beforeTail1023 + ";25h",
+                beforeTail1023 + ";-25h",
+                beforeTail1023 + "@America/New_York",
+                sb + ",$now..$today+10000d]"
+        };
+        for (String expr : variantExprs) {
+            final LongList oracle = new LongList();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, parseSink, now);
+            assertDateRangeMergeCount(configuration, expr, now, oracle, 1_024);
+        }
+
+        // 7. Non-zero outStart prefix remains untouched across deferred merge
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, beforeTail1023, 0, beforeTail1023.length(), 0)) {
+            out.clear();
+            out.add(10L, 20L);
+            final long mBefore = compiled.getRangeMergeIntervalCountForTesting();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(1_024, compiled.getRangeMergeIntervalCountForTesting() - mBefore);
+            Assert.assertEquals(10L, out.getQuick(0));
+            Assert.assertEquals(20L, out.getQuick(1));
+            Assert.assertEquals(2 + 2 * 1_024, out.size());
+        }
+
+        // 8. Exact-day failure parity: 1,024 disjoint dates from 2200-01-01 + $today..$today+65000d
+        // (would bridge 2200-01-01 if Day 0 were buffered) must fail immediately on Day 0
+        final String overCapBridge = sb + ",2206-01-01,$today..$today+65000d]";
+        final String max1024Error = "Date range expansion produces too many intervals (max 1024)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overCapBridge, 0, overCapBridge.length(), 9)) {
+            out.clear();
+            out.add(10L, 20L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected maxIntervals error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(max1024Error, e.getFlyweightMessage());
+                Assert.assertEquals(9, e.getPosition());
+            }
+            // evaluate() rolls back to outStart on failure
+            Assert.assertEquals(2, out.size());
+        }
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, overCapBridge, 0, overCapBridge.length(), 9, parsed, parseSink, now);
+            Assert.fail("Expected SqlException for overCapBridge");
+        } catch (SqlException e) {
+            TestUtils.assertEquals(max1024Error, e.getFlyweightMessage());
+            Assert.assertEquals(9, e.getPosition());
+        }
+        Assert.assertEquals(0, parsed.size());
+
+        // 9. Small-limit edge cases (threshold=4, max=8): deferred slot on last day, filtered
+        // weekend days (bridged vs failing on Monday), second range, and trailing static element
+        final CairoConfiguration thr4Max8 = intervalLimitConfiguration(4, 8);
+        // 7 disjoint Mondays (survive #workday and stay disjoint even under ;72h)
+        final String sevenFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10,2200-02-17";
+        final String[] smallValidExprs = {
+                "[" + sevenFuture + ",$today..$today+1d]",
+                "[" + sevenFuture + ",$today..$today+20d]#workday;72h",
+                "[" + sevenFuture + ",$today..$today+10d,$today+11d..$today+20d]",
+                "[" + sevenFuture + ",$today..$today+10d,$today+5d]"
+        };
+        for (String expr : smallValidExprs) {
+            final LongList oracle = new LongList();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, parseSink, now);
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, thr4Max8, expr, 0, expr.length(), 0, parsed, parseSink, now);
+            Assert.assertEquals(expr, oracle, parsed);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr4Max8, expr, 0, expr.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, now);
+                Assert.assertEquals(expr, oracle, out);
+            }
+        }
+
+        // Weekend gap after deferred Mon..Fri must fail on Monday with "Date range expansion";
+        // disjoint 1h slots landing before tail and at tail exercise both joinsInterval=false and
+        // coalesceIdx+2==mergedEnd paths on Day 1
+        final String sevenPast = "2000-01-03,2000-01-10,2000-01-17,2000-01-24,2000-01-31,2000-02-07,2000-02-14";
+        final String[][] smallErrorCases = {
+                {"[" + sevenFuture + ",$today..$today+20d]#workday", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d]T09:00;1h", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenPast + ",$today..$today+10d]T09:00;1h", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d,$today+50d..$today+60d]", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d,2099-01-01]", "Bracket expansion produces too many intervals (max 8)"}
+        };
+        for (String[] tc : smallErrorCases) {
+            final String expr = tc[0];
+            final String expectedErr = tc[1];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr4Max8, expr, 0, expr.length(), 3)) {
+                out.clear();
+                try {
+                    compiled.evaluate(out, now);
+                    Assert.fail(expr);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(expr, expectedErr, e.getFlyweightMessage());
+                    Assert.assertEquals(3, e.getPosition());
+                }
+            }
+            parsed.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, thr4Max8, expr, 0, expr.length(), 3, parsed, parseSink, now);
+                Assert.fail(expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedErr, e.getFlyweightMessage());
+                Assert.assertEquals(3, e.getPosition());
+            }
+        }
+
+        // 10. Regression for expandDateList error parity when a range exits near maxIntervals
+        // before a single variable and a second range
+        final CairoConfiguration thr8Max64 = intervalLimitConfiguration(8, 64);
+        final long jan24 = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final String fuzzParityExpr = "[$today + 10d..$today + 453d, $today - 73d, $today - 925d..$today - 407d]T09:00#workday;25h";
+        final String max64RangeErr = "Date range expansion produces too many intervals (max 64)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max64, fuzzParityExpr, 0, fuzzParityExpr.length(), 0)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, jan24);
+                Assert.fail(fuzzParityExpr);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(max64RangeErr, e.getFlyweightMessage());
+            }
+        }
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, thr8Max64, fuzzParityExpr, 0, fuzzParityExpr.length(), 0, parsed, parseSink, jan24);
+            Assert.fail(fuzzParityExpr);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(max64RangeErr, e.getFlyweightMessage());
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledDateRangeMergeCount() throws SqlException {
         // Once a compiled date range holds as many intervals as the merge threshold, it merges them,
         // and then merges the new intervals into the merged ones once they are as many as the merged
@@ -9892,6 +10148,126 @@ public class TickExprTest {
         for (int i = 0, n = expected.size(); i < n; i++) {
             Assert.assertEquals(expected.getQuick(i), out.getQuick(i + 2));
         }
+    }
+
+    @Test
+    public void testDateVariableRangeIncrementalMergeAtMaxIntervals() throws SqlException {
+        // Exercises IntervalUtils.expandDateVariableRange() deferred coalescing at maxIntervals and
+        // maxIntervals - 1 across parse-on-evaluation literals, nested merge ranges, mid-day
+        // bracket merges, multi-slot days, filtered empty days, and non-zero output prefixes.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. maxIntervals - 1 (1,022 future dates + $today..$today+10000d) coalesces unmerged tail
+        final StringBuilder sb1022 = new StringBuilder("[");
+        int dateCount = 0;
+        for (LocalDate d = LocalDate.of(2200, 1, 1); dateCount < 1_022; d = d.plusDays(2), dateCount++) {
+            if (dateCount > 0) {
+                sb1022.append(',');
+            }
+            sb1022.append(d);
+        }
+        final String expr1022 = sb1022 + ",$today..$today+10000d]";
+        final LongList oracle1022 = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr1022, 0, expr1022.length(), 0, oracle1022, sink, mondayNow);
+        final long before1022 = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, expr1022, 0, expr1022.length(), 0, out, sink, mondayNow);
+        final long ops1022 = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - before1022;
+        Assert.assertEquals(oracle1022, out);
+        Assert.assertTrue("expected bounded parse merge ops at max-1, got " + ops1022, ops1022 <= 1_100);
+
+        // 2. Small limits (threshold=4, max=8):
+        // - unbracketed range reaching first merge from mergedEnd == outSizeBeforeExpansion
+        // - parse-on-evaluation SQL literals: per-slot timezone, nested own merge range, mid-day
+        //   bracket merge, multi-slot day, DST fall-back split exiting deferred state, and filtered
+        //   empty days inside deferred state
+        final CairoConfiguration thr4Max8 = intervalLimitConfiguration(4, 8);
+        final CairoConfiguration thr1Max8 = intervalLimitConfiguration(1, 8);
+        final String unbracketedCollapsing = "[$today..$today+10d];25h";
+        final LongList oracleUnbracketed = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, oracleUnbracketed, sink, mondayNow);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(oracleUnbracketed, out);
+        // threshold=1 reaches merge on day 0 (out.size() == outSizeBeforeExpansion + 2) and
+        // checks=0 exercises the unchecked-limit (bind-variable) path with deferred coalescing
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr1Max8, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, out, sink, mondayNow, 0);
+        Assert.assertEquals(oracleUnbracketed, out);
+
+        final String sevenFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10,2200-02-17";
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[$today..$today+10d]T[00:00@UTC];25h", mondayNow, 1, 1, 20);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+500d]T[00:00@UTC];25h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+500d@America/New_York]T[00:00];25h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+30d]T[00:00@UTC]#workday;72h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+50d]T[00:00@UTC,12:00@UTC];13h", mondayNow, 8, 1, 600);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+50d]T[00,06,12,18]:[00,30];7h", mondayNow, 8, 0, 600);
+        // Time list with a suffix numeric bracket (hadTimeListBracket && hasMultipleBrackets) must
+        // not defer merges across days because its suffix bracket expands into the enclosing mergeRange
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+10d]T[00:00]:[00,30];25h", mondayNow, 8, 0, 200);
+        // Numeric bracket under #workday triggers a mid-day merge (including one that leaves
+        // mergedLim unchanged) and skips the depth-0 end merge, leaving out.size() >= mergeSize
+        final String sixFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10";
+        final String midDayMergeExpr = "[" + sixFuture + ",$today..$today+5d]T[00,01,02,03,04]:00#workday;72h";
+        final LongList oracleMidDay = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, midDayMergeExpr, 0, midDayMergeExpr.length(), 0, oracleMidDay, sink, mondayNow);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, midDayMergeExpr, 0, midDayMergeExpr.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(oracleMidDay, out);
+        // Single-element numeric bracket under #workday must not carry deferred unmerged intervals
+        // into expandBracketsRecursive and flip the error from Date range expansion to Bracket expansion
+        final CairoConfiguration thr2Max8 = intervalLimitConfiguration(2, 8);
+        final String singleNumericBracketOverCap = "[" + sevenFuture + ",$today..$today+10d]T[00]:00#workday;25h";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr2Max8, singleNumericBracketOverCap, 0, singleNumericBracketOverCap.length(), 7, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 8)", e.getFlyweightMessage());
+            Assert.assertEquals(7, e.getPosition());
+        }
+        // London DST fall-back (2024-10-27) emits 2 intervals (daySize=4) while hasDeferredMerge is active
+        final long oct25 = driver.parseFloorLiteral("2024-10-25T12:00:00.000000Z");
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+5d]T[01:30@Europe/London];25h", oct25, 8, 1, 100);
+
+        // Weekend gap in parse-on-evaluation path must still fail on Monday
+        final String overCapWorkday = "[" + sevenFuture + ",$today..$today+30d]T[00:00@UTC]#workday";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr4Max8, overCapWorkday, 0, overCapWorkday.length(), 5, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 8)", e.getFlyweightMessage());
+            Assert.assertEquals(5, e.getPosition());
+        }
+
+        // Non-zero outSizeBeforeExpansion prefix remains untouched with deferred coalescing
+        final String parseDeferredExpr = "[" + sevenFuture + ",$today..$today+500d]T[00:00@UTC];25h";
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, parseDeferredExpr, 0, parseDeferredExpr.length(), 0, expected, sink, mondayNow);
+        out.clear();
+        out.add(10L, 20L);
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, parseDeferredExpr, 0, parseDeferredExpr.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+        Assert.assertEquals(expected.size() + 2, out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expected.getQuick(i), out.getQuick(i + 2));
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test

@@ -4913,6 +4913,9 @@ public final class IntervalUtils {
         final boolean isLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outSizeBeforeExpansion + 2L * mergeThreshold;
+        int coalesceIdx = -1;
+        boolean hasDeferredMerge = false;
+        boolean hasDeferredFlush = false;
 
         while (currentTimestamp <= endTimestamp) {
             // Safety check: addDays always advances the timestamp, so this should never trigger
@@ -4989,6 +4992,7 @@ public final class IntervalUtils {
             assert !isDurationAfterCalendar || activeExchangeSchedule == null;
             // Note: per-element day filter would always be 0 since '#' is stripped at top level
             int outSizeBeforeElement = out.size();
+            final int mergedEndBeforeDay = mergeRange.mergedLim;
 
             // Build the full interval string
             // When tick calendar filter is present, exclude duration from parsing
@@ -5016,12 +5020,17 @@ public final class IntervalUtils {
 
             // Check for brackets in combined string
             boolean hasBrackets = false;
+            boolean hasMultipleBrackets = false;
+            boolean hasOwnMergeRange = false;
             boolean hadTimeListBracket = false;
             int expandedLen = sink.length();
             for (int j = 0; j < expandedLen; j++) {
                 if (sink.charAt(j) == '[') {
+                    if (hasBrackets) {
+                        hasMultipleBrackets = true;
+                        break;
+                    }
                     hasBrackets = true;
-                    break;
                 }
             }
 
@@ -5063,7 +5072,7 @@ public final class IntervalUtils {
                     // only, so a day with either merges its intervals in a range of its own, whose
                     // count the cap bounds. Any other day adds its intervals to the merge range of the
                     // list. The day filter is always date-precise.
-                    final boolean hasOwnMergeRange = activeTzLo >= 0 || activeExchangeSchedule != null;
+                    hasOwnMergeRange = activeTzLo >= 0 || activeExchangeSchedule != null;
                     final int listMergedLim = mergeRange.mergedLim;
                     if (hasOwnMergeRange) {
                         mergeRange.openMergeRange(outSizeBeforeElement);
@@ -5120,10 +5129,28 @@ public final class IntervalUtils {
             // CompiledTickExpression.emitRange() and union only the appended tail via
             // unionAppendedIntervals(). Days that emit no intervals leave out.size() == mergedEnd
             // and skip merging, while any day where merged + new intervals could exceed the cap
-            // still merges and fails on the exact same day.
+            // still merges and fails on the exact same day. Defer merging across days only when
+            // the day cannot touch the enclosing mergeRange mid-day, so deferred unmerged intervals
+            // never alter when nested bracket merges run or fail.
             assert mergeRange.mergeBase == outSizeBeforeExpansion;
             final int mergedEnd = mergeRange.mergedLim;
-            if (out.size() > mergedEnd && out.size() >= mergeThresholdSize) {
+            final boolean isDeferMergeAllowed = !hasBrackets || hasOwnMergeRange || (hadTimeListBracket && !hasMultipleBrackets);
+            assert !isDeferMergeAllowed || mergedEnd == mergedEndBeforeDay;
+            boolean isMergeDeferred = false;
+            if (hasDeferredMerge) {
+                assert isDeferMergeAllowed;
+                if (out.size() == outSizeBeforeElement) {
+                    isMergeDeferred = true;
+                } else if (out.size() - outSizeBeforeElement == 2
+                        && joinsInterval(out, mergedEnd, outSizeBeforeElement)) {
+                    out.setQuick(mergedEnd + 1, Math.max(out.getQuick(mergedEnd + 1), out.getQuick(outSizeBeforeElement + 1)));
+                    out.setPos(outSizeBeforeElement);
+                    isMergeDeferred = true;
+                } else {
+                    hasDeferredMerge = false;
+                }
+            }
+            if (!isMergeDeferred && out.size() > mergedEnd && out.size() >= mergeThresholdSize) {
                 final long mergeSize = nextRangeMergeSize(
                         outSizeBeforeExpansion,
                         mergedEnd,
@@ -5132,15 +5159,48 @@ public final class IntervalUtils {
                         isLimitChecked
                 );
                 if (out.size() >= mergeSize) {
-                    if (out.size() > outSizeBeforeExpansion + 2) {
-                        dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
-                    }
-                    mergeRange.merged(out);
-                    if (isLimitChecked) {
-                        int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
-                        if (intervalCount > maxIntervalsAfterMerge) {
-                            throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
-                                    .put(maxIntervalsAfterMerge).put(')');
+                    if (isDeferMergeAllowed
+                            && mergedEnd > outSizeBeforeExpansion
+                            && outSizeBeforeElement > mergedEnd
+                            && out.size() - outSizeBeforeElement == 2
+                            && joinsInterval(out, outSizeBeforeElement - 2, outSizeBeforeElement)) {
+                        out.setQuick(outSizeBeforeElement - 1, Math.max(out.getQuick(outSizeBeforeElement - 1), out.getQuick(outSizeBeforeElement + 1)));
+                        out.setPos(outSizeBeforeElement);
+                        hasDeferredFlush = true;
+                    } else if (mergeSize == mergedEnd + 2
+                            && out.size() == mergedEnd + 2
+                            && coalesceIdx >= outSizeBeforeExpansion
+                            && joinsInterval(out, coalesceIdx, mergedEnd)) {
+                        assert isDeferMergeAllowed;
+                        hasDeferredMerge = true;
+                        hasDeferredFlush = true;
+                    } else {
+                        hasDeferredFlush = false;
+                        final long lastLo = out.getQuick(out.size() - 2);
+                        if (out.size() > outSizeBeforeExpansion + 2) {
+                            dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+                        }
+                        mergeRange.merged(out);
+                        if (isLimitChecked) {
+                            int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
+                            if (intervalCount > maxIntervalsAfterMerge) {
+                                throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
+                                        .put(maxIntervalsAfterMerge).put(')');
+                            }
+                        }
+                        final int newMergedEnd = mergeRange.mergedLim;
+                        assert newMergedEnd > outSizeBeforeExpansion;
+                        if (isDeferMergeAllowed) {
+                            final long nextMergeSize = nextRangeMergeSize(
+                                    outSizeBeforeExpansion,
+                                    newMergedEnd,
+                                    mergeThreshold,
+                                    maxIntervalsAfterMerge,
+                                    isLimitChecked
+                            );
+                            coalesceIdx = nextMergeSize == newMergedEnd + 2
+                                    ? findIntervalIndex(out, outSizeBeforeExpansion, newMergedEnd, lastLo)
+                                    : -1;
                         }
                     }
                 }
@@ -5148,6 +5208,13 @@ public final class IntervalUtils {
 
             // Move to next day
             currentTimestamp = timestampDriver.addDays(currentTimestamp, 1);
+        }
+        if (hasDeferredFlush) {
+            final int mergedEnd = mergeRange.mergedLim;
+            assert out.size() > mergedEnd && out.size() > outSizeBeforeExpansion + 2;
+            dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+            mergeRange.merged(out);
+            assert !isLimitChecked || (out.size() - outSizeBeforeExpansion) / 2 <= maxIntervalsAfterMerge;
         }
         if (!hasDay) {
             // a range of business days within a weekend adds no day, and still fails on a
@@ -7534,6 +7601,38 @@ public final class IntervalUtils {
         if (pieceSize > 0) {
             unionBracketExpandedIntervals(intervals, startIndex);
         }
+    }
+
+    // Returns the even index in [startIndex, endIndex) of the last interval whose lo <= targetLo,
+    // or startIndex when all intervals start after targetLo. Fast-paths the tail (endIndex - 2)
+    // so in-order ranges pay a single comparison.
+    static int findIntervalIndex(LongList out, int startIndex, int endIndex, long targetLo) {
+        assert startIndex < endIndex && ((endIndex - startIndex) & 1) == 0;
+        final int last = endIndex - 2;
+        if (out.getQuick(last) <= targetLo) {
+            return last;
+        }
+        int low = 0;
+        int high = (endIndex - startIndex) / 2 - 1;
+        while (low < high) {
+            final int mid = (low + high + 1) >>> 1;
+            if (out.getQuick(startIndex + 2 * mid) <= targetLo) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        return startIndex + 2 * low;
+    }
+
+    // Returns true when out[appendedIdx] starts inside or immediately after out[targetIdx], so
+    // unioning out[appendedIdx] with out[targetIdx] keeps them a single interval.
+    static boolean joinsInterval(LongList out, int targetIdx, int appendedIdx) {
+        final long targetLo = out.getQuick(targetIdx);
+        final long targetHi = out.getQuick(targetIdx + 1);
+        final long lo = out.getQuick(appendedIdx);
+        // the two-clause check avoids targetHi + 1 wrapping around at Long.MAX_VALUE
+        return lo >= targetLo && (lo <= targetHi || lo == targetHi + 1);
     }
 
     // The size of the list at which a date range merges the intervals after mergedEnd into the merged
