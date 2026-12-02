@@ -4567,6 +4567,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
         new QueryAssertion(engine, sqlExecutionContext, () -> {
         }, "SELECT typeOf(n) type, count() FROM read_parquet('" + fileName + ".parquet') WHERE n IS NULL")
                 .noLeakCheck()
+                .noRandomAccess()
                 .expectSize()
                 .returns("type\tcount\nSTRING\t5\n");
     }
