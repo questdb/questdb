@@ -2871,64 +2871,62 @@ public final class IntervalUtils {
             applyLastEncodedInterval(timestampDriver, tmp);
         }
 
-        // Step 2: Expand multi-day intervals to individual days with optional day filter.
+        // Step 2: Expand each multi-day interval directly to individual days, build
+        // "YYYY-MM-DD" + time suffix + duration, and parse it to the end of staticIntervals.
         // Day filter is only applied at compile time when there is no exchange schedule.
-        int effectiveDayMask = exchangeSchedule == null ? dayFilterMask : 0;
-        int origSize = tmp.size();
+        // A negative duration part (e.g. ";-2h", ";1h-3h", ";-1M+30d") can move interval lo to an
+        // earlier day, so pre-filtering anchor days before applying the duration would drop
+        // intervals whose post-duration lo lands on a matching weekday (e.g. Saturday T00:30;-2h
+        // starts on Friday 22:30). Skip the pre-filter when the duration contains '-' and let
+        // finishStaticIntervals() filter once on the final lo.
+        final int effectiveDayMask = exchangeSchedule == null ? dayFilterMask : 0;
+        final boolean hasNegativeDuration = durationSemicolon >= 0
+                && compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, durationHi, '-') >= 0;
+        final int preFilterMask = hasNegativeDuration ? 0 : effectiveDayMask;
+        final int postFilterMask = preFilterMask == 0 ? effectiveDayMask : 0;
+        final int origSize = tmp.size();
         for (int r = 0; r < origSize; r += 2) {
-            long lo = tmp.getQuick(r);
-            long hi = tmp.getQuick(r + 1);
-            long loDay = timestampDriver.startOfDay(lo, 0);
-            long hiDay = timestampDriver.startOfDay(hi, 0);
+            final long lo = tmp.getQuick(r);
+            final long hi = tmp.getQuick(r + 1);
+            final long loDay = timestampDriver.startOfDay(lo, 0);
+            final long hiDay = timestampDriver.startOfDay(hi, 0);
             long currentDay = loDay;
             while (currentDay != Numbers.LONG_NULL && currentDay <= hiDay) {
-                if (effectiveDayMask == 0 || (effectiveDayMask & (1 << (timestampDriver.getDayOfWeek(currentDay) - 1))) != 0) {
-                    tmp.add(currentDay);
+                if (preFilterMask == 0 || (preFilterMask & (1 << (timestampDriver.getDayOfWeek(currentDay) - 1))) != 0) {
+                    final int year = timestampDriver.getYear(currentDay);
+                    final int month = timestampDriver.getMonthOfYear(currentDay);
+                    final int dayOfMonth = timestampDriver.getDayOfMonth(currentDay);
+
+                    parseSink.clear();
+                    appendPaddedInt(parseSink, year, 4);
+                    parseSink.put('-');
+                    appendPaddedInt(parseSink, month, 2);
+                    parseSink.put('-');
+                    appendPaddedInt(parseSink, dayOfMonth, 2);
+
+                    // Append time override (same suffix logic as compileStaticElement)
+                    if (tzMarkerPos >= 0) {
+                        parseSink.put(effectiveSeq, timeLo, tzMarkerPos);
+                    } else if (durationSemicolon >= 0) {
+                        parseSink.put(effectiveSeq, timeLo, durationHi);
+                    } else {
+                        parseSink.put(effectiveSeq, timeLo, timeHi);
+                    }
+                    if (durationSemicolon >= 0 && tzMarkerPos >= 0) {
+                        parseSink.put(effectiveSeq, tzContentHi, durationHi);
+                    }
+
+                    final int dayLo = staticIntervals.size();
+                    parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT, false);
+                    applyLastEncodedInterval(timestampDriver, staticIntervals);
+                    finishStaticIntervals(timestampDriver, staticIntervals, dayLo, postFilterMask, numericTzOffset, tzRules);
+                    // compileMode() leaves no IR to a list with a tick calendar, a duration and such an element
+                    if (staticIntervals.size() > dayLo) {
+                        checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, true, position);
+                    }
                 }
                 currentDay = DateExpressionEvaluator.safeAddDays(timestampDriver, currentDay, 1);
             }
-        }
-        int dayCount = tmp.size() - origSize;
-        // Compact day starts to front of tmp so per-day parsing can append
-        // after them without a separate array allocation.
-        for (int i = 0; i < dayCount; i++) {
-            tmp.setQuick(i, tmp.getQuick(origSize + i));
-        }
-        tmp.setPos(dayCount);
-
-        // Step 3: For each day, build "YYYY-MM-DD" + time suffix + duration and parse it to the end of
-        // the static intervals of the list
-        for (int d = 0; d < dayCount; d++) {
-            long dayStart = tmp.getQuick(d);
-            int year = timestampDriver.getYear(dayStart);
-            int month = timestampDriver.getMonthOfYear(dayStart);
-            int dayOfMonth = timestampDriver.getDayOfMonth(dayStart);
-
-            parseSink.clear();
-            appendPaddedInt(parseSink, year, 4);
-            parseSink.put('-');
-            appendPaddedInt(parseSink, month, 2);
-            parseSink.put('-');
-            appendPaddedInt(parseSink, dayOfMonth, 2);
-
-            // Append time override (same suffix logic as compileStaticElement)
-            if (tzMarkerPos >= 0) {
-                parseSink.put(effectiveSeq, timeLo, tzMarkerPos);
-            } else if (durationSemicolon >= 0) {
-                parseSink.put(effectiveSeq, timeLo, durationHi);
-            } else {
-                parseSink.put(effectiveSeq, timeLo, timeHi);
-            }
-            if (durationSemicolon >= 0 && tzMarkerPos >= 0) {
-                parseSink.put(effectiveSeq, tzContentHi, durationHi);
-            }
-
-            final int dayLo = staticIntervals.size();
-            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT, false);
-            applyLastEncodedInterval(timestampDriver, staticIntervals);
-            finishStaticIntervals(timestampDriver, staticIntervals, dayLo, effectiveDayMask, numericTzOffset, tzRules);
-            // compileMode() leaves no IR to a list with a tick calendar, a duration and such an element
-            checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, true, position);
         }
     }
 

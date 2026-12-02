@@ -1135,6 +1135,59 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableImpreciseDateNegativeDurationDayFilter() throws Exception {
+        // Imprecise month + time override + day filter + negative duration crossing midnight must
+        // return the same rows for compiled literals (interval scan and JIT/non-JIT row filters),
+        // bind variables, and static literals.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2025-01-02T23:00:00.000000Z', '2025-01-02T23:00:00.000000Z'),
+                        ('2025-01-03T23:00:00.000000Z', '2025-01-03T23:00:00.000000Z'),
+                        ('2025-01-09T23:00:00.000000Z', '2025-01-09T23:00:00.000000Z'),
+                        ('2025-01-10T23:00:00.000000Z', '2025-01-10T23:00:00.000000Z'),
+                        ('2025-01-16T23:00:00.000000Z', '2025-01-16T23:00:00.000000Z'),
+                        ('2025-01-17T23:00:00.000000Z', '2025-01-17T23:00:00.000000Z'),
+                        ('2025-01-23T23:00:00.000000Z', '2025-01-23T23:00:00.000000Z'),
+                        ('2025-01-24T23:00:00.000000Z', '2025-01-24T23:00:00.000000Z')
+                    """);
+            // Monday clock so $today does not match #Fri;-2h
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z"));
+            try {
+                final String expectedRow = "4\t2025-01-03T23:00:00.000000Z\t2025-01-24T23:00:00.000000Z";
+                final String expected = "count\tmin\tmax\n" + expectedRow + "\n";
+
+                // Compiled literals: interval scan, JIT row filter, and non-JIT row filter
+                assertTickExprMatches("[$today, 2025-01]T00:30#Fri;-2h", expectedRow);
+                assertTickExprMatches("[$today, 2025-01]T00:30#Fri;1h-3h", expectedRow);
+                assertTickExprMatches("[$today, 2025-01]T00:30#workday;-2h", "8\t2025-01-02T23:00:00.000000Z\t2025-01-24T23:00:00.000000Z");
+
+                // Non-designated timestamp literal + bind variable parity
+                assertQuery("SELECT count(), min(ts2), max(ts2) FROM t WHERE ts2 IN '[$today, 2025-01]T00:30#Fri;-2h'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                setTickExprBindVariable("[$today, 2025-01]T00:30#Fri;-2h", false);
+                assertQuery("SELECT count(), min(ts), max(ts) FROM t WHERE ts IN $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("SELECT count(), min(ts2), max(ts2) FROM t WHERE ts2 IN $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableInCachedCountFilterFollowsNow() throws Exception {
         // count() takes the count-only filter, which the JIT compiles apart from the row filter
         assertCachedFilterFollowsNow(

@@ -2200,6 +2200,74 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledImpreciseDateWithTimeNegativeDurationDayFilter() throws SqlException {
+        // Negative durations can shift an interval's lo to an earlier weekday (e.g. Saturday
+        // T00:30;-2h starts on Friday 22:30). compileImpreciseDateWithTime() must skip the
+        // pre-duration anchor-day filter whenever the duration contains '-' and let
+        // finishStaticIntervals() filter once on the post-duration lo, matching parseTickExpr().
+        final TimestampDriver driver = timestampType.getDriver();
+        final String mondayNow = "2026-06-15T12:00:00.000000Z";
+        final String fridayNow = "2026-06-12T12:00:00.000000Z";
+        final String saturdayNow = "2026-06-13T12:00:00.000000Z";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Single-day filter crossing midnight: 4 Saturdays in Jan 2025 shift to Friday 22:30
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", fridayNow, 4);
+        // When $today is Saturday, $today also lands on Friday 22:30 -> 5 intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", saturdayNow, 5);
+
+        // Full-day backward shift and 1-minute shift crossing vs not crossing midnight
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Mon;-24h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:00#Fri;-1m", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-1m", mondayNow, 5);
+
+        // Multi-day masks must not drop Saturday-anchored Friday windows
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#workday;-2h", mondayNow, 23);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Thu,Fri;-2h", mondayNow, 9);
+        assertCompiledImpreciseMatchesParsed("[$today, 2024-01]T00:00#sun;-6d", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2024-01]T00:00#weekend;-6d", mondayNow, 1);
+
+        // Compound signed durations (not starting with '-', and date-dependent calendar sign)
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;1h-3h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;+30m-2h30m", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-1M+30d", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-03]T00:30#Fri;-1M+30d", mondayNow, 4);
+
+        // Named timezone (including DST spring-forward in Mar and fall-back in Nov)
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30@America/New_York#Fri;-2h", mondayNow, 4);
+        // 5 Mondays in Mar 2025 + Monday $today -> 6 Sunday-evening intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-03]T00:30@America/New_York#Sun;-2h", mondayNow, 6);
+        // 4 Mondays in Nov 2025 + Monday $today -> 5 Sunday-evening intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-11]T01:30@America/New_York#Sun;-2h", mondayNow, 5);
+        // 5 Sundays in Nov 2025 shift to Saturday 23:30..Sunday 01:29; Nov 2 ends inside the repeated
+        // fall-back hour (01:00..02:00), splitting into two UTC intervals -> 5 + 1 = 6
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-11]T01:30@America/New_York#Sat;-2h", mondayNow, 6);
+
+        // Positive duration crossing midnight stays on the pre-filter fast path
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T23:30#Fri;2h", mondayNow, 5);
+
+        // Year-level imprecise date yields the 52 exact 2-hour Friday-night windows of 2025
+        final LongList expected2025 = new LongList();
+        for (LocalDate sat = LocalDate.of(2025, 1, 4); sat.getYear() == 2025; sat = sat.plusWeeks(1)) {
+            addLocalBlock(expected2025, sat.minusDays(1).atTime(22, 30), ZoneOffset.UTC, 2 * Micros.HOUR_MICROS);
+        }
+        Assert.assertEquals(2 * 52, expected2025.size());
+        final String yearExpr = "[$today, 2025]T00:30#Fri;-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, yearExpr, 0, yearExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, driver.parseFloorLiteral(mondayNow));
+        }
+        Assert.assertEquals(intervalToString(driver, expected2025).toString(), intervalToString(driver, out).toString());
+
+        // Large over-cap range streams days directly and stops at the interval cap without dropping all days
+        // (stays within TIMESTAMP_NS representable range 1678..2262)
+        assertCompiledOverMaxIntervals(configuration, "[$today,[1970..2200]]T00:30#Fri;-2h");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledImpreciseDateWithTimeOverMaxIntervals() throws SqlException {
         // compileImpreciseDateWithTime turns a month or a year with a time into one interval per day,
         // and the list keeps at most the cap (1,024) of static intervals. The 31,280 days of the odd
@@ -2250,18 +2318,23 @@ public class TickExprTest {
         addLocalBlock(mondayMinutes, LocalDateTime.of(2024, 1, 8, 9, 0), ZoneOffset.UTC, Micros.MINUTE_MICROS);
         assertCompiledTickExprIntervals("[$today,20[00..18]-[01..12],20[00..18]-[01..12]]T09:00#mon", 993, 993, mondayMinutes);
 
-        // A negative duration starts the interval of a weekend day D at D - 6d, and evaluate() keeps
-        // each interval by the weekday of its start, so only those of the Saturdays stay, and they
-        // never touch: the 783 of 2000-2014 stay within the cap, the 1,305 of 2000-2024 do not. The
-        // interval of $today starts on a Tuesday and goes. parseTickExpr judges these intervals by
-        // another day, so it gives no reference here.
+        // A negative duration starts the interval of day D at D - 6d, and the day filter keeps each
+        // interval by the weekday of its start: under #sun, only Saturdays D stay ([Sun, Sat)), so
+        // consecutive weeks leave a 1-day gap and never touch — the 783 of 2000-2014 stay within the
+        // cap, the 1,305 of 2000-2024 do not. Under #weekend, both Fridays ([Sat, Fri)) and Saturdays
+        // ([Sun, Sat)) stay and merge across all 15 years into a single contiguous run. The interval
+        // of $today (Monday) starts on Tuesday and is dropped by both.
         final LongList saturdayWeeks = new LongList();
         for (LocalDate day = LocalDate.of(2000, 1, 1); day.getYear() < 2015; day = day.plusWeeks(1)) {
             addLocalDays(saturdayWeeks, day.minusDays(6), day, ZoneOffset.UTC);
         }
         Assert.assertEquals(2 * 783, saturdayWeeks.size());
-        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#weekend;-6d", 784, 784, saturdayWeeks);
-        assertCompiledOverMaxIntervals(configuration, "[$today,[2000..2024]]T00:00#weekend;-6d");
+        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#sun;-6d", 784, 784, saturdayWeeks);
+        assertCompiledOverMaxIntervals(configuration, "[$today,[2000..2024]]T00:00#sun;-6d");
+
+        final LongList mergedWeekendSpan = new LongList();
+        addLocalDays(mergedWeekendSpan, LocalDate.of(1999, 12, 26), LocalDate.of(2014, 12, 27), ZoneOffset.UTC);
+        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#weekend;-6d", 286, 2, mergedWeekendSpan);
     }
 
     @Test
@@ -3730,10 +3803,12 @@ public class TickExprTest {
         // days before and after it touch in UTC and form one run.
         assertMaxIntervalCountReached("[$today, 2024-04-[01..10]]@America/Santiago", 2);
         assertMaxIntervalCountReached("[$today, 2024-10-[20..31]]@Asia/Beirut", 2);
-        // evaluate() keeps the interval [D - 6d, D) of each weekend day D of January 2024 by the
-        // weekday of its lo, which leaves four runs, and the one of $today when $today is a Friday or
-        // a Saturday.
-        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#weekend;-6d", 5);
+        // Under #sun;-6d, only Saturdays D of January 2024 yield [D - 6d, D) starting on Sunday,
+        // leaving four disjoint 6-day runs plus $today when $today is a Saturday. Under #weekend;-6d,
+        // Fridays ([Sat, Fri)) and Saturdays ([Sun, Sat)) overlap and touch across weeks into one run,
+        // plus $today when $today is a Friday or a Saturday.
+        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#sun;-6d", 5);
+        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#weekend;-6d", 2);
     }
 
     @Test
@@ -3801,11 +3876,11 @@ public class TickExprTest {
         assertMaxIntervalCount("[$today, 2024-01-[01..20]]#workday", Integer.MAX_VALUE, 4);
         assertMaxIntervalCount("[$today, 2024-01]#workday", Integer.MAX_VALUE, 6);
         assertMaxIntervalCount("[$today, 2024-01-[06..07]]#workday", Integer.MAX_VALUE, 1);
-        // The compiler keeps the interval [D - 6d, D) of each weekend day D of January 2024, and
-        // evaluate() keeps or drops each by the weekday of its lo. Those of the Sundays start on a
-        // Monday and go, and those of the Saturdays leave the runs from 2023-12-31 to 2024-01-05,
-        // 01-07 to 01-12, 01-14 to 01-19 and 01-21 to 01-26, while all eight would form one run.
-        assertMaxIntervalCount("[$today, 2024-01]T00:00#weekend;-6d", Integer.MAX_VALUE, 5);
+        // Under #sun;-6d, the intervals [D - 6d, D) of Saturdays in January 2024 start on Sunday and
+        // leave four disjoint runs (2023-12-31..01-05, 01-07..01-12, 01-14..01-19, 01-21..01-26),
+        // while under #weekend;-6d both Fridays and Saturdays survive and merge into one run.
+        assertMaxIntervalCount("[$today, 2024-01]T00:00#sun;-6d", Integer.MAX_VALUE, 5);
+        assertMaxIntervalCount("[$today, 2024-01]T00:00#weekend;-6d", Integer.MAX_VALUE, 2);
     }
 
     @Test
@@ -14500,6 +14575,23 @@ public class TickExprTest {
             compiled.evaluate(out, mondayNow());
         }
         TestUtils.assertEquals(intervalToString(timestampDriver, expected).toString(), intervalToString(timestampDriver, out));
+    }
+
+    private void assertCompiledImpreciseMatchesParsed(String expression, String nowStr, int expectedCount) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowStr);
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        Assert.assertEquals(expression, expectedCount, parsed.size() / 2);
+
+        final LongList compiledOut = new LongList();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, now);
+        }
+        final String expectedText = intervalToString(timestampDriver, parsed).toString();
+        TestUtils.assertEquals(expression, expectedText, intervalToString(timestampDriver, compiledOut));
     }
 
     // Expects compileTickExpr() to fail with the cap error of the configuration at position 0
