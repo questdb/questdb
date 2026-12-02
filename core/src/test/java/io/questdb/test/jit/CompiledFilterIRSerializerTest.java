@@ -1847,6 +1847,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'", 3, true);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]'", 8, false);
         assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@+00:00,10:00]@Europe/London'", 2, true);
+        // Mixed date lists with nested static per-slot timezones stay compiled in IR and keep JIT bounds.
+        assertDateVariableCheckCount("atimestamp IN '[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo'", 2, true);
+        assertDateVariableCheckCount("atimestampns IN '[$today, 2024-01-01T[09:00@America/New_York, 10:00]]@Asia/Tokyo'", 3, true);
 
         bindVariableService.clear();
         bindVariableService.setTimestamp("ts", 0);

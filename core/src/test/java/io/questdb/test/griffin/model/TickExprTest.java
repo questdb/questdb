@@ -2830,6 +2830,164 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledStaticNestedTimeListTimezoneAndDayFilter() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String fridayNoonStr = "2025-01-24T12:00:00.000000Z";
+        final long fridayNoon = driver.parseFloorLiteral(fridayNoonStr);
+        final long oneMinuteMinusOne = driver.fromMinutes(1) - 1;
+        final long oneHourMinusOne = driver.fromHours(1) - 1;
+        final long oneDayMinusOne = driver.fromDays(1) - 1;
+
+        // 2024-01-01T09:00@America/New_York is 2024-01-01T14:00Z (EST = UTC-5), and $today
+        // (2025-01-24) @Asia/Tokyo (JST = UTC+9) is 2025-01-23T15:00Z..2025-01-24T14:59:59.999999[999]Z.
+        // The nested per-slot timezone must not be converted a second time by the outer @Asia/Tokyo.
+        final long ny0900 = driver.parseFloorLiteral("2024-01-01T14:00:00.000000Z");
+        final long tokyo1000 = driver.parseFloorLiteral("2024-01-01T01:00:00.000000Z");
+        final long tokyo0900 = driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        final long todayTokyo = driver.parseFloorLiteral("2025-01-23T15:00:00.000000Z");
+        final long todayNy = driver.parseFloorLiteral("2025-01-24T05:00:00.000000Z");
+
+        final LongList expectedTokyoAndNySlot = new LongList();
+        expectedTokyoAndNySlot.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedTokyoAndNySlot.add(todayTokyo, todayTokyo + oneDayMinusOne);
+
+        // Mixed date lists with nested static per-slot timezones stay compiled into IR (not COMPILE_NONE)
+        // and preserve exact JIT interval bounds.
+        final String claimedExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, claimedExpr, 0, claimedExpr.length(), 0)) {
+            Assert.assertFalse(claimedExpr, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(2, compiled.getElementCount());
+            Assert.assertEquals(2, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedTokyoAndNySlot).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(claimedExpr, fridayNoonStr);
+
+        // Same outer zone as inner zone must convert once (+5h to 14:00Z, not +10h to 19:00Z).
+        final LongList expectedSameZone = new LongList();
+        expectedSameZone.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedSameZone.add(todayNy, todayNy + oneDayMinusOne);
+        final String sameZoneExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@America/New_York";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, sameZoneExpr, 0, sameZoneExpr.length(), 0)) {
+            Assert.assertFalse(sameZoneExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedSameZone).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(sameZoneExpr, fridayNoonStr);
+
+        // Numeric per-slot and outer offsets.
+        final String numericOffsetExpr = "[$today, 2024-01-01T[09:00@-05:00]]@+09:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, numericOffsetExpr, 0, numericOffsetExpr.length(), 0)) {
+            Assert.assertFalse(numericOffsetExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedTokyoAndNySlot).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(numericOffsetExpr, fridayNoonStr);
+
+        // Mixed slots: one carries its own @tz (14:00Z), the other inherits outer @Asia/Tokyo (01:00Z).
+        final LongList expectedMixedSlots = new LongList();
+        expectedMixedSlots.add(tokyo1000, tokyo1000 + oneMinuteMinusOne);
+        expectedMixedSlots.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedMixedSlots.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String mixedSlotsExpr = "[$today, 2024-01-01T[09:00@America/New_York, 10:00]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, mixedSlotsExpr, 0, mixedSlotsExpr.length(), 0)) {
+            Assert.assertFalse(mixedSlotsExpr, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedMixedSlots).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(mixedSlotsExpr, fridayNoonStr);
+
+        // Nested time list without per-slot @tz still inherits outer @Asia/Tokyo once (00:00Z).
+        final LongList expectedNoSlotTz = new LongList();
+        expectedNoSlotTz.add(tokyo0900, tokyo0900 + oneMinuteMinusOne);
+        expectedNoSlotTz.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String noSlotTzExpr = "[$today, 2024-01-01T[09:00]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, noSlotTzExpr, 0, noSlotTzExpr.length(), 0)) {
+            Assert.assertFalse(noSlotTzExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedNoSlotTz).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(noSlotTzExpr, fridayNoonStr);
+
+        // List duration (without calendar) extends 14:00Z by 1h without shifting by -9h.
+        final LongList expectedWithDuration = new LongList();
+        expectedWithDuration.add(ny0900, ny0900 + oneHourMinusOne);
+        expectedWithDuration.add(todayTokyo, todayTokyo + oneHourMinusOne);
+        final String withDurationExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, withDurationExpr, 0, withDurationExpr.length(), 0)) {
+            Assert.assertFalse(withDurationExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedWithDuration).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(withDurationExpr, fridayNoonStr);
+
+        // Global #dayFilter without global @tz: 2024-01-01 is Monday in NY, 22:00 EST is Tuesday
+        // 2024-01-02T03:00Z in UTC. Must be kept (day-filtered in local time once, not again in UTC).
+        final long nyMon2200 = driver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final LongList expectedMonOnly = new LongList();
+        expectedMonOnly.add(nyMon2200, nyMon2200 + oneMinuteMinusOne);
+        for (String dayFilterExpr : new String[]{
+                "[$today, 2024-01-01T[22:00@America/New_York]]#Mon",
+                "[$today, 2024-01-01T[22:00@America/New_York]]@Asia/Tokyo#Mon",
+                "[$today, 2024-01-01T[22:00]]@America/New_York#Mon"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dayFilterExpr, 0, dayFilterExpr.length(), 0)) {
+                Assert.assertFalse(dayFilterExpr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, fridayNoon);
+                TestUtils.assertEquals(dayFilterExpr, intervalToString(driver, expectedMonOnly).toString(), intervalToString(driver, out));
+            }
+            assertCompiledTickExprWithNow(dayFilterExpr, fridayNoonStr);
+        }
+
+        // DST fall-back repeated hour in per-slot timezone produces both UTC occurrences (05:30Z
+        // EDT and 06:30Z EST) without shifting them by outer @Asia/Tokyo.
+        final long fbFirst = driver.parseFloorLiteral("2024-11-03T05:30:00.000000Z");
+        final long fbSecond = driver.parseFloorLiteral("2024-11-03T06:30:00.000000Z");
+        final LongList expectedFallBack = new LongList();
+        expectedFallBack.add(fbFirst, fbFirst + oneMinuteMinusOne);
+        expectedFallBack.add(fbSecond, fbSecond + oneMinuteMinusOne);
+        expectedFallBack.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String fallBackExpr = "[$today, 2024-11-03T[01:30@America/New_York]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, fallBackExpr, 0, fallBackExpr.length(), 0)) {
+            Assert.assertFalse(fallBackExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedFallBack).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(fallBackExpr, fridayNoonStr);
+
+        // Additional shapes: element duration, suffix brackets, wrapping numeric brackets, imprecise
+        // month date, date-variable range, negative duration under day filter, and DST spring-forward gaps.
+        for (String expr : new String[]{
+                "[$today, 2024-01-01T[09:00@America/New_York];1h]@Asia/Tokyo",
+                "[$today, 2024-01-01T[09:00@America/New_York, 10:00]:[00,30]]@Asia/Tokyo",
+                "[$today, 2024-01-[01..02]T[09:00@America/New_York, 10:00]]@Asia/Tokyo",
+                "[$today, 2024-01T[09:00@America/New_York]]@Asia/Tokyo",
+                "[$today..$today+1d, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo",
+                "[$today, 2024-01-02T[00:30@America/New_York]]#Tue;-1h",
+                "[$today, 2024-03-10T[02:30@America/New_York]]@Asia/Tokyo",
+                "[$today, 2024-03-10T[02:30]]@America/New_York"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            }
+            assertCompiledTickExprWithNow(expr, fridayNoonStr);
+        }
+
+        // Invalid outer or per-slot timezones still fail at compile time.
+        assertCompileTickExprError("[$today, 2024-01-01T[09:00@America/New_York]]@Bogus/Zone", "invalid timezone: Bogus/Zone");
+        assertCompileTickExprError("[$today, 2024-01-01T[09:00@Bogus/Zone]]@Asia/Tokyo", "invalid timezone: Bogus/Zone");
+    }
+
+    @Test
     public void testCompiledTickExprAllSuffixesCombined() throws SqlException {
         assertCompiledTickExpr("$today..$today + 5dT09:30@+02:00;1h");
     }

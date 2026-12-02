@@ -3458,6 +3458,94 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStaticNestedTimeListTimezoneAndDayFilter() throws Exception {
+        // A static element with a nested per-slot timezone inside a mixed date list must convert
+        // once with its slot timezone and day-filter once in local time across every execution path:
+        // designated interval scan, non-designated row filter (JIT on and off), monotonic inversion,
+        // and bind variable.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '2024-01-01T00:00:30.000000Z', '2024-01-01T00:00:30.000000Z'),
+                    (2, '2024-01-01T05:00:30.000000Z', '2024-01-01T05:00:30.000000Z'),
+                    (3, '2024-01-01T14:00:30.000000Z', '2024-01-01T14:00:30.000000Z'),
+                    (4, '2024-01-02T03:00:30.000000Z', '2024-01-02T03:00:30.000000Z'),
+                    (5, '2025-01-24T00:00:30.000000Z', '2025-01-24T00:00:30.000000Z')""");
+
+            final int jitMode = sqlExecutionContext.getJitMode();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z"));
+            try {
+                final String tzExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo";
+                final String expectedTz = """
+                        id\tts
+                        3\t2024-01-01T14:00:30.000000Z
+                        5\t2025-01-24T00:00:30.000000Z
+                        """;
+
+                // Designated timestamp interval scan (literal, bind variable, and static-only parity).
+                assertQuery("SELECT id, ts FROM t WHERE ts IN '" + tzExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan")
+                        .returns(expectedTz);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, tzExpr);
+                assertQuery("SELECT id, ts FROM t WHERE ts IN $1")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan")
+                        .returns(expectedTz);
+                assertQuery("SELECT id, ts FROM t WHERE ts IN '[2025-01-24, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(expectedTz);
+
+                // Monotonic expression inversion on designated timestamp.
+                assertQuery("SELECT id, ts FROM t WHERE date_trunc('minute', ts) IN '" + tzExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(expectedTz);
+
+                // Non-designated row filter with JIT enabled and disabled.
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery("SELECT id, ts2 AS ts FROM t WHERE ts2 IN '" + tzExpr + "'")
+                            .noLeakCheck()
+                            .returns(expectedTz);
+                }
+
+                // Global #dayFilter without global @tz: Monday 22:00 EST -> Tuesday 03:00Z (id=4).
+                final String dayFilterExpr = "[$today, 2024-01-01T[22:00@America/New_York]]#Mon";
+                final String expectedDayFilter = """
+                        id\tts
+                        4\t2024-01-02T03:00:30.000000Z
+                        """;
+                assertQuery("SELECT id, ts FROM t WHERE ts IN '" + dayFilterExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(expectedDayFilter);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, dayFilterExpr);
+                assertQuery("SELECT id, ts FROM t WHERE ts IN $1")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(expectedDayFilter);
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery("SELECT id, ts2 AS ts FROM t WHERE ts2 IN '" + dayFilterExpr + "'")
+                            .noLeakCheck()
+                            .returns(expectedDayFilter);
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testTickCalendarZeroDurationInsideDstFallBackReturnsNoRows() throws Exception {
         // An inner ;0h interval inside a DST fall-back repeat must not split into two inverted UTC
         // intervals or survive calendar intersection to be extended by an outer duration.

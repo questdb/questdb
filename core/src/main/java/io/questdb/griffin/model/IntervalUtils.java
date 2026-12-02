@@ -3015,11 +3015,11 @@ public final class IntervalUtils {
      * Each date of the element parses with the duration of the list, so the duration fails it as it
      * fails the date without a tick calendar. Otherwise the duration makes it a window from its start
      * as long as the duration, in local time, which this method converts with the timezone of the
-     * list, as {@link CompiledTickExpression#evaluate} converts its date variables. With isStaticOwnExtent, which {@link #compileTickExpr} passes
-     * only for a list with a tick calendar whose only ';' starts its duration, each date keeps its own
-     * extent instead, see {@link PendingSteps#isDurationAfterCalendar}, and converts to UTC as the
-     * parser converts it for a bind variable: a time slot with a timezone of its own with that zone,
-     * every other interval with the timezone of the list. The own extents of a date can stay apart
+     * list (or, for nested time-list slots, each slot's own timezone with the list's timezone as
+     * fallback, after the day filter runs in local time), matching {@link #parseTickExpr}. With
+     * isStaticOwnExtent, which {@link #compileTickExpr} passes only for a list with a tick calendar
+     * whose only ';' starts its duration, each date keeps its own extent instead, see
+     * {@link PendingSteps#isDurationAfterCalendar}. The own extents of a date can stay apart
      * where its windows merged, so the expansion merges the new ones into those merged so far, see
      * {@link PendingSteps#isAppendedUnion}, and fails where more of them remain than the limit.
      */
@@ -3098,6 +3098,7 @@ public final class IntervalUtils {
         // parseTickExpr() expands the element.
         final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
         final PendingSteps elementSteps = stepsPool.next();
+        final boolean hasTimeList;
         try {
             elementSteps.isElement = true;
             elementSteps.isDayFiltered = dayFilterMask != 0 && exchangeSchedule == null;
@@ -3108,17 +3109,17 @@ public final class IntervalUtils {
             CharSequence listTzSeq = null;
             int listTzLo = -1;
             int listTzHi = -1;
+            if (tzMarkerPos >= 0) {
+                listTzSeq = effectiveSeq;
+                listTzLo = tzMarkerPos + 1;
+                listTzHi = tzContentHi;
+            }
             if (isStaticOwnExtent) {
                 elementSteps.isDurationAfterCalendar = true;
                 elementSteps.isAppendedUnion = true;
-                if (tzMarkerPos >= 0) {
-                    listTzSeq = effectiveSeq;
-                    listTzLo = tzMarkerPos + 1;
-                    listTzHi = tzContentHi;
-                    elementSteps.tzSeq = listTzSeq;
-                    elementSteps.tzLo = listTzLo;
-                    elementSteps.tzHi = listTzHi;
-                }
+                elementSteps.tzSeq = listTzSeq;
+                elementSteps.tzLo = listTzLo;
+                elementSteps.tzHi = listTzHi;
             }
             if (elemHasBrackets) {
                 StringSink expansionSink = tlCompileSink3.get();
@@ -3143,6 +3144,7 @@ public final class IntervalUtils {
             if (tmp.size() >= 2) {
                 applyPendingSteps(timestampDriver, configuration, tmp, elementSteps, position);
             }
+            hasTimeList = elementSteps.hasTimeList;
         } finally {
             stepsPool.release(elementSteps);
         }
@@ -3152,10 +3154,11 @@ public final class IntervalUtils {
         for (int k = 0, n = tmp.size(); k < n; k += 2) {
             staticIntervals.add(tmp.getQuick(k), tmp.getQuick(k + 1));
         }
-        if (!isStaticOwnExtent) {
-            // own extents converted to UTC above, with the time zones of their slots, and a tick
-            // calendar leaves no day filter
-            finishStaticIntervals(timestampDriver, staticIntervals, base, exchangeSchedule == null ? dayFilterMask : 0, numericTzOffset, tzRules);
+        if (!isStaticOwnExtent && !hasTimeList) {
+            // own extents and time-list slots already ran the day filter in local time and
+            // converted to UTC above; for other elements applyPendingSteps() already ran the
+            // day filter, so only the pre-parsed list timezone remains
+            CompiledTickExpression.applyTimezone(timestampDriver, numericTzOffset, tzRules, staticIntervals, base);
         }
     }
 

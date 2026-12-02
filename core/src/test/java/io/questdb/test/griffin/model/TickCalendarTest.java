@@ -1849,9 +1849,8 @@ public class TickCalendarTest {
                 {MONDAY_NOON, "[$today, 2025-01-24T[15:00;1h]]#XNYS", "S2", "2025-01-24T15:00", "2025-01-24T15:59:59.999999", "2025-01-27T14:30", "2025-01-27T20:59:59.999999"},
                 {MONDAY_NOON, "[$today, 2025-01-24T[15:00,16:00;1h]]#XNYS", "S2", "2025-01-24T15:00", "2025-01-24T15:00:59.999999", "2025-01-24T16:00", "2025-01-24T16:59:59.999999", "2025-01-27T14:30", "2025-01-27T20:59:59.999999"},
                 {MONDAY_NOON, "[$today, 2025-01-24T[15:00@-05:00;1h]]#XNYS", "S2", "2025-01-24T20:00", "2025-01-24T20:00:59.999999", "2025-01-27T14:30", "2025-01-27T20:59:59.999999"},
-                // the slot converts with its own timezone and again with that of the list, which drops
-                // it, see questdb-enterprise#1362
-                {MONDAY_NOON, "[$today, 2025-01-24T[09:30@America/New_York;1h]]@Europe/Paris#XNYS", "S2", "2025-01-27T14:30", "2025-01-27T20:59:59.999999"},
+                // the slot converts once with its own timezone (14:30Z), not again with that of the list
+                {MONDAY_NOON, "[$today, 2025-01-24T[09:30@America/New_York;1h]]@Europe/Paris#XNYS", "S2", "2025-01-24T14:30", "2025-01-24T14:30:59.999999", "2025-01-27T14:30", "2025-01-27T20:59:59.999999"},
                 // a month with a duration of its own under the time of the list: the first hour of
                 // the month lies on the holiday 2025-01-01
                 {MONDAY_NOON, "[$today, 2025-01;1h]T15:00@America/New_York#XNYS", "S2", "2025-01-27T20:00", "2025-01-27T20:00:59.999999"},
@@ -2357,6 +2356,20 @@ public class TickCalendarTest {
         // of 2025-2028 at 09:30 never touch.
         assertCompiledOverMaxIntervals("[$today,[2025..2028]]T09:30#XNYS");
         assertTickIntervalErrorWithNow("[2025-01-08,[2025..2028]-[01..12]]T09:30#XNYS", OVER_CAP_ERROR, now);
+
+        // A static nested time-list with per-slot timezone and a global timezone under a calendar
+        // without a list duration converts each slot once (per-slot first, global fallback).
+        assertCompiledStaticDates(configuration, new String[][]{
+                {FRIDAY_NOON, "[$today, 2025-01-23T[09:30@America/New_York]]@Asia/Tokyo#XNYS", "bind",
+                        "2025-01-23T14:30", "2025-01-23T14:30:59.999999",
+                        "2025-01-23T15:00", "2025-01-23T20:59:59.999999",
+                        "2025-01-24T14:30", "2025-01-24T14:59:59.999999"},
+                {FRIDAY_NOON, "[$today, 2025-01-23T[09:30@America/New_York, 23:45]]@Asia/Tokyo#XNYS", "bind",
+                        "2025-01-23T14:30", "2025-01-23T14:30:59.999999",
+                        "2025-01-23T14:45", "2025-01-23T14:45:59.999999",
+                        "2025-01-23T15:00", "2025-01-23T20:59:59.999999",
+                        "2025-01-24T14:30", "2025-01-24T14:59:59.999999"}
+        });
     }
 
     @Test
