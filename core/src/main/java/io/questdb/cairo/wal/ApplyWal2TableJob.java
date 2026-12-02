@@ -41,6 +41,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
@@ -1124,7 +1125,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (writer.getTableToken().isMatView()) {
                     engine.invalidateLiveViewsForBaseTable(
                             writer.getTableToken(),
-                            "base materialized view was rebuilt"
+                            LiveViewRefreshJob.BASE_MAT_VIEW_REBUILT_REASON
                     );
                 }
                 // A TRUNCATE invalidates no dependent mat view: the views keep their rows, and their refreshes
@@ -1354,11 +1355,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 // rewrote for them (see collectChangedRange), and their refresh recomputes it.
                                 // Live views must be invalidated. An UPDATE rewrites base rows in
                                 // place, which the data-removal operations routed through the ALTER
-                                // branch above never do: those only retire settled data below the view's
-                                // replay window, so the view's already-computed rows stay consistent with
-                                // the base rows they came from. An UPDATE instead mutates the very rows a
-                                // live view derives from, and it does so only in the applied partitions -
-                                // the WAL segments the refresh worker drains keep the pre-update values.
+                                // branch above never do: those retire whole rows, and the view keeps the
+                                // rows it derived from them until a repair replaces their range. An UPDATE
+                                // instead mutates the very rows a live view derives from, and it does so
+                                // only in the applied partitions - the WAL segments the refresh worker
+                                // drains keep the pre-update values.
                                 // The two sources the view reads then disagree: the forward drain emits
                                 // pre-update rows, while every recovery path (restart, O3 replay, refresh
                                 // failure) recomputes the same range from the applied base and emits
@@ -1784,9 +1785,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             } else {
                 long writerTxn, dirtyWriterTxn;
                 txnTracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-                if (txnTracker.isSuspended() && txnTracker.consumeIdleEpochRequest()) {
+                if (queueDriven && txnTracker.isSuspended() && txnTracker.consumeIdleEpochRequest()) {
                     // The idle save point request raced a suspension: a suspended table gets no run, so its
-                    // failed transaction is not retried; RESUME WAL notifies the table again.
+                    // failed transaction is not retried; RESUME WAL notifies the table again. A direct caller
+                    // (the live view refresh worker, TableConverter's boot replay) applies what it committed,
+                    // and the run consumes the request it finds after applying.
                     return;
                 }
                 // A run for the idle save point alone has nothing to apply, so any holder of the writer is a
