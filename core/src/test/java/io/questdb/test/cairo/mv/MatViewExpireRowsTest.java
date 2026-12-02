@@ -4481,12 +4481,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testViewDefinitionCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
         // A policy change that lands after the compile, while CREATE VIEW records the view, makes CREATE VIEW compile
         // the SELECT once more for the definition the view keeps, under the policy in force: that compile reads mv
-        // again, and the view reads what the policy keeps.
+        // again, and the view reads what the policy keeps. Each compile of the SELECT borrows three readers of mv:
+        // binding acquires the table, PlanTables.refresh() reads its facts again before generation, and the JIT
+        // compiler opens a page frame cursor of the scan to serialize the filter that applies the policy.
         assertMemoryLeak(() -> {
             createPolicedViewBase();
-            final int onceReaderBorrows = createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false);
-            final int againReaderBorrows = createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true);
-            Assert.assertTrue(againReaderBorrows + " readers of mv borrowed against " + onceReaderBorrows, againReaderBorrows > onceReaderBorrows);
+            assertEquals(3, createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false));
+            assertEquals(6, createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true));
             drainWalAndViewQueues();
             final LowerCaseCharSequenceHashSet columns = engine.getViewGraph().getViewDefinition(engine.verifyTableName("v1")).getDependencies().get("mv");
             assertEquals(2, columns.size());
