@@ -3776,6 +3776,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         // returns before openPartition() re-syncs partitionTimestampHi, which still names
                         // the partition this drop removed. Same fixup as dropPartitionByExactTimestamp.
                         partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(maxTimestamp);
+                        // the parquet partition cannot take in-order appends, see isLastPartitionParquetRow()
+                        rowAction = ROW_ACTION_OPEN_PARTITION;
                     }
                 }
                 txWriter.bumpTruncateVersion();
@@ -4788,7 +4790,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 o3TimestampSetter(timestamp);
                 return row;
             case ROW_ACTION_OPEN_PARTITION:
-                newRowOpenPartition(timestamp);
+                if (newRowOpenPartition(timestamp)) {
+                    return newRowO3(timestamp);
+                }
                 // fall thru
             case ROW_ACTION_SWITCH_PARTITION:
                 masterRef++;
@@ -8215,7 +8219,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     private void clearO3() {
         this.o3MasterRef = -1; // clears o3 flag, hasO3() will be returning false
-        rowAction = ROW_ACTION_SWITCH_PARTITION;
+        // A parquet last partition cannot take in-order appends, so the next row goes through
+        // ROW_ACTION_OPEN_PARTITION, which re-checks it (see isLastPartitionParquetRow())
+        rowAction = isLastPartitionParquet() ? ROW_ACTION_OPEN_PARTITION : ROW_ACTION_SWITCH_PARTITION;
         // transaction log is either not required or pending
         activeColumns = columns;
         activeNullSetters = nullSetters;
@@ -10990,6 +10996,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     setAppendPosition(newTransientRowCount, false);
                 } else {
                     partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(nextMaxTimestamp);
+                    // the parquet partition cannot take in-order appends, see isLastPartitionParquetRow()
+                    rowAction = ROW_ACTION_OPEN_PARTITION;
                 }
             } else {
                 rowAction = ROW_ACTION_OPEN_PARTITION;
@@ -12476,8 +12484,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // reads column data through the Parquet decoder and wires up the covering
         // sidecars. The native path below assumes native column files; for a
         // Parquet partition the covering seal would dereference a null FilesFacade.
-        // Non-WAL tables cannot have a Parquet active partition (see
-        // convertPartitionNativeToParquet), so this only fires for WAL tables.
+        // Non-WAL tables get one too, e.g. after SET TYPE BYPASS WAL or after dropping the native
+        // partition in front of a Parquet one.
         final int lastPartitionIndex = txWriter.getPartitionCount() - 1;
         if (lastPartitionIndex >= 0 && txWriter.isPartitionParquet(lastPartitionIndex)) {
             try {
@@ -13026,6 +13034,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private boolean isLastPartitionParquet() {
         int partitionCount = txWriter.getPartitionCount();
         return partitionCount > 0 && txWriter.isPartitionParquet(partitionCount - 1);
+    }
+
+    /**
+     * Returns true when the last partition is parquet and the row falls at or before its end.
+     * The writer keeps no native partition open behind a parquet one, so newRowOpenPartition() sends
+     * such a row through O3, the path WAL apply uses for parquet partitions. Rows past the end still
+     * switch to a new native partition.
+     */
+    private boolean isLastPartitionParquetRow(long timestamp) {
+        return timestamp <= partitionTimestampHi && isLastPartitionParquet();
     }
 
     private boolean isLastPartitionReadOnly() {
@@ -14071,8 +14089,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     // newRow0() calls this for the first row after the writer sets rowAction to ROW_ACTION_OPEN_PARTITION. The call
-    // keeps code that rarely runs out of newRow0(), which must stay small enough to inline.
-    private void newRowOpenPartition(long timestamp) {
+    // keeps code that rarely runs out of newRow0(), which must stay small enough to inline. Returns true when the row
+    // belongs to a parquet last partition: this method has taken the masterRef bump and newRow0() starts the row
+    // through newRowO3().
+    private boolean newRowOpenPartition(long timestamp) {
         if (metadata.isWalEnabled()) {
             // A WAL table is written through its WalWriter and applied by ApplyWal2TableJob, which always goes
             // through the O3 path. Nothing appends rows to it in place: the last partition is deliberately left
@@ -14080,11 +14100,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             throw CairoException.nonCritical().put("cannot append rows directly to a WAL table [table=")
                     .put(tableToken.getTableName()).put(']');
         }
+        if (isLastPartitionParquetRow(timestamp)) {
+            // newRow0() starts this row through newRowO3(), which expects the masterRef of a row in progress
+            masterRef++;
+            return true;
+        }
         if (txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
             txWriter.setMinTimestamp(timestamp);
             initLastPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
         }
         rowAction = ROW_ACTION_SWITCH_PARTITION;
+        return false;
     }
 
     // newRow0() calls this for a row past the end of the open partition. The call keeps code that rarely runs out of

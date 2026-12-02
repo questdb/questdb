@@ -24,6 +24,8 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.TableWriter;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -33,6 +35,32 @@ import org.junit.Test;
  * in through O3, while rows past its end start a new native partition.
  */
 public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
+
+    @Test
+    public void testCancelledAndRolledBackRowsThenInsert() throws Exception {
+        assertMemoryLeak(() -> {
+            createParquetTableAndBypassWal();
+            try (TableWriter writer = getWriter("t")) {
+                TableWriter.Row row = writer.newRow(MicrosFormatUtils.parseTimestamp("2022-02-26T01:00:00.000000Z"));
+                row.putLong(1, 2);
+                row.cancel();
+                row = writer.newRow(MicrosFormatUtils.parseTimestamp("2022-02-26T01:00:00.000000Z"));
+                row.putLong(1, 3);
+                row.append();
+                writer.rollback();
+                row = writer.newRow(MicrosFormatUtils.parseTimestamp("2022-02-26T02:00:00.000000Z"));
+                row.putLong(1, 4);
+                row.append();
+                writer.commit();
+            }
+            assertQuery("t").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    ts\tv
+                    2022-02-26T00:00:00.000000Z\t1
+                    2022-02-26T02:00:00.000000Z\t4
+                    """);
+            assertPartitions("2022-02-26\ttrue\n");
+        });
+    }
 
     @Test
     public void testInOrderInsertAfterBypassWal() throws Exception {
@@ -177,6 +205,20 @@ public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
         // SET TYPE takes effect on the next engine load
         engine.releaseInactive();
         engine.load();
+    }
+
+    @Test
+    public void testTransactionSpansNewPartitionAndParquetLastPartition() throws Exception {
+        assertMemoryLeak(() -> {
+            createParquetTableAndBypassWal();
+            execute("INSERT INTO t VALUES ('2022-02-27T00:00:00', 2), ('2022-02-26T03:00:00', 3)");
+            assertQuery("t").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    ts\tv
+                    2022-02-26T00:00:00.000000Z\t1
+                    2022-02-26T03:00:00.000000Z\t3
+                    2022-02-27T00:00:00.000000Z\t2
+                    """);
+        });
     }
 
     private static void createParquetTableAndBypassWal() throws Exception {
