@@ -74,17 +74,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String nonEquiThenEquiInterval = "SELECT a.id, b.k bk, d.k dk FROM a RIGHT JOIN b ON a.v > b.v"
                     + " RIGHT JOIN d ON a.id = d.k WHERE a.ts IN '2024-01-05' ORDER BY a.id, bk, dk";
             assertMatchesReference(nonEquiThenEquiInterval);
-            final String nonEquiThenEquiIntervalPlan = explainPlan(nonEquiThenEquiInterval);
-            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Nested Loop Right Join"));
-            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Interval forward scan on: a"));
-            Assert.assertTrue(nonEquiThenEquiIntervalPlan, nonEquiThenEquiIntervalPlan.contains("Filter filter: a.ts in "));
+            assertQuery(nonEquiThenEquiInterval)
+                    .noLeakCheck()
+                    .assertsPlanContaining(
+                            "Nested Loop Right Join",
+                            "Interval forward scan on: a",
+                            "Filter filter: a.ts in "
+                    );
 
             final String nonEquiThenEquiId = "SELECT a.id, b.k bk, d.k dk FROM a RIGHT JOIN b ON a.v > b.v"
                     + " RIGHT JOIN d ON a.id = d.k WHERE a.id > 0 ORDER BY a.id, bk, dk";
             assertMatchesReference(nonEquiThenEquiId);
-            final String nonEquiThenEquiIdPlan = explainPlan(nonEquiThenEquiId);
-            Assert.assertTrue(nonEquiThenEquiIdPlan, nonEquiThenEquiIdPlan.contains("Nested Loop Right Join"));
-            Assert.assertTrue(nonEquiThenEquiIdPlan, nonEquiThenEquiIdPlan.contains("Filter filter: 0<a.id"));
+            assertQuery(nonEquiThenEquiId)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Nested Loop Right Join", "Filter filter: 0<a.id");
 
             // Nested subquery with inner equi RIGHT JOIN inside outer equi RIGHT JOIN:
             // both downgrade to Hash Join Light and 0<id runs once on a's scan (zero post-join Filter).
@@ -119,18 +122,23 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     + "SELECT id, ts FROM a UNION ALL SELECT id, ts FROM (SELECT id, ts FROM a LIMIT 100)"
                     + ") u RIGHT JOIN b ON u.id = b.k WHERE u.ts IN '2024-01-05' ORDER BY u.id, b.k";
             assertMatchesReference(partialUnion);
-            final String partialUnionPlan = explainPlan(partialUnion);
-            Assert.assertTrue(partialUnionPlan, partialUnionPlan.contains("Hash Join Light"));
-            Assert.assertFalse(partialUnionPlan, partialUnionPlan.contains("Filter filter: u.ts"));
+            assertQuery(partialUnion)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light");
+            assertQuery(partialUnion)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter filter: u.ts");
 
             // Keyless LEFT JOIN before RIGHT JOIN (OuterJoinNullCheck interaction):
             final String keylessLeftBeforeRight = "SELECT a.id, t1.k tk, b.k bk FROM a LEFT JOIN t1 ON true"
                     + " RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 ORDER BY a.id, tk, bk";
             assertMatchesReference(keylessLeftBeforeRight);
-            final String keylessLeftPlan = explainPlan(keylessLeftBeforeRight);
-            Assert.assertTrue(keylessLeftPlan, keylessLeftPlan.contains("Hash Join Light"));
-            Assert.assertFalse(keylessLeftPlan, keylessLeftPlan.contains("Hash Right Outer Join"));
-            Assert.assertFalse(keylessLeftPlan, keylessLeftPlan.contains("Filter filter: 0<a.id"));
+            assertQuery(keylessLeftBeforeRight)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light");
+            assertQuery(keylessLeftBeforeRight)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Hash Right Outer Join", "Filter filter: 0<a.id");
         });
     }
 
@@ -145,10 +153,12 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // with cheap WHERE predicate elided post-join.
             final String rightNonEquiOn = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k AND a.v > b.v WHERE a.id > 0 ORDER BY a.id, b.k";
             assertMatchesReference(rightNonEquiOn);
-            final String rightNonEquiOnPlan = explainPlan(rightNonEquiOn);
-            Assert.assertTrue(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("Hash Join Light"));
-            Assert.assertTrue(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("Filter filter: b.v<a.v"));
-            Assert.assertFalse(rightNonEquiOnPlan, rightNonEquiOnPlan.contains("0<a.id"));
+            assertQuery(rightNonEquiOn)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light", "Filter filter: b.v<a.v");
+            assertQuery(rightNonEquiOn)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("0<a.id");
 
             // Constant-false and constant-true ON predicates on downgraded RIGHT and FULL joins (single & chained)
             for (String sql : new String[]{
@@ -204,10 +214,12 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // Mixed cheap + volatile + non-null-rejecting siblings
             final String volatileSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.c >= rnd_int(-1000000, -100000, 0) ORDER BY a.id, b.k";
             assertMatchesReference(volatileSql);
-            final String volatilePlan = explainPlan(volatileSql);
-            Assert.assertTrue(volatilePlan, volatilePlan.contains("Hash Join Light"));
-            Assert.assertFalse(volatilePlan, volatilePlan.contains("0<a.id"));
-            Assert.assertTrue(volatilePlan, volatilePlan.contains("rnd_int"));
+            assertQuery(volatileSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light", "rnd_int");
+            assertQuery(volatileSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("0<a.id");
 
             // Downgraded RIGHT/FULL joins must not advertise ascending scan order (e.g., for sparkline)
             for (String sparklineSql : new String[]{
@@ -224,9 +236,12 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
             final String nonNullRejSibling = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND a.c != 1 ORDER BY a.id, b.k";
             assertMatchesReference(nonNullRejSibling);
-            final String nonNullRejPlan = explainPlan(nonNullRejSibling);
-            Assert.assertTrue(nonNullRejPlan, nonNullRejPlan.contains("Hash Join Light"));
-            Assert.assertFalse(nonNullRejPlan, nonNullRejPlan.contains("Filter filter:"));
+            assertQuery(nonNullRejSibling)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light");
+            assertQuery(nonNullRejSibling)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter filter:");
 
             // Heavy array functions (array_sort, matmul): pruned on DIRECT, kept on AMPLIFIED
             execute("CREATE TABLE arr_a (id INT, arr DOUBLE[], m DOUBLE[][])");

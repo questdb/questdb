@@ -305,10 +305,6 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
         }
     }
 
-    public boolean isOpen() {
-        return impl != 0;
-    }
-
     public void setAscii(boolean ascii) {
         Unsafe.putByte(impl + BYTE_SINK_ASCII_OFFSET, (byte) (ascii ? 1 : 0));
     }

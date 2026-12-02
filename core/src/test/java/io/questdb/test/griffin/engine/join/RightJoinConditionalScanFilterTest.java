@@ -158,9 +158,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             setCurrentMicros(1_704_416_400_000_000L); // 2024-01-05T01:00:00.000000Z
             final String nowSql = "SELECT t0.c, t0.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.ts = now() ORDER BY t0.k, t2.k";
-            final String nowPlan = explainPlan(nowSql);
-            Assert.assertTrue(nowPlan, nowPlan.contains("Conditional Filter"));
-            Assert.assertTrue(nowPlan, nowPlan.contains("Interval forward scan on: t0"));
+            assertQuery(nowSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter", "Interval forward scan on: t0");
             try (RecordCursorFactory factory = select(nowSql)) {
                 assertFactoryMatchesReference(factory, nowSql);
                 // Advance clock to another matching timestamp on the same compiled factory
@@ -453,9 +453,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + " RIGHT JOIN t2 ON t2.k = t0_idx.k WHERE t0_idx.c = $1 ORDER BY t2.k";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            final String serialIndexedOnPlan = explainPlan(serialIndexedOnSql);
-            Assert.assertTrue(serialIndexedOnPlan, serialIndexedOnPlan.contains("Conditional Filter"));
-            Assert.assertTrue(serialIndexedOnPlan, serialIndexedOnPlan.contains("DeferredSingleSymbolFilterPageFrame"));
+            assertQuery(serialIndexedOnSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter", "DeferredSingleSymbolFilterPageFrame");
             try (RecordCursorFactory root = select(serialIndexedOnSql)) {
                 final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
                 Assert.assertNotNull(cond);
@@ -645,7 +645,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             final String spliceSql = "SELECT ts_a.c, ts_b.k FROM ts_a SPLICE JOIN ts_b WHERE ts_a.c = $1";
-            Assert.assertFalse(explainPlan(spliceSql).contains("Conditional Filter"));
+            assertQuery(spliceSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
             assertQuery(spliceSql)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -664,7 +666,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     """;
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            Assert.assertTrue(explainPlan(sharedCteSql).contains("Conditional Filter"));
+            assertQuery(sharedCteSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter");
             assertQuery(sharedCteSql)
                     .noLeakCheck()
                     .assertBinds(cases(
@@ -719,7 +723,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-05");
             try (RecordCursorFactory factory = select(emptySql)) {
-                Assert.assertTrue(explainPlan(emptySql).contains("Conditional Filter"));
+                assertQuery(emptySql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Conditional Filter");
                 // Bind an invalid timestamp string on the empty tables
                 bindVariableService.setStr(0, "not-a-timestamp");
                 sink.clear();
@@ -769,7 +775,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String lvSql = "SELECT lv.c, lv.k, t2.k FROM lv_src lv RIGHT JOIN t2 ON t2.k = lv.k WHERE lv.c = $1 ORDER BY lv.k, t2.k";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            Assert.assertTrue(explainPlan(lvSql).contains("Conditional Filter"));
+            assertQuery(lvSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter");
             assertQuery(lvSql)
                     .noLeakCheck()
                     .assertBinds(cases(
@@ -1079,9 +1087,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             };
             try {
                 for (String sql : queries) {
-                    final String plan = explainPlan(sql);
-                    Assert.assertFalse("rnd_interval() must not push into Conditional Filter:\n" + plan,
-                            plan.contains("Conditional Filter"));
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .assertsPlanNotContaining("Conditional Filter");
                     try (RecordCursorFactory factory = select(sql)) {
                         Assert.assertNull(findConditionalFactory(factory));
                         for (int seed = 1; seed <= 20; seed++) {
@@ -1234,9 +1242,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     private void assertConditionalPlanAndMatchesReference(String sql, BindVariableTestSetter... binds) throws Exception {
         bindVariableService.clear();
         binds[0].assignBindVariables(bindVariableService);
-        final String plan = explainPlan(sql);
-        Assert.assertTrue("Expected Conditional Filter in plan for: " + sql + '\n' + plan,
-                plan.contains("Conditional Filter"));
+        assertQuery(sql)
+                .noLeakCheck()
+                .assertsPlanContaining("Conditional Filter");
         assertMatchesReferenceForBinds(sql, binds);
     }
 

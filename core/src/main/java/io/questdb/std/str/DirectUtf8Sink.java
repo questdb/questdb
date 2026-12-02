@@ -88,10 +88,6 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
         return sink.isAscii();
     }
 
-    public boolean isOpen() {
-        return sink.isOpen();
-    }
-
     @Override
     public long ptr() {
         return sink.ptr();

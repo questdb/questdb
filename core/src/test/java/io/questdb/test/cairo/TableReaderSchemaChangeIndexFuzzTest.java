@@ -32,7 +32,6 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -141,12 +140,6 @@ public class TableReaderSchemaChangeIndexFuzzTest extends AbstractCairoTest {
         });
     }
 
-    private void assertPlanUsesIndex(String query, String expected) throws Exception {
-        final StringSink plan = new StringSink();
-        printSql("EXPLAIN " + query, plan);
-        Assert.assertTrue("index scan expected, plan was:\n" + plan, plan.toString().contains(expected));
-    }
-
     private void checkAllColumns() throws Exception {
         // the pooled reader reopens a closed partition in the objects its slots kept across the schema changes, a
         // fresh reader in objects of its own
@@ -175,8 +168,12 @@ public class TableReaderSchemaChangeIndexFuzzTest extends AbstractCairoTest {
                     );
                 }
                 // the plan must read the index, or the check above proves nothing
-                assertPlanUsesIndex("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x'", "Index forward scan on: " + column.name);
-                assertPlanUsesIndex("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x' ORDER BY ts DESC", "Index backward scan on: " + column.name);
+                assertQuery("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x'")
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index forward scan on: " + column.name);
+                assertQuery("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x' ORDER BY ts DESC")
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index backward scan on: " + column.name);
             }
         }
     }
