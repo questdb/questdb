@@ -20843,6 +20843,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return overflowLo;
     }
 
+    private void replaceColdDeltaIndexCovers(int columnIndex, long seqTxn) {
+        PartitionDeltaWriter deltaWriter = null;
+        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
+            if (!txWriter.getPartitionHasDelta(partitionIndex)) {
+                continue;
+            }
+            if (deltaWriter == null) {
+                deltaWriter = getPartitionDeltaWriter();
+                if (deltaWriter == null) {
+                    return;
+                }
+            }
+            deltaWriter.replaceIndexCovers(this, partitionIndex, columnIndex, seqTxn);
+        }
+    }
+
     private void resizePartitionUpdateSink() {
         if (o3PartitionUpdateSink == null) {
             o3PartitionUpdateSink = new PagedDirectLongList(MemoryTag.NATIVE_O3);
@@ -23817,6 +23833,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     w.tombstoneCover(droppedWriterIdx);
                 }
             }
+            replaceColdDeltaIndexCovers(i, getSeqTxn());
         }
     }
 
