@@ -522,4 +522,47 @@ public class PGTickExprWalUpdateTest extends BasePGTest {
             }
         });
     }
+
+    @Test
+    public void testPreparedWalUpdateWithTickExprBindVariableTimestampNs() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z"));
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE w_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                statement.execute("""
+                        INSERT INTO w_ns VALUES
+                        ('1970-01-21T12:00:00.000000000Z', 1),
+                        ('2026-12-02T08:00:00.000000000Z', 1),
+                        ('2026-12-02T10:00:00.000000000Z', 1),
+                        ('2026-12-03T08:00:00.000000000Z', 1)
+                        """);
+            }
+            drainWalQueue();
+            try (PreparedStatement update = connection.prepareStatement("UPDATE w_ns SET v = v + 1 WHERE ts IN ?")) {
+                update.setString(1, "$today");
+                update.executeUpdate();
+                // 09:30 to 12:00, at the commit time
+                update.setString(1, "$today + 570m..$now");
+                update.executeUpdate();
+            }
+            // the apply runs the next day, against the commit time
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-12-03T03:00:00.000000Z"));
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("w_ns")));
+            try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery("SELECT ts, v FROM w_ns ORDER BY ts")) {
+                sink.clear();
+                assertResultSet(
+                        """
+                                ts[TIMESTAMP],v[INTEGER]
+                                1970-01-21 12:00:00.0,1
+                                2026-12-02 08:00:00.0,2
+                                2026-12-02 10:00:00.0,3
+                                2026-12-03 08:00:00.0,1
+                                """,
+                        sink,
+                        rs
+                );
+            }
+        });
+    }
 }
