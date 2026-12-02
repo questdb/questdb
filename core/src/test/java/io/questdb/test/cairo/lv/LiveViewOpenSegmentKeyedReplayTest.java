@@ -4233,6 +4233,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                                 PartitionFrameCursorFactory.ORDER_ASC,
                                 null,
                                 0,
+                                false,
                                 false
                         ),
                         columnIndexes,
