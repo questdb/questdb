@@ -51,7 +51,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
@@ -80,7 +79,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private final CairoEngine engine;
     private final StringSink nameSink = new StringSink();
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
-    private DirectUtf8StringList dirNames;
+    private TableDiskSizeCache.DiskSizeScratch diskSizeScratch;
     private Path path;
     private TxReader txReader;
 
@@ -104,8 +103,8 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
         this.txReader = null;
         failure = Misc.freeBestEffort(failure, path);
         this.path = null;
-        failure = Misc.freeBestEffort(failure, dirNames);
-        this.dirNames = null;
+        failure = Misc.freeBestEffort(failure, diskSizeScratch);
+        this.diskSizeScratch = null;
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -301,8 +300,8 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 loadTxn();
                 if ((loaded & LOADED_DISK_SIZE) == 0) {
                     loaded |= LOADED_DISK_SIZE;
-                    if (dirNames == null) {
-                        dirNames = new DirectUtf8StringList(64, 8);
+                    if (diskSizeScratch == null) {
+                        diskSizeScratch = new TableDiskSizeCache.DiskSizeScratch();
                     }
                     diskSize = engine.getTableDiskSizeCache().getDiskSize(
                             token,
@@ -311,7 +310,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                             partitionBy,
                             path,
                             nameSink,
-                            dirNames,
+                            diskSizeScratch,
                             circuitBreaker
                     );
                 }

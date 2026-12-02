@@ -40,10 +40,12 @@ import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -58,6 +60,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -105,23 +108,60 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCallsDoNotWaitForWalksOfSizesTheCacheDoesNotKeep() throws Exception {
+    public void testCallBlockedAtFileStepDoesNotHoldUpOtherCalls() throws Exception {
         final CacheFilesFacade ff = new CacheFilesFacade();
         assertMemoryLeak(ff, () -> {
-            createDailyTable("x", true);
-            final AtomicInteger concurrentCalls = new AtomicInteger();
-            // a directory _txn does not list, a partition inside its window and the last partition
-            for (String dir : new String[]{WalUtils.SEQ_DIR, PARTITIONS[1], PARTITIONS[PARTITIONS.length - 1]}) {
-                ff.onDirSize(Files.SEPARATOR + dir, () -> {
-                    try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
-                        assertDiskSize(engine, executionContext, "x");
-                    }
-                    concurrentCalls.incrementAndGet();
-                });
-                assertDiskSize("x");
-                ff.assertFired();
+            createThreeDayTable(true, false);
+            engine.releaseAllWriters();
+            // 2024-01-02 holds Delta data
+            updateTxn(writer -> {
+                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
+                writer.setPartitionHasDelta(1, true);
+            });
+            try (Path path = new Path()) {
+                growFile(deltaDir(path, "2024-01-02").concat("0").concat("0"), 8192);
             }
-            Assert.assertEquals(3, concurrentCalls.get());
+            final AtomicInteger concurrentCalls = new AtomicInteger();
+            final TestUtils.LeakProneCode concurrentCall = () -> {
+                try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                    assertDiskSize(engine, executionContext, "x");
+                }
+                concurrentCalls.incrementAndGet();
+            };
+            final String[] steps = {
+                    "table listing",
+                    "partition time read",
+                    "_delta time read",
+                    "walk of a directory _txn does not list",
+                    "walk of a partition inside its window",
+                    "walk of the last partition",
+                    "walk of a partition whose size the call keeps"
+            };
+            final Runnable[] hooks = {
+                    () -> ff.onListing(Files.SEPARATOR + token("x").getDirName(), concurrentCall),
+                    () -> ff.onLastModified(Files.SEPARATOR + "2024-01-01", concurrentCall),
+                    () -> ff.onLastModified(Files.SEPARATOR + "2024-01-02" + Files.SEPARATOR + TableUtils.DELTA_DIR_NAME, concurrentCall),
+                    () -> ff.onDirSize(Files.SEPARATOR + WalUtils.SEQ_DIR, concurrentCall),
+                    () -> ff.onDirSize(Files.SEPARATOR + "2024-01-01", concurrentCall),
+                    () -> ff.onDirSize(Files.SEPARATOR + "2024-01-03", concurrentCall),
+                    () -> {
+                        advanceClock(WINDOW_MICROS);
+                        ff.onDirSize(Files.SEPARATOR + "2024-01-01", concurrentCall);
+                    }
+            };
+            final StringSink heldUpSteps = new StringSink();
+            for (int i = 0; i < steps.length; i++) {
+                hooks[i].run();
+                assertDiskSize("x");
+                try {
+                    ff.assertFired();
+                } catch (AssertionError e) {
+                    heldUpSteps.put(steps[i]).put(": ").put(e.getMessage()).put('\n');
+                }
+            }
+            TestUtils.assertEquals("", heldUpSteps);
+            Assert.assertEquals(steps.length, concurrentCalls.get());
+            assertWalks(ff);
         });
     }
 
@@ -304,6 +344,30 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             }
             Assert.assertNull(engine.getTableTokenIfExists("w"));
             Assert.assertEquals(0, cache.getTableCount());
+        });
+    }
+
+    @Test
+    public void testDoesNotUseSizeWalkedBeforeChange() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("x", false);
+            engine.releaseAllWriters();
+            measureDiskSize("x");
+            advanceClock(WINDOW_MICROS);
+            // the clock stands still: after the call walks 2024-01-02 to keep its size, the partition changes and
+            // another call sees the change before the first call saves the size it walked
+            ff.onDirSize(Files.SEPARATOR + "2024-01-02", () -> {
+                try (Path path = new Path()) {
+                    growFile(tableDir(path, "x").concat("2024-01-02").concat("v.d"), 4096);
+                    final File partitionDir = new File(tableDir(path, "x").concat("2024-01-02").toString());
+                    Assert.assertTrue(partitionDir.setLastModified(partitionDir.lastModified() + 1_000));
+                }
+                measureDiskSizeOnThisThread("x");
+            });
+            measureDiskSize("x");
+            ff.assertFired();
+            assertWalks(ff, "2024-01-02");
         });
     }
 
@@ -871,10 +935,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
-    // Runs a scenario on table x. A call measures x at the given file step of the operation, after a call that stops
-    // as a cancelled one does; or the operation runs whole at the given file step of a call. With both 0, a call before
-    // the operation counts the steps of both. Then asserts that every call reports the size of x, and that once settled
-    // a call walks no partition but the last.
+    // Runs a scenario on table x. A call measures x at the given file step of the operation, after a call cancelled
+    // once it holds the cache lock; or the operation runs whole at the given file step of a call. With both 0, a call
+    // before the operation counts the steps of both. Then asserts that every call reports the size of x, and that once
+    // settled a call walks no partition but the last.
     private int[] run(CacheFilesFacade ff, Scenario scenario, CacheState cacheState, int operationStep, int callStep) throws Exception {
         final String run = scenario.name + ", " + cacheState + ", operation step " + operationStep + ", call step " + callStep;
         try {
@@ -897,12 +961,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             int operationSteps = 0;
             if (callStep == 0) {
                 ff.startOperationSteps(operationStep, () -> {
-                    ff.failListing(Files.SEPARATOR + dirName);
-                    try {
-                        measureDiskSizeOnThisThread("x");
+                    try (SqlExecutionContextImpl executionContext = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                        executionContext.with(ff.cancelAfterListing());
+                        measureDiskSize("x", executionContext);
                         Assert.fail("the call did not stop");
                     } catch (CairoException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "findFirst failed");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
                     }
                     measureDiskSizeOnThisThread("x");
                 });
@@ -1049,19 +1113,20 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         return scenarios;
     }
 
-    // Runs actions on another thread and waits for them: at a file step of an operation or of a call, or at the walk of
-    // a directory. A step is a change or a read of a partition of the watched table. Records walks, and can fail the
-    // next listing or walk of a directory.
+    // Runs actions on another thread and waits for them: at a file step of an operation or of a call, or at the listing,
+    // the time read or the walk of a directory. A step is a change or a read of a partition of the watched table.
+    // Records walks, can fail the next walk of a directory, and can cancel a call after its listing.
     private static class CacheFilesFacade extends TestFilesFacadeImpl {
         private final ConcurrentHashMap<Long, String> fdPaths = new ConcurrentHashMap<>();
         private final ObjList<String> walkedDirs = new ObjList<>();
         private volatile TestUtils.LeakProneCode action;
+        private volatile Thread actionThread;
+        private volatile Thread cancelledThread;
         private volatile boolean countsCallSteps;
         private volatile boolean countsOperationSteps;
         private int deltaStatCount;
         private volatile String dirSizeSuffix;
         private volatile Throwable error;
-        private volatile String failedListingSuffix;
         private volatile String failedWalkSuffix;
         private volatile String failedWriteDirMarker;
         private volatile String failedWriteFileSuffix;
@@ -1069,7 +1134,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private volatile boolean hasFailedWrite;
         private volatile boolean hasFired;
         private volatile boolean hasNoModificationTimes;
+        private volatile boolean isListingClosed;
         private volatile boolean isMmapFailed;
+        private volatile String lastModifiedSuffix;
+        private volatile String listingSuffix;
         private volatile int stepCount;
         private volatile Thread steppingThread;
         private volatile String watchedDirMarker;
@@ -1091,12 +1159,20 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
 
         @Override
+        public long findClose(long findPtr) {
+            if (Thread.currentThread() == cancelledThread) {
+                cancelledThread = null;
+                isListingClosed = true;
+            }
+            return super.findClose(findPtr);
+        }
+
+        @Override
         public long findFirst(LPSZ path) {
-            final String suffix = failedListingSuffix;
+            final String suffix = listingSuffix;
             if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
-                failedListingSuffix = null;
-                // what FilesFacadeImpl throws when it cannot open the directory, here for EMFILE
-                throw CairoException.critical(24).put("findFirst failed on ").put(path);
+                listingSuffix = null;
+                fire();
             }
             return super.findFirst(path);
         }
@@ -1108,17 +1184,20 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 walkedDirs.add(dir);
             }
             callStep(dir);
+            final String failedSuffix = failedWalkSuffix;
+            final long size;
+            if (failedSuffix != null && dir.endsWith(failedSuffix)) {
+                failedWalkSuffix = null;
+                size = 0;
+            } else {
+                size = super.getDirSize(path);
+            }
             final String suffix = dirSizeSuffix;
             if (suffix != null && dir.endsWith(suffix)) {
                 dirSizeSuffix = null;
                 fire();
             }
-            final String failedSuffix = failedWalkSuffix;
-            if (failedSuffix != null && dir.endsWith(failedSuffix)) {
-                failedWalkSuffix = null;
-                return 0;
-            }
-            return super.getDirSize(path);
+            return size;
         }
 
         @Override
@@ -1128,6 +1207,11 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             }
             if (countsCallSteps) {
                 callStep(Utf8s.stringFromUtf8Bytes(path));
+            }
+            final String suffix = lastModifiedSuffix;
+            if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                lastModifiedSuffix = null;
+                fire();
             }
             return hasNoModificationTimes ? -1 : super.getLastModified(path);
         }
@@ -1202,9 +1286,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             return super.truncate(fd, size);
         }
 
-        private void assertFired() {
+        // waits for the action, which a hook that timed out left running
+        private void assertFired() throws InterruptedException {
             Assert.assertTrue("the action did not run", hasFired);
             hasFired = false;
+            actionThread.join();
+            final Throwable error = this.error;
+            this.error = null;
             if (error != null) {
                 throw new AssertionError(error);
             }
@@ -1243,10 +1331,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             failedWriteFileSuffix = fileSuffix;
         }
 
-        private void failListing(String dirSuffix) {
-            failedListingSuffix = dirSuffix;
-        }
-
         private void failWalk(String dirSuffix) {
             failedWalkSuffix = dirSuffix;
         }
@@ -1262,6 +1346,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                     Path.clearThreadLocals();
                 }
             });
+            actionThread = thread;
             thread.start();
             try {
                 thread.join(TimeUnit.MINUTES.toMillis(1));
@@ -1293,9 +1378,33 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             return at > -1 && at + marker.length() < path.length() && Character.isDigit(path.charAt(at + marker.length()));
         }
 
+        // a call of the current thread stops at its first circuit breaker check after it closes a directory listing
+        private SqlExecutionCircuitBreaker cancelAfterListing() {
+            isListingClosed = false;
+            cancelledThread = Thread.currentThread();
+            return new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
+                @Override
+                public void statefulThrowExceptionIfTripped() {
+                    if (isListingClosed) {
+                        throw CairoException.queryCancelled();
+                    }
+                }
+            };
+        }
+
         private void onDirSize(String dirSuffix, TestUtils.LeakProneCode action) {
             this.action = action;
             this.dirSizeSuffix = dirSuffix;
+        }
+
+        private void onLastModified(String pathSuffix, TestUtils.LeakProneCode action) {
+            this.action = action;
+            this.lastModifiedSuffix = pathSuffix;
+        }
+
+        private void onListing(String dirSuffix, TestUtils.LeakProneCode action) {
+            this.action = action;
+            this.listingSuffix = dirSuffix;
         }
 
         private void operationStep(Utf8Sequence path, Utf8Sequence otherPath) {
@@ -1346,7 +1455,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             countsCallSteps = false;
             countsOperationSteps = false;
             steppingThread = null;
-            failedListingSuffix = null;
+            cancelledThread = null;
             return stepCount;
         }
 
