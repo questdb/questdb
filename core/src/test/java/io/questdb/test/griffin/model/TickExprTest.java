@@ -1192,16 +1192,20 @@ public class TickExprTest {
         }
 
         // Trailing static segment that unions down to fit the cumulative cap stays in IR:
-        // 10 intervals before the range + 7 adjacent days after (17 > 16) union to 10 + 1 = 11 <= 16.
-        final String shrinksToFit = "[2024-01-[01..10], $today..$today, 2024-02-[01..07]]";
+        // 10 non-adjacent days before the range (stays 10 past mergeThreshold = 8) + 7 adjacent
+        // days after (17 > 16) union the trailing segment to 10 + 1 = 11 <= 16.
+        final String shrinksToFit = "[2024-01-[01,03,05,07,09,11,13,15,17,19], $today..$today, 2024-02-[01..07]]";
         compiledOut.clear();
         parsedOut.clear();
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0)) {
             Assert.assertFalse(shrinksToFit, compiled.isParsedOnEvaluation());
+            // 10 leading STATIC entries + 1 RANGE + 1 unioned trailing STATIC entry
+            Assert.assertEquals(12, compiled.getElementCount());
             compiled.evaluate(compiledOut, jan20);
         }
         IntervalUtils.parseTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0, parsedOut, parseSink, jan20);
         Assert.assertEquals(shrinksToFit, parsedOut, compiledOut);
+        Assert.assertEquals(12, compiledOut.size() / 2);
 
         // Multi-segment static cap overflow falls back to parse-on-evaluation so the IR stays
         // bounded by maxIntervalsAfterMerge while overlapping or range-absorbed segments still work.
