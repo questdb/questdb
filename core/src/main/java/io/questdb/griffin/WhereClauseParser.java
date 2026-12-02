@@ -4509,8 +4509,8 @@ public final class WhereClauseParser implements Mutable {
     private static final class SavedState {
         private final ObjList<ExpressionNode> keyExclNodes = new ObjList<>();
         private final ObjList<ExpressionNode> keyNodes = new ObjList<>();
-    private final ObjStack<ExpressionNode> nodeSearchStack = new ObjStack<>();
-    private final IntList nodeSearchState = new IntList();
+        private final ObjStack<ExpressionNode> nodeSearchStack = new ObjStack<>();
+        private final IntList nodeSearchState = new IntList();
         private final ObjList<ExpressionNode> orIntrinsicNodes = new ObjList<>();
         private final ArrayDeque<ExpressionNode> stack = new ArrayDeque<>();
         private final LongList tempInIntervals = new LongList();

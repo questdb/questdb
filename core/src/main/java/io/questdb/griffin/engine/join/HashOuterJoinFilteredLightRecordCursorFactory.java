@@ -376,8 +376,10 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 case ColumnType.LONG -> record.getLong(col) == Numbers.LONG_NULL;
                 case ColumnType.DATE -> record.getDate(col) == Numbers.LONG_NULL;
                 case ColumnType.TIMESTAMP -> record.getTimestamp(col) == Numbers.LONG_NULL;
-                case ColumnType.FLOAT -> Float.floatToRawIntBits(record.getFloat(col)) == Float.floatToRawIntBits(Float.NaN);
-                case ColumnType.DOUBLE -> Double.doubleToRawLongBits(record.getDouble(col)) == Double.doubleToRawLongBits(Double.NaN);
+                case ColumnType.FLOAT ->
+                        Float.floatToRawIntBits(record.getFloat(col)) == Float.floatToRawIntBits(Float.NaN);
+                case ColumnType.DOUBLE ->
+                        Double.doubleToRawLongBits(record.getDouble(col)) == Double.doubleToRawLongBits(Double.NaN);
                 case ColumnType.SYMBOL -> record.getSymA(col) == null;
                 case ColumnType.STRING -> record.getStrA(col) == null;
                 case ColumnType.VARCHAR -> record.getVarcharA(col) == null;

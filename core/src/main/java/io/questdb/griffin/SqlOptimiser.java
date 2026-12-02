@@ -11828,8 +11828,8 @@ public class SqlOptimiser implements Mutable {
                     final ExpressionNode child = childIdx == 0
                             ? cur.lhs
                             : childIdx == 1
-                            ? cur.rhs
-                            : cur.args.getQuick(childIdx - 2);
+                              ? cur.rhs
+                              : cur.args.getQuick(childIdx - 2);
                     probeWalkMeta.setQuick(metaBase, childIdx + 1);
                     final int leafRes = classifyProbeLeaf(child, probeColumnTypes, requireStable);
                     if (leafRes == PROBE_FAILED) {

@@ -278,9 +278,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                 final long cursor = frameSequence.next(
                         fanOut != null
                                 ? fanOutDispatchLimit.get(
-                                        frameSequence.getTaskCount(),
-                                        frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
-                                )
+                                frameSequence.getTaskCount(),
+                                frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
+                        )
                                 : dispatchLimit,
                         false
                 );
@@ -383,9 +383,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         }
         return frameSequence != null
                 ? fanOutDispatchLimit.get(
-                        AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
-                        frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
-                )
+                AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
+        )
                 : fanOutDispatchLimit.get();
     }
 

@@ -536,9 +536,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     int getDispatchLimit() {
         return frameSequence != null
                 ? dispatchLimit.get(
-                        AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
-                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
-                )
+                AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+        )
                 : dispatchLimit.get();
     }
 

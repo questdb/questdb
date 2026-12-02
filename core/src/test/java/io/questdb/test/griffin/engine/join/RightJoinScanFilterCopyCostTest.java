@@ -1998,8 +1998,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String marker = chainedPred.contains("ILIKE")
                         ? "ilike"
                         : chainedPred.contains("geo_within_radius_latlon")
-                        ? "geo_within_radius_latlon"
-                        : "within_box";
+                          ? "geo_within_radius_latlon"
+                          : "within_box";
                 Assert.assertEquals("Expected single evaluation in outermost filter for: " + sql + '\n' + plan,
                         1, countOccurrences(plan, marker));
                 final String below = planFrom(sql, "Hash Join Light");

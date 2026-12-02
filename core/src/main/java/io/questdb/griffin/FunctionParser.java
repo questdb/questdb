@@ -1747,10 +1747,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             return switch (sigArgTypeTag) {
                 case ColumnType.TIMESTAMP, ColumnType.DATE -> !isConstant;
                 case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
-                        ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DECIMAL,
-                        ColumnType.IPv4, ColumnType.LONG256, ColumnType.UUID,
-                        ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
-                        ColumnType.GEOLONG, ColumnType.GEOHASH, ColumnType.CHAR -> true;
+                     ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DECIMAL,
+                     ColumnType.IPv4, ColumnType.LONG256, ColumnType.UUID,
+                     ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                     ColumnType.GEOLONG, ColumnType.GEOHASH, ColumnType.CHAR -> true;
                 default -> false;
             };
         }
