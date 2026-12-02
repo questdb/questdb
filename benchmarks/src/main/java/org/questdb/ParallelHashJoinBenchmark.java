@@ -1234,8 +1234,9 @@ public class ParallelHashJoinBenchmark {
                  "SHORT_UNION_VARCHAR", "SHORT_EXCEPT_VARCHAR", "SHORT_INTERSECT_VARCHAR", "SHORT_ASOF_SLAVE_VARCHAR" ->
                     shortReadSql();
             // fsym's first probeRows rows, whose timestamps step by half a second from 2024-01-01.
-            case "SYMBOL_10M_PREFIX_D10", "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN "
-                    + symbol10mDimension(shape) + " d ON f.sym = d.sym WHERE f.ts < " + symbol10mPrefixBound(probeRows);
+            case "SYMBOL_10M_PREFIX_D10", "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K" ->
+                    "SELECT f.ts, f.sym, d.v FROM fsym f JOIN "
+                            + symbol10mDimension(shape) + " d ON f.sym = d.sym WHERE f.ts < " + symbol10mPrefixBound(probeRows);
             // fsym_shuffled's first probeRows rows of 2024, whose timestamps step by half a second.
             case "SYMBOL_10M_SHUFFLED_PREFIX_D10", "SYMBOL_10M_SHUFFLED_PREFIX_D1K", "SYMBOL_10M_SHUFFLED_PREFIX_D50K",
                  "SYMBOL_10M_SHUFFLED_PREFIX_D2M" ->
