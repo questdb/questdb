@@ -3274,6 +3274,262 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPointInTimeWithBracketedDateAndIgnoredTimeSuffix() throws Exception {
+        // Bracketed static dates with their own time must not expand the Cartesian product with an
+        // ignored list-level time suffix or combine their bracket depths inside validateTimeSuffix().
+        assertMemoryLeak(() -> {
+            final String expr336 = "[2024-[01..12]-[01..28]T09:00]T[00..03]:00:00";
+            final String expr31 = "[2024-01-[01..31]T09:00]T[00..00]:[00..33]:00";
+            final String expr1d = "[[2020..2023]-[01..12]-[01..28]T09:00]T10:00;1d";
+            final String exprDepth8 = "[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0]";
+            final String exprDepth9 = "[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0][0]";
+            final String exprWeekend = "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T[09:30,11:00,14:00,16:00]";
+
+            execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, s336 STRING, vc336 VARCHAR, s31 STRING, vc31 VARCHAR, s1d STRING, s8 STRING, sw STRING) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("CREATE TABLE tn (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("INSERT INTO t VALUES ('2020-01-15T12:00:00.000000Z', '2020-01-15T12:00:00.000000Z', '" + expr336 + "', '" + expr336 + "', '" + expr31 + "', '" + expr31 + "', '" + expr1d + "', '" + exprDepth8 + "', '" + exprWeekend + "')");
+            execute("INSERT INTO t VALUES ('2023-12-28T12:00:00.000000Z', '2023-12-28T12:00:00.000000Z', '" + expr336 + "', '" + expr336 + "', '" + expr31 + "', '" + expr31 + "', '" + expr1d + "', '" + exprDepth8 + "', '" + exprWeekend + "')");
+            for (int m = 1; m <= 12; m++) {
+                final int maxDay = m == 1 ? 31 : 28;
+                for (int d = 1; d <= maxDay; d++) {
+                    final String ts0900 = String.format("2024-%02d-%02dT09:00:00.000000Z", m, d);
+                    execute("INSERT INTO t VALUES ('" + ts0900 + "', '" + ts0900 + "', '" + expr336 + "', '" + expr336 + "', '" + expr31 + "', '" + expr31 + "', '" + expr1d + "', '" + exprDepth8 + "', '" + exprWeekend + "')");
+                    execute("INSERT INTO tn VALUES ('" + String.format("2024-%02d-%02dT09:00:00.000000000Z", m, d) + "')");
+                    if (d <= 28) {
+                        final String ts0930 = String.format("2024-%02d-%02dT09:30:00.000000Z", m, d);
+                        execute("INSERT INTO t VALUES ('" + ts0930 + "', '" + ts0930 + "', '" + expr336 + "', '" + expr336 + "', '" + expr31 + "', '" + expr31 + "', '" + expr1d + "', '" + exprDepth8 + "', '" + exprWeekend + "')");
+                    }
+                }
+            }
+            for (String slot : new String[]{"09:30", "11:00", "14:00", "16:00"}) {
+                final String ts = "2025-01-06T" + slot + ":00.000000Z";
+                execute("INSERT INTO t VALUES ('" + ts + "', '" + ts + "', '" + expr336 + "', '" + expr336 + "', '" + expr31 + "', '" + expr31 + "', '" + expr1d + "', '" + exprDepth8 + "', '" + exprWeekend + "')");
+            }
+
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                // Static Cartesian-product triggers: literal (with SQL plan), bind STRING/VARCHAR, row STRING/VARCHAR, non-designated ts2, TIMESTAMP_NS
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + expr336 + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(
+                                "Interval forward scan on: t",
+                                "(\"2024-01-01T09:00:00.000000Z\",\"2024-01-01T09:00:59.999999Z\")",
+                                "(\"2024-12-28T09:00:00.000000Z\",\"2024-12-28T09:00:59.999999Z\")"
+                        )
+                        .returns("count\n336\n");
+                assertQuery("SELECT count() FROM tn WHERE ts IN '" + expr336 + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(
+                                "Interval forward scan on: tn",
+                                "(\"2024-01-01T09:00:00.000000000Z\",\"2024-01-01T09:00:59.999999999Z\")",
+                                "(\"2024-12-28T09:00:00.000000000Z\",\"2024-12-28T09:00:59.999999999Z\")"
+                        )
+                        .returns("count\n336\n");
+                assertQuery("SELECT count() FROM t WHERE ts2 IN '" + expr336 + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n336\n");
+                for (boolean isVarchar : new boolean[]{false, true}) {
+                    setTickExprBindVariable(expr336, isVarchar);
+                    assertQuery("SELECT count() FROM t WHERE ts IN $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n336\n");
+                }
+                bindVariableService.clear();
+                assertQuery("SELECT count() FROM t WHERE ts IN s336")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n336\n");
+                assertQuery("SELECT count() FROM t WHERE ts IN vc336")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n336\n");
+
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + expr31 + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(
+                                "Interval forward scan on: t",
+                                "(\"2024-01-01T09:00:00.000000Z\",\"2024-01-01T09:00:59.999999Z\")",
+                                "(\"2024-01-31T09:00:00.000000Z\",\"2024-01-31T09:00:59.999999Z\")"
+                        )
+                        .returns("count\n31\n");
+                for (boolean isVarchar : new boolean[]{false, true}) {
+                    setTickExprBindVariable(expr31, isVarchar);
+                    assertQuery("SELECT count() FROM t WHERE ts IN $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n31\n");
+                }
+                bindVariableService.clear();
+                assertQuery("SELECT count() FROM t WHERE ts IN s31")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n31\n");
+                assertQuery("SELECT count() FROM t WHERE ts IN vc31")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n31\n");
+
+                // Unbracketed time suffix with ;1d duration: plan reflects merged multi-day intervals
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + expr1d + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(
+                                "Interval forward scan on: t",
+                                "(\"2020-01-01T09:00:00.000000Z\",\"2020-01-29T08:59:59.999999Z\")",
+                                "(\"2021-02-01T09:00:00.000000Z\",\"2021-03-29T08:59:59.999999Z\")",
+                                "(\"2023-12-01T09:00:00.000000Z\",\"2023-12-29T08:59:59.999999Z\")"
+                        )
+                        .returns("count\n2\n");
+                setTickExprBindVariable(expr1d, false);
+                assertQuery("SELECT count() FROM t WHERE ts IN $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n2\n");
+                bindVariableService.clear();
+                assertQuery("SELECT count() FROM t WHERE ts IN s1d")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n2\n");
+
+                // Exact SQL plan: bracketed date + 8 time brackets keeps only the element's 09:00 interval
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprDepth8 + "'")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t
+                                          intervals: [("2024-01-01T09:00:00.000000Z","2024-01-01T09:00:59.999999Z")]
+                                """);
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprDepth8 + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1\n");
+                setTickExprBindVariable(exprDepth8, false);
+                assertQuery("SELECT count() FROM t WHERE ts IN $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1\n");
+                bindVariableService.clear();
+                assertQuery("SELECT count() FROM t WHERE ts IN s8")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1\n");
+                // 9 time brackets still fails the depth cap
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM t WHERE ts IN '" + exprDepth9 + "'",
+                        34,
+                        "Too many bracket groups (max 8)"
+                );
+
+                // Exact SQL plans for deferred validation (Mon includes $today slots; Sat keeps only static 09:30 intervals)
+                final long monday = MicrosFormatUtils.parseTimestamp("2025-01-06T12:00:00.000000Z");
+                final String exprCompactWeekend = "[2024-01-[01..02]T09:30, $today..$today + 0bd]T[09:30,11:00,14:00,16:00]";
+                setCurrentMicros(monday);
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprCompactWeekend + "'")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t
+                                          intervals: [("2024-01-01T09:30:00.000000Z","2024-01-01T09:30:59.999999Z"),("2024-01-02T09:30:00.000000Z","2024-01-02T09:30:59.999999Z"),("2025-01-06T09:30:00.000000Z","2025-01-06T09:30:59.999999Z"),("2025-01-06T11:00:00.000000Z","2025-01-06T11:00:59.999999Z"),("2025-01-06T14:00:00.000000Z","2025-01-06T14:00:59.999999Z"),("2025-01-06T16:00:00.000000Z","2025-01-06T16:00:59.999999Z")]
+                                """);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-04T12:00:00.000000Z"));
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprCompactWeekend + "'")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t
+                                          intervals: [("2024-01-01T09:30:00.000000Z","2024-01-01T09:30:59.999999Z"),("2024-01-02T09:30:00.000000Z","2024-01-02T09:30:59.999999Z")]
+                                """);
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprWeekend + "'")
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("2025-01-04", "11:00:00", "14:00:00", "16:00:00");
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + expr336 + "'")
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("T00:00:00", "T01:00:00", "T02:00:00", "T03:00:00");
+
+                // Deferred validation across weekday (Mon) and weekend (Sat/Sun), with SQL plans and JIT on/off
+                setCurrentMicros(monday);
+                assertQuery("SELECT count() FROM t WHERE ts IN '" + exprWeekend + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(
+                                "Interval forward scan on: t",
+                                "(\"2024-01-01T09:30:00.000000Z\",\"2024-01-01T09:30:59.999999Z\")",
+                                "(\"2025-01-06T09:30:00.000000Z\",\"2025-01-06T09:30:59.999999Z\")",
+                                "(\"2025-01-06T16:00:00.000000Z\",\"2025-01-06T16:00:59.999999Z\")"
+                        )
+                        .returns("count\n340\n");
+
+                for (String weekendTs : new String[]{"2025-01-04T12:00:00.000000Z", "2025-01-05T12:00:00.000000Z"}) {
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp(weekendTs));
+                    assertQuery("SELECT count() FROM t WHERE ts IN '" + exprWeekend + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(
+                                    "Interval forward scan on: t",
+                                    "(\"2024-01-01T09:30:00.000000Z\",\"2024-01-01T09:30:59.999999Z\")",
+                                    "(\"2024-12-28T09:30:00.000000Z\",\"2024-12-28T09:30:59.999999Z\")"
+                            )
+                            .returns("count\n336\n");
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        assertQuery("SELECT count() FROM t WHERE ts IN '" + exprWeekend + "' OR ts > '2030-01-01'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("Frame forward scan", "filter: (ts in [")
+                                .returns("count\n336\n");
+                    }
+                    setTickExprBindVariable(exprWeekend, false);
+                    assertQuery("SELECT count() FROM t WHERE ts IN $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n336\n");
+                    bindVariableService.clear();
+                    assertQuery("SELECT count() FROM t WHERE ts IN sw")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n336\n");
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testPointInTimeWithOverLimitTimePartFailsFast() throws Exception {
         // Point-in-time elements must enforce the interval cap on their ignored time suffix so
         // disjoint numeric-bracket and large time-list suffixes reject immediately at compile/eval

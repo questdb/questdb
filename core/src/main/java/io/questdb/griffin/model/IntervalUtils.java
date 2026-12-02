@@ -6444,6 +6444,112 @@ public final class IntervalUtils {
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
     }
 
+    /**
+     * Appends the first expanded leaf of a numeric-bracketed date prefix {@code date[dateLo, dateHi)}
+     * into an empty {@code sink}. Returns {@code true} when every bracket group is a well-formed
+     * numeric expansion within {@code maxBracketDepth}; otherwise clears {@code sink} and returns
+     * {@code false}.
+     */
+    private static boolean tryAppendFirstBracketDate(
+            CharSequence date,
+            int dateLo,
+            int dateHi,
+            int maxBracketDepth,
+            StringSink sink
+    ) {
+        assert sink.isEmpty();
+        int pos = dateLo;
+        int depth = 0;
+        while (pos < dateHi) {
+            final int bracketStart = Chars.indexOf(date, pos, dateHi, '[');
+            if (bracketStart < 0) {
+                sink.put(date, pos, dateHi);
+                break;
+            }
+            if (++depth > maxBracketDepth) {
+                sink.clear();
+                return false;
+            }
+            final int bracketEnd = Chars.indexOf(date, bracketStart + 1, dateHi, ']');
+            if (bracketEnd < 0) {
+                sink.clear();
+                return false;
+            }
+            // Reject nested '[' or time-list ':' inside a date bracket
+            for (int j = bracketStart + 1; j < bracketEnd; j++) {
+                final char ch = date.charAt(j);
+                if (ch == '[' || ch == ':') {
+                    sink.clear();
+                    return false;
+                }
+            }
+            sink.put(date, pos, bracketStart);
+            final int afterPrefixLen = sink.length();
+            final int padWidth = determinePadWidth(sink);
+            int i = bracketStart + 1;
+            while (i < bracketEnd && Chars.isAsciiWhitespace(date.charAt(i))) {
+                i++;
+            }
+            final int numStart = i;
+            while (i < bracketEnd && Chars.isAsciiDigit(date.charAt(i))) {
+                i++;
+            }
+            if (numStart == i) {
+                sink.clear();
+                return false;
+            }
+            final int value;
+            try {
+                value = Numbers.parseInt(date, numStart, i);
+            } catch (NumericException e) {
+                sink.clear();
+                return false;
+            }
+            if (afterPrefixLen > 0 && sink.charAt(afterPrefixLen - 1) == 'T' && value >= 100) {
+                sink.clear();
+                return false;
+            }
+            while (i < bracketEnd && Chars.isAsciiWhitespace(date.charAt(i))) {
+                i++;
+            }
+            if (i + 1 < bracketEnd && date.charAt(i) == '.' && date.charAt(i + 1) == '.') {
+                i += 2;
+                while (i < bracketEnd && Chars.isAsciiWhitespace(date.charAt(i))) {
+                    i++;
+                }
+                final int endStart = i;
+                while (i < bracketEnd && Chars.isAsciiDigit(date.charAt(i))) {
+                    i++;
+                }
+                if (endStart == i) {
+                    sink.clear();
+                    return false;
+                }
+                final int rangeEnd;
+                try {
+                    rangeEnd = Numbers.parseInt(date, endStart, i);
+                } catch (NumericException e) {
+                    sink.clear();
+                    return false;
+                }
+                if (rangeEnd < value) {
+                    sink.clear();
+                    return false;
+                }
+            }
+            appendPaddedInt(sink, value, padWidth);
+            pos = bracketEnd + 1;
+        }
+        // Month-level bracketed dates (e.g. "2024-[01..12]") expand to days 01..DD via
+        // expandImpreciseDateInBracket(); append "-01" so validateTimeSuffix() checks the
+        // time suffix against day 1 without failing on "YYYY-MMT..." or expanding 31 days.
+        if (!hasDatePrecision(sink, 0, sink.length())
+                && parseMonthLevelDate(sink, 0, sink.length()) >= 0) {
+            sink.put("-01");
+        }
+        return true;
+    }
+
     // Unions the current merge range, out[mergeBase, size), records the union as the merge watermark of
     // the range, and checks the interval count of the range against the cap. With isAppendedUnion, the
     // intervals before the watermark are the output of the last union of the range, which nothing
@@ -6620,10 +6726,12 @@ public final class IntervalUtils {
      * Fails on the time part of a date list, {@code seq[timeLo, timeHi)}, which starts with 'T', as a
      * day fails on it, for an element that keeps a time of its own and so ignores that time part: a
      * point in time, a range between two points in time, or a date with a time. It parses the date
-     * {@code date[dateLo, dateHi)} followed by the time part the way {@link #expandDateList} parses a
-     * day of the list with it, with the same errors and interval limit checks, into a scratch list
-     * that it then drops, so it appends nothing to the intervals of the caller. The timezone and the
-     * text after the first ';' of the list are not part of the time part.
+     * {@code date[dateLo, dateHi)} (collapsed to its first concrete day leaf when it contains
+     * brackets, so date brackets neither multiply against time-suffix brackets nor consume their
+     * bracket-depth budget) followed by the time part the way {@link #expandDateList} parses a day
+     * of the list with it, with the same errors and interval limit checks, into a scratch list that
+     * it then drops, so it appends nothing to the intervals of the caller. The timezone and the text
+     * after the first ';' of the list are not part of the time part.
      */
     private static void validateTimeSuffix(
             TimestampDriver timestampDriver,
@@ -6658,13 +6766,22 @@ public final class IntervalUtils {
         final StringSink timeSink = sinks.next();
         final LongList intervals = tlTimeSuffixIntervals.get();
         try {
-            timeSink.put(date, dateLo, dateHi).put(seq, timeLo, timeHi);
+            if (Chars.indexOf(date, dateLo, dateHi, '[') >= 0) {
+                if (!tryAppendFirstBracketDate(date, dateLo, dateHi, configuration.getSqlIntervalMaxBracketDepth(), timeSink)) {
+                    timeSink.put("2024-01-01");
+                }
+            } else {
+                timeSink.put(date, dateLo, dateHi);
+            }
+            final int timeStartInSink = timeSink.length();
+            assert Chars.indexOf(timeSink, '[') < 0;
+            timeSink.put(seq, timeLo, timeHi);
             final int dateLim = timeSink.length();
             if (durationLo >= 0) {
                 timeSink.put(seq, durationLo, durationLim);
             }
             intervals.clear();
-            if (Chars.indexOf(timeSink, 0, dateLim, '[') < 0) {
+            if (Chars.indexOf(timeSink, timeStartInSink, dateLim, '[') < 0) {
                 parseExpandedInterval(timestampDriver, timeSink, errorPos, intervals, false);
                 return;
             }

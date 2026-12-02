@@ -5902,6 +5902,97 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateListElementWithBracketedDateAndIgnoredTimeSuffix() throws SqlException {
+        // An element with a bracketed static date and its own time ignores the list's time suffix.
+        // validateTimeSuffix() must validate the suffix against a single concrete date leaf rather
+        // than expanding the Cartesian product of date brackets x time-suffix brackets or combining
+        // their bracket depths.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2025-01-06T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-04T12:00:00.000000Z");
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-05T12:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final String depthError = "Too many bracket groups (max 8)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Cartesian product > 1,024 cases: each must match the expression without the ignored time suffix
+        final String[][] cartesianCases = {
+                {"[2024-[01..12]-[01..28]T09:00]T[00..03]:00:00", "[2024-[01..12]-[01..28]T09:00]", "336"},
+                {"[2024-01-[01..31]T09:00]T[00..00]:[00..33]:00", "[2024-01-[01..31]T09:00]", "31"},
+                {"[[2020..2023]-[01..12]-[01..28]T09:00]T10:00;1d", "[[2020..2023]-[01..12]-[01..28]T09:00];1d", "45"},
+                {"[2024-W[01..52]-1T09:00]T[00..19]:00:00", "[2024-W[01..52]-1T09:00]", "52"},
+                // Month-level bracketed dates expand to all 366 days of 2024 via expandImpreciseDateInBracket
+                {"[2024-[01..12]T09:00]T10:00", "[2024-[01..12]T09:00]", "366"},
+                {"[2024-[01..12]T09:00]T[00..03]:00:00", "[2024-[01..12]T09:00]", "366"},
+                {"[2024-[01..12]T09:00]T[09:30,11:00,14:00,16:00]", "[2024-[01..12]T09:00]", "366"}
+        };
+        for (String[] c : cartesianCases) {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, c[1], 0, c[1].length(), 0, out, sink, now);
+            Assert.assertEquals(c[1], Integer.parseInt(c[2]), out.size() / 2);
+            final String expected = intervalToString(timestampDriver, out).toString();
+            assertParsedAtEveryCheckLevel(expected, c[0], now);
+        }
+
+        // Deferred validation (weekend business-day range produces 0 days, triggering deferred validateTimeSuffix)
+        final String weekendExpr = "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T[09:30,11:00,14:00,16:00]";
+        final String weekendExprReversed = "[$today..$today + 0bd, 2024-[01..12]-[01..28]T09:30]T[09:30,11:00,14:00,16:00]";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, "[2024-[01..12]-[01..28]T09:30]", 0, 30, 0, out, sink, saturday);
+        Assert.assertEquals(336, out.size() / 2);
+        final String expected336 = intervalToString(timestampDriver, out).toString();
+        assertParsedAtEveryCheckLevel(expected336, weekendExpr, saturday);
+        assertParsedAtEveryCheckLevel(expected336, weekendExpr, sunday);
+        assertParsedAtEveryCheckLevel(expected336, weekendExprReversed, saturday);
+        assertCompiledEvaluatesTo(expected336, weekendExpr, saturday, false);
+        assertCompiledEvaluatesTo(expected336, weekendExpr, sunday, false);
+
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, weekendExpr, 0, weekendExpr.length(), 0, out, sink, monday);
+        Assert.assertEquals(340, out.size() / 2);
+        final String expected340 = intervalToString(timestampDriver, out).toString();
+        assertParsedAtEveryCheckLevel(expected340, weekendExpr, monday);
+        assertCompiledEvaluatesTo(expected340, weekendExpr, monday, false);
+
+        // Deferred validation still rejects malformed and over-limit time suffixes on weekends
+        assertParseFailsAtEveryCheckLevel(
+                "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T25:00",
+                saturday,
+                "Invalid date: 2024-01-01T25:00"
+        );
+        assertParseFails(
+                "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T[00..23]:[00..59]:00",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+
+        // Independent bracket-depth caps: date brackets and time-suffix brackets each get up to maxBracketDepth (8)
+        final String expectedSingle = forTimestampType("[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(expectedSingle, "[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0]", now);
+        assertParsedAtEveryCheckLevel(expectedSingle, "[[2024]-[01]-[01]T09:00]T[09]:[00]:[00].[0][0][0]", now);
+        assertParseFailsAtEveryCheckLevel("[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0][0]", now, depthError);
+        assertParseFailsAtEveryCheckLevel("[[2][0][2][4]-[0][1]-[0][1][0]T09:00]T10:00", now, depthError);
+
+        // Exact first-leaf dates in error messages, malformed date brackets, and over-limit suffixes still fail
+        assertParseFailsAtEveryCheckLevel("[2025-06-[10..15]T09:00]T25:00", now, "Invalid date: 2025-06-10T25:00");
+        assertParseFailsAtEveryCheckLevel("[2025-W[01..05]-1T09:00]T25:00", now, "Invalid date: 2025-W01-1T25:00");
+        assertParseFailsAtEveryCheckLevel("[2024-[01..12]T09:00]T25:00", now, "Invalid date: 2024-01-01T25:00");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[bad]T09:00]T10:00", now, "Expected number in bracket expansion");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[10..05]T09:00]T10:00", now, "Range must be ascending: 10..5");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[]T09:00]T10:00", now, "Empty bracket expansion");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[01T09:00]]T25:00", now, "Invalid date: 2024-01-01T25:00");
+        assertParseFails("[2024-01-[01T09:00]]T[00..23]:[00..59]:00", now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[2024-[01..12]-[01..28]T09:00]T[00..23]:[00..59]:00", now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFailsAtEveryCheckLevel("[[2024]T09:00]T10:00", now, "Invalid date: 2024T10:00");
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateListElementWithTimeAndMalformedListTimeFails() throws SqlException {
         // An element with a time of its own keeps it and ignores the time part of the list, which
         // still fails the list where it does not parse, as it fails a day: the parser reads it after
