@@ -5012,9 +5012,28 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * {@code false} as the safe answer. The restart reconcile defers the restore rather than
      * release the base-WAL purge floor, a runtime restore declines, a disk-subset publish
      * leaves the slot unstamped, a lead drain keeps its rows from readers, and the cadence
-     * flush of a lead kept from readers restages nothing.
+     * flush of a lead kept from readers restages nothing. The seed resume cannot take
+     * {@code false} for a failure, and asks {@link #isLiveViewWalFullyAppliedOrThrow} instead.
      */
     private boolean isLiveViewWalFullyApplied(LiveViewInstance instance) {
+        try {
+            return isLiveViewWalFullyAppliedOrThrow(instance);
+        } catch (Throwable t) {
+            LOG.error().$("could not read live view apply state on restart [view=")
+                    .$(instance.getDefinition().getViewName())
+                    .$(", error=").$(t).I$();
+            return false;
+        }
+    }
+
+    /**
+     * {@link #isLiveViewWalFullyApplied} that throws a failure to read the apply state rather than
+     * report {@code false} for it. The seed resume answers {@code false} by ending its turn as work
+     * done and retrying on the next pass, so a read that keeps failing there would re-drive the view
+     * on every pass, with neither the retry back-off nor the flush-retry budget to pace or end it.
+     * Thrown, the failure reaches {@link #handleRefreshFailure}, which charges it.
+     */
+    private boolean isLiveViewWalFullyAppliedOrThrow(LiveViewInstance instance) {
         final TableToken token = instance.getLiveViewToken();
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
         if (tracker.isInitialised()) {
@@ -5026,28 +5045,21 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // answer already in memory would be pure waste.
             return tracker.getWriterTxn() >= tracker.getSeqTxn();
         }
-        try {
-            final long committedSeqTxn = engine.getTableSequencerAPI().lastTxn(token);
-            final long appliedSeqTxn;
-            try (TableReader lvReader = engine.getReader(token)) {
-                appliedSeqTxn = lvReader.getSeqTxn();
-            }
-            if (appliedSeqTxn >= committedSeqTxn) {
-                return true;
-            }
-            // Debug, not info: the caller re-enters per base commit while the block is
-            // outstanding, and scanForLaggingViews already reports the same condition.
-            LOG.debug().$("live view has committed but unapplied WAL, deferring restart floor reconcile [view=")
-                    .$(instance.getDefinition().getViewName())
-                    .$(", appliedSeqTxn=").$(appliedSeqTxn)
-                    .$(", committedSeqTxn=").$(committedSeqTxn).I$();
-            return false;
-        } catch (Throwable t) {
-            LOG.error().$("could not read live view apply state on restart [view=")
-                    .$(instance.getDefinition().getViewName())
-                    .$(", error=").$(t).I$();
-            return false;
+        final long committedSeqTxn = engine.getTableSequencerAPI().lastTxn(token);
+        final long appliedSeqTxn;
+        try (TableReader lvReader = engine.getReader(token)) {
+            appliedSeqTxn = lvReader.getSeqTxn();
         }
+        if (appliedSeqTxn >= committedSeqTxn) {
+            return true;
+        }
+        // Debug, not info: the caller re-enters per base commit while the block is
+        // outstanding, and scanForLaggingViews already reports the same condition.
+        LOG.debug().$("live view has committed but unapplied WAL, deferring restart floor reconcile [view=")
+                .$(instance.getDefinition().getViewName())
+                .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                .$(", committedSeqTxn=").$(committedSeqTxn).I$();
+        return false;
     }
 
     /**
@@ -12761,22 +12773,26 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // has actually caught up to its committed seqTxn; otherwise leave the view SEEDING with
             // the flag unset so the fallback scan re-enqueues it and the next turn re-attempts the
             // apply (a genuinely suspended LV table then blocks the seed until RESUME - correct, and
-            // strictly better than duplicating). Ask isLiveViewWalFullyApplied rather than reading
-            // the tracker's writerTxn directly: any dropped or unapplied WAL notification resets
+            // strictly better than duplicating). Ask isLiveViewWalFullyAppliedOrThrow rather than
+            // reading the tracker's writerTxn directly: any dropped or unapplied WAL notification resets
             // that field back to uninitialised (CairoEngine.notifyWalTxnRepublisher), and an
             // uninitialised tracker reads as "caught up" - which is exactly the under-read floor
-            // this guard exists to prevent.
-            if (!isLiveViewWalFullyApplied(instance)) {
+            // this guard exists to prevent. A failure to read the apply state propagates rather
+            // than answer "not applied": this return reports the turn as work, so a read that
+            // keeps failing would re-drive the view on every pass, never charged or paced.
+            if (!isLiveViewWalFullyAppliedOrThrow(instance)) {
                 return;
             }
-            instance.setSeedResumeAttempted();
-            long onDiskLvRows = 0;
+            // The skip-write floor below is this count, so a failed read must not stand for an
+            // empty table: the floor would drop to zero, every seed root would read as ahead of
+            // the disk, and the from-zero re-sweep would append every row on disk again. Read
+            // before the flag is stamped, so a failure propagates to handleRefreshFailure, which
+            // charges it, and leaves the resume for the next turn to run again.
+            final long onDiskLvRows;
             try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                 onDiskLvRows = lvReader.size();
-            } catch (CairoException e) {
-                // No readable LV table yet (fresh CREATE before first apply).
-                onDiskLvRows = 0;
             }
+            instance.setSeedResumeAttempted();
             // Always start from a clean slate; restore (if any) repopulates on top.
             clearWindowState(windowFactory, anchorWindow);
             boolean restored = false;
