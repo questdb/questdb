@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -67,6 +68,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -320,6 +322,24 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     // status mapping (QwpEgressCancelTest). No production callers outside
     // this class.
     public static byte mapErrorStatus(Throwable e) {
+        return mapErrorStatus(e, false);
+    }
+
+    /**
+     * Maps a query failure to its {@code QUERY_ERROR} status. {@code hasQueryTimeout}
+     * tells whether the query carried a per-query timeout
+     * ({@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}). Only such a client knows
+     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, so a timeout of any other query
+     * keeps {@link QwpConstants#STATUS_LIMIT_EXCEEDED}.
+     */
+    public static byte mapErrorStatus(Throwable e, boolean hasQueryTimeout) {
+        // A statement that ran out of time waiting for the table writer. It extends
+        // SqlException, but a time limit is not a parse error. The server's writer
+        // limits raise it, never the client's timeout, so it stays a server limit
+        // whether or not the query carried a timeout.
+        if (e instanceof SqlTimeoutException) {
+            return QwpConstants.STATUS_LIMIT_EXCEEDED;
+        }
         // SqlException covers both syntax errors and semantic errors (e.g., table not found).
         // Its getMessage() already embeds the "[position] text" form.
         if (e instanceof SqlException) {
@@ -345,6 +365,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // Explicit cancellation (setCancellation=true) surfaces as STATUS_CANCELLED.
             if (ce.isCancellation()) {
                 return QwpConstants.STATUS_CANCELLED;
+            }
+            // The query ran past its own timeout, as opposed to other interruptions
+            // such as a dropped connection.
+            if (hasQueryTimeout
+                    && ce.isInterruption()
+                    && ce.getInterruptionReason() == SqlExecutionCircuitBreaker.STATE_TIMEOUT) {
+                return QwpConstants.STATUS_QUERY_TIMEOUT;
             }
             // Non-cancellation interruptions (query timeout, circuit breaker) and
             // out-of-memory both map to STATUS_LIMIT_EXCEEDED -- the client can
@@ -521,9 +548,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
                 qwpStart, qwpVersion, (byte) 0, 0, 0);
         int bodyCap = bufSize - 2 - QwpConstants.HEADER_SIZE - compressionTrailerSize;
-        // CAP_QUERY_DETAILS describes this processor rather than the node, so it
-        // is set here for every provider, the way CAP_COMPRESSION is.
+        // This processor implements the per-query timeout and the query
+        // details, so it advertises CAP_QUERY_TIMEOUT and CAP_QUERY_DETAILS
+        // itself, for every provider; CAP_COMPRESSION follows this connection's
+        // negotiation.
         int capabilities = (provider.getCapabilities() & ~QwpEgressMsgKind.CAP_COMPRESSION)
+                | QwpEgressMsgKind.CAP_QUERY_TIMEOUT
                 | QwpEgressMsgKind.CAP_QUERY_DETAILS
                 | (advertiseCompression ? QwpEgressMsgKind.CAP_COMPRESSION : 0);
         long bodyEnd = QwpEgressFrameWriter.writeServerInfo(
@@ -936,7 +966,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // error. Mirrors the catch in {@link #handleQueryRequest}.
             state.getBatchBuffer().rollbackCurrentBatch();
             state.endStreaming();
-            byte status = mapErrorStatusAndMark(t);
+            byte status = mapErrorStatusAndMark(t, state);
             try {
                 sendQueryError(context, state, failedRequestId, status, t);
             } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
@@ -944,6 +974,27 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /**
+     * Waits for the writer operation of a non-SELECT statement. INSERT, INSERT AS
+     * SELECT, CREATE TABLE AS SELECT, DROP, and an UPDATE or ALTER that finds the
+     * writer free all complete inside {@code execute()}. Such a statement has taken
+     * effect, so this method returns at once, even past a per-query timeout, as
+     * {@code /exec} does. A statement queued behind a busy writer waits through
+     * {@link OperationFuture#await()}, bounded by the server-side writer limits
+     * ({@code cairo.writer.alter.busy.wait.timeout} and
+     * {@code cairo.writer.alter.max.wait.timeout}) whatever the client's timeout:
+     * that wait spins the worker without checking the circuit breaker, so a client
+     * must not be able to lengthen it.
+     */
+    private static void awaitOperation(OperationFuture fut) throws SqlException {
+        if (fut.getStatus() == OperationFuture.QUERY_COMPLETE) {
+            // The statement has taken effect. Report it as done even past its
+            // timeout, or a client that retries it would apply it twice.
+            return;
+        }
+        fut.await();
     }
 
     /**
@@ -1154,7 +1205,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@code EXEC_DONE}. The HTTP worker blocks until the operation future
      * completes -- same shape that {@code JsonQueryProcessor} uses, minus its
      * async-retry dance (egress doesn't have an HTTP-level retry hook so a
-     * bounded await is pointless). Throws so the caller's catch maps it to a
+     * bounded await is pointless). The server-side writer limits bound the wait
+     * (see {@link #awaitOperation}). Throws so the caller's catch maps it to a
      * {@code QUERY_ERROR}.
      */
     /**
@@ -1188,7 +1240,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.INSERT_AS_SELECT: {
                 try (InsertOperation op = cq.popInsertOperation()) {
                     try (OperationFuture fut = op.execute(sqlCtx)) {
-                        fut.await();
+                        awaitOperation(fut);
                         rowsAffected = fut.getAffectedRowsCount();
                     }
                 }
@@ -1196,14 +1248,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
             case CompiledQuery.UPDATE: {
                 try (OperationFuture fut = cq.execute(sqlCtx, state.getEventSubSequence(), true)) {
-                    fut.await();
+                    awaitOperation(fut);
                     rowsAffected = fut.getAffectedRowsCount();
                 }
                 break;
             }
             case CompiledQuery.ALTER: {
                 try (OperationFuture fut = cq.execute(state.getEventSubSequence())) {
-                    fut.await();
+                    awaitOperation(fut);
                 }
                 break;
             }
@@ -1217,7 +1269,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
                 ) {
-                    fut.await();
+                    awaitOperation(fut);
                 }
                 break;
             }
@@ -1397,7 +1449,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 // client's next delta symbol section fails to decode.
                 state.getBatchBuffer().rollbackCurrentBatch();
                 state.endStreaming();
-                byte status = mapErrorStatusAndMark(t);
+                byte status = mapErrorStatusAndMark(t, state);
                 try {
                     sendQueryError(context, state, targetRequestId, status, t);
                 } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
@@ -1474,8 +1526,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             if (length >= 9) {
                 requestId = Unsafe.getLong(payload + 1);
             }
+            // Cleared first, so a request that fails to decode does not inherit the
+            // previous query's timeout. The streaming check above returned before
+            // this point, so no query of this connection is still running.
+            state.setHasQueryTimeout(false);
             decoder.decodeQueryRequest(payload, length, state.getBindVariableService());
             requestId = decoder.requestId;
+            state.setHasQueryTimeout(decoder.timeoutMs > 0);
             state.setQueryDetails(decoder.queryFlags, decoder.maxRows);
             boolean forceDictReset = (decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0;
             metrics.markQueryStarted();
@@ -1508,6 +1565,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // connection before the upgrade; /exec and /exp set per-statement timeouts on it,
             // so reset to the default, matching JsonQueryProcessor.
             circuitBreaker.resetMaxTimeToDefault();
+            if (decoder.timeoutMs > 0) {
+                // The client's per-query timeout replaces query.timeout for this
+                // query, like the Statement-Timeout header of /exec. The reset above
+                // restores the default for the next query on this connection.
+                circuitBreaker.setTimeout(decoder.timeoutMs);
+            }
 
             // Bounded retry loop: a cached SELECT factory or compiled INSERT can
             // become stale after a concurrent schema change. Cursor acquisition or
@@ -1699,7 +1762,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 Misc.free(pageFrameCursor);
                 Misc.free(factory);
             }
-            byte status = mapErrorStatusAndMark(e);
+            byte status = mapErrorStatusAndMark(e, state);
             try {
                 sendQueryError(context, state, requestId, status, e);
             } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
@@ -1752,8 +1815,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         return context.getSocket().isTlsSessionStarted() || isBrowserTlsTerminationEnabled;
     }
 
-    private byte mapErrorStatusAndMark(Throwable e) {
-        byte status = mapErrorStatus(e);
+    private byte mapErrorStatusAndMark(Throwable e, QwpEgressProcessorState state) {
+        byte status = mapErrorStatus(e, state.hasQueryTimeout());
         if (status == QwpConstants.STATUS_CANCELLED) {
             metrics.markQueryCancelled();
         } else {
