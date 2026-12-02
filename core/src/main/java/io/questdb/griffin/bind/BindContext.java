@@ -105,9 +105,10 @@ final class BindContext implements Mutable {
     final PreparedFunctions preparedFunctions;
     final ObjectPool<ExpressionNode> syntheticNodes;
     /**
-     * The views the statement expands, and the objects its table-name functions and SHOW statements name, each as the
-     * statement writes it, see {@link SqlBinder#getNamedObjects()}. Each is a string of its own, which outlives the
-     * tokens of the parsed text.
+     * The objects the statement names besides the tables it binds, each as the statement writes it, see
+     * {@link SqlBinder#getNamedObjects()}: the views it expands, the objects its table-name functions and SHOW
+     * statements name, and a name in a FROM clause that a function rather than a table answers. Each is a string of
+     * its own, which outlives the tokens of the parsed text.
      */
     final ObjList<String> namedObjects = new ObjList<>();
     /**

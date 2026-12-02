@@ -47,7 +47,8 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final IntHashSet authorizedColumns = new IntHashSet();
     private final IntList checkedColumnIndexes = new IntList();
     private final ObjList<CharSequence> columnNames = new ObjList<>();
-    // whether the statement sets an OVERRIDABLE variable of the view the scan reads through, see authorizeSelect()
+    // whether a value reaches an OVERRIDABLE variable of the view the scan reads through, or of a view it reads, see
+    // ViewGraph.collectLentColumns()
     private final boolean isViewReadOverridden;
     private final long metadataVersion;
     private final TableDescriptor table;

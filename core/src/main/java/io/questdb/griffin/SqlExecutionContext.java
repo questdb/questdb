@@ -792,8 +792,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * @param definition       the definition the parser expanded the view from
      * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
      *                         the declarations in effect where the view is read, those of the statement or of a view
-     *                         whose expression reads it, or from the body of a view it reads, which the view lends
-     *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
+     *                         whose expression reads it, or from the body of a view it reads. A scan that reads its
+     *                         table through the view then takes only the columns the view lends to every read, those
+     *                         its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}, see
+     *                         {@link io.questdb.cairo.view.ViewGraph#collectLentColumns}
      */
     record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
 

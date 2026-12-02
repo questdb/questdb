@@ -87,12 +87,12 @@ public class ViewGraph implements Mutable {
     /**
      * Adds to the sink the columns of the table that the view lends to a read of it. A read that sets an OVERRIDABLE
      * variable of the view or of a view it reads, isReadOverridden true, can make the view read any column the
-     * variable sees, so the view lends it only the columns the plan of its own SELECT reads with every value of its
-     * variables, those its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. Any other read
-     * also takes the columns the view lends only to such reads, and those the views it reads lend such reads as they
-     * are defined now: a view records what it reads through another view as of its own CREATE VIEW or ALTER VIEW,
-     * which a later ALTER VIEW of the other view does not update. A {@code *} stands for every column: it lands in the
-     * sink as {@code *} and ends the walk.
+     * variable sees, so the view lends it only the columns it lends to every read, those its dependencies list without
+     * {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. Any other read also takes the columns the dependencies list with
+     * the mark, which the view reads through views that lend them only to such reads, and the columns the views it
+     * reads lend such reads as they are defined now: a view records what it reads through another view as of its own
+     * CREATE VIEW or ALTER VIEW, which a later ALTER VIEW of the other view does not update. A {@code *} stands for
+     * every column: it lands in the sink as {@code *} and ends the walk.
      */
     public void collectLentColumns(
             CairoEngine engine,

@@ -591,9 +591,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "SELECT t.a, l.c FROM x t CROSS JOIN LATERAL (SELECT c FROM y u WHERE u.k = t.k LIMIT 1) l",
                     "{x=[a, k], y=[c, k]}"
             );
-            // A LATERAL join that no condition keys joins without a key, so the statement compiles the SELECT again.
-            // Its decorrelation scans x twice, once with a copy of the model of x that knows no table id, which
-            // neither compile tells from the table it scans.
+            // A LATERAL join that no condition keys joins without a key. Its decorrelation scans x a second time, for
+            // the values of a the sub-query reads, and the view lends what both scans of x read.
             assertReads(
                     "SELECT o.a, l.n FROM x o LEFT JOIN LATERAL (SELECT count(*) n FROM y WHERE y.c >= o.a AND y.c < o.a + 5) l ON true",
                     "{x=[a], y=[c]}",
@@ -1636,7 +1635,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "SELECT mb FROM v", "SELECT mx FROM v"
             );
             assertReads("SELECT x.ts, x.a, y.c FROM x CROSS JOIN y", "{x=[a, ts], y=[c]}", "SELECT ts, a FROM v");
-            // the second compile opens the cursor function of long_sequence(), and closes it
+            // the compile of the SELECT creates the cursor function of long_sequence(), and the statement frees it
+            // with the plan
             assertReads("SELECT x.a, p.v FROM x CROSS JOIN (SELECT x v, x * 2 w FROM long_sequence(2)) p", "{x=[a]}", "SELECT a FROM v");
             // The sub-query the FROM clause joins without a key reads mx alone of the one it selects from.
             assertReads("SELECT x.a, p.mx FROM x CROSS JOIN (SELECT mx FROM (SELECT max(c) mx, min(d) mn FROM y)) p", "{x=[a], y=[c]}", "SELECT a FROM v");
@@ -1728,9 +1728,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     public void testSubQueryJoinedWithoutKeyInAuditedView() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The second compile parses the SELECT as the first one does, so the top-level DECLARE block of the view
-            // may mark a variable AUDITED. A sub-query cannot declare one, so no read selects from these SELECTs
-            // inline, see assertDependenciesScanned().
+            // The compile of the SELECT parses its text as the parse of the statement does, so the top-level DECLARE
+            // block of the view may mark a variable AUDITED. A sub-query cannot declare one, so no read selects from
+            // these SELECTs inline, see assertDependenciesScanned().
             assertReads(
                     false,
                     "DECLARE AUDITED @z := 0 SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(c) mx, min(d) mn FROM y) p WHERE x.a > @z",
@@ -1751,7 +1751,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         assertMemoryLeak(() -> {
             createTables();
             // Without brackets, the SELECT of a view runs to the end of the statement, a semicolon and an unclosed
-            // comment included, and the second compile parses it as the first one does.
+            // comment included, and the compile of the SELECT parses it as the parse of the statement does.
             final String viewSql = "SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(c) mx, min(d) mn FROM y) p";
             final String expected = "{x=[a, ts], y=[c]}";
             for (String ending : new String[]{";", "; -- the largest c", " /* the largest c"}) {
@@ -2077,8 +2077,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     1\t12
                     3\t12
                     """;
-            // The second compile takes the values the PIVOT IN sub-query returned in the first one rather than
-            // running it again, so each statement reads z once.
+            // Binding runs the PIVOT IN sub-query once, and the plan keeps the values it returned, so each statement
+            // reads z once.
             final String viewSql = "SELECT x.a, pv.* FROM x CROSS JOIN ((SELECT k, c FROM y) PIVOT (sum(c) FOR k IN (SELECT zk FROM z))) pv";
             final ReadCountingSecurityContext securityContext = new ReadCountingSecurityContext("z");
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, bindVariableService, null, -1, null)) {
@@ -2095,8 +2095,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 });
             }
             // With a PIVOT IN sub-query for each FOR column, and a SELECT that names the columns their values make,
-            // which the second compile has to make too. A filter the plan of a sub-query compiles to native code
-            // reads the table as the plan compiles, see SqlCodeGenerator.generateFilter0(), so these have none.
+            // which binding makes from the values. A filter the plan of a sub-query compiles to native code reads the
+            // table as the plan compiles, see FilterFactoryGenerator.compileJit(), so these have none.
             final String viewSql2 = "SELECT x.a, pv.k1_6, pv.k1_8 FROM x CROSS JOIN ((SELECT k, c, d FROM y) PIVOT (sum(c) FOR k IN (SELECT zk FROM z) d IN (SELECT zd FROM z))) pv";
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, bindVariableService, null, -1, null)) {
                 forEachViewStatement(viewSql2, context, statement -> {

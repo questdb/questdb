@@ -598,7 +598,7 @@ public final class ScanPlan extends LogicalPlan {
     }
 
     /**
-     * Whether the statement sets an OVERRIDABLE variable of the view the scan reads its table through, or of a view it
+     * Whether a value reaches an OVERRIDABLE variable of the view the scan reads its table through, or of a view it
      * reads, see {@link #setView}.
      */
     public boolean isViewReadOverridden() {
@@ -777,9 +777,9 @@ public final class ScanPlan extends LogicalPlan {
 
     /**
      * Records the view the scan reads its table through: its name and position in the statement, the definition the
-     * parser expanded it from, and whether the statement sets an OVERRIDABLE variable of the view or of a view it
-     * reads, which the view lends only the columns its own plan reads, see
-     * {@link io.questdb.griffin.SqlExecutionContext.TableFunctionView#isReadOverridden()}.
+     * parser expanded it from, and whether a value reaches an OVERRIDABLE variable of the view or of a view it reads,
+     * see {@link io.questdb.griffin.SqlExecutionContext.TableFunctionView#isReadOverridden()}, which leaves the scan
+     * only the columns the view lends to every read, see {@link io.questdb.cairo.view.ViewGraph#collectLentColumns}.
      */
     public void setView(String viewName, int viewPosition, ViewDefinition viewDefinition, boolean isViewReadOverridden) {
         this.viewName = viewName;
