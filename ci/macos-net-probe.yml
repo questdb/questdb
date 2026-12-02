@@ -4,9 +4,10 @@
 #
 # Each agent puts load on its network in turns: a burst of parallel connections, the
 # download a checkout does, and the download `git clone` does. Meanwhile it probes
-# the network every second: ICMP, DNS through the system resolver, over UDP through
-# the host's proxy and through Cloudflare, over TCP, new TLS connections and
-# long-lived ones. A job that sees a failure ends "succeeded with issues". Every
+# the network every second: ICMP, DNS through the system resolver and over UDP
+# through the host's proxy (each with a name the caches hold and with a new name,
+# which has to travel upstream), DNS through Cloudflare over UDP and TCP, new TLS
+# connections and long-lived ones. A job that sees a failure ends "succeeded with issues". Every
 # job publishes its probe log; the packets captured around a failure go with it.
 #
 # The pipeline runs only on request. The hosted agents are shared: keep `jobs` small.
@@ -129,6 +130,12 @@ jobs:
 
 
           QUESTION = dns_question("github.com")
+          # Every label of this zone resolves, so a new label is a question that no cache on the way can answer.
+          WILDCARD_ZONE = "github.io"
+
+
+          def new_name():
+              return "probe-%s.%s" % (os.urandom(5).hex(), WILDCARD_ZONE)
 
 
           def ping(host):
@@ -136,15 +143,15 @@ jobs:
               return rc == 0, "rc=%d" % rc
 
 
-          def dns_system(name):
-              """Resolves as git does; the system resolver answers from its cache until the TTL expires."""
-              return True, socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+          def dns_system(name=None):
+              """Resolves as git does. A cached name tests the resolver; a new name tests the path behind it."""
+              return True, socket.getaddrinfo(name or new_name(), 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
 
 
-          def dns_udp(server):
+          def dns_udp(server, name=None):
               with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                   s.settimeout(2)
-                  s.sendto(QUESTION, (server, 53))
+                  s.sendto(dns_question(name or new_name()), (server, 53))
                   rcode = s.recvfrom(512)[0][3] & 0xF
                   return rcode == 0, "rcode=%d" % rcode
 
@@ -294,8 +301,10 @@ jobs:
           print("%s probing for %g minutes, gateway %s, github.com at %s" % (now(), MINUTES, GW, github), flush=True)
           probes = [
               (every, "ping_cf", 1, ping, CLOUDFLARE[0]),
-              (every, "dns_system", 2, dns_system, "github.com"),
-              (every, "dns_udp_gw", 1, dns_udp, GW),
+              (every, "dns_sys_hit", 2, dns_system, "github.com"),
+              (every, "dns_sys_miss", 2, dns_system),
+              (every, "dns_gw_hit", 1, dns_udp, GW, "github.com"),
+              (every, "dns_gw_miss", 1, dns_udp, GW),
               (every, "dns_udp_cf", 1, dns_udp, CLOUDFLARE[0]),
               (every, "dns_tcp_cf", 2, dns_tcp, CLOUDFLARE[0]),
               (every, "new_flow_gh", 3, new_flow, github, "github.com"),
