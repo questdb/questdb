@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -914,6 +915,276 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 }
             } finally {
                 setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testNamedZoneOpenEndAndBoundaryPointGuards() throws Exception {
+        // Open-ended intervals whose single finite end lies near the opposite long limit (or whose
+        // trailing bucket crosses Long.MAX_VALUE) and degenerate boundary points [MIN, MIN] and
+        // [MAX, MAX] must decline exact inversion and keep the residual row filter rather than
+        // wrapping local-to-UTC offsets across the long boundary and returning non-matching rows.
+        assertMemoryLeak(() -> {
+            try {
+                // 1. TIMESTAMP_NS table with ordinary 1970-2025 rows plus a storable 2236 row.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z', 1),
+                            ('2024-06-15T12:00:00.000000000Z', '2024-06-15T12:00:00.000000000Z', 2),
+                            ('2025-06-15T12:00:00.000000000Z', '2025-06-15T12:00:00.000000000Z', 3),
+                            ('2236-06-01T12:00:00.000000000Z', '2236-06-01T12:00:00.000000000Z', 4)""");
+
+                // Nested 1677 origin floor widens lo to MIN while hi stays near Long.MIN_VALUE.
+                final String nestedOriginPred =
+                        "timestamp_floor('1h', timestamp_floor('1h', {ts}, null, '00:00', 'Australia/Sydney'), '1677-09-21T07:00:00.000000Z') IN '$now-3060981h;3h'";
+                setCurrentMicros(parseMicros("2026-12-02T02:30:00.000000Z"));
+                assertRowFilterKept(nestedOriginPred);
+                Assert.assertEquals(0, rowCount(nestedOriginPred));
+
+                // A cached factory compiled before the origin window keeps the residual filter on
+                // TIMESTAMP_NS and evaluates 0 rows across both clocks.
+                assertHeldFactoryAcrossClocks(
+                        nestedOriginPred,
+                        true,
+                        parseMicros("2026-12-02T00:30:00.000000Z"),
+                        new long[]{
+                                parseMicros("2026-12-02T00:30:00.000000Z"),
+                                parseMicros("2026-12-02T02:30:00.000000Z")
+                        }
+                );
+
+                // Open upper end near Long.MAX_VALUE and degenerate [MAX, MAX] across all named-zone inverters.
+                setCurrentMicros(parseMicros("2026-12-02T12:30:00.000000Z"));
+                final String[] nanoPredicates = {
+                        "timestamp_floor('1h', {ts}, null, '00:00', 'America/New_York') - 85636854775808 IN '$today+85961dT23:00;1h'",
+                        "timestamp_floor('1n', {ts}, null, '00:00', 'America/New_York') - 85636854775808 IN '$today+85961dT23:59:59.999999999;1n'",
+                        "to_timezone({ts}, 'America/New_York') - 85636854775808 IN '$today+85961dT23:59:59.999999999;1n'",
+                        "to_utc({ts}, 'Australia/Sydney') - 85636854775808 IN '$today+85961dT23:59:59.999999999;1n'",
+                        "dateadd('h', 1, {ts}, 'Australia/Sydney') - 85636854775808 IN '$today+85961dT23:59:59.999999999;1n'"
+                };
+                for (String predicate : nanoPredicates) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(0, rowCount(predicate));
+                }
+
+                // Open upper end with large strides whose bucketHi overflows Long.MAX_VALUE (2236)
+                // or lands within America/New_York's offset of Long.MAX_VALUE (2116).
+                final TimeZoneRules nyRules = NanosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "America/New_York");
+                final long shiftToMax = 85_636_854_775_808L;
+                for (String yearStart : new String[]{"2236-01-01T00:00:00.000000Z", "2116-01-01T00:00:00.000000Z"}) {
+                    final long spring = nyRules.getNextDST(parseMicros(yearStart) * 1_000L);
+                    final long gapLo = spring + nyRules.getOffset(spring - 1);
+                    final long strideMin = (gapLo + 30L * 60_000_000_000L) / 60_000_000_000L;
+                    final long startDay = (strideMin * 60_000_000_000L - shiftToMax) / 86_400_000_000_000L;
+                    final String predicate = "timestamp_floor('" + strideMin + "m', {ts}, null, '00:00', 'America/New_York') - "
+                            + shiftToMax + " IN '$today+" + (startDay - 20_789L) + "d;" + (106_751L - startDay) + "d'";
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(0, rowCount(predicate));
+                }
+                execute("DROP TABLE t");
+
+                // 2. Default TIMESTAMP (micros) table with ordinary 1970-2025 rows.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 1),
+                            ('2024-06-15T12:00:00.000000Z', '2024-06-15T12:00:00.000000Z', 2),
+                            ('2025-06-15T12:00:00.000000Z', '2025-06-15T12:00:00.000000Z', 3)""");
+                final String[] microPredicates = {
+                        // Single-function default-TIMESTAMP trigger hitting exact Long.MIN_VALUE on 2026-12-02.
+                        "timestamp_floor('1h', {ts}, null, '00:00', 'Australia/Sydney') IN '$today-106772780d;-4h-54s-775T-808u'",
+                        // Degenerate [MIN, MIN] and [MAX, MAX] boundary points across named-zone functions.
+                        "timestamp_floor('1U', {ts}, null, '00:00', 'Australia/Sydney') + 14454775807 IN '$today-106772780dT00:00:00;-1u'",
+                        "to_timezone({ts}, 'Australia/Sydney') + 14454775807 IN '$today-106772780dT00:00:00;-1u'",
+                        "to_timezone({ts}, 'America/New_York') - 14454775808 IN '$today+106731201dT23:59:59.999999;1u'",
+                        "to_utc({ts}, 'Australia/Sydney') - 14454775808 IN '$today+106731201dT23:59:59.999999;1u'",
+                        "dateadd('h', 1, {ts}, 'Australia/Sydney') - 14454775808 IN '$today+106731201dT23:59:59.999999;1u'"
+                };
+                for (String predicate : microPredicates) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(0, rowCount(predicate));
+                }
+
+                // A cached factory compiled 5 days later (inside safe bounds -> EXACT) must fail
+                // closed instead of returning non-matching rows if re-executed on 2026-12-02.
+                final String easiestSql =
+                        "SELECT ts, v FROM t WHERE timestamp_floor('1h', ts, null, '00:00', 'Australia/Sydney') IN '$today-106772780d;-4h-54s-775T-808u'";
+                setCurrentMicros(parseMicros("2026-12-07T12:30:00.000000Z"));
+                try (RecordCursorFactory factory = select(easiestSql)) {
+                    Assert.assertFalse(Chars.contains(getPlanSink(easiestSql).getSink(), "ilter"));
+                    setCurrentMicros(parseMicros("2026-12-02T12:30:00.000000Z"));
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                        Assert.fail("expected out-of-range cached execution to fail closed");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "TICK interval is out of range of the timestamp function");
+                    }
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testNamedZoneOpenEndAndBoundaryPointIntervals() throws Exception {
+        // Direct unit coverage for slot-aware limit guards in hasEndNearLongLimits(),
+        // isIntervalEndNearLongLimits(), invertFloorNamedTzIntervals(), and sibling inverters.
+        assertMemoryLeak(() -> {
+            final long margin = MicrosTimestampDriver.INSTANCE.fromHours(48);
+            final long guardMargin = 2 * margin;
+            final long minSafe = Long.MIN_VALUE + guardMargin;
+            final long maxSafe = Long.MAX_VALUE - guardMargin;
+            final long hour = MicrosTimestampDriver.INSTANCE.fromHours(1);
+
+            // Slot-aware sentinel checks: [MIN, MAX] is open at both ends, whereas [MIN, MIN] and
+            // [MAX, MAX] hold a finite endpoint right on the opposite limit.
+            Assert.assertFalse(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MIN_VALUE, Long.MAX_VALUE, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MIN_VALUE, Long.MIN_VALUE, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MAX_VALUE, Long.MAX_VALUE, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MIN_VALUE, minSafe - 1, minSafe, maxSafe));
+            Assert.assertFalse(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MIN_VALUE, minSafe, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(Long.MIN_VALUE, maxSafe + 1, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(maxSafe + 1, Long.MAX_VALUE, minSafe, maxSafe));
+            Assert.assertFalse(MonotonicTimestampFunction.isIntervalEndNearLongLimits(maxSafe, Long.MAX_VALUE, minSafe, maxSafe));
+            Assert.assertTrue(MonotonicTimestampFunction.isIntervalEndNearLongLimits(minSafe - 1, Long.MAX_VALUE, minSafe, maxSafe));
+
+            final LongList limitCheck = new LongList();
+            limitCheck.add(0L, hour);
+            limitCheck.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            Assert.assertFalse(MonotonicTimestampFunction.hasEndNearLongLimits(limitCheck, 0, guardMargin));
+            limitCheck.add(Long.MAX_VALUE, Long.MAX_VALUE);
+            Assert.assertTrue(MonotonicTimestampFunction.hasEndNearLongLimits(limitCheck, 0, guardMargin));
+            limitCheck.setPos(4);
+            limitCheck.add(Long.MIN_VALUE, Long.MIN_VALUE);
+            Assert.assertTrue(MonotonicTimestampFunction.hasEndNearLongLimits(limitCheck, 0, guardMargin));
+
+            final Interval scratch = new Interval();
+
+            // 1. timestamp_floor('1h', ..., 'Australia/Sydney') & '1U' boundary checks
+            final ObjList<Function> sydneyFloorArgs = new ObjList<>();
+            sydneyFloorArgs.add(new StrConstant("1h"));
+            sydneyFloorArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            sydneyFloorArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            sydneyFloorArgs.add(new StrConstant("00:00"));
+            sydneyFloorArgs.add(new StrConstant("Australia/Sydney"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, sydneyFloorArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                assertInverted(floor, scratch, MonotonicTimestampFunction.EXACT, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, Long.MIN_VALUE + 4 * hour);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, minSafe - hour);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE - 4 * hour, Long.MAX_VALUE);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, maxSafe, Long.MAX_VALUE);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE, Long.MAX_VALUE);
+
+                // Safe open-ended intervals right inside the margin remain EXACT.
+                final long safeLo = parseMicros("2024-01-15T00:00:00.000000Z");
+                final long safeHi = parseMicros("2024-01-15T00:59:59.999999Z");
+                final long sydneyOff = MicrosTimestampDriver.INSTANCE.fromHours(11);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.EXACT, Long.MIN_VALUE, safeLo, Long.MIN_VALUE, safeHi - sydneyOff);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.EXACT, safeLo, Long.MAX_VALUE, safeLo - sydneyOff, Long.MAX_VALUE);
+
+                // Multi-interval rollback: interval 0 succeeds, interval 1 declines in floorPreimageShifted,
+                // isIntervalEndNearLongLimits, or afterBucket; intervals must be restored to original size.
+                final long[][] failingSecondIntervals = {
+                        // floorPreimageShifted fails: hi near Long.MAX_VALUE overflows c = add(floor(hi), 1h)
+                        {Long.MAX_VALUE - 1, Long.MAX_VALUE - 1},
+                        // isIntervalEndNearLongLimits fails: open lo with hi near Long.MIN_VALUE
+                        {Long.MIN_VALUE, Long.MIN_VALUE + hour},
+                        // afterBucket fails: pieceLo <= maxSafe, pieceLo + 1h > maxSafe with open hi
+                        {maxSafe - hour / 2, Long.MAX_VALUE}
+                };
+                for (long[] bad : failingSecondIntervals) {
+                    final LongList multi = new LongList();
+                    multi.add(safeLo, safeHi);
+                    multi.add(bad[0], bad[1]);
+                    Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampIntervals(multi, 0, scratch));
+                    assertIntervals(multi, safeLo, safeHi, bad[0], bad[1]);
+                }
+            }
+
+            // 1U floor reaches exact [MIN, MIN] and [MAX, MAX] after floorPreimageShifted.
+            final ObjList<Function> microFloorArgs = new ObjList<>();
+            microFloorArgs.add(new StrConstant("1U"));
+            microFloorArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            microFloorArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            microFloorArgs.add(new StrConstant("00:00"));
+            microFloorArgs.add(new StrConstant("Australia/Sydney"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, microFloorArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, Long.MIN_VALUE);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE, Long.MAX_VALUE);
+            }
+
+            // Large-stride floor: afterBucket overflows Long.MAX_VALUE on both open-upper and finite intervals.
+            final ObjList<Function> wideFloorArgs = new ObjList<>();
+            wideFloorArgs.add(new StrConstant("100000000d"));
+            wideFloorArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            wideFloorArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            wideFloorArgs.add(new StrConstant("00:00"));
+            wideFloorArgs.add(new StrConstant("America/New_York"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, wideFloorArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                // pieceLo = 100_000_000d (well below maxSafe), but afterBucket = 200_000_000d overflows Long.MAX_VALUE.
+                final long oneBucket = MicrosTimestampDriver.INSTANCE.fromDays(100_000_000);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, oneBucket, Long.MAX_VALUE);
+                assertInverted(floor, scratch, MonotonicTimestampFunction.NONE, 0L, 0L);
+            }
+
+            // Open-ended interval anchored at a spring-forward DST gap where a 40m bucket starts
+            // strictly inside the gap (02:40..03:20 across 02:00->03:00 in America/New_York): local
+            // [03:00, 03:20) re-floors to 02:00 (< 02:40), so the preimage begins at 03:20 EDT = 07:20Z.
+            final ObjList<Function> gapFloorArgs = new ObjList<>();
+            gapFloorArgs.add(new StrConstant("40m"));
+            gapFloorArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            gapFloorArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            gapFloorArgs.add(new StrConstant("00:00"));
+            gapFloorArgs.add(new StrConstant("America/New_York"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, gapFloorArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                assertInverted(
+                        floor,
+                        scratch,
+                        MonotonicTimestampFunction.EXACT,
+                        parseMicros("2024-03-10T02:40:00.000000Z"),
+                        Long.MAX_VALUE,
+                        parseMicros("2024-03-10T07:20:00.000000Z"),
+                        Long.MAX_VALUE
+                );
+            }
+
+            // 2. Sibling named-zone inverters reject [MIN, MIN] and [MAX, MAX] while keeping [MIN, MAX] exact.
+            final ObjList<Function> tzArgs = new ObjList<>();
+            tzArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            tzArgs.add(new StrConstant("Australia/Sydney"));
+            try (Function fn = new ToTimezoneTimestampFunctionFactory().newInstance(0, tzArgs, positions(2), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction toTz = (MonotonicTimestampFunction) fn;
+                assertInverted(toTz, scratch, MonotonicTimestampFunction.EXACT, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE);
+                assertInverted(toTz, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, Long.MIN_VALUE);
+                assertInverted(toTz, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE, Long.MAX_VALUE);
+            }
+
+            final ObjList<Function> utcArgs = new ObjList<>();
+            utcArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            utcArgs.add(new StrConstant("Australia/Sydney"));
+            try (Function fn = new ToUTCTimestampFunctionFactory().newInstance(0, utcArgs, positions(2), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction toUtc = (MonotonicTimestampFunction) fn;
+                assertInverted(toUtc, scratch, MonotonicTimestampFunction.EXACT, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE);
+                assertInverted(toUtc, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, Long.MIN_VALUE);
+                assertInverted(toUtc, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE, Long.MAX_VALUE);
+            }
+
+            final ObjList<Function> addArgs = new ObjList<>();
+            addArgs.add(new CharConstant('h'));
+            addArgs.add(new IntConstant(1));
+            addArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            addArgs.add(new StrConstant("Australia/Sydney"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, addArgs, positions(4), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction dateAdd = (MonotonicTimestampFunction) fn;
+                assertInverted(dateAdd, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, Long.MIN_VALUE);
+                assertInverted(dateAdd, scratch, MonotonicTimestampFunction.NONE, Long.MAX_VALUE, Long.MAX_VALUE);
             }
         });
     }

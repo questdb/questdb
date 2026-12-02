@@ -251,6 +251,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, maxTimestamp)) {
             return MonotonicTimestampFunction.NONE;
         }
+        final long minSafe = Long.MIN_VALUE + 2 * margin;
+        final long maxSafe = Long.MAX_VALUE - 2 * margin;
         // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
         final char addUnit = unit == 'U' ? 'u' : unit;
         final int size = intervals.size();
@@ -259,6 +261,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             final long hi = intervals.getQuick(i + 1);
             scratch.of(lo, hi);
             if (!floorPreimageShifted(scratch, timestampDriver, floorFunc, addUnit, stride, 0, 0, maxTimestamp)) {
+                intervals.setPos(size);
                 return MonotonicTimestampFunction.NONE;
             }
             // the local times that the plain floor floors into the interval
@@ -267,19 +270,21 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             if (pieceLo > pieceHi) {
                 continue;
             }
-            // Besides the piece, the local times that floor into the interval only through a gap lie
-            // within a gap and a bucket after the piece, so the end of the bucket after the piece
-            // bounds the walk below and the conversion, with room to spare.
-            if (pieceLo != Long.MIN_VALUE && pieceLo < Long.MIN_VALUE + 2 * margin) {
-                return MonotonicTimestampFunction.NONE;
-            }
-            if (pieceHi != Long.MAX_VALUE) {
-                final long afterPieceHi = timestampDriver.add(pieceHi + 1, addUnit, stride);
-                if (afterPieceHi <= pieceHi || afterPieceHi > Long.MAX_VALUE - 2 * margin) {
+            if (pieceLo != Long.MIN_VALUE || pieceHi != Long.MAX_VALUE) {
+                // Besides the piece, the local times that floor into the interval only through a
+                // gap lie within a gap and a bucket after the piece (or after pieceLo when the
+                // upper end is open), so both finite ends and the end of that bucket must stay
+                // 2 * margin inside the long range to keep the walk and conversion overflow-free.
+                if (MonotonicTimestampFunction.isIntervalEndNearLongLimits(pieceLo, pieceHi, minSafe, maxSafe)) {
+                    intervals.setPos(size);
                     return MonotonicTimestampFunction.NONE;
                 }
-            }
-            if (pieceLo != Long.MIN_VALUE || pieceHi != Long.MAX_VALUE) {
+                final long bucketAnchor = pieceHi != Long.MAX_VALUE ? pieceHi + 1 : pieceLo;
+                final long afterBucket = timestampDriver.add(bucketAnchor, addUnit, stride);
+                if (afterBucket <= bucketAnchor || afterBucket > maxSafe) {
+                    intervals.setPos(size);
+                    return MonotonicTimestampFunction.NONE;
+                }
                 // Only transitions where one of gapBucket/bucket is inside [lo, hi] and the other
                 // is outside affect the preimage, which requires the transition to lie within
                 // margin of pieceLo (when gapBucket < lo <= bucket) or pieceHi (when
@@ -413,9 +418,11 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 final long gapHi = transition + nextOffset;
                 final long bucket = floorFunc.floor(gapHi - 1, stride, 0);
                 final long bucketHi = timestampDriver.add(bucket, addUnit, stride);
+                assert bucket <= gapHi - 1 && bucketHi > bucket;
                 if (bucket > gapLo && bucketHi > gapHi) {
                     // the local times [gapHi, bucketHi) floor to gapBucket rather than bucket
                     final long gapBucket = floorFunc.floor(gapLo, stride, 0);
+                    assert gapBucket <= gapLo;
                     final boolean isBucketIn = bucket >= lo && bucket <= hi;
                     final boolean isGapBucketIn = gapBucket >= lo && gapBucket <= hi;
                     if (isBucketIn && !isGapBucketIn) {

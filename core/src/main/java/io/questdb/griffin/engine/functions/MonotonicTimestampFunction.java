@@ -77,14 +77,16 @@ public interface MonotonicTimestampFunction {
     }
 
     /**
-     * Returns whether an end of the intervals from {@code startIndex} on, other than an open one,
-     * lies within {@code margin} of the ends of the long range, where shifting it by a zone offset
-     * of up to that much would overflow.
+     * Returns whether an end of the intervals from {@code startIndex} on, other than an open one
+     * ({@link Long#MIN_VALUE} in a lower slot, {@link Long#MAX_VALUE} in an upper slot), lies
+     * within {@code margin} of either end of the long range, where shifting it by a zone offset of
+     * up to that much would overflow.
      */
     static boolean hasEndNearLongLimits(LongList intervals, int startIndex, long margin) {
-        for (int i = startIndex, n = intervals.size(); i < n; i++) {
-            final long value = intervals.getQuick(i);
-            if (value != Long.MIN_VALUE && value != Long.MAX_VALUE && (value < Long.MIN_VALUE + margin || value > Long.MAX_VALUE - margin)) {
+        final long minSafe = Long.MIN_VALUE + margin;
+        final long maxSafe = Long.MAX_VALUE - margin;
+        for (int i = startIndex, n = intervals.size(); i < n; i += 2) {
+            if (isIntervalEndNearLongLimits(intervals.getQuick(i), intervals.getQuick(i + 1), minSafe, maxSafe)) {
                 return true;
             }
         }
@@ -177,6 +179,17 @@ public interface MonotonicTimestampFunction {
         }
         io.of(widenedLo, widenedHi);
         return SUPERSET;
+    }
+
+    /**
+     * Returns whether either finite end of {@code [lo, hi]} lies outside {@code [minSafe, maxSafe]}.
+     * Only {@link Long#MIN_VALUE} denotes an open lower bound and only {@link Long#MAX_VALUE}
+     * denotes an open upper bound, so boundary points {@code [MIN, MIN]} and {@code [MAX, MAX]}
+     * fail the check instead of masquerading as open ends.
+     */
+    static boolean isIntervalEndNearLongLimits(long lo, long hi, long minSafe, long maxSafe) {
+        return (lo != Long.MIN_VALUE && (lo < minSafe || lo > maxSafe))
+                || (hi != Long.MAX_VALUE && (hi < minSafe || hi > maxSafe));
     }
 
     /**
