@@ -10,6 +10,9 @@
 # connections and long-lived ones. A job that sees a failure ends "succeeded with issues". Every
 # job publishes its probe log; the packets captured around a failure go with it.
 #
+# The job also records the guest's DHCP lease and every DHCP and ARP packet: the host
+# of run 295378 left the guest's lease renewals unanswered.
+#
 # The pipeline runs only on request. The hosted agents are shared: keep `jobs` small.
 #   az pipelines run --name macos-net-probe --branch <branch> --parameters jobs=1
 
@@ -53,14 +56,18 @@ jobs:
             echo "interface=$IFACE gateway=$GW"
             ifconfig "$IFACE"
             scutil --dns | grep -E 'nameserver|resolver #' | head -8
+            echo "DHCP lease:"
+            ipconfig getpacket "$IFACE"
             echo "egress, as Cloudflare sees it:"
             curl -sS -m 10 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|colo|loc)='
           } 2>&1 | tee "$OUT/environment.txt"
 
           # One file per minute; the probe deletes the minutes without a failure.
           sudo tcpdump -i "$IFACE" -s 96 -G 60 -w "$OUT/pcap/%H%M%S.pcap" >/dev/null 2>&1 &
+          # Whole packets, kept for the whole run: they are few.
+          sudo tcpdump -i "$IFACE" -s 0 -U -w "$OUT/dhcp-arp.pcap" 'arp or udp port 67 or udp port 68' >/dev/null 2>&1 &
 
-          python3 - "${{ parameters.minutes }}" "${{ parameters.loadPauseSeconds }}" "$OUT" "$GW" <<'PY'
+          python3 - "${{ parameters.minutes }}" "${{ parameters.loadPauseSeconds }}" "$OUT" "$GW" "$IFACE" <<'PY'
           import glob
           import os
           import socket
@@ -72,7 +79,7 @@ jobs:
           import threading
           import time
 
-          MINUTES, LOAD_PAUSE, OUT, GW = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
+          MINUTES, LOAD_PAUSE, OUT, GW, IFACE = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
           END = time.time() + MINUTES * 60
           CLOUDFLARE = ("1.1.1.1", "1.0.0.1")
           REPO = "https://github.com/questdb/questdb"
@@ -141,6 +148,12 @@ jobs:
           def ping(host):
               rc = subprocess.run(["ping", "-c", "1", host], capture_output=True, timeout=2).returncode
               return rc == 0, "rc=%d" % rc
+
+
+          def guest_addr():
+              """Fails while the interface has no IPv4 address, as after a DHCP lease that nobody renewed."""
+              p = subprocess.run(["ipconfig", "getifaddr", IFACE], capture_output=True, text=True, timeout=2)
+              return p.returncode == 0, p.stdout.strip() or "no address"
 
 
           def dns_system(name=None):
@@ -288,7 +301,7 @@ jobs:
                   if seen and seen[-1] > last_dump + 60:
                       last_dump = time.time()
                       with open(os.path.join(OUT, "state-%s.txt" % now()[:8].replace(":", "")), "w") as f:
-                          subprocess.run("netstat -rn -f inet; arp -an; ifconfig; scutil --dns", shell=True, stdout=f,
+                          subprocess.run("netstat -rn -f inet; arp -an; ifconfig; scutil --dns; ipconfig getpacket " + IFACE, shell=True, stdout=f,
                                          stderr=subprocess.STDOUT, timeout=30)
                   for pcap in glob.glob(os.path.join(OUT, "pcap", "*.pcap")):
                       written = os.stat(pcap).st_mtime
@@ -300,6 +313,7 @@ jobs:
           github = socket.gethostbyname("github.com")
           print("%s probing for %g minutes, gateway %s, github.com at %s" % (now(), MINUTES, GW, github), flush=True)
           probes = [
+              (every, "guest_addr", 2, guest_addr),
               (every, "ping_cf", 1, ping, CLOUDFLARE[0]),
               (every, "dns_sys_hit", 2, dns_system, "github.com"),
               (every, "dns_sys_miss", 2, dns_system),
@@ -331,6 +345,12 @@ jobs:
               print("##vso[task.complete result=SucceededWithIssues;]")
           PY
 
+          {
+            echo "at the end:"
+            ifconfig "$IFACE" | grep -w inet
+            ipconfig getpacket "$IFACE"
+            curl -sS -m 10 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|colo|loc)='
+          } 2>&1 | tee -a "$OUT/environment.txt"
           sudo pkill tcpdump
           sudo chmod -R a+rX "$OUT"
           ls -la "$OUT" "$OUT/pcap"
