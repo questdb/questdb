@@ -103,6 +103,27 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         preparedWindow = -1;
     }
 
+    // Reopens the native cursor of the prepared window with another base stability, as when the
+    // frame that covers its window is decoded in full and then for selected rows. The decoded
+    // base still backs the window, so it is not decoded again.
+    private void reopenWindow(int window, boolean baseStable, long trackerAddress) {
+        try {
+            decoder.prepareWindow(
+                    window,
+                    projectionPlan.pairs(),
+                    projectionPlan.primaryColumnCount(),
+                    baseViewLease.viewAddress(),
+                    baseViewLease.viewCount(),
+                    baseStable,
+                    trackerAddress
+            );
+            preparedBaseStable = baseStable;
+        } catch (Throwable th) {
+            releaseWindow();
+            throw th;
+        }
+    }
+
     /**
      * The Parquet base lease of the prepared window if it lends a VARCHAR column as slices
      * and the frame it was prepared for may borrow from it, or {@code null}.
@@ -154,8 +175,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         final long trackerAddress = targetBuffers.memoryTrackerAddr();
         if (preparedWindow == window
                 && preparedPlanRevision == projectionPlan.revision()
-                && preparedTrackerAddress == trackerAddress
-                && preparedBaseStable == baseStable) {
+                && preparedTrackerAddress == trackerAddress) {
+            if (preparedBaseStable != baseStable) {
+                reopenWindow(window, baseStable, trackerAddress);
+            }
             return;
         }
 
