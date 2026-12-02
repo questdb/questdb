@@ -546,6 +546,19 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
                             1\t10
                             """);
 
+            // Erroring CHAR numeric widening in < returns NULL_ROW_ERROR on the first evaluateOnNullRecord()
+            // pass and skips hasNullOnNullRowOperand() (1 parse, not 2).
+            execute("CREATE TABLE ac (id INT, ch CHAR)");
+            execute("INSERT INTO ac VALUES (1, '1')");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final long parsesBefore = compiler.getNullProbeFunctionParsesForTesting();
+                Misc.free(compiler.compile(
+                        "SELECT ac.id, b.k FROM ac RIGHT JOIN b ON ac.id = b.id WHERE coalesce(ac.ch, ac.ch) < 9",
+                        sqlExecutionContext
+                ).getRecordCursorFactory());
+                Assert.assertEquals(1, compiler.getNullProbeFunctionParsesForTesting() - parsesBefore);
+            }
+
             // Non-rejecting 3-arg BETWEEN skips operand probe after NULL_ROW_TRUE (1 parse for BETWEEN + 2 for 1+0/2000+0).
             final String nonRejectBetween = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
                     + " WHERE coalesce(a.x, 1000) BETWEEN (1 + 0) AND (2000 + 0)";

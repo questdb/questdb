@@ -25,7 +25,10 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -208,6 +211,146 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     assertScanFilteredCount(joins + "NOT " + column + " AND tb.k < 1", 0, true);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testCharNumericWideningInequality() throws Exception {
+        // CHAR '\0' throws ImplicitCastException when implicitly widened to a numeric type in < or >.
+        // Strict inequalities with CHAR operands (or eager other operands that widen CHAR) must not
+        // bypass evaluateOnNullRecord() to downgrade RIGHT/FULL joins or copy filters onto the scan.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, ch CHAR, s VARCHAR)");
+            execute("INSERT INTO a VALUES (1, '1', '1'), (2, '5', '5')");
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3)");
+
+            final String[] throwingQueries = {
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < 9",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch > 0",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE 9 > a.ch",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE coalesce(a.ch, a.ch) < 9",
+                    "SELECT a.id, a.s, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s::char < 9",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < 9L",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < 9.5",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < 9::byte",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.id < a.ch",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.id + 1) < a.ch",
+                    "SELECT a.id, a.s, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.id < a.s::char",
+                    "SELECT a.id, a.ch, b.id FROM a FULL JOIN b ON a.id = b.id WHERE a.ch < 9",
+                    "SELECT a.id, a.ch, b.id FROM a FULL JOIN b ON a.id = b.id WHERE coalesce(a.ch, a.ch) < 9"
+            };
+            for (String sql : throwingQueries) {
+                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException for: " + sql);
+                } catch (ImplicitCastException expected) {
+                    // expected on NULL-extended '\0' row
+                }
+            }
+
+            // INT bind variable on CHAR < $1 must keep RIGHT JOIN and throw ImplicitCastException
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 9);
+            for (String sql : new String[]{
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < $1",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE coalesce(a.ch, a.ch) < $1",
+                    "SELECT a.id, a.s, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s::char < $1"
+            }) {
+                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException for: " + sql);
+                } catch (ImplicitCastException expected) {
+                    // expected
+                }
+            }
+
+            // Quoted inconvertible constant and CHAR bind variables on INT < ... must also fail
+            // even when a is empty
+            execute("CREATE TABLE a_empty (id INT)");
+            try (
+                    RecordCursorFactory factory = select("SELECT a_empty.id, b.id FROM a_empty RIGHT JOIN b ON a_empty.id = b.id WHERE a_empty.id < 'notanint'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                while (cursor.hasNext()) {
+                    // force evaluation
+                }
+                Assert.fail("Expected ImplicitCastException for a_empty.id < 'notanint'");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'x');
+            for (String sql : new String[]{
+                    "SELECT a_empty.id, b.id FROM a_empty RIGHT JOIN b ON a_empty.id = b.id WHERE a_empty.id < $1",
+                    "SELECT a_empty.id, b.id FROM a_empty RIGHT JOIN b ON a_empty.id = b.id WHERE (a_empty.id + 1) < $1"
+            }) {
+                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException for CHAR bind: " + sql);
+                } catch (ImplicitCastException expected) {
+                    // expected
+                }
+            }
+
+            // Valid CHAR-vs-CHAR inequality still delegates to evaluateOnNullRecord() and optimizes
+            assertQuery("SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < '9' ORDER BY a.id")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light", "filter: ch<'9'")
+                    .returns("""
+                            id\tch\tid1
+                            1\t1\t1
+                            2\t5\t2
+                            """);
+
+            // Converse: all b rows match digit rows of a while an unmatched a row holds ch IS NULL ('\0').
+            // Because ch < 9 is not copied onto a's scan, the unmatched '\0' row never reaches the filter.
+            execute("DROP TABLE a");
+            execute("DROP TABLE b");
+            execute("CREATE TABLE a (id INT, ch CHAR, s VARCHAR)");
+            execute("INSERT INTO a VALUES (1, '1', '1'), (2, '5', '5'), (99, NULL, NULL)");
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO b VALUES (1), (2)");
+
+            final String twoRows = """
+                    id\tch\tid1
+                    1\t1\t1
+                    2\t5\t2
+                    """;
+            for (String sql : new String[]{
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < 9 ORDER BY a.id",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE coalesce(a.ch, a.ch) < 9 ORDER BY a.id"
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Right Outer Join Light")
+                        .returns(twoRows);
+            }
+            for (String sql : new String[]{
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.id < a.ch ORDER BY a.id",
+                    "SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.id + 1) < a.ch ORDER BY a.id"
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Right Outer Join Light")
+                        .returns("""
+                                id\tch\tid1
+                                2\t5\t2
+                                """);
+            }
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 9);
+            assertQuery("SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < $1 ORDER BY a.id")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Right Outer Join Light", "Conditional Filter")
+                    .returns(twoRows);
         });
     }
 
@@ -1695,7 +1838,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertTypeCases(column, "CHAR", "'a'",
                 typeCase("x = 'a'", true, false),
                 typeCase("x != 'a'", false, true),
-                typeCase("x > $1", true, false, s -> s.setChar(0, '0'))
+                typeCase("x < 'z'", true, false),
+                // CHAR '\0' throws ImplicitCastException when widened to numeric (e.g. INT bind): runtime-guarded
+                new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setChar(0, '0'))
         );
         for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
             assertTypeCases(column, timestampType, "'2024-01-05T01:00:00.000000Z'",

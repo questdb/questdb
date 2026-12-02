@@ -24,10 +24,14 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -84,6 +88,82 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             id\ttid\trid
             2\t11\t101
             """;
+
+    // Strict inequalities that widen CHAR to numeric (or widen an unmatched other-side column through a
+    // throwing conversion) fail with ImplicitCastException on NULL-extended rows and must not reduce
+    // RIGHT or FULL joins to INNER joins. Valid CHAR-vs-CHAR inequalities still reduce.
+    @Test
+    public void testCharNumericWideningAndThrowingCrossTableInequality() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT, ch CHAR, s VARCHAR)");
+            execute("INSERT INTO o VALUES (1, 'x', 'abc')");
+            execute("CREATE TABLE a (id INT, k INT, ch CHAR, s VARCHAR)");
+            execute("INSERT INTO a VALUES (1, 1, '1', '1')");
+            execute("CREATE TABLE b (id INT, ch CHAR, s VARCHAR)");
+            execute("INSERT INTO b VALUES (1, '1', '10'), (2, 'x', 'abc')");
+
+            final String[] throwingQueries = {
+                    "SELECT o.k, j.aid, j.ch, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.ch, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.ch < 9"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.ch, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.ch, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE coalesce(a.ch, a.ch) < 9"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.s, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.s, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.s::char < 9"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.ch, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.ch, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < a.ch"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < b.ch"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < coalesce(b.ch, b.ch)"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < b.s::char"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < b.s"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < o.ch"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.id < o.s"
+                            + ") j",
+                    "SELECT o.k, j.aid, j.ch, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.ch, b.id bid FROM a FULL JOIN b ON a.id = b.id AND a.k = o.k WHERE a.ch < 9 AND b.ch < 9"
+                            + ") j"
+            };
+            for (String sql : throwingQueries) {
+                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException for: " + sql);
+                } catch (ImplicitCastException expected) {
+                    // expected on NULL-extended row
+                }
+            }
+
+            // Valid CHAR-vs-CHAR inequality still reduces LATERAL RIGHT JOIN to INNER JOIN
+            assertQuery(
+                    "SELECT o.k, j.aid, j.ch, j.bid FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.id aid, a.ch, b.id bid FROM a RIGHT JOIN b ON a.id = b.id AND a.k = o.k WHERE a.ch < '9'"
+                            + ") j"
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining(OUTER_JOINS)
+                    .returns("""
+                            k\taid\tch\tbid
+                            1\t1\t1\t1
+                            """);
+        });
+    }
 
     // A column that trades does not have proves nothing, and the body fails on it as written.
     @Test

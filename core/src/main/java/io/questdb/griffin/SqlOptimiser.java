@@ -50,6 +50,8 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDateStyleCursorFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDefaultTransactionReadOnlyCursorFactory;
@@ -222,8 +224,11 @@ public class SqlOptimiser implements Mutable {
     // Capacity of nullRejectionStateByNode, see clearNullRejectionStateByNode()
     private static final int NULL_REJECTION_STATE_MAP_CAPACITY = 16;
     private static final int NULL_REJECTION_UNCHECKED = 0;
-    // 3-state outcome of evaluateOnNullRecord() / evaluateOnNullRow(): FALSE rejects the NULL row,
-    // TRUE keeps it (so hasNullOnNullRowOperand() cannot overturn it), UNKNOWN could not evaluate.
+    // 4-state outcome of evaluateOnNullRecord() / evaluateOnNullRow(): FALSE rejects the NULL row,
+    // TRUE keeps it, ERROR failed to parse/evaluate or returned non-boolean on the NULL row (neither TRUE
+    // nor ERROR may be overturned by hasNullOnNullRowOperand()), UNKNOWN could not evaluate the whole
+    // conjunct (bind variable, runtime constant, or column outside columnTypes).
+    private static final int NULL_ROW_ERROR = 3;
     private static final int NULL_ROW_FALSE = 2;
     private static final int NULL_ROW_TRUE = 1;
     private static final int NULL_ROW_UNKNOWN = 0;
@@ -1541,6 +1546,15 @@ public class SqlOptimiser implements Mutable {
                 || joinType == IQueryModel.JOIN_CROSS_FULL;
     }
 
+    static boolean isNumericWideningThrowTarget(int columnType) {
+        final short tag = ColumnType.tagOf(columnType);
+        return tag == ColumnType.INT
+                || tag == ColumnType.LONG
+                || tag == ColumnType.FLOAT
+                || tag == ColumnType.DOUBLE
+                || ColumnType.isDecimal(columnType);
+    }
+
     private static boolean isOrderedByDesignatedTimestamp(IQueryModel model) {
         return model.getTimestamp() != null
                 && model.getOrderBy().size() == 1
@@ -1612,6 +1626,44 @@ public class SqlOptimiser implements Mutable {
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token).getColumnType() == ColumnType.SYMBOL;
     }
 
+    // True when node is a CHAR bind variable, whose '\0' or non-digit value throws ImplicitCastException
+    // when widened to a numeric type in < or >.
+    static boolean isCharBindVariable(ExpressionNode node, @Nullable SqlExecutionContext sqlExecutionContext) {
+        if (node == null || node.type != BIND_VARIABLE || sqlExecutionContext == null) {
+            return false;
+        }
+        final Function bind = SqlUtil.getBindVariableFunction(sqlExecutionContext.getBindVariableService(), node.token);
+        return bind != null && ColumnType.isChar(bind.getType());
+    }
+
+    // True when node is a cast (`cast(x as T)` or `x::T`) whose target type can throw
+    // ImplicitCastException when widened in < or > against colType.
+    static boolean isThrowingCastTarget(ExpressionNode node, int colType) {
+        if (node.paramCount == 2 && node.rhs != null && node.type == FUNCTION && isCastKeyword(node.token)) {
+            final int targetType = ColumnType.typeOf(node.rhs.token);
+            if (targetType > ColumnType.UNDEFINED) {
+                return colType <= ColumnType.UNDEFINED
+                        ? ColumnType.isChar(targetType)
+                        : isThrowingCrossTableInequalityOtherType(colType, targetType);
+            }
+        }
+        return false;
+    }
+
+    // True when comparing a bare nullable column of colType with a column of otherType (from another
+    // table, so not NULL on colType's NULL row) via < or > can widen otherType through a throwing
+    // conversion: CHAR -> numeric (throws on '\0' and non-digits) or STRING/VARCHAR/SYMBOL ->
+    // numeric/temporal (throws on inconvertible values).
+    static boolean isThrowingCrossTableInequalityOtherType(int colType, int otherType) {
+        if (ColumnType.isChar(otherType)) {
+            return true;
+        }
+        return ColumnType.isSymbolOrStringOrVarchar(otherType)
+                && (isNumericWideningThrowTarget(colType)
+                || ColumnType.isTimestamp(colType)
+                || ColumnType.tagOf(colType) == ColumnType.DATE);
+    }
+
     /**
      * Checks if the token is a time function that returns the current time.
      * These functions cannot be pushed through dateadd transformations because
@@ -1649,11 +1701,13 @@ public class SqlOptimiser implements Mutable {
         return joinsRequiringTimestamp[joinType] && joinType != IQueryModel.JOIN_SPLICE;
     }
 
-    // BOOLEAN, BYTE and SHORT have no NULL: a RIGHT or FULL join puts false or 0 in the rows that
-    // it NULL-extends, which compare as any other value
+    // BOOLEAN, BYTE, SHORT and CHAR have no dedicated NULL sentinel (ColumnType.isNoNullSentinelFixedType):
+    // a RIGHT or FULL join puts false, 0, or '\0' in the rows that it NULL-extends. BOOLEAN, BYTE and SHORT
+    // compare as ordinary values; CHAR's '\0' throws ImplicitCastException when implicitly widened to a
+    // numeric type in < or >. None of them may take the bare-column null-rejection fast path without
+    // evaluateOnNullRecord().
     static boolean isTypeWithoutNull(int columnType) {
-        final short tag = ColumnType.tagOf(columnType);
-        return tag == ColumnType.BOOLEAN || tag == ColumnType.BYTE || tag == ColumnType.SHORT;
+        return ColumnType.isNoNullSentinelFixedType(columnType);
     }
 
     /**
@@ -3048,7 +3102,7 @@ public class SqlOptimiser implements Mutable {
         if (nullRejectionStateByNode.size() > 0) {
             cachedState = nullRejectionStateByNode.get(node);
         }
-        if (cachedState == NULL_REJECTION_UNCHECKED && hasNullRejectingOperand(tableModel, node)) {
+        if (cachedState == NULL_REJECTION_UNCHECKED && hasNullRejectingOperand(tableModel, node, sqlExecutionContext)) {
             cachedState = NULL_REJECTION_REJECTING_CHEAP;
         }
         if (cachedState != NULL_REJECTION_UNCHECKED) {
@@ -5047,7 +5101,7 @@ public class SqlOptimiser implements Mutable {
                 }
                 continue;
             }
-            collectNullRejectionCandidates(parent, node);
+            collectNullRejectionCandidates(parent, node, sqlExecutionContext);
             for (int i = 0, n = nullRejectionCandidateModels.size(); i < n; i++) {
                 final int modelIndex = nullRejectionCandidateModels.getQuick(i);
                 final int joinType = joinModels.getQuick(modelIndex).getJoinType();
@@ -5069,8 +5123,14 @@ public class SqlOptimiser implements Mutable {
     }
 
     // Adds the model of the operand to the candidates of collectNullRejectionCandidates() when the
-    // operand is a bare column whose type has NULL
-    private void collectNullRejectingOperand(IQueryModel parent, ExpressionNode operand) throws SqlException {
+    // operand is a bare column whose type has NULL and the other operand (for < or >) cannot widen
+    // through a throwing conversion on a non-NULL row of another table.
+    private void collectNullRejectingOperand(
+            IQueryModel parent,
+            ExpressionNode operand,
+            @Nullable ExpressionNode other,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
         if (operand.type != LITERAL) {
             return;
         }
@@ -5082,10 +5142,16 @@ public class SqlOptimiser implements Mutable {
                 operand.position,
                 false
         );
-        if (isNullableColumn(parent.getJoinModels().getQuick(modelIndex), operand)) {
-            nullRejectionCandidateModels.add(modelIndex);
-            nullRejectionCandidateStates.add(NULL_REJECTION_REJECTING_CHEAP);
+        final IQueryModel operandModel = parent.getJoinModels().getQuick(modelIndex);
+        final int colType = getQueryColumnType(operandModel, getModelColumn(operandModel, operand.token));
+        if (colType < 0 || isTypeWithoutNull(colType)) {
+            return;
         }
+        if (other != null && hasThrowingCrossTableInequalityOther(parent, other, colType, sqlExecutionContext)) {
+            return;
+        }
+        nullRejectionCandidateModels.add(modelIndex);
+        nullRejectionCandidateStates.add(NULL_REJECTION_REJECTING_CHEAP);
     }
 
     // Collects into nullRejectionCandidateModels the models whose NULL row the conjunct may reject. A
@@ -5100,7 +5166,7 @@ public class SqlOptimiser implements Mutable {
     // model: isNullRejectingColumnPredicate() reads every operand as a column of the one model that it is
     // given. A conjunct that names an invalid column has no candidate, and processJoinConditions() reports
     // the column.
-    private void collectNullRejectionCandidates(IQueryModel parent, ExpressionNode node) {
+    private void collectNullRejectionCandidates(IQueryModel parent, ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
         nullRejectionCandidateModels.clear();
         nullRejectionCandidateStates.clear();
         try {
@@ -5111,17 +5177,17 @@ public class SqlOptimiser implements Mutable {
             if (tempIntHashSet.size() == 1) {
                 final int modelIndex = tempIntHashSet.get(0);
                 nullRejectionCandidateModels.add(modelIndex);
-                nullRejectionCandidateStates.add(hasNullRejectingOperand(parent.getJoinModels().getQuick(modelIndex), node)
+                nullRejectionCandidateStates.add(hasNullRejectingOperand(parent.getJoinModels().getQuick(modelIndex), node, sqlExecutionContext)
                         ? NULL_REJECTION_REJECTING_CHEAP
                         : NULL_REJECTION_UNCHECKED);
             } else if (tempIntHashSet.size() > 1) {
                 if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
-                    collectNullRejectingOperand(parent, node.lhs);
-                    collectNullRejectingOperand(parent, node.rhs);
+                    collectNullRejectingOperand(parent, node.lhs, node.rhs, sqlExecutionContext);
+                    collectNullRejectingOperand(parent, node.rhs, node.lhs, sqlExecutionContext);
                 } else if (SqlKeywords.isBetweenKeyword(node.token)) {
                     // the parser gives BETWEEN its value and both bounds
                     assert node.type == SET_OPERATION && node.paramCount == 3;
-                    collectNullRejectingOperand(parent, node.args.getLast());
+                    collectNullRejectingOperand(parent, node.args.getLast(), null, sqlExecutionContext);
                 }
             }
         } catch (SqlException ignored) {
@@ -5136,7 +5202,7 @@ public class SqlOptimiser implements Mutable {
     // record where each conjunct filters: after the INNER join that it belongs to, or after every join for
     // WHERE. Only an INNER or CROSS join after an outer join can imply a key that addFilterOrEmitJoin turns
     // into a filter, so a level without one collects nothing.
-    private void collectNullRejectionConjuncts(IQueryModel parent, ExpressionNode where) {
+    private void collectNullRejectionConjuncts(IQueryModel parent, ExpressionNode where, SqlExecutionContext sqlExecutionContext) {
         nullRejectionConjunctNodes.clear();
         nullRejectionConjunctModels.clear();
         nullRejectionConjunctPositions.clear();
@@ -5158,11 +5224,11 @@ public class SqlOptimiser implements Mutable {
         if (!hasInnerJoinAfterOuterJoin && !(hasNullingJoinAfterOuterJoin && where != null)) {
             return;
         }
-        collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE);
+        collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE, sqlExecutionContext);
         for (int i = 1, n = joinModels.size(); i < n; i++) {
             final IQueryModel joinModel = joinModels.getQuick(i);
             if (joinModel.getJoinType() == IQueryModel.JOIN_INNER) {
-                collectNullRejectionConjuncts(parent, joinModel.getJoinCriteria(), i);
+                collectNullRejectionConjuncts(parent, joinModel.getJoinCriteria(), i, sqlExecutionContext);
             }
         }
     }
@@ -5201,7 +5267,12 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private void collectNullRejectionConjuncts(IQueryModel parent, ExpressionNode filter, int position) {
+    private void collectNullRejectionConjuncts(
+            IQueryModel parent,
+            ExpressionNode filter,
+            int position,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         if (filter == null) {
             return;
         }
@@ -5218,7 +5289,7 @@ public class SqlOptimiser implements Mutable {
                 }
                 continue;
             }
-            collectNullRejectionCandidates(parent, node);
+            collectNullRejectionCandidates(parent, node, sqlExecutionContext);
             for (int i = 0, n = nullRejectionCandidateModels.size(); i < n; i++) {
                 nullRejectionConjunctNodes.add(node);
                 nullRejectionConjunctModels.add(nullRejectionCandidateModels.getQuick(i));
@@ -8940,13 +9011,19 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
-    // Returns true when the conjunct, which reads only columns of the table, is < or > with a bare column of
-    // the table on one side, or BETWEEN with a bare column of the table as its value, and the column type
-    // has NULL: a NULL operand makes the conjunct false whatever the other operands hold. The rules of
+    // Returns true when the conjunct, which reads only columns of the table, is < or > with a bare nullable
+    // column of the table on one side and a safe non-throwing other operand (see isNullableColumnWithSafeOther),
+    // or BETWEEN with a bare nullable column of the table as its value: a NULL operand makes the conjunct false
+    // without risking an ImplicitCastException from eager evaluation of the other operand. The rules of
     // isNullRejectingColumnPredicate() that need no function parse.
-    private boolean hasNullRejectingOperand(IQueryModel tableModel, ExpressionNode node) {
+    private boolean hasNullRejectingOperand(
+            IQueryModel tableModel,
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
-            return isNullableColumn(tableModel, node.lhs) || isNullableColumn(tableModel, node.rhs);
+            return isNullableColumnWithSafeOther(tableModel, node.lhs, node.rhs, sqlExecutionContext)
+                    || isNullableColumnWithSafeOther(tableModel, node.rhs, node.lhs, sqlExecutionContext);
         }
         // a BOOLEAN column named "between" is a LITERAL
         if (node.type == SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
@@ -8958,23 +9035,103 @@ public class SqlOptimiser implements Mutable {
     }
 
     // Returns true when the conjunct is < or > with an operand, or BETWEEN with a value, that is NULL on the
-    // NULL row, see isNullOnNullRow(): < > and BETWEEN are false for a NULL operand, whatever the other
-    // operands hold, bind variables included. It extends the rule of hasNullRejectingOperand() from a bare
-    // column to an expression of the columns of the NULL row, such as a.x + a.y > $1, at the cost of a
-    // function parse.
+    // NULL row, see isNullOnNullRow(): < > and BETWEEN are false for a NULL operand when the other operand
+    // cannot widen CHAR or a throwing bind/cast into an ImplicitCastException. It extends the rule of
+    // hasNullRejectingOperand() from a bare column to an expression of the columns of the NULL row, such as
+    // a.x + a.y > $1, at the cost of a function parse.
     private boolean hasNullOnNullRowOperand(
             ExpressionNode node,
             NullRowColumnTypes columnTypes,
             SqlExecutionContext sqlExecutionContext
     ) {
         if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
-            return isNullOnNullRow(node.lhs, columnTypes, sqlExecutionContext)
-                    || isNullOnNullRow(node.rhs, columnTypes, sqlExecutionContext);
+            return (isNullOnNullRow(node.lhs, columnTypes, sqlExecutionContext)
+                    && !hasCharOtherOperand(node.rhs, columnTypes, sqlExecutionContext))
+                    || (isNullOnNullRow(node.rhs, columnTypes, sqlExecutionContext)
+                    && !hasCharOtherOperand(node.lhs, columnTypes, sqlExecutionContext));
         }
         if (node.type == SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
             // the parser gives BETWEEN its value and both bounds
             assert node.paramCount == 3;
             return isNullOnNullRow(node.args.getLast(), columnTypes, sqlExecutionContext);
+        }
+        return false;
+    }
+
+    // Walks the opposite operand of a multi-table < or > in collectNullRejectingOperand(). Returns true
+    // when the expression references a column, cast target, or CHAR bind variable whose type can throw
+    // ImplicitCastException when widened against colType on a non-NULL row of another table.
+    private boolean hasThrowingCrossTableInequalityOther(
+            IQueryModel parent,
+            ExpressionNode node,
+            int colType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == LITERAL) {
+            final int otherModelIndex = validateColumnAndGetModelIndex(
+                    parent,
+                    null,
+                    node.token,
+                    Chars.indexOfLastUnquoted(node.token, '.'),
+                    node.position,
+                    false
+            );
+            final IQueryModel otherModel = parent.getJoinModels().getQuick(otherModelIndex);
+            final int otherType = getQueryColumnType(otherModel, getModelColumn(otherModel, node.token));
+            return otherType >= 0 && isThrowingCrossTableInequalityOtherType(colType, otherType);
+        }
+        if (node.type == BIND_VARIABLE) {
+            return isCharBindVariable(node, sqlExecutionContext);
+        }
+        if (node.paramCount == 2 && node.rhs != null && node.type == FUNCTION && isCastKeyword(node.token)) {
+            return isThrowingCastTarget(node, colType)
+                    || hasThrowingCrossTableInequalityOther(parent, node.lhs, colType, sqlExecutionContext);
+        }
+        if (node.paramCount < 3) {
+            return hasThrowingCrossTableInequalityOther(parent, node.lhs, colType, sqlExecutionContext)
+                    || hasThrowingCrossTableInequalityOther(parent, node.rhs, colType, sqlExecutionContext);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasThrowingCrossTableInequalityOther(parent, node.args.getQuick(i), colType, sqlExecutionContext)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Walks the opposite operand of < or > in hasNullOnNullRowOperand(). Returns true when it contains
+    // a CHAR bind variable, a cast to CHAR, or a CHAR column in columnTypes that can throw
+    // ImplicitCastException when widened to a numeric type.
+    private boolean hasCharOtherOperand(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == BIND_VARIABLE) {
+            return isCharBindVariable(node, sqlExecutionContext);
+        }
+        if (node.type == LITERAL) {
+            final int otherType = columnTypes.getColumnType(node);
+            return otherType >= 0 && ColumnType.isChar(otherType);
+        }
+        if (node.paramCount == 2 && node.rhs != null && node.type == FUNCTION && isCastKeyword(node.token)) {
+            return isThrowingCastTarget(node, ColumnType.UNDEFINED)
+                    || hasCharOtherOperand(node.lhs, columnTypes, sqlExecutionContext);
+        }
+        if (node.paramCount < 3) {
+            return hasCharOtherOperand(node.lhs, columnTypes, sqlExecutionContext)
+                    || hasCharOtherOperand(node.rhs, columnTypes, sqlExecutionContext);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasCharOtherOperand(node.args.getQuick(i), columnTypes, sqlExecutionContext)) {
+                return true;
+            }
         }
         return false;
     }
@@ -9979,12 +10136,15 @@ public class SqlOptimiser implements Mutable {
             return false;
         }
         assert nullProbeColumnTypes.size() > 0;
+        if (node.type == LITERAL && isTypeWithoutNull(nullProbeColumnTypes.getQuick(0))) {
+            return false;
+        }
         final ExpressionNode probe = expressionNodePool.next().of(OPERATION, "!=", 0, node.position);
         probe.paramCount = 2;
         probe.lhs = ExpressionNode.deepClone(expressionNodePool, node);
         probe.rhs = expressionNodePool.next().of(CONSTANT, "null", 0, node.position);
         renameNullProbeLiterals(probe.lhs);
-        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext) == NULL_ROW_FALSE;
+        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext, true) == NULL_ROW_FALSE;
     }
 
     // Returns true when a conjunct from collectNullRejectionConjuncts() filters after the join at position
@@ -10040,6 +10200,36 @@ public class SqlOptimiser implements Mutable {
         return columnType >= 0 && !isTypeWithoutNull(columnType);
     }
 
+    // Returns true when col is a bare nullable column of tableModel and other cannot widen CHAR (or a
+    // quoted string / throwing bind variable against a numeric/temporal column) to throw
+    // ImplicitCastException on the NULL row; compound expressions (such as a.s::char) delegate to
+    // evaluateOnNullRecord().
+    private boolean isNullableColumnWithSafeOther(
+            IQueryModel tableModel,
+            ExpressionNode col,
+            ExpressionNode other,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (col == null || col.type != LITERAL || other == null) {
+            return false;
+        }
+        final int colType = getQueryColumnType(tableModel, getModelColumn(tableModel, col.token));
+        if (colType < 0 || isTypeWithoutNull(colType)) {
+            return false;
+        }
+        if (other.type == CONSTANT) {
+            return !(Chars.isQuoted(other.token) && isNumericWideningThrowTarget(colType));
+        }
+        if (other.type == BIND_VARIABLE) {
+            return !isCharBindVariable(other, sqlExecutionContext);
+        }
+        if (other.type == LITERAL) {
+            final int otherType = getQueryColumnType(tableModel, getModelColumn(tableModel, other.token));
+            return otherType >= 0 && !ColumnType.isChar(otherType);
+        }
+        return false;
+    }
+
     /**
      * Returns true for a join whose result depends on which master rows arrive NULL-extended: INNER
      * and CROSS drop or multiply them, RIGHT and FULL OUTER drop the unmatched ones. Such a join
@@ -10085,7 +10275,7 @@ public class SqlOptimiser implements Mutable {
             ExpressionNode node,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return hasNullRejectingOperand(tableModel, node)
+        return hasNullRejectingOperand(tableModel, node, sqlExecutionContext)
                 || isNullRejectingPredicate(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext);
     }
 
@@ -12209,7 +12399,7 @@ public class SqlOptimiser implements Mutable {
                 // (model order) cannot see that reorder, so analyseEquals defers single-table WHERE
                 // predicates to assignFilters when this is set
                 precomputeHasNonEquiNullingJoin(model);
-                collectNullRejectionConjuncts(model, where);
+                collectNullRejectionConjuncts(model, where, sqlExecutionContext);
                 nullRejectionContext = sqlExecutionContext;
                 try {
                     processJoinConditions(model, where, false, model, -1);
@@ -21262,15 +21452,25 @@ public class SqlOptimiser implements Mutable {
     // Evaluates the predicate, whose columns are the probe columns of the metadata, on the NULL record of
     // their types, which an outer join puts in the rows that it NULL-extends. Returns NULL_ROW_FALSE when
     // the predicate is false there (recording whether it is expensive for a DIRECT scan filter in
-    // lastNullProbeExpensive), NULL_ROW_TRUE
-    // when it is true there, or NULL_ROW_UNKNOWN when parsing or evaluation fails or yields non-boolean.
-    // Evaluating the predicate keeps the NULL semantics of each type: a BOOLEAN, BYTE or SHORT column holds
-    // false or 0, and a constant such as 'NaN' or NULL::int may read as NULL.
+    // lastNullProbeExpensive), NULL_ROW_TRUE when it is true there, or NULL_ROW_ERROR when parsing or
+    // evaluation fails or yields non-boolean. Evaluating the predicate keeps the NULL semantics of each
+    // type: BOOLEAN, BYTE and SHORT hold false or 0, CHAR holds '\0' (which throws on numeric widening),
+    // and constants such as 'NaN' or NULL::int may read as NULL.
     private int evaluateOnNullRecord(
             FunctionParser functionParser,
             ExpressionNode predicate,
             GenericRecordMetadata metadata,
             SqlExecutionContext sqlExecutionContext
+    ) {
+        return evaluateOnNullRecord(functionParser, predicate, metadata, sqlExecutionContext, false);
+    }
+
+    private int evaluateOnNullRecord(
+            FunctionParser functionParser,
+            ExpressionNode predicate,
+            GenericRecordMetadata metadata,
+            SqlExecutionContext sqlExecutionContext,
+            boolean rejectCharOperand
     ) {
         Function function = null;
         Record nullRecord = null;
@@ -21279,7 +21479,20 @@ public class SqlOptimiser implements Mutable {
             nullProbeFunctionParses++;
             function = functionParser.parseFunction(predicate, metadata, sqlExecutionContext);
             if (!ColumnType.isBoolean(function.getType())) {
-                return NULL_ROW_UNKNOWN;
+                return NULL_ROW_ERROR;
+            }
+            if (rejectCharOperand) {
+                // Probe is `operand != null`. EqStrCharFunctionFactory swaps null to LHS and the CHAR
+                // operand to RHS (or folds to a UnaryFunction), so inspect both sides and UnaryFunction.
+                if (function instanceof BinaryFunction bf
+                        && (ColumnType.isChar(bf.getLeft().getType())
+                        || ColumnType.isChar(bf.getRight().getType()))) {
+                    return NULL_ROW_ERROR;
+                }
+                if (function instanceof UnaryFunction uf
+                        && ColumnType.isChar(uf.getArg().getType())) {
+                    return NULL_ROW_ERROR;
+                }
             }
             // some functions, such as IN on a SYMBOL column, read their state from init()
             function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
@@ -21289,7 +21502,7 @@ public class SqlOptimiser implements Mutable {
             }
             return NULL_ROW_TRUE;
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
-            return NULL_ROW_UNKNOWN;
+            return NULL_ROW_ERROR;
         } finally {
             Misc.free(function);
             Misc.freeIfCloseable(nullRecord);

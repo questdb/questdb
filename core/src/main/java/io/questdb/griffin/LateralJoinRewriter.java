@@ -24,6 +24,7 @@
 
 package io.questdb.griffin;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.QueryColumn;
@@ -156,6 +157,11 @@ class LateralJoinRewriter implements Mutable {
     private final ObjList<ExpressionNode> outerCols;
     // the outer-ref join that decorrelate() creates for each lateral join, as opposed to its copies
     private final ObjList<IQueryModel> mainOuterRefJoins = new ObjList<>();
+    // Active enclosing lateral scopes during Pass 1b (reduceNullRejectedOuterJoins()), indexed by
+    // lateralDepth - 1, so isSafeInequalityOtherOperand() / isThrowingOtherOutside() can resolve outer
+    // column types without treating CHAR or VARCHAR outer columns as safe against numeric columns.
+    private final IntList outerReductionJoinIndexes = new IntList();
+    private final ObjList<IQueryModel> outerReductionModels = new ObjList<>();
     // the join models of the sub-queries of wrapWithOuterRefCopy()
     private final ObjList<IQueryModel> outerRefCopyWrappers = new ObjList<>();
     // the layers that rename the columns of the sub-query of a copy of an outer-ref join, see cloneOuterRef()
@@ -290,6 +296,8 @@ class LateralJoinRewriter implements Mutable {
         liftCarrierSources.clear();
         liftedOuterRefAliases.clear();
         mainOuterRefJoins.clear();
+        outerReductionJoinIndexes.clear();
+        outerReductionModels.clear();
         outerRefCopyWrappers.clear();
         outerRefRenamingLayers.clear();
         outerRefTagCols.clear();
@@ -316,6 +324,8 @@ class LateralJoinRewriter implements Mutable {
 
     public void rewrite(IQueryModel model, SqlExecutionContext sqlExecutionContext) throws SqlException {
         mainOuterRefJoins.clear();
+        outerReductionJoinIndexes.clear();
+        outerReductionModels.clear();
         outerRefCopyWrappers.clear();
         perSideOuterRefJoins.clear();
         tagSourceOuterRefJoins.clear();
@@ -640,6 +650,10 @@ class LateralJoinRewriter implements Mutable {
         if (node.type != ExpressionNode.LITERAL || node.lateralDepth != 0) {
             return -1;
         }
+        return getTableColumnTypeUncheckedDepth(layer, node, lo, hi);
+    }
+
+    private static int getTableColumnTypeUncheckedDepth(IQueryModel layer, ExpressionNode node, int lo, int hi) {
         final CharSequence token = node.token;
         final int dot = Chars.indexOfLastUnquoted(token, '.');
         if (dot < 1) {
@@ -4217,8 +4231,17 @@ class LateralJoinRewriter implements Mutable {
     ) {
         if (node.type == ExpressionNode.OPERATION && node.paramCount == 2
                 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
-            if (isNullableColumn(layer, node.lhs, lo, hi) || isNullableColumn(layer, node.rhs, lo, hi)) {
+            final int lhsType = getTableColumnType(layer, node.lhs, lo, hi);
+            final int rhsType = getTableColumnType(layer, node.rhs, lo, hi);
+            if ((lhsType >= 0 && !isTypeWithoutNull(lhsType)
+                    && isSafeInequalityOtherOperand(layer, node.rhs, lhsType, sqlExecutionContext))
+                    || (rhsType >= 0 && !isTypeWithoutNull(rhsType)
+                    && isSafeInequalityOtherOperand(layer, node.lhs, rhsType, sqlExecutionContext))) {
                 return true;
+            }
+            if (isThrowingOtherOutside(layer, node.lhs, rhsType, lo, hi, sqlExecutionContext)
+                    || isThrowingOtherOutside(layer, node.rhs, lhsType, lo, hi, sqlExecutionContext)) {
+                return false;
             }
         } else if (node.type == ExpressionNode.SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
             // the parser gives BETWEEN its value and both bounds
@@ -4228,6 +4251,124 @@ class LateralJoinRewriter implements Mutable {
             }
         }
         return optimiser.isNullRejectingPredicate(node, layerNullRowColumnTypes.of(layer, lo, hi), sqlExecutionContext);
+    }
+
+    private int getOuterColumnType(ExpressionNode node) {
+        final int depth = node.lateralDepth;
+        if (depth <= 0 || depth > outerReductionModels.size()) {
+            return -1;
+        }
+        final IQueryModel outer = outerReductionModels.getQuick(depth - 1);
+        final int outerHi = outerReductionJoinIndexes.getQuick(depth - 1) - 1;
+        return getTableColumnTypeUncheckedDepth(outer, node, 0, outerHi);
+    }
+
+    // True when node references any column outside [lo, hi] (another table of layer or a correlated
+    // outer column), which causes evaluateOnNullRow() to return NULL_ROW_UNKNOWN and fall back to
+    // hasNullOnNullRowOperand().
+    private boolean hasOutsideLiteral(IQueryModel layer, ExpressionNode node, int lo, int hi) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.LITERAL) {
+            return node.lateralDepth != 0 || getTableColumnType(layer, node, lo, hi) < 0;
+        }
+        if (node.paramCount == 2 && node.rhs != null
+                && node.type == ExpressionNode.FUNCTION && SqlKeywords.isCastKeyword(node.token)) {
+            return hasOutsideLiteral(layer, node.lhs, lo, hi);
+        }
+        if (node.paramCount < 3) {
+            return hasOutsideLiteral(layer, node.lhs, lo, hi) || hasOutsideLiteral(layer, node.rhs, lo, hi);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasOutsideLiteral(layer, node.args.getQuick(i), lo, hi)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasThrowingOtherExpr(
+            IQueryModel layer,
+            ExpressionNode node,
+            int sideType,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.LITERAL) {
+            final int otherType = node.lateralDepth != 0
+                    ? getOuterColumnType(node)
+                    : getTableColumnType(layer, node, 0, layer.getJoinModels().size() - 1);
+            if (otherType >= 0) {
+                return sideType < 0
+                        ? ColumnType.isChar(otherType)
+                        : isThrowingCrossTableInequalityOtherType(sideType, otherType);
+            }
+            return false;
+        }
+        if (node.type == ExpressionNode.BIND_VARIABLE) {
+            return isCharBindVariable(node, sqlExecutionContext);
+        }
+        if (node.paramCount == 2 && node.rhs != null
+                && node.type == ExpressionNode.FUNCTION && SqlKeywords.isCastKeyword(node.token)) {
+            return isThrowingCastTarget(node, sideType)
+                    || hasThrowingOtherExpr(layer, node.lhs, sideType, sqlExecutionContext);
+        }
+        if (node.paramCount < 3) {
+            return hasThrowingOtherExpr(layer, node.lhs, sideType, sqlExecutionContext)
+                    || hasThrowingOtherExpr(layer, node.rhs, sideType, sqlExecutionContext);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasThrowingOtherExpr(layer, node.args.getQuick(i), sideType, sqlExecutionContext)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // True when other (the opposite operand of < or > against a bare nullable column of colType) cannot
+    // widen through a throwing conversion on a NULL row of [lo, hi]; compound expressions delegate to
+    // optimiser.isNullRejectingPredicate().
+    private boolean isSafeInequalityOtherOperand(
+            IQueryModel layer,
+            ExpressionNode other,
+            int colType,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (other == null) {
+            return false;
+        }
+        if (other.type == ExpressionNode.CONSTANT) {
+            return !(Chars.isQuoted(other.token) && isNumericWideningThrowTarget(colType));
+        }
+        if (other.type == ExpressionNode.BIND_VARIABLE) {
+            return !isCharBindVariable(other, sqlExecutionContext);
+        }
+        if (other.type == ExpressionNode.LITERAL) {
+            final int otherType = other.lateralDepth != 0
+                    ? getOuterColumnType(other)
+                    : getTableColumnType(layer, other, 0, layer.getJoinModels().size() - 1);
+            return otherType >= 0 && !isThrowingCrossTableInequalityOtherType(colType, otherType);
+        }
+        return false;
+    }
+
+    // True when other references a column outside [lo, hi] (so evaluateOnNullRow() will return
+    // NULL_ROW_UNKNOWN) and contains a column, cast target, or bind variable that can throw
+    // ImplicitCastException when widened in < or > against sideType, preventing
+    // hasNullOnNullRowOperand() from overturning it via the [lo, hi] side alone.
+    private boolean isThrowingOtherOutside(
+            IQueryModel layer,
+            ExpressionNode other,
+            int sideType,
+            int lo,
+            int hi,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        return hasOutsideLiteral(layer, other, lo, hi)
+                && hasThrowingOtherExpr(layer, other, sideType, sqlExecutionContext);
     }
 
     private boolean isOuterRefCopyWrapper(IQueryModel joinModel) {
@@ -5780,10 +5921,17 @@ class LateralJoinRewriter implements Mutable {
             final IQueryModel nested = joinModel.getNestedModel();
             if (isLateralJoin(joinModel.getJoinType())) {
                 final int depth = lateralDepth + 1;
-                if (!hasTimestampDependentModel(nested)) {
-                    reduceBodyOuterJoins(nested, depth, sqlExecutionContext);
+                outerReductionModels.add(model);
+                outerReductionJoinIndexes.add(i);
+                try {
+                    if (!hasTimestampDependentModel(nested)) {
+                        reduceBodyOuterJoins(nested, depth, sqlExecutionContext);
+                    }
+                    reduceNullRejectedOuterJoins(nested, depth, sqlExecutionContext);
+                } finally {
+                    outerReductionModels.setPos(outerReductionModels.size() - 1);
+                    outerReductionJoinIndexes.setPos(outerReductionJoinIndexes.size() - 1);
                 }
-                reduceNullRejectedOuterJoins(nested, depth, sqlExecutionContext);
             } else {
                 reduceNullRejectedOuterJoins(nested, lateralDepth, sqlExecutionContext);
             }
