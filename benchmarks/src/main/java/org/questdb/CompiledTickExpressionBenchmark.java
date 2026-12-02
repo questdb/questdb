@@ -77,8 +77,7 @@ import java.util.concurrent.TimeUnit;
  * interval limit makes the list parse as its bind variable on each evaluation, in the overflow
  * shapes, where earlier elements hold them, where another fixed date keeps its slots apart, or fail,
  * or, in a lenient evaluation, fall back to the IR.
- * {@link #compile} compiles and validates the expression, as SQL does for each statement and each
- * worker of a parallel filter.
+ * {@link #compile} compiles and validates the expression, as SQL does once per statement.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
@@ -154,8 +153,7 @@ public class CompiledTickExpressionBenchmark {
     }
 
     /**
-     * Compiles the expression and validates it at "now", as SQL does for each statement, and for each
-     * worker of a parallel filter.
+     * Compiles the expression and validates it at "now", as SQL does once per statement.
      */
     @Benchmark
     public int compile() {
