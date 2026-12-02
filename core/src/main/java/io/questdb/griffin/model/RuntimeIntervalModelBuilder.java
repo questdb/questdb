@@ -284,23 +284,17 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(intervalFunction);
-            return;
-        }
-
-        try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            // the lo of the entry carries the position of the function, for its parse errors
-            IntervalUtils.encodeInterval(functionPosition, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-        }
+    /**
+     * Intersects the intervals of the value of a function into the model as the query runs.
+     *
+     * @param isExpiryPolicy whether the function belongs to an EXPIRE ROWS policy of a table, see
+     *                       {@link io.questdb.griffin.engine.functions.ExpiryPolicyFunction}: a value of
+     *                       the policy that does not parse acts as null, see
+     *                       {@link RuntimeIntervalModel}. Window EXPIRE ROWS self-subqueries reach this
+     *                       method through positive {@code ts IN <expr>} filters.
+     */
+    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        addRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy, IntervalOperation.INTERSECT_INTERVALS);
     }
 
     public void intersectRuntimeTimestamp(Function function, int functionPosition) {
@@ -684,31 +678,13 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     /**
      * Subtracts the intervals of the value of a function from the model as the query runs.
      *
-     * @param isExpiryPolicy whether the function is part of the EXPIRE ROWS policy of a table, see
+     * @param isExpiryPolicy whether the function belongs to an EXPIRE ROWS policy of a table, see
      *                       {@link io.questdb.griffin.engine.functions.ExpiryPolicyFunction}: a value of
      *                       the policy that does not parse acts as null, see
-     *                       {@link RuntimeIntervalModel}. Only this method takes it, as a read applies a
-     *                       policy as the NOT of its keep-filter, so the interval scan only ever
-     *                       subtracts the values of a policy.
+     *                       {@link RuntimeIntervalModel}.
      */
     public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(intervalFunction);
-            return;
-        }
-
-        try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            // the lo of the entry carries the position of the function, for its parse errors, and the
-            // hi whether the function belongs to an EXPIRE ROWS policy
-            IntervalUtils.encodeInterval(functionPosition, isExpiryPolicy ? 1L : 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-        }
+        addRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy, IntervalOperation.SUBTRACT_INTERVALS);
     }
 
     /**
@@ -859,6 +835,31 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         dynamicRangeList.add(function);
         if (isCursor) {
             cursorFunctionPositions.add(functionPosition);
+        }
+    }
+
+    private void addRuntimeIntervals(
+            Function intervalFunction,
+            int functionPosition,
+            boolean isExpiryPolicy,
+            short operation
+    ) {
+        if (isEmptySet()) {
+            // the model is already an empty set, but this builder owns the incoming function
+            Misc.free(intervalFunction);
+            return;
+        }
+
+        try {
+            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
+            reserveEncodedIntervals(1, isCursor ? 1 : 0);
+            // the lo of the entry carries the position of the function, for its parse errors, and the
+            // hi whether the function belongs to an EXPIRE ROWS policy
+            IntervalUtils.encodeInterval(functionPosition, isExpiryPolicy ? 1L : 0L, operation, staticIntervals);
+            addDynamicFunction(intervalFunction, functionPosition, isCursor);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
         }
     }
 

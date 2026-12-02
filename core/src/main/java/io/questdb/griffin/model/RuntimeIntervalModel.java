@@ -553,6 +553,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
      * is the only answer that NOT IN agrees with in every plan, since a row filter computes NOT IN
      * as the negation of IN. A value of an EXPIRE ROWS policy evaluates that way in every context:
      * the hi of its entry is 1, see
+     * {@link RuntimeIntervalModelBuilder#intersectRuntimeIntervals(Function, int, boolean)} and
      * {@link RuntimeIntervalModelBuilder#subtractRuntimeIntervals(Function, int, boolean)}.
      */
     private boolean parseStrInterval(

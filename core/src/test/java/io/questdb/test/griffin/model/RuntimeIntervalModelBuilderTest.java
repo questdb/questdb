@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.model.IntervalOperation;
@@ -932,7 +933,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(1, f.closeCount);
 
         f = new CloseCountingFunction();
-        builder.intersectRuntimeIntervals(f, 0);
+        builder.intersectRuntimeIntervals(f, 0, false);
         Assert.assertEquals(1, f.closeCount);
 
         f = new CloseCountingFunction();
@@ -1068,6 +1069,110 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         builder.setBetweenBoundary(1_000_000L);
         builder.freeAndClear();
         Assert.assertEquals(1, lo.closeCount);
+    }
+
+    @Test
+    public void testIntersectRuntimeIntervalsExpiryPolicy() throws Exception {
+        final long now0800 = MicrosFormatUtils.parseTimestamp("2024-01-02T08:00:00.000000Z");
+        final long now1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        final long lo0930 = MicrosFormatUtils.parseTimestamp("2024-01-02T09:30:00.000000Z");
+        assertMemoryLeak(() -> {
+            final String[][] invalidCases = {
+                    {"$today + 570m..$now", "Invalid date range: start is after end"},
+                    {"not a tick 2024", "Invalid date: not a tick 2024"},
+                    {"[$today - 1024d..$today]T09:00", "Date range expansion produces too many intervals (max 1024)"}
+            };
+            try {
+                for (String[] c : invalidCases) {
+                    final String expr = c[0];
+                    final String expectedError = c[1];
+
+                    // With isExpiryPolicy = true, reversed/unparseable/over-cap evaluate to empty.
+                    setCurrentMicros(now0800);
+                    sqlExecutionContext.initNow();
+                    final IntrinsicModel policyModel = new IntrinsicModel();
+                    policyModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                    policyModel.intersectRuntimeIntervals(new RuntimeStrFunction(expr), 77, true);
+                    try (RuntimeIntrinsicIntervalModel built = policyModel.buildIntervalModel()) {
+                        Assert.assertEquals(expr, 0, built.calculateIntervals(sqlExecutionContext).size());
+                    }
+                    policyModel.clear();
+
+                    // With isExpiryPolicy = false, the same expressions fail at functionPosition.
+                    final IntrinsicModel readerModel = new IntrinsicModel();
+                    readerModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                    readerModel.intersectRuntimeIntervals(new RuntimeStrFunction(expr), 77, false);
+                    try (RuntimeIntrinsicIntervalModel built = readerModel.buildIntervalModel()) {
+                        try {
+                            built.calculateIntervals(sqlExecutionContext);
+                            Assert.fail("expected failure for: " + expr);
+                        } catch (SqlException e) {
+                            TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                            Assert.assertEquals(expr, 77, e.getPosition());
+                        }
+                    }
+                    readerModel.clear();
+                }
+
+                // A valid range with isExpiryPolicy = true still intersects to exact bounds, and
+                // re-evaluation of the same model at 08:00 yields empty.
+                final IntrinsicModel cachedModel = new IntrinsicModel();
+                cachedModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                cachedModel.intersectRuntimeIntervals(new RuntimeStrFunction("$today + 570m..$now"), 77, true);
+                try (RuntimeIntrinsicIntervalModel built = cachedModel.buildIntervalModel()) {
+                    setCurrentMicros(now1200);
+                    sqlExecutionContext.initNow();
+                    LongList intervals = built.calculateIntervals(sqlExecutionContext);
+                    Assert.assertEquals(2, intervals.size());
+                    Assert.assertEquals(lo0930, intervals.getQuick(0));
+                    Assert.assertEquals(now1200, intervals.getQuick(1));
+
+                    setCurrentMicros(now0800);
+                    sqlExecutionContext.initNow();
+                    Assert.assertEquals(0, built.calculateIntervals(sqlExecutionContext).size());
+                }
+                cachedModel.clear();
+
+                // Multi-conjunct: reversed dynamic policy interval followed by static or subtract
+                // interval keeps the accumulated result empty.
+                setCurrentMicros(now0800);
+                sqlExecutionContext.initNow();
+                final IntrinsicModel multiModel = new IntrinsicModel();
+                multiModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                multiModel.intersectRuntimeIntervals(new RuntimeStrFunction("$today + 570m..$now"), 77, true);
+                multiModel.intersectIntervals("2024-01-02", 0, "2024-01-02".length(), 90, true);
+                multiModel.subtractRuntimeIntervals(new RuntimeStrFunction("not a tick 2024"), 100, true);
+                try (RuntimeIntrinsicIntervalModel built = multiModel.buildIntervalModel()) {
+                    Assert.assertEquals(0, built.calculateIntervals(sqlExecutionContext).size());
+                }
+                multiModel.clear();
+
+                // Intersecting into an already-empty IntrinsicModel frees the function and keeps FALSE.
+                final IntrinsicModel emptyModel = new IntrinsicModel();
+                emptyModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                emptyModel.intersectEmpty();
+                final CloseCountingFunction closedFn = new CloseCountingFunction();
+                emptyModel.intersectRuntimeIntervals(closedFn, 55, true);
+                Assert.assertEquals(1, closedFn.closeCount);
+                Assert.assertEquals(IntrinsicModel.FALSE, emptyModel.intrinsicValue);
+                emptyModel.clear();
+
+                // Allocation failure frees the incoming function and leaves the builder clean.
+                final ReservationFailingBuilder failing = newFailingBuilder();
+                final CloseCountingCursorFunction cursorFn = new CloseCountingCursorFunction();
+                failing.failNextReservation = true;
+                try {
+                    failing.intersectRuntimeIntervals(cursorFn, 55, true);
+                    Assert.fail("injected reservation failure expected");
+                } catch (RuntimeException e) {
+                    Assert.assertSame(failing.reservationFailure, e);
+                }
+                Assert.assertEquals(1, cursorFn.closeCount);
+                Assert.assertFalse(failing.hasIntervalFilters());
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test
@@ -1504,6 +1609,29 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private static class CursorPositionsExposingBuilder extends RuntimeIntervalModelBuilder {
         IntList cursorFunctionPositionsCopy() {
             return copyCursorFunctionPositions();
+        }
+    }
+
+    private static class RuntimeStrFunction extends StrFunction {
+        private final String value;
+
+        private RuntimeStrFunction(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public CharSequence getStrA(Record rec) {
+            return value;
+        }
+
+        @Override
+        public CharSequence getStrB(Record rec) {
+            return value;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return true;
         }
     }
 

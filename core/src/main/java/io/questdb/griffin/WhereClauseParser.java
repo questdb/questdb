@@ -1318,7 +1318,7 @@ public final class WhereClauseParser implements Mutable {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
-                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 } else {
                                     model.subtractRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 }
@@ -1347,7 +1347,7 @@ public final class WhereClauseParser implements Mutable {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
-                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 } else {
                                     model.subtractRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 }

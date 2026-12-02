@@ -747,6 +747,173 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowPolicySelfSubqueryComputedValues() throws Exception {
+        // A window EXPIRE ROWS policy may contain a self-subquery with a positive runtime-constant
+        // string `ts IN <expr>`. Unlike scalar policies (rewritten as NOT (...), which subtract),
+        // that subquery intersects runtime intervals and must still preserve isExpiryPolicy so
+        // reversed ranges, unparseable values and over-cap expansions act as empty/null on every
+        // read and EXPLAIN while the reader's own predicates still fail.
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 1_024);
+        final int jitMode = sqlExecutionContext.getJitMode();
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        final long now0800 = MicrosFormatUtils.parseTimestamp("2024-01-02T08:00:00.000000Z");
+        final String allRows = "v\n1\n2\n3\n4\n5\n";
+        final String activeRows = "v\n3\n4\n5\n";
+        assertMemoryLeak(() -> {
+            setCurrentMicros(now0800);
+            execute("CREATE TABLE wsub_base (k SYMBOL, v INT, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO wsub_base VALUES
+                    ('a', 1, '2024-01-01T12:00:00.000000Z'),
+                    ('a', 2, '2024-01-02T10:00:00.000000Z'),
+                    ('a', 3, '2024-01-02T13:00:00.000000Z'),
+                    ('b', 4, '2024-01-01T12:00:00.000000Z'),
+                    ('b', 5, '2024-01-02T01:00:00.000000Z')
+                    """);
+            execute("CREATE MATERIALIZED VIEW wsub_mv AS (SELECT * FROM wsub_base)");
+            drainWalAndMatViewQueues();
+
+            final String reversedConcat = "concat('$today + 570m..$now', left(to_str(now(), 'yyyy'), 0))";
+            final String reversedCase = "CASE WHEN day_of_week(now()) < 6 THEN '$today + 570m..$now' ELSE '$today + 600m..$now' END";
+            final String unparseableConcat = "concat('not a tick ', to_str(now(), 'yyyy'))";
+            final String overCapConcat = "concat('[$today - 1024d..$today]T09:00', left(to_str(now(), 'yyyy'), 0))";
+
+            // Policies whose self-subquery range is reversed at 08:00 (keeps all 5 rows) and
+            // matches ('a', 2) at 12:00 (expires 'a' rows below max 3, leaving 3, 4, 5).
+            final String[] timeDependentPolicies = {
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + reversedCase + ")",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + reversedConcat + ")",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + reversedConcat + "::VARCHAR)",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts::" + timestampType.getTypeName() + " IN " + reversedConcat + ")",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN interval(dateadd('h', -3, now()), now()))",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE NOT (ts NOT IN " + reversedConcat + "))",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + reversedConcat + " AND ts IN '2024-01-02')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN '2024-01-02' AND ts IN " + reversedConcat + ")",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM (WITH c AS (SELECT k FROM wsub_mv WHERE ts IN " + reversedConcat + ") SELECT k FROM c))"
+            };
+
+            try {
+                for (String policy : timeDependentPolicies) {
+                    setCurrentMicros(now0800);
+                    execute("ALTER MATERIALIZED VIEW wsub_mv SET EXPIRE ROWS WHEN " + policy);
+                    drainWalAndMatViewQueues();
+
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        for (boolean isParallel : new boolean[]{true, false}) {
+                            sqlExecutionContext.setParallelFilterEnabled(isParallel);
+
+                            setCurrentMicros(now0800);
+                            assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns(allRows);
+                            assertQuery("SELECT count() FROM wsub_mv")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns("count\n5\n");
+                            assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+
+                            setCurrentMicros(NOW_1200);
+                            assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns(activeRows);
+                            assertQuery("SELECT count() FROM wsub_mv")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns("count\n3\n");
+                            assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                        }
+                    }
+                }
+
+                // Cached factory re-executed across the range start in both directions.
+                setCurrentMicros(now0800);
+                execute("ALTER MATERIALIZED VIEW wsub_mv SET EXPIRE ROWS WHEN " + timeDependentPolicies[0]);
+                drainWalAndMatViewQueues();
+                for (long[] clocks : new long[][]{{NOW_1200, now0800}, {now0800, NOW_1200}}) {
+                    setCurrentMicros(clocks[0]);
+                    try (RecordCursorFactory factory = select("SELECT v FROM wsub_mv ORDER BY v")) {
+                        final QueryAssertion assertion = new QueryAssertion(engine, factory).withContext(sqlExecutionContext);
+                        setCurrentMicros(clocks[1]);
+                        assertion.returns(clocks[1] == now0800 ? allRows : activeRows);
+                        setCurrentMicros(clocks[0]);
+                        assertion.returns(clocks[0] == now0800 ? allRows : activeRows);
+                    }
+                }
+
+                // Scalar self-subquery: at 08:00 max(v) is NULL -> coalesce 0 -> keeps all 5 rows;
+                // at 12:00 max(v) in 09:30..12:00 is 2 -> expires only v = 1 (leaving 2, 3, 4, 5).
+                setCurrentMicros(now0800);
+                execute("ALTER MATERIALIZED VIEW wsub_mv SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND v < (SELECT coalesce(max(v), 0) FROM wsub_mv WHERE ts IN " + reversedConcat + ")");
+                drainWalAndMatViewQueues();
+                assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(allRows);
+                assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                setCurrentMicros(NOW_1200);
+                assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("v\n2\n3\n4\n5\n");
+
+                // Unparseable and over-cap computed values act as null/empty on every read and EXPLAIN.
+                final String[] alwaysEmptyPolicies = {
+                        "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + unparseableConcat + ")",
+                        "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM wsub_mv WHERE ts IN " + overCapConcat + ")"
+                };
+                for (String policy : alwaysEmptyPolicies) {
+                    setCurrentMicros(NOW_1200);
+                    execute("ALTER MATERIALIZED VIEW wsub_mv SET EXPIRE ROWS WHEN " + policy);
+                    drainWalAndMatViewQueues();
+                    assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(allRows);
+                    assertQuery("SELECT count() FROM wsub_mv")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("count\n5\n");
+                    assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                }
+
+                // The reader's own computed TICK predicates over the same policied view still fail.
+                setCurrentMicros(now0800);
+                final String readerReversed = "SELECT v FROM wsub_mv WHERE ts IN " + reversedConcat;
+                assertReadFails(readerReversed, RANGE_ORDER_ERROR, readerReversed.indexOf("concat"));
+
+                setCurrentMicros(NOW_1200);
+                final String readerUnparseable = "SELECT v FROM wsub_mv WHERE ts IN " + unparseableConcat;
+                assertReadFails(readerUnparseable, "Invalid date: not a tick 2024", readerUnparseable.indexOf("concat"));
+
+                final String readerOverCap = "SELECT v FROM wsub_mv WHERE ts IN " + overCapConcat;
+                assertReadFails(readerOverCap, "Date range expansion produces too many intervals (max 1024)", readerOverCap.indexOf("concat"));
+
+                // The view keeps reading cleanly after failed reader queries.
+                assertQuery("SELECT v FROM wsub_mv ORDER BY v")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(allRows);
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+            }
+        });
+    }
+
     private static void assertPlanContains(String sql, String expected) throws SqlException {
         final StringSink plan = new StringSink();
         TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + sql, plan);
