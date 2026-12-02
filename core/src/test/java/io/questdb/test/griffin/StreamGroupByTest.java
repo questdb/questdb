@@ -1379,14 +1379,14 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     public boolean onGet(Record rec, int count) {
                         final long x = rec.getLong(1);
                         if (isFailing.get() && x == 3L * frameRows + 1) {
-                            throw CairoException.nonCritical().put("frame 3 failed");
+                            throw CairoException.critical(0).put("frame 3 failed");
                         }
                         if (isFailing.get() && x == frameRows + 1) {
                             while (!isFirstErrorRecorded.get()) {
                                 Os.pause();
                             }
                             isSecondFrameFailed.set(true);
-                            throw CairoException.nonCritical().put("frame 1 failed");
+                            throw CairoException.critical(0).put("frame 1 failed");
                         }
                         return true;
                     }
@@ -1411,6 +1411,94 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }, configuration, LOG));
         } finally {
             PageFrameSequence.setReducerErrorHookForTesting(null);
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
+    }
+
+    @Test
+    public void testPerFrameErrorPastLimitDoesNotFailQuery() throws Exception {
+        // A per-frame non-critical error in a prefetched later frame (frame 3) must not fail a LIMIT satisfied by
+        // frame 0, even when frame 3 fails before the owner collects frame 0. When a larger LIMIT reaches frame 1,
+        // which also fails after frame 3, the query deterministically reports frame 1's error in frame order.
+        Assume.assumeTrue(parallel && workers > 1 && frameRows > 1);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Integer.MAX_VALUE);
+        final AtomicBoolean isFrame3Failing = new AtomicBoolean();
+        final AtomicBoolean isFrame1Failing = new AtomicBoolean();
+        final AtomicBoolean isFrame3Failed = new AtomicBoolean();
+        final AtomicBoolean isFrame1Failed = new AtomicBoolean();
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+            if (taskIndex == 0) {
+                while (isFrame3Failing.get() && !isFrame3Failed.get()) {
+                    Os.pause();
+                }
+                while (isFrame1Failing.get() && !isFrame1Failed.get()) {
+                    Os.pause();
+                }
+            }
+        });
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(workers, WorkerPoolMode.LEGACY), (engine, compiler, context) -> {
+                final int frame0Limit = frameRows - 1;
+                final String expectedFrame0 = createHeldFrameTable(engine, compiler, context, " AND x <= " + frame0Limit);
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        final long x = rec.getLong(1);
+                        if (isFrame3Failing.get() && x == 3L * frameRows + 1) {
+                            isFrame3Failed.set(true);
+                            throw CairoException.nonCritical().put("frame 3 failed");
+                        }
+                        if (isFrame1Failing.get() && x == frameRows + 1) {
+                            while (!isFrame3Failed.get()) {
+                                Os.pause();
+                            }
+                            isFrame1Failed.set(true);
+                            throw CairoException.nonCritical().put("frame 1 failed");
+                        }
+                        return true;
+                    }
+                });
+                try {
+                    // Case 1: frame 3 fails before the owner collects frame 0; LIMIT within frame 0 succeeds and rewinds cleanly.
+                    try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame0Limit, context).getRecordCursorFactory()) {
+                        isFrame3Failing.set(true);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            final StringSink sink = new StringSink();
+                            for (int i = 0; i < 3; i++) {
+                                isFrame3Failed.set(false);
+                                sink.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                                Assert.assertEquals(expectedFrame0, sortedLines(sink));
+                                Assert.assertTrue(isFrame3Failed.get());
+                                cursor.toTop();
+                            }
+                        } finally {
+                            isFrame3Failing.set(false);
+                        }
+                    }
+
+                    // Case 2: frame 3 fails first, then frame 1 fails; a LIMIT reaching frame 1 reports frame 1's error.
+                    final int frame1Limit = 2 * frameRows - 1;
+                    try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame1Limit, context).getRecordCursorFactory()) {
+                        isFrame3Failed.set(false);
+                        isFrame1Failed.set(false);
+                        isFrame3Failing.set(true);
+                        isFrame1Failing.set(true);
+                        try {
+                            read(factory, context);
+                            Assert.fail("expected frame 1 error");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "frame 1 failed");
+                        } finally {
+                            isFrame3Failing.set(false);
+                            isFrame1Failing.set(false);
+                        }
+                    }
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }, configuration, LOG));
+        } finally {
             PageFrameSequence.setReducedCheckHookForTesting(null);
         }
     }
@@ -1684,6 +1772,48 @@ public class StreamGroupByTest extends AbstractCairoTest {
         // worker threads.
         for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
             run(mode, (engine, compiler, context) -> assertDoubleSumsRepeat(engine, compiler, context, mode));
+        }
+    }
+
+    @Test
+    public void testRewindAndRerunFilteredParquetKeepDoubleSums() throws Exception {
+        // Filtered Parquet frames flip between late materialization (PageFrameFilteredMemoryRecord) and eager
+        // materialization (PageFrameMemoryRecord) as per-worker SelectivityStats warm up. Both paths must use the
+        // same batch summation so toTop() and reruns return bit-identical DOUBLE sums.
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            run(mode, (engine, compiler, context) -> {
+                engine.execute("DROP TABLE IF EXISTS t", context);
+                engine.execute(
+                        "CREATE TABLE t AS (" +
+                                "SELECT x id, rnd_double() d, timestamp_sequence('2024-01-01', 30_000_000) ts " +
+                                "FROM long_sequence(720)" +
+                                ") TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                for (String sql : new String[]{
+                        "SELECT ts, sum(d), avg(d) FROM t WHERE id IS NOT NULL SAMPLE BY 15m ALIGN TO CALENDAR",
+                        "SELECT ts, sum(d), avg(d) FROM t WHERE id IS NOT NULL SAMPLE BY 15m ALIGN TO CALENDAR ORDER BY ts DESC",
+                        "SELECT ts, ksum(d), nsum(d) FROM t WHERE id IS NOT NULL SAMPLE BY 15m ALIGN TO CALENDAR",
+                        "SELECT 0.9::DECIMAL(4, 1) k, sum(d) s, ts FROM t WHERE id IS NOT NULL SAMPLE BY 15m ALIGN TO CALENDAR"
+                }) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        assertStream(factory, true);
+                        final StringSink firstPass = new StringSink();
+                        final StringSink pass = new StringSink();
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), firstPass, true, false);
+                            final String expected = firstPass.toString();
+                            for (int i = 0; i < 10; i++) {
+                                cursor.toTop();
+                                pass.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), pass, true, false);
+                                Assert.assertEquals(mode + " pass " + i + ": " + sql, expected, pass.toString());
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 
