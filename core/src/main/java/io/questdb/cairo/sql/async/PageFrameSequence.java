@@ -244,6 +244,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         stagedTasksSkippedHookForTesting = hook;
     }
 
+    @Override
     public void await() {
         LOG.debug()
                 .$("awaiting completion [shard=").$(shard)
@@ -713,16 +714,35 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 executionContext.registerPageFrameSequence(this);
                 registeredContext = executionContext;
             }
+            registerExecutionResources(executionContext);
         } catch (TableReferenceOutOfDateException e) {
+            unregisterExecutionResources();
+            if (registeredContext != null) {
+                registeredContext.unregisterPageFrameSequence(this);
+                registeredContext = null;
+            }
             frameCursor = Misc.freeIfCloseable(frameCursor);
             throw e;
         } catch (Throwable th) {
             // Log the OG exception as the below frame cursor close call may throw.
             LOG.error().$("could not initialize page frame sequence [error=").$(th).I$();
+            unregisterExecutionResources();
+            if (registeredContext != null) {
+                registeredContext.unregisterPageFrameSequence(this);
+                registeredContext = null;
+            }
             frameCursor = Misc.free(frameCursor);
             throw th;
         }
         return this;
+    }
+
+    @Override
+    public void onExecutionResourcesDrain() {
+        if (registeredContext != null) {
+            registeredContext.unregisterPageFrameSequence(this);
+            registeredContext = null;
+        }
     }
 
     /**
@@ -751,6 +771,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert taskCount == 0 || reduceFinishedCounter.get() == dispatchStartTaskIndex;
         assert isNoTaskStaged();
+        unregisterExecutionResources();
         if (registeredContext != null) {
             registeredContext.unregisterPageFrameSequence(this);
             registeredContext = null;

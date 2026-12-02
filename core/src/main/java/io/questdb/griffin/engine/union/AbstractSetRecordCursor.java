@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.union;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -38,9 +39,14 @@ public abstract class AbstractSetRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        this.cursorA = Misc.free(this.cursorA);
-        this.cursorB = Misc.free(this.cursorB);
+        final RecordCursor a = this.cursorA;
+        this.cursorA = null;
+        final RecordCursor b = this.cursorB;
+        this.cursorB = null;
         this.circuitBreaker = null;
+        Throwable failure = Misc.freeBestEffort(null, a);
+        failure = Misc.freeBestEffort(failure, b);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

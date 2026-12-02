@@ -394,23 +394,22 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Throwable cleanupFailure = null;
-                try {
-                    masterCursor = Misc.free(masterCursor);
-                    slaveCursor = Misc.free(slaveCursor);
-                    mapCursor = Misc.free(mapCursor);
-                    Misc.free(dataMap);
-                    Misc.clearObjList(groupByFunctions);
-                    Misc.free(groupByAllocator);
-                    if (asOfJoinMap != null) {
-                        asOfJoinMap.close();
-                    }
-                    Misc.free(slaveTimeFrameHelper);
-                    Misc.free(symbolTranslatingRecord);
-                    Misc.free(horizonIterator);
-                } catch (Throwable th) {
-                    cleanupFailure = th;
-                }
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                final MapRecordCursor map = mapCursor;
+                mapCursor = null;
+                Throwable cleanupFailure = Misc.freeBestEffort(null, master);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, map);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, dataMap);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, groupByAllocator);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, asOfJoinMap);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameHelper);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, symbolTranslatingRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, horizonIterator);
                 if (isSlaveFilterInitialized) {
                     isSlaveFilterInitialized = false;
                     cleanupFailure = HorizonJoinSlaveState.cursorClosed(cleanupFailure, slaveFilter);

@@ -319,20 +319,17 @@ public class MultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordC
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Throwable cleanupFailure = null;
-                try {
-                    masterCursor = Misc.free(masterCursor);
-                    // freeObjList nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
-                    Misc.freeObjList(slaveCursors);
-                    Misc.clearObjList(groupByFunctions);
-                    Misc.free(groupByAllocator);
-                    Misc.freeObjListAndKeepObjects(asOfJoinMaps);
-                    Misc.freeObjListAndKeepObjects(timeFrameHelpers);
-                    Misc.freeObjListAndKeepObjects(symbolTranslatingRecords);
-                    Misc.free(horizonIterator);
-                } catch (Throwable th) {
-                    cleanupFailure = th;
-                }
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                Throwable cleanupFailure = Misc.freeBestEffort(null, master);
+                // freeObjListBestEffort nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveCursors);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, groupByAllocator);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, asOfJoinMaps);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, timeFrameHelpers);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, symbolTranslatingRecords);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, horizonIterator);
                 final int count = initializedSlaveFilterCount;
                 initializedSlaveFilterCount = 0;
                 for (int s = 0; s < count; s++) {

@@ -194,6 +194,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (frameSequence != null) {
                     LOG.debug()
@@ -215,18 +216,21 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     // Clears the atom, which releases the time frame cursors bound to the states below.
                     frameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free the shared resources only after the workers have finished.
-                Misc.freeObjList(slaveFrameCursors);
-                Misc.freeObjListAndKeepObjects(slaveTimeFrameStates);
-                Misc.free(tailSlots);
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveFrameCursors);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, slaveTimeFrameStates);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, tailSlots);
                 // The records cache symbol tables and array buffers. close() ends in clear(), so
                 // they stay reusable when the factory reopens this cursor.
-                Misc.free(masterRecord);
-                Misc.free(matchRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, masterRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, matchRecord);
                 frameSequence = null;
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 

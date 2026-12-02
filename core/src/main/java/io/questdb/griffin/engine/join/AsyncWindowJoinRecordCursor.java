@@ -135,6 +135,7 @@ class AsyncWindowJoinRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (masterFrameSequence != null) {
                     LOG.debug()
@@ -151,16 +152,21 @@ class AsyncWindowJoinRecordCursor implements NoRandomAccessRecordCursor {
                     }
                     masterFrameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free shared resources only after workers have finished
-                slaveFrameCursor = Misc.free(slaveFrameCursor);
-                Misc.free(slaveTimeFrameState);
+                final TablePageFrameCursor slave = slaveFrameCursor;
+                slaveFrameCursor = null;
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameState);
                 // The record caches symbol tables and array buffers; both async filter cursors free
                 // theirs the same way. close() ends in clear(), so the record stays reusable when
                 // the factory reopens this cursor.
-                Misc.free(masterRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, masterRecord);
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 

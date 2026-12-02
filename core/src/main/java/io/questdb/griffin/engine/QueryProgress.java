@@ -51,6 +51,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
@@ -83,6 +84,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     private NanosecondClock clock;
     private RegisteredRecordCursor cursor;
     private SqlExecutionContext executionContext;
+    private SqlExecutionResources executionResources;
     private long firstRowNanos;
     private final boolean jit;
     private RegisteredPageFrameCursor pageFrameCursor;
@@ -516,6 +518,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         this.executionContext = executionContext;
         final CharSequence sqlText = queryTrace.queryText;
         sqlId = registry.register(sqlText, executionContext);
+        this.executionResources = executionContext.getExecutionResources();
         clock = executionContext.getCairoEngine().getConfiguration().getNanosecondClock();
         beginNanos = clock.getTicks();
         clientWaitAccumNanos = 0;
@@ -567,10 +570,21 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 // Unregister must follow the base cursor close call to avoid concurrent access
                 // to cleaned up circuit breaker.
                 final SqlExecutionContext ctx = executionContext;
+                final SqlExecutionResources resources = executionResources;
                 // make sure we never double-unregister queries
                 executionContext = null;
-                registry.unregister(sqlId, ctx);
-                Throwable cleanupFailure = null;
+                executionResources = null;
+                // Drain any leaked parallel page-frame sequences before releasing execution
+                // resources (e.g. per-worker C++ JSON state) and before expelling leaked readers
+                // (which unmaps column pages underneath workers).
+                Throwable cleanupFailure = resources != null
+                        ? resources.cancelAndAwaitPageFrameSequences(null)
+                        : null;
+                try {
+                    registry.unregister(sqlId, ctx);
+                } catch (Throwable unregisterFailure) {
+                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, unregisterFailure);
+                }
                 if (ctx.getCairoEngine().getConfiguration().freeLeakedReaders()) {
                     // Each leaked reader still references this QueryProgress as its pool supervisor,
                     // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
@@ -603,7 +617,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                         // Do not attach cleanupFailure to th via addSuppressed(): callers pass reused
                         // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
                         LOG.critical()
-                                .$("could not free leaked reader")
+                                .$("could not complete query cleanup")
                                 .$(" [id=").$(sqlId)
                                 .$(", sql=`").$safe(queryTrace.queryText)
                                 .$(", error=").$(cleanupFailure)
