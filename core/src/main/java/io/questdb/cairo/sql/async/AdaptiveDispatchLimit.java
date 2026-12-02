@@ -46,9 +46,11 @@ import io.questdb.cairo.sql.RecordCursor;
  * doubles each time the reader consumes the frames it dispatched and still asks for rows;</li>
  * <li>when the reader announced how many rows it reads, to the number of frames that the rows it
  * still needs take at the yield of the collected frames, where frames without any row count as
- * having found one;</li>
- * <li>when the reader announced nothing, to no limit once the frames of the initial limit held no
- * row at all: such a reader got nothing to stop at, so the scan goes on.</li>
+ * having found one, capped at {@code initialLimit + collectedFrameCount} so sparse leading frames
+ * cannot jump straight to full reduce-queue saturation in a single step;</li>
+ * <li>when the reader announced nothing, to {@code initialLimit + collectedFrameCount} once the
+ * frames of the initial limit held no row at all, ramping smoothly to full queue depth on
+ * zero-match scans while bounding over-dispatch when a hit arrives after sparse leading frames.</li>
  * </ul>
  * A read that nobody announced as limited keeps the limit unbounded, as does a reader that
  * announces that it reads every row.
@@ -107,18 +109,22 @@ public final class AdaptiveDispatchLimit {
             }
             expectedRowCount = Math.min(expectedRowCount, announcedRowCount);
         }
-        if (expectedRowCount == Long.MAX_VALUE && collectedRowCount == 0 && collectedFrameCount >= initialLimit) {
-            return Integer.MAX_VALUE;
-        }
+        final long rampCap = (long) initialLimit + collectedFrameCount;
         long limit = Math.max(initialLimit, Integer.highestOneBit(collectedFrameCount));
-        if (expectedRowCount != Long.MAX_VALUE && collectedFrameCount > 0) {
+        if (expectedRowCount == Long.MAX_VALUE) {
+            if (collectedRowCount == 0 && collectedFrameCount >= initialLimit) {
+                limit = Math.max(limit, rampCap);
+            }
+        } else if (collectedFrameCount > 0) {
             final long neededRowCount = Math.max(expectedRowCount - collectedRowCount, 1);
             final long foundRowCount = Math.max(collectedRowCount, 1);
-            // The frames that the needed rows take at the yield of the collected frames, rounded up.
+            // The frames that the needed rows take at the yield of the collected frames, rounded up,
+            // bounded by rampCap so sparse or empty leading frames ramp smoothly rather than
+            // saturating the reduce queue in a single step.
             final long frameCount = neededRowCount > (Long.MAX_VALUE - foundRowCount) / collectedFrameCount
                     ? Long.MAX_VALUE
                     : (neededRowCount * collectedFrameCount + foundRowCount - 1) / foundRowCount;
-            limit = Math.max(limit, frameCount);
+            limit = Math.max(limit, Math.min(frameCount, rampCap));
         }
         // When a single tail task sits beyond the initial window and fits alongside the workers
         // via owner work-stealing (taskCount == initialLimit + 1 <= workerCount + 1), dispatch it

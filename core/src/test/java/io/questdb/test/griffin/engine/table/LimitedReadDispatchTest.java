@@ -65,7 +65,7 @@ import java.util.function.IntSupplier;
  * partition holds 1_000 rows and makes one page frame, and v = x % 1_000 is 0 on the last row of
  * each frame. The expected limits apply the rules of AdaptiveDispatchLimit with an initial limit
  * of 4: the larger of 4, the collected frames rounded down to a power of two and, when the reader
- * announced its rows, ceil(rowsLeft * collectedFrames / max(foundRows, 1)).
+ * announced its rows, min(ceil(rowsLeft * collectedFrames / max(foundRows, 1)), 4 + collectedFrames).
  */
 public class LimitedReadDispatchTest extends AbstractCairoTest {
     private static final int INITIAL_LIMIT = 4;
@@ -151,22 +151,22 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                 final IntSupplier limit = dispatchLimitOf(factory);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
-                    // frame 0 makes 2 rows: 58 rows left at 2 rows per frame take 29 frames
+                    // frame 0 makes 2 rows: 58 rows left project 29 frames, capped at 4 + 1 = 5
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(1_000, cursor.getRecord().getLong(0));
-                    Assert.assertEquals(29, limit.getAsInt());
-                    // 10 rows read from frames 0 to 4: 50 rows left take 25 frames
+                    Assert.assertEquals(5, limit.getAsInt());
+                    // 10 rows read from frames 0 to 4: 50 rows left project 25 frames, capped at 4 + 5 = 9
                     for (int i = 1; i < 10; i++) {
                         Assert.assertTrue(cursor.hasNext());
                     }
                     Assert.assertEquals(5_000, cursor.getRecord().getLong(0));
-                    Assert.assertEquals(25, limit.getAsInt());
+                    Assert.assertEquals(9, limit.getAsInt());
 
                     // toTop() restarts the read, and the LIMIT skips no row
                     cursor.toTop();
                     Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(29, limit.getAsInt());
+                    Assert.assertEquals(5, limit.getAsInt());
                 }
             }
             try (RecordCursorFactory factory = select(horizon + " LIMIT 50, 60")) {
@@ -208,8 +208,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT * FROM t WHERE v = -1 LIMIT 0, 10")) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertFalse(cursor.hasNext());
-                    // 10 rows at 1 row, as none was found, per 100 frames
-                    Assert.assertEquals(1_000, dispatchLimitOf(factory).getAsInt());
+                    // 10 rows at 1 row, as none was found, per 100 frames, capped at 4 + 100 = 104
+                    Assert.assertEquals(104, dispatchLimitOf(factory).getAsInt());
                     // rewinding after reading every frame lifts the dispatch cap
                     cursor.toTop();
                     Assert.assertEquals(Integer.MAX_VALUE, dispatchLimitOf(factory).getAsInt());
@@ -311,8 +311,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
                     Assert.assertTrue(cursor.hasNext());
-                    // 59 rows left at 1 row per frame
-                    Assert.assertEquals(59, limit.getAsInt());
+                    // 59 rows left at 1 row per frame project 59 frames, capped at 4 + 1 = 5
+                    Assert.assertEquals(5, limit.getAsInt());
                 }
             }
         });
@@ -405,6 +405,126 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSparseLeadingFramesBoundDispatchRamp() throws Exception {
+        assertMemoryLeak(() -> {
+            // 100 hourly frames of 1_000 rows each; f = frame index in [0..99]
+            execute("""
+                    CREATE TABLE sparse_t AS (
+                        SELECT x, ((x - 1) / 1_000)::INT f,
+                               CASE WHEN ((x - 1) / 1_000) = 1 THEN 'hit_f1'::VARCHAR
+                                    WHEN ((x - 1) / 1_000) = 15 THEN 'hit_f15'::VARCHAR
+                                    WHEN ((x - 1) / 1_000) = 84 THEN 'hit_f84'::VARCHAR
+                                    ELSE 'miss'::VARCHAR END vc,
+                               timestamp_sequence(0, 3_600_000) ts
+                        FROM long_sequence(100_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+            execute("CREATE TABLE sparse_s AS (SELECT x, x y FROM long_sequence(100_000))");
+
+            // 1 empty leading frame -> dense hit at frame 1 on LIMIT 100:
+            // dispatch limit ramps smoothly (4 + 2 = 6 after frames 0..1) and published tasks
+            // stay bounded at 1 + (4 + 1) = 6 instead of saturating QCAP (128).
+            final String[] oneEmptyQueries = {
+                    "SELECT * FROM sparse_t WHERE vc = 'hit_f1' LIMIT 100",
+                    "SELECT * FROM sparse_t WHERE f = 1 LIMIT 100"
+            };
+            for (String sql : oneEmptyQueries) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    final IntSupplier limit = dispatchLimitOf(factory);
+                    final IntSupplier dispatched = dispatchedTaskCountOf(factory);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(100, count);
+                        // Frame 0 empty (limit = 5), frame 1 supplies all 100 rows (limit = 4, needed = 1)
+                        Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                        Assert.assertEquals(6, dispatched.getAsInt());
+                    }
+                    Assert.assertEquals(2, reducedFrameCount.get());
+                }
+            }
+
+            // 15 empty leading frames -> hit at frame 15 on LIMIT 10 and LIMIT 100 (forward & DESC):
+            // before collecting frame 15, dispatch limit is 4 + 15 = 19, so total dispatched tasks
+            // are bounded at 15 + 19 = 34 rather than saturating QCAP (128).
+            final String[] fifteenEmptyQueries = {
+                    "SELECT * FROM sparse_t WHERE vc = 'hit_f15' LIMIT 10",
+                    "SELECT * FROM sparse_t WHERE vc = 'hit_f15' LIMIT 100",
+                    "SELECT * FROM sparse_t WHERE f = 15 LIMIT 10",
+                    "SELECT * FROM sparse_t WHERE vc = 'hit_f84' ORDER BY ts DESC LIMIT 100"
+            };
+            for (String sql : fifteenEmptyQueries) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    final IntSupplier dispatched = dispatchedTaskCountOf(factory);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertTrue(count == 10 || count == 100);
+                        Assert.assertEquals(34, dispatched.getAsInt());
+                    }
+                    Assert.assertEquals(16, reducedFrameCount.get());
+                }
+            }
+
+            // Unknown-row-count INNER JOIN with 15 empty leading frames: ramps via 4 + c instead
+            // of jumping to Integer.MAX_VALUE / QCAP (128) at frame 4.
+            try (RecordCursorFactory factory = select(
+                    "SELECT a.x, b.y FROM sparse_t a JOIN sparse_s b ON a.x = b.x WHERE a.vc = 'hit_f15' LIMIT 10"
+            )) {
+                final IntSupplier limit = dispatchLimitInPlan(factory);
+                final IntSupplier dispatched = dispatchedTaskCountInPlan(factory);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(10, count);
+                    // Frame 15 returned 1_000 rows, so collectedRowCount > 0 returns to highestOneBit(16) = 16
+                    Assert.assertEquals(16, limit.getAsInt());
+                    Assert.assertEquals(34, dispatched.getAsInt());
+                }
+                Assert.assertEquals(16, reducedFrameCount.get());
+            }
+
+            // Lowering cairo.sql.parallel.filter.dispatch.limit to 1 shifts the ramp down proportionally:
+            // 1 empty frame -> 1 + (1 + 1) = 3 dispatched; 15 empty frames -> 15 + (1 + 15) = 31 dispatched.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+            try {
+                try (RecordCursorFactory factory = select("SELECT * FROM sparse_t WHERE vc = 'hit_f1' LIMIT 100")) {
+                    final IntSupplier dispatched = dispatchedTaskCountOf(factory);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(100, count);
+                        Assert.assertEquals(3, dispatched.getAsInt());
+                    }
+                    Assert.assertEquals(2, reducedFrameCount.get());
+                }
+                try (RecordCursorFactory factory = select("SELECT * FROM sparse_t WHERE vc = 'hit_f15' LIMIT 100")) {
+                    final IntSupplier dispatched = dispatchedTaskCountOf(factory);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(100, count);
+                        Assert.assertEquals(31, dispatched.getAsInt());
+                    }
+                    Assert.assertEquals(16, reducedFrameCount.get());
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, INITIAL_LIMIT);
+            }
+        });
+    }
+
+    @Test
     public void testUnnestFanOutLimitReadsTheLastFrames() throws Exception {
         // The last row of each frame holds one element and the other rows an empty array, so the negative
         // LIMIT under UNNEST finds one row per frame, from the last frame back.
@@ -458,8 +578,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
                     Assert.assertFalse(cursor.hasNext());
                     Assert.assertEquals(100, reducedFrameCount.get());
-                    // 10 rows at 1 row, as none was found, per 100 frames
-                    Assert.assertEquals(1_000, limit.getAsInt());
+                    // 10 rows at 1 row, as none was found, per 100 frames, capped at 4 + 100 = 104
+                    Assert.assertEquals(104, limit.getAsInt());
                 }
             }
         });
@@ -510,6 +630,38 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
         throw new AssertionError("no parallel cursor under " + factory.getClass().getName());
     }
 
+    private static IntSupplier dispatchedTaskCountInPlan(RecordCursorFactory factory) {
+        final IntSupplier[] found = new IntSupplier[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
+                    Assert.assertNull("one parallel cursor", found[0]);
+                    found[0] = jitFilter::getDispatchedTaskCount;
+                } else if (p instanceof AsyncFilteredRecordCursorFactory filter) {
+                    Assert.assertNull("one parallel cursor", found[0]);
+                    found[0] = filter::getDispatchedTaskCount;
+                }
+                return super.child(p);
+            }
+        };
+        sink.of(factory, sqlExecutionContext);
+        Assert.assertNotNull("no parallel cursor under " + factory.getClass().getName(), found[0]);
+        return found[0];
+    }
+
+    private static IntSupplier dispatchedTaskCountOf(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
+                return jitFilter::getDispatchedTaskCount;
+            }
+            if (f instanceof AsyncFilteredRecordCursorFactory filter) {
+                return filter::getDispatchedTaskCount;
+            }
+        }
+        throw new AssertionError("no parallel cursor under " + factory.getClass().getName());
+    }
+
     // the dispatch limit of the negative LIMIT cursor of the filter under UNNEST
     private static IntSupplier negativeLimitDispatchLimitOf(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
@@ -543,12 +695,12 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 // LimitRecordCursorFactory announced a limited read, no frame is collected yet
                 Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
-                // the first row comes from frame 0: 59 rows left take 59 frames
+                // the first row comes from frame 0: 59 rows left project 59 frames, capped at 4 + 1 = 5
                 assertRows(cursor, 1);
-                Assert.assertEquals(59, limit.getAsInt());
+                Assert.assertEquals(5, limit.getAsInt());
                 assertRowsFrom(cursor, 2, 10);
-                // 50 rows left, 10 frames collected
-                Assert.assertEquals(50, limit.getAsInt());
+                // 50 rows left, 10 frames collected: project 50 frames, capped at 4 + 10 = 14
+                Assert.assertEquals(14, limit.getAsInt());
                 assertRowsFrom(cursor, 11, 60);
                 // 1 row left at 1 row per frame: the 60 collected frames keep the limit at 32
                 Assert.assertEquals(32, limit.getAsInt());
@@ -556,9 +708,9 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
 
                 // toTop() restarts the read, and the LIMIT skips no row, which collects frame 0
                 cursor.toTop();
-                Assert.assertEquals(59, limit.getAsInt());
+                Assert.assertEquals(5, limit.getAsInt());
                 assertRows(cursor, 10);
-                Assert.assertEquals(50, limit.getAsInt());
+                Assert.assertEquals(14, limit.getAsInt());
             }
         }
     }

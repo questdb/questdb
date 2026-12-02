@@ -6378,6 +6378,143 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitedParallelFilterPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t (x long, v int, vc varchar, ts timestamp) timestamp(ts) partition by hour");
+            execute("create table s (x long, y long)");
+            execute("create table q (y long, ts timestamp) timestamp(ts) partition by hour");
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            try {
+                // 1-arg positive LIMIT pushed into Async JIT Filter (forward and DESC)
+                assertQuery("select * from t where v = 0 limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async JIT Filter workers: 1
+                                  limit: 100
+                                  filter: v=0
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """);
+
+                assertQuery("select * from t where v = 0 order by ts desc limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async JIT Filter workers: 1
+                                  limit: 100
+                                  filter: v=0
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                                """);
+
+                // 2-arg LIMIT above Async JIT Filter
+                assertQuery("select * from t where v = 0 limit 0, 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit left: 0 right: 10 skip-rows-max: 0 take-rows-max: 10
+                                    Async JIT Filter workers: 1
+                                      filter: v=0
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                """);
+
+                // Unknown-row-count INNER JOIN above Async JIT Filter with LIMIT
+                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.v = 0 limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: b.x=a.x
+                                            Async JIT Filter workers: 1
+                                              filter: v=0
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                                """);
+
+                // HORIZON JOIN projection with LIMIT
+                assertQuery("select a.x, h.offset, b.y from t a horizon join q b list (0s) as h where a.v = 0 limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    VirtualRecord
+                                      functions: [a.x,h.offset,b.y]
+                                        Async JIT Horizon Join Projection workers: 1 offsets: 1
+                                          filter: v=0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                                """);
+
+                // Non-JIT Java Async Filter equivalents (forward, DESC, 2-arg LIMIT, and INNER JOIN)
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                assertQuery("select * from t where vc = 'hit' limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async Filter workers: 1
+                                  limit: 100
+                                  filter: vc='hit'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """);
+
+                assertQuery("select * from t where vc = 'hit' order by ts desc limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async Filter workers: 1
+                                  limit: 100
+                                  filter: vc='hit'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                                """);
+
+                assertQuery("select * from t where vc = 'hit' limit 0, 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit left: 0 right: 10 skip-rows-max: 0 take-rows-max: 10
+                                    Async Filter workers: 1
+                                      filter: vc='hit'
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                """);
+
+                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.vc = 'hit' limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: b.x=a.x
+                                            Async Filter workers: 1
+                                              filter: vc='hit'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                                """);
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+            }
+        });
+    }
+
+    @Test
     public void testLtJoin0() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table a ( i int, ts timestamp) timestamp(ts)");

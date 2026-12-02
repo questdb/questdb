@@ -31,8 +31,9 @@ import org.junit.Test;
 
 // The expected limits follow from the rules in the javadoc of AdaptiveDispatchLimit: the larger of
 // the initial limit, the collected frames rounded down to a power of two and, under a known row
-// count, ceil(neededRows * collectedFrames / max(foundRows, 1)); under an unknown row count, no
-// limit once the frames of the initial limit held no row.
+// count, min(ceil(neededRows * collectedFrames / max(foundRows, 1)), initialLimit + collectedFrames);
+// under an unknown row count, initialLimit + collectedFrames once the frames of the initial limit
+// held no row.
 public class AdaptiveDispatchLimitTest {
     private static final int INITIAL_LIMIT = 4;
 
@@ -130,25 +131,45 @@ public class AdaptiveDispatchLimitTest {
     @Test
     public void testNeededFramesRoundUp() {
         final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(1);
-        limit.of(1_000);
-        // 3 frames, 300 rows: 700 rows needed at 100 rows per frame take exactly 7 frames
-        collect(limit, 3, 100);
-        Assert.assertEquals(7, limit.get());
-        // 4 frames, 301 rows: 699 * 4 / 301 = 9.29 frames, rounded up to 10
+        limit.of(600);
+        // 6 frames, 300 rows: 300 rows needed at 50 rows per frame take exactly 6 frames (< ramp cap 7)
+        collect(limit, 6, 50);
+        Assert.assertEquals(6, limit.get());
+        // 7 frames, 301 rows: 299 * 7 / 301 = 6.95 frames, rounded up to 7 (< ramp cap 8)
         limit.onFrameCollected(1);
-        Assert.assertEquals(10, limit.get());
+        Assert.assertEquals(7, limit.get());
+
+        // when the yield estimate exceeds initialLimit + collectedFrames, the ramp cap bounds it
+        final AdaptiveDispatchLimit capped = new AdaptiveDispatchLimit(1);
+        capped.of(1_000);
+        collect(capped, 3, 100);
+        // 700 rows needed at 100 rows per frame take 7 frames, capped at 1 + 3 = 4
+        Assert.assertEquals(4, capped.get());
+        capped.onFrameCollected(1);
+        // 699 * 4 / 301 = 9.29 -> 10 frames, capped at 1 + 4 = 5
+        Assert.assertEquals(5, capped.get());
     }
 
     @Test
     public void testNoRowFoundCountsAsOne() {
         final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(INITIAL_LIMIT);
         limit.of(10);
-        // 4 empty frames: 10 rows at 1 row per 4 frames take 40 frames
+        // 4 empty frames: 10 rows at 1 row per 4 frames project 40 frames, capped at 4 + 4 = 8
         collect(limit, 4, 0);
-        Assert.assertEquals(40, limit.get());
-        // one row in 5 frames: 9 rows take 45 frames
+        Assert.assertEquals(8, limit.get());
+        // one row in 5 frames: 9 rows project 45 frames, capped at 4 + 5 = 9
         limit.onFrameCollected(1);
-        Assert.assertEquals(45, limit.get());
+        Assert.assertEquals(9, limit.get());
+
+        // below the ramp cap, zero rows still count as one when projecting needed frames
+        final AdaptiveDispatchLimit small = new AdaptiveDispatchLimit(INITIAL_LIMIT);
+        small.of(2);
+        // 3 empty frames: 2 rows at 1 row per 3 frames take 6 frames (< ramp cap 4 + 3 = 7)
+        collect(small, 3, 0);
+        Assert.assertEquals(6, small.get());
+        // 1 row in 4 frames: 1 row needed takes 4 frames
+        small.onFrameCollected(1);
+        Assert.assertEquals(4, small.get());
     }
 
     @Test
@@ -167,23 +188,91 @@ public class AdaptiveDispatchLimitTest {
 
     @Test
     public void testOverflowSaturates() {
-        // LIMIT 9223372036854775806: rows needed times frames collected overflows a long
+        // LIMIT 9223372036854775806: rows needed times frames collected overflows a long,
+        // saturates to Long.MAX_VALUE, and is bounded by initialLimit + collectedFrames
         final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(INITIAL_LIMIT);
         limit.of(Long.MAX_VALUE - 1);
         collect(limit, 3, 0);
-        Assert.assertEquals(Integer.MAX_VALUE, limit.get());
+        Assert.assertEquals(INITIAL_LIMIT + 3, limit.get());
 
-        // one frame: (2^63 - 2) * 1 / 1 fits a long, but not an int
+        // one frame: (2^63 - 2) * 1 / 1 fits a long, exceeds int, and is bounded by initialLimit + 1
         final AdaptiveDispatchLimit oneFrame = new AdaptiveDispatchLimit(INITIAL_LIMIT);
         oneFrame.of(Long.MAX_VALUE - 1);
         oneFrame.onFrameCollected(0);
-        Assert.assertEquals(Integer.MAX_VALUE, oneFrame.get());
+        Assert.assertEquals(INITIAL_LIMIT + 1, oneFrame.get());
+
+        // rampCap = (long) initialLimit + collectedFrameCount must not overflow int
+        final AdaptiveDispatchLimit maxInitial = new AdaptiveDispatchLimit(Integer.MAX_VALUE, Integer.MAX_VALUE);
+        maxInitial.of(Long.MAX_VALUE - 1);
+        collect(maxInitial, 10, 0);
+        Assert.assertEquals(Integer.MAX_VALUE, maxInitial.get());
 
         // skipped and consumed rows that sum past a long saturate the announced rows
         final AdaptiveDispatchLimit skip = limitedRead();
         skip.onFrameCollected(Long.MAX_VALUE / 2);
         skip.onSkip(0, Long.MAX_VALUE / 2 + 2, 0);
         Assert.assertEquals(Integer.MAX_VALUE, skip.get());
+    }
+
+    @Test
+    public void testRampCapBoundsSparseLeadingFrames() {
+        // 12-worker default configuration: a single empty frame on LIMIT 100 grows by +1 (to 13),
+        // not straight to 100 / QCAP, while zero-match scans still ramp to full QCAP (64) by frame 52.
+        final AdaptiveDispatchLimit limit100 = new AdaptiveDispatchLimit(12, 12);
+        limit100.of(100);
+        Assert.assertEquals(12, limit100.get());
+        limit100.onFrameCollected(0);
+        Assert.assertEquals(13, limit100.get());
+        collect(limit100, 4, 0); // 5 empty frames
+        Assert.assertEquals(17, limit100.get());
+        collect(limit100, 10, 0); // 15 empty frames
+        Assert.assertEquals(27, limit100.get());
+        collect(limit100, 37, 0); // 52 empty frames -> reaches QCAP=64
+        Assert.assertEquals(64, limit100.get());
+
+        // LIMIT 10 with empty leading frames: stays below rampCap on frame 1 (10 < 13 -> 12),
+        // then tracks initialLimit + collectedFrameCount instead of jumping to 70/150.
+        final AdaptiveDispatchLimit limit10 = new AdaptiveDispatchLimit(12, 12);
+        limit10.of(10);
+        limit10.onFrameCollected(0);
+        Assert.assertEquals(12, limit10.get());
+        limit10.onFrameCollected(0); // 2 empty frames: min(20, 14) = 14
+        Assert.assertEquals(14, limit10.get());
+        collect(limit10, 5, 0); // 7 empty frames: min(70, 19) = 19
+        Assert.assertEquals(19, limit10.get());
+        collect(limit10, 8, 0); // 15 empty frames: min(150, 27) = 27
+        Assert.assertEquals(27, limit10.get());
+
+        // Sparse leading frames (1 match/frame) on LIMIT 100 also stay bounded by initialLimit + c
+        final AdaptiveDispatchLimit sparse1 = new AdaptiveDispatchLimit(12, 12);
+        sparse1.of(100);
+        sparse1.onFrameCollected(1);
+        Assert.assertEquals(13, sparse1.get());
+        collect(sparse1, 14, 1);
+        Assert.assertEquals(27, sparse1.get());
+
+        // Unknown-row-count (e.g. JOIN ... LIMIT 10) ramps smoothly at initialLimit empty frames
+        // instead of jumping directly to Integer.MAX_VALUE
+        final AdaptiveDispatchLimit unknown = new AdaptiveDispatchLimit(12, 12);
+        unknown.of(Long.MAX_VALUE);
+        unknown.expectLimitedRead();
+        collect(unknown, 11, 0);
+        Assert.assertEquals(12, unknown.get());
+        unknown.onFrameCollected(0); // 12 empty frames: 12 + 12 = 24
+        Assert.assertEquals(24, unknown.get());
+        collect(unknown, 3, 0); // 15 empty frames: 12 + 15 = 27
+        Assert.assertEquals(27, unknown.get());
+        collect(unknown, 37, 0); // 52 empty frames -> reaches QCAP=64
+        Assert.assertEquals(64, unknown.get());
+
+        // Lower operator initialLimit shifts the entire ramp curve down
+        final AdaptiveDispatchLimit lowInit = new AdaptiveDispatchLimit(1, 12);
+        lowInit.of(100);
+        Assert.assertEquals(1, lowInit.get());
+        lowInit.onFrameCollected(0);
+        Assert.assertEquals(2, lowInit.get());
+        collect(lowInit, 14, 0);
+        Assert.assertEquals(16, lowInit.get());
     }
 
     @Test
@@ -283,8 +372,8 @@ public class AdaptiveDispatchLimitTest {
         limit.onSkip(0, 50, 10);
         Assert.assertEquals(INITIAL_LIMIT, limit.get());
         collect(limit, 4, 1);
-        // 56 rows at 1 row per frame take 56 frames
-        Assert.assertEquals(56, limit.get());
+        // 56 rows at 1 row per frame project 56 frames, capped at 4 + 4 = 8
+        Assert.assertEquals(8, limit.get());
         // the latest bound replaces the earlier one: 4 consumed + 2 skipped + 2 = 8 rows
         limit.onSkip(0, 2, 2);
         Assert.assertEquals(INITIAL_LIMIT, limit.get());
@@ -292,7 +381,7 @@ public class AdaptiveDispatchLimitTest {
         limit.onSkip(0, 0, RecordCursor.UNBOUNDED_ROW_COUNT);
         Assert.assertEquals(INITIAL_LIMIT, limit.get());
         collect(limit, 3, 0);
-        // 7 frames, 4 rows: 4 rows take 7 frames
+        // 7 frames, 4 rows: 4 rows take 7 frames (< ramp cap 4 + 7 = 11)
         Assert.assertEquals(7, limit.get());
     }
 
@@ -334,7 +423,8 @@ public class AdaptiveDispatchLimitTest {
         final AdaptiveDispatchLimit limit = limitedRead();
         limit.onSkip(0, 0, 100);
         collect(limit, 4, 1);
-        Assert.assertEquals(96, limit.get());
+        // 96 rows at 1 row per frame project 96 frames, capped at 4 + 4 = 8
+        Assert.assertEquals(8, limit.get());
         limit.toTop();
         // still limited, with no frame collected and no bound announced yet
         Assert.assertEquals(INITIAL_LIMIT, limit.get());
@@ -369,16 +459,16 @@ public class AdaptiveDispatchLimitTest {
     }
 
     @Test
-    public void testUnknownRowCountWithoutRowsLiftsTheLimit() {
+    public void testUnknownRowCountWithoutRowsRampsTheLimit() {
         final AdaptiveDispatchLimit limit = limitedRead();
         // fewer empty frames than the initial limit keep the limit
         collect(limit, 3, 0);
         Assert.assertEquals(INITIAL_LIMIT, limit.get());
-        // the frames of the initial limit held no row: nothing to stop at
+        // the frames of the initial limit held no row: ramp smoothly via initialLimit + collectedFrames
         limit.onFrameCollected(0);
-        Assert.assertEquals(Integer.MAX_VALUE, limit.get());
+        Assert.assertEquals(INITIAL_LIMIT + 4, limit.get());
         collect(limit, 20, 0);
-        Assert.assertEquals(Integer.MAX_VALUE, limit.get());
+        Assert.assertEquals(INITIAL_LIMIT + 24, limit.get());
         // a row found later returns to doubling: 25 frames rounded down to 16
         limit.onFrameCollected(1);
         Assert.assertEquals(16, limit.get());
@@ -394,11 +484,11 @@ public class AdaptiveDispatchLimitTest {
         collect(row, 4, 0);
         Assert.assertEquals(8, row.get());
 
-        // a known row count projects the yield instead: 10 rows at 1 row per 4 frames take 40 frames
+        // a known row count projects the yield instead, bounded by initialLimit + collectedFrames
         final AdaptiveDispatchLimit known = new AdaptiveDispatchLimit(INITIAL_LIMIT);
         known.of(10);
         collect(known, 4, 0);
-        Assert.assertEquals(40, known.get());
+        Assert.assertEquals(8, known.get());
     }
 
     @Test
