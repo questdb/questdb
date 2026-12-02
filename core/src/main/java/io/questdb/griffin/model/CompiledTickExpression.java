@@ -153,6 +153,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean isBoundOnly;
     // see HDR_PARSE_FIRST_BIT
     private final boolean isParseFirst;
+    // Extreme time-override offsets precomputed at compile time for O(1) duration-overflow checks
+    // when every day-level range in the expression yields zero days.
+    private final long maxTimeOffset;
+    private final long minTimeOffset;
     // DST transition window reused across intervals of a non-fixed named zone
     private final long[] nextDstCache;
     private final long numericTzOffset;
@@ -174,9 +178,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private long calendarUnionIntervalCount;
     // the checks that evaluate() runs, see IntervalUtils.TICK_CHECK_ALL
     private int checks = IntervalUtils.TICK_CHECK_ALL;
+    // Per-evaluation scratch reset at the start of evaluate(): first full-day fallback timestamp
+    // recorded by an empty day-level range, and whether the last emitRange() emitted an active day.
+    private long emptyRangeFallbackDay = Numbers.LONG_NULL;
     // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
     // final unionAndCheckLimit() across evaluations of this expression.
     private long finalUnionIntervalCount;
+    private boolean hasRangeAppliedDuration;
     // see setExpiryPolicy()
     private boolean isExpiryPolicy;
     // set where IntervalUtils.isTickEvaluationLenient() holds: an expression that does not parse
@@ -232,6 +240,24 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationPartCount;
         this.elemOff = toOff + timeOverrideCount * 3;
+        if (!isBoundOnly && durationPartCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
+            long minOffset = Long.MAX_VALUE;
+            long maxOffset = Long.MIN_VALUE;
+            for (int j = 0; j < timeOverrideCount; j++) {
+                final long offset = ir.getQuick(toOff + j * 3);
+                if (offset < minOffset) {
+                    minOffset = offset;
+                }
+                if (offset > maxOffset) {
+                    maxOffset = offset;
+                }
+            }
+            this.minTimeOffset = minOffset;
+            this.maxTimeOffset = maxOffset;
+        } else {
+            this.minTimeOffset = 0L;
+            this.maxTimeOffset = 0L;
+        }
 
         boolean hasRange = false;
         boolean hasEmptyStatic = false;
@@ -319,6 +345,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.ir = null;
         this.isParseFirst = false;
         this.isBoundOnly = false;
+        this.maxTimeOffset = 0L;
+        this.minTimeOffset = 0L;
         this.tzRules = null;
         this.dateLocale = null;
         this.exchangeSchedule = null;
@@ -596,6 +624,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         } else {
             int pos = elemOff;
+            boolean hasAppliedDuration = false;
+            emptyRangeFallbackDay = Numbers.LONG_NULL;
             for (int i = 0; i < elemCount; i++) {
                 long word = ir.getQuick(pos);
                 long tag = word & TAG_MASK;
@@ -604,18 +634,27 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     if (!emitSingleVar(word, outIntervals, outStart)) {
                         return;
                     }
+                    hasAppliedDuration = true;
                     applyElementSteps(outIntervals, elementStart);
                     pos++;
                 } else if (tag == TAG_STATIC) {
                     outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                    hasAppliedDuration = true;
                     pos += 3;
                 } else {
+                    hasRangeAppliedDuration = false;
                     mergedEnd = emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, mergedEnd);
                     if (mergedEnd < 0) {
                         return;
                     }
+                    hasAppliedDuration |= hasRangeAppliedDuration;
                     pos += 2;
                 }
+            }
+            if (durationPartCount > 0 && !hasDurationWithExchange
+                    && !hasAppliedDuration && emptyRangeFallbackDay != Numbers.LONG_NULL
+                    && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, outIntervals, outStart)) {
+                return;
             }
         }
 
@@ -1352,6 +1391,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 out.setPos(outStart);
                 throw CairoException.nonCritical().position(position).put("Invalid date range: start is after end");
             }
+            if ((isStartDay || isEndDay) && emptyRangeFallbackDay == Numbers.LONG_NULL) {
+                final long firstDay = isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
+                emptyRangeFallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
+            }
             return mergedEnd;
         }
 
@@ -1388,6 +1431,19 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // from moving them on every day. Only the intervals after mergedEnd are new to a merge: the
         // ones before it are the output of the last merge.
         final boolean isBusinessDay = (startEncoded & RANGE_BD_BIT) != 0;
+        if (isBusinessDay) {
+            // A contiguous day range contains zero business days iff it starts on Saturday and
+            // spans at most Sunday, or starts and ends on Sunday. Short-circuit in O(1) so
+            // evaluate() can still check list-level duration overflow against startDay.
+            final int dow = timestampDriver.getDayOfWeek(startDay);
+            if ((dow == SATURDAY && (endDay == startDay || endDay == DateExpressionEvaluator.safeAddDays(timestampDriver, startDay, 1)))
+                    || (dow == SUNDAY && endDay == startDay)) {
+                if (emptyRangeFallbackDay == Numbers.LONG_NULL) {
+                    emptyRangeFallbackDay = startDay;
+                }
+                return mergedEnd;
+            }
+        }
         final boolean isClipped = !isStartDay || !isEndDay;
         final long clipLo = isStartDay ? Long.MIN_VALUE : start;
         final long clipHi = isEndDay ? Long.MAX_VALUE : end;
@@ -1425,6 +1481,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             assert nextDay > currentDay : "Date range iteration wrapped";
             currentDay = nextDay;
         }
+        hasRangeAppliedDuration = true;
         return mergedEnd;
     }
 
@@ -1843,6 +1900,28 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
+    }
+
+    /**
+     * Checks that the list duration does not overflow the timestamp range on an empty day-level
+     * range's fallback day. Because {@link DateExpressionEvaluator#safeAdd} preserves timestamp
+     * order across every unit, checking {@code minTimeOffset} and {@code maxTimeOffset} covers
+     * every time override in O(durationPartCount).
+     */
+    private boolean validateEmptyDayRangeDuration(long dayStart, LongList out, int outStart) {
+        if (timeOverrideCount == 0) {
+            if (applyDuration(dayStart) == Numbers.LONG_NULL) {
+                return failTimestampOverflow(out, outStart);
+            }
+            return true;
+        }
+        if (applyDuration(dayStart + minTimeOffset) == Numbers.LONG_NULL) {
+            return failTimestampOverflow(out, outStart);
+        }
+        if (maxTimeOffset != minTimeOffset && applyDuration(dayStart + maxTimeOffset) == Numbers.LONG_NULL) {
+            return failTimestampOverflow(out, outStart);
+        }
+        return true;
     }
 
     private long validationNow(@Nullable SqlExecutionContext executionContext) {

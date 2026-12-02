@@ -90,9 +90,12 @@ public final class IntervalUtils {
     private static final int MONDAY = 1;
     // Bitmask flags returned by expandDateVariableRange()
     private static final int RANGE_EMPTY_DAY_RANGE = 8;
+    private static final int RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR = 16;
     private static final int RANGE_GLOBAL_TZ_USED = 1;
+    private static final int RANGE_SUFFIX_DURATION_APPLIED = 64;
     private static final int RANGE_SUFFIX_DURATION_USED = 4;
     private static final int RANGE_SUFFIX_TIME_USED = 2;
+    private static final int RANGE_SUFFIX_TIME_WITHOUT_DURATION = 32;
     private static final int SATURDAY = 6;
     private static final int SUNDAY = 7;
     private static final int DAY_FILTER_WEEKEND = (1 << (SATURDAY - 1)) | (1 << (SUNDAY - 1)); // Sat-Sun
@@ -1157,10 +1160,12 @@ public final class IntervalUtils {
                 // unless the dates parse with it and keep their own extent
                 int expandDateListLim = effectiveSeqLim;
                 int globalSemicolon = -1;
+                boolean isDurationStripped = false;
                 if (exchangeSchedule != null) {
                     globalSemicolon = findDurationSemicolon(effectiveSeq, effectiveSeqLo, effectiveSeqLim);
                     if (globalSemicolon >= 0 && !isDateListDurationAfterCalendar) {
                         expandDateListLim = globalSemicolon;
+                        isDurationStripped = true;
                     }
                 }
                 // the caller sets it only for a list with a tick calendar whose only ';' starts its
@@ -1187,10 +1192,17 @@ public final class IntervalUtils {
                         isDateListDurationAfterCalendar
                 );
                 // Apply tick calendar filter if specified. Own extents can hold one another, as a day
-                // holds its minutes, and the filter unions them before it intersects them.
+                // holds its minutes, and the filter unions them before it intersects them. When the
+                // date list emitted no intervals (e.g. a weekend business-day range or reversed day
+                // range), validate the stripped list duration suffix directly so malformed units fail
+                // on empty days as well.
                 if (exchangeSchedule != null) {
-                    applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
-                            globalSemicolon >= 0 ? globalSemicolon + 1 : -1, effectiveSeqLim, position);
+                    if (out.size() == outSize && isDurationStripped) {
+                        validateDuration(timestampDriver, effectiveSeq, globalSemicolon + 1, effectiveSeqLim, position);
+                    } else {
+                        applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
+                                globalSemicolon >= 0 ? globalSemicolon + 1 : -1, effectiveSeqLim, position);
+                    }
                 }
                 // Union all bracket-expanded intervals and validate count
                 mergeAndValidateIntervals(configuration, checks, out, outSize, position);
@@ -3877,8 +3889,11 @@ public final class IntervalUtils {
         // True once a day element consumes the list's time suffix or validateTimeSuffix() has
         // already validated it for this date list.
         boolean suffixTimeUsed = false;
+        boolean hasSuffixTimeWithoutDuration = false;
         boolean suffixDurationUsed = false;
-        boolean hasEmptyDayRange = false;
+        boolean hasAppliedDuration = false;
+        boolean hasEmptyCalendarDayRange = false;
+        boolean hasEmptyNonCalendarDayRange = false;
         // Pooled sink lazily acquired only when listHasDayElement == 1 (or an empty day range
         // occurs) to record the first element's fallback date for deferred validation if all day
         // elements add no days.
@@ -3966,10 +3981,18 @@ public final class IntervalUtils {
                             );
                             globalTzUsed |= (rangeFlags & RANGE_GLOBAL_TZ_USED) != 0;
                             suffixTimeUsed |= (rangeFlags & RANGE_SUFFIX_TIME_USED) != 0;
+                            hasSuffixTimeWithoutDuration |= (rangeFlags & RANGE_SUFFIX_TIME_WITHOUT_DURATION) != 0;
                             suffixDurationUsed |= (rangeFlags & RANGE_SUFFIX_DURATION_USED) != 0;
+                            hasAppliedDuration |= (rangeFlags & RANGE_SUFFIX_DURATION_APPLIED) != 0;
                             if ((rangeFlags & RANGE_EMPTY_DAY_RANGE) != 0) {
-                                hasEmptyDayRange = true;
-                                if (suffixStart < suffixHeadEnd && !suffixTimeUsed) {
+                                final boolean isEmptyCalendar = (rangeFlags & RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR) != 0;
+                                if (isEmptyCalendar) {
+                                    hasEmptyCalendarDayRange = true;
+                                } else {
+                                    hasEmptyNonCalendarDayRange = true;
+                                }
+                                if (suffixStart < suffixHeadEnd
+                                        && (!suffixTimeUsed || (isEmptyCalendar && !hasSuffixTimeWithoutDuration))) {
                                     if (timeSuffixDateSink == null) {
                                         timeSuffixDateSink = tlExpansionSinks.get().next();
                                     }
@@ -4097,6 +4120,9 @@ public final class IntervalUtils {
                     if (suffixStart < suffixTimeEnd) {
                         if (!elementHasTime) {
                             suffixTimeUsed = true;
+                            if (activeExchangeSchedule != null || globalDurationSemicolon < 0 || isDurationAfterCalendar) {
+                                hasSuffixTimeWithoutDuration = true;
+                            }
                         } else if (!suffixTimeUsed) {
                             if (listHasDayElement < 0) {
                                 listHasDayElement = hasDayElementInDateList(seq, contentStart, contentEnd) ? 1 : 0;
@@ -4331,6 +4357,9 @@ public final class IntervalUtils {
                         stepsPool.release(elementSteps);
                     }
                     suffixDurationUsed = true;
+                    if (activeExchangeSchedule == null) {
+                        hasAppliedDuration = true;
+                    }
 
                     // An element with a merge range of its own unions only its own intervals, and any
                     // element may end below the threshold since the last union of the list, so this check
@@ -4344,6 +4373,7 @@ public final class IntervalUtils {
                     elementStart = i + 1;
                 }
             }
+            final boolean hasEmptyDayRange = hasEmptyCalendarDayRange || hasEmptyNonCalendarDayRange;
             if (suffixStart < suffixHeadEnd && !suffixTimeUsed && (listHasDayElement == 1 || hasEmptyDayRange)
                     && timeSuffixDateSink != null && !timeSuffixDateSink.isEmpty()) {
                 // Every day element in the list turned out empty, so nothing consumed the list's time
@@ -4352,6 +4382,7 @@ public final class IntervalUtils {
                         && globalDurationSemicolon >= 0
                         && (globalTzMarker < 0 || globalTzMarker < globalDurationSemicolon)
                         && !isDurationAfterCalendar
+                        && !hasEmptyCalendarDayRange
                         && findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0;
                 if (hasSingleDayDuration) {
                     // Validate date + time/head + single ';duration' together so overlapping durations
@@ -4372,6 +4403,7 @@ public final class IntervalUtils {
                             errorPos
                     );
                     suffixDurationUsed = true;
+                    hasAppliedDuration = true;
                 } else {
                     validateTimeSuffix(
                             timestampDriver,
@@ -4388,12 +4420,45 @@ public final class IntervalUtils {
                             errorPos
                     );
                 }
+            } else if (suffixStart < suffixHeadEnd && hasEmptyCalendarDayRange && !hasSuffixTimeWithoutDuration) {
+                // Another non-calendar element consumed the time suffix together with ';duration'
+                // (allowing overlapping durations to merge), while an empty per-element calendar
+                // range expands the time suffix without ';duration' on active days. Validate the
+                // unmerged time suffix so >cap expansions still fail consistently.
+                assert globalDurationSemicolon >= 0 && !isDurationAfterCalendar;
+                assert timeSuffixDateSink != null && !timeSuffixDateSink.isEmpty();
+                validateTimeSuffix(
+                        timestampDriver,
+                        configuration,
+                        checks,
+                        timeSuffixDateSink,
+                        0,
+                        timeSuffixDateSink.length(),
+                        seq,
+                        suffixStart,
+                        suffixHeadEnd,
+                        -1,
+                        -1,
+                        errorPos
+                );
             }
-            if (globalDurationSemicolon >= 0 && !suffixDurationUsed) {
-                // Every element in the list was an empty day-level range (with no time suffix,
-                // a repeating ';' suffix, or a calendar duration); validate the list duration
-                // suffix in O(len) without expanding repeat counts.
-                validateDurationSuffix(timestampDriver, seq, globalDurationSemicolon, lim, errorPos);
+            if (globalDurationSemicolon >= 0) {
+                if (!hasAppliedDuration
+                        && hasEmptyNonCalendarDayRange
+                        && !isDurationAfterCalendar
+                        && findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0) {
+                    // No active non-calendar element applied the single list duration, and at least
+                    // one non-calendar day-level range was empty; run addDuration() against its
+                    // fallback day so both malformed units and timestamp-range overflows fail
+                    // identically to active days.
+                    assert mergeRange.emptyRangeFallbackDay != Numbers.LONG_NULL;
+                    addDuration(timestampDriver, mergeRange.emptyRangeFallbackDay, seq, globalDurationSemicolon + 1, lim, errorPos);
+                } else if (!suffixDurationUsed) {
+                    // Every element in the list was an empty day-level range with a repeating ';'
+                    // suffix or a calendar duration; validate the list duration suffix in O(len)
+                    // without expanding repeat counts.
+                    validateDurationSuffix(timestampDriver, seq, globalDurationSemicolon, lim, errorPos);
+                }
             }
             if (globalTzMarker >= 0 && !globalTzUsed) {
                 // Every element or time-list slot overrode the list timezone (or no element produced
@@ -4553,20 +4618,27 @@ public final class IntervalUtils {
             // timezone or day filter of its element that does not parse, as a day of it would
             final long firstDay = isPointInTimeRange ? Numbers.LONG_NULL
                     : (isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0));
-            validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink);
+            final boolean hasElementCalendar = validateRangeElementSuffix(
+                    timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink
+            );
             if (isPointInTimeRange) {
                 return RANGE_SUFFIX_DURATION_USED | (suffixTimeHandled ? RANGE_SUFFIX_TIME_USED : 0);
+            }
+            final long fallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
+            if (!hasElementCalendar && mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
+                mergeRange.emptyRangeFallbackDay = fallbackDay;
             }
             int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
             if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
                 suffixHeadEnd = globalTzMarker;
             }
             if (suffixStart < suffixHeadEnd && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
-                final long fallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
                 sink.clear();
                 appendDate(timestampDriver, fallbackDay, sink);
             }
-            return RANGE_EMPTY_DAY_RANGE;
+            return hasElementCalendar
+                    ? (RANGE_EMPTY_DAY_RANGE | RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR)
+                    : RANGE_EMPTY_DAY_RANGE;
         }
 
         if (isPointInTimeRange) {
@@ -4671,6 +4743,7 @@ public final class IntervalUtils {
         long currentTimestamp = startTimestamp;
         long previousTimestamp = currentTimestamp - 1; // For infinite loop protection
         boolean hasDay = false;
+        boolean hasActiveElementCalendar = false;
         boolean elemTzValidated = false;
         boolean rangeGlobalTzUsed = false;
         final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
@@ -4748,6 +4821,7 @@ public final class IntervalUtils {
 
             int activeDayFilterMask = elemDayFilterMask != 0 ? elemDayFilterMask : dayFilterMask;
             LongList activeExchangeSchedule = elemExchangeSchedule;
+            hasActiveElementCalendar |= activeExchangeSchedule != null;
             // the days keep their own extent only under the tick calendar of the list, whose '#'
             // the parser strips, so the element has no tick calendar of its own
             assert !isDurationAfterCalendar || activeExchangeSchedule == null;
@@ -4916,7 +4990,12 @@ public final class IntervalUtils {
         if (!hasDay) {
             // a range of business days within a weekend adds no day, and still fails on a
             // timezone or day filter of its element that does not parse, as a day of it would
-            validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, false, startTimestamp, errorPos, out, sink);
+            final boolean hasElementCalendar = validateRangeElementSuffix(
+                    timestampDriver, configuration, seq, rangeEnd, elementEnd, false, startTimestamp, errorPos, out, sink
+            );
+            if (!hasElementCalendar && mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
+                mergeRange.emptyRangeFallbackDay = startTimestamp;
+            }
             int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
             if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
                 suffixHeadEnd = globalTzMarker;
@@ -4925,10 +5004,18 @@ public final class IntervalUtils {
                 sink.clear();
                 appendDate(timestampDriver, startTimestamp, sink);
             }
-            return RANGE_EMPTY_DAY_RANGE;
+            return hasElementCalendar
+                    ? (RANGE_EMPTY_DAY_RANGE | RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR)
+                    : RANGE_EMPTY_DAY_RANGE;
         }
         int flags = rangeGlobalTzUsed ? RANGE_GLOBAL_TZ_USED : 0;
         flags |= RANGE_SUFFIX_TIME_USED | RANGE_SUFFIX_DURATION_USED;
+        if (hasActiveElementCalendar || durationSemicolon < 0 || isDurationAfterCalendar) {
+            flags |= RANGE_SUFFIX_TIME_WITHOUT_DURATION;
+        }
+        if (!hasActiveElementCalendar) {
+            flags |= RANGE_SUFFIX_DURATION_APPLIED;
+        }
         return flags;
     }
 
@@ -6699,7 +6786,7 @@ public final class IntervalUtils {
      * starts with an '@'. Such a text fails with the date of {@code firstDay}, the first day of the
      * range.
      */
-    private static void validateRangeElementSuffix(
+    private static boolean validateRangeElementSuffix(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             CharSequence seq,
@@ -6713,10 +6800,13 @@ public final class IntervalUtils {
     ) throws SqlException {
         // the day filter or tick calendar after the first '#', then the timezone before it, as the
         // expansion reads them
+        boolean hasExchangeSchedule = false;
         int tzSearchEnd = elementEnd;
         for (int i = rangeEnd; i < elementEnd; i++) {
             if (seq.charAt(i) == '#') {
-                if (getExchangeSchedule(configuration, seq, i + 1, elementEnd) == null) {
+                if (getExchangeSchedule(configuration, seq, i + 1, elementEnd) != null) {
+                    hasExchangeSchedule = true;
+                } else {
                     parseDayFilter(seq, i + 1, elementEnd, errorPos);
                 }
                 tzSearchEnd = i;
@@ -6738,6 +6828,7 @@ public final class IntervalUtils {
         if (tzMarker >= 0) {
             applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, tzMarker + 1, tzSearchEnd, errorPos);
         }
+        return hasExchangeSchedule;
     }
 
     /**
@@ -7503,6 +7594,10 @@ public final class IntervalUtils {
     // enclosing elements run on the intervals added since the last one, see PendingSteps, so a union
     // joins finished intervals only, and the intervals before mergedLim are the output of that union.
     private static final class MergeRange implements Mutable {
+        // First full-day fallback timestamp recorded by an empty non-calendar day-level range in
+        // expandDateList() so post-loop duration validation can run addDuration() without formatting
+        // or extra allocations.
+        private long emptyRangeFallbackDay = Numbers.LONG_NULL;
         // The incremental merge joins out[mergeBase, size), the intervals of the current merge range
         private int mergeBase;
         // out.size() after the last union of the current merge range, or the start of the range
@@ -7510,6 +7605,7 @@ public final class IntervalUtils {
 
         @Override
         public void clear() {
+            emptyRangeFallbackDay = Numbers.LONG_NULL;
             mergeBase = 0;
             mergedLim = 0;
         }
@@ -7521,6 +7617,7 @@ public final class IntervalUtils {
 
         // Starts an expansion, or a date list, whose intervals begin at base.
         MergeRange of(int base) {
+            this.emptyRangeFallbackDay = Numbers.LONG_NULL;
             this.mergeBase = base;
             this.mergedLim = base;
             return this;

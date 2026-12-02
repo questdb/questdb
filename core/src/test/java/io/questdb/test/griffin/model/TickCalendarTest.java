@@ -2946,6 +2946,127 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testEmptyDayLevelRangeCalendarValidation() throws SqlException {
+        // Empty day-level ranges (weekend business-day ranges and reversed day ranges without
+        // TICK_CHECK_RANGE_ORDER) must preserve per-element calendar semantics (expanding time
+        // suffixes without ';duration') and validate stripped list durations when a bracketed
+        // calendar list emits zero intervals.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String limitError = "error: Bracket expansion produces too many intervals (max 1024)";
+        final String rangeOrderError = "error: Invalid date range: start is after end";
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final boolean isNano = ColumnType.isTimestampNano(timestampType);
+            final String overflowError = isNano
+                    ? "error: Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                    : "error: Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+            final long sunday = driver.parseFloorLiteral("2025-01-26T12:00:00.000000Z");
+            final long monday = driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+            final long earlyMonday = driver.parseFloorLiteral("2025-01-27T03:00:00.000000Z");
+
+            // 1. Per-element calendar + >cap time suffix + single merging duration fails on
+            //    Sat/Sun/Mon alike (including mixed lists with an active non-calendar element).
+            final String[] perElemCapExprs = {
+                    "[$today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1h",
+                    "[$today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1x",
+                    "[2025-01-27, $today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1h",
+                    "[$today..$today + 0bd#XNYS, 2025-01-27]T[00..23]:[00..59]:00;1h",
+                    "[$today..$today + 0bd#XNYS, $today..$today + 0bd]T[00..23]:[00..59]:00;1h"
+            };
+            for (String expr : perElemCapExprs) {
+                for (long now : new long[]{saturday, sunday, monday}) {
+                    Assert.assertEquals(expr, limitError, parseTickExpr(driver, expr, now, IntervalUtils.TICK_CHECK_ALL));
+                    Assert.assertEquals(expr, limitError, parseTickExpr(driver, expr, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
+                    Assert.assertEquals(expr, limitError, evaluateCompiledTickExpr(driver, expr, now));
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 7)) {
+                        Assert.assertTrue(compiled.isParsedOnEvaluation());
+                        try {
+                            compiled.validate(now);
+                            Assert.fail("validate should fail: " + expr);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(limitError, "error: " + e.getFlyweightMessage());
+                        }
+                    }
+                }
+            }
+            // Without TICK_CHECK_INTERVAL_LIMIT, valid merging duration on empty Saturday range succeeds.
+            Assert.assertEquals("[]", parseTickExpr(driver, "[$today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1h", saturday, 0));
+
+            // Reversed per-element calendar range: TICK_CHECK_ALL fails range order, while
+            // TICK_CHECK_INTERVAL_LIMIT and validate() reject the unmerged >cap time suffix.
+            final String reversedPerElem = "[$today..$now - 6h#XNYS]T[00..23]:[00..59]:00;1h";
+            Assert.assertEquals(rangeOrderError, parseTickExpr(driver, reversedPerElem, earlyMonday, IntervalUtils.TICK_CHECK_ALL));
+            Assert.assertEquals(limitError, parseTickExpr(driver, reversedPerElem, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, reversedPerElem, 0, reversedPerElem.length(), 7)) {
+                try {
+                    compiled.validate(earlyMonday);
+                    Assert.fail("validate should fail: " + reversedPerElem);
+                } catch (SqlException e) {
+                    Assert.assertEquals(limitError, "error: " + e.getFlyweightMessage());
+                }
+            }
+
+            // Well-formed and invalid-unit per-element calendar cases on Saturday.
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd#XNYS]T10:00;1x", saturday, "error: Invalid duration unit: x");
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd#XNYS]T15:00;1h", saturday, "[]");
+            final String expectedMon1500 = forTimestampType("[{lo=2025-01-27T15:00:00.000000Z, hi=2025-01-27T16:00:59.999999Z}]", timestampType);
+            final String expectedMon1500NoDur = forTimestampType("[{lo=2025-01-27T15:00:00.000000Z, hi=2025-01-27T15:00:59.999999Z}]", timestampType);
+            assertParsedAtEveryCheckLevel(driver, "[2025-01-27#XNYS, $today..$today + 0bd#XNYS]T15:00;1h", saturday, expectedMon1500);
+            assertParsedAtEveryCheckLevel(driver, "[2025-01-27, $today..$today + 0bd#XNYS]T15:00", saturday, expectedMon1500NoDur);
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 2d#XNYS, $today..$today + 0bd#XNYS]T15:00;1h", saturday, expectedMon1500);
+            assertParsedAtEveryCheckLevel(driver, "$today..$today + 2dT15:00#XNYS;1h", saturday, expectedMon1500);
+            assertParsedAtEveryCheckLevel(driver, "$todayT15:00#XNYS;1h", monday, expectedMon1500);
+            assertParsedAtEveryCheckLevel(driver, "$today..$today + 0bd#XNYS;1h", saturday, "[]");
+
+            // Empty per-element calendar range skips pre-filter duration overflow, whereas an
+            // empty non-calendar range (or element day-filter range) in the same list checks overflow.
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd#XNYS];2147483647y", saturday, "[]");
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd#Mon];2147483647y", saturday, overflowError);
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd#XNYS, $today..$today + 0bd];2147483647y", saturday, overflowError);
+            assertParsedAtEveryCheckLevel(driver, "[2025-01-25#XNYS, $today..$today + 0bd];2147483647y", saturday, overflowError);
+
+            // 2. Bracketed empty date list + global #XNYS validates stripped duration suffix.
+            for (String[] c : new String[][]{
+                    {"[$today..$today + 0bd]#XNYS;1x", "error: Invalid duration unit: x"},
+                    {"[$today..$today + 0bd]#XNYS;1h;bad;1", "error: Expected number before unit ';'"}
+            }) {
+                for (long now : new long[]{saturday, sunday, monday}) {
+                    assertParsedAtEveryCheckLevel(driver, c[0], now, c[1]);
+                    Assert.assertEquals(c[0], c[1], evaluateCompiledTickExpr(driver, c[0], now));
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, c[0], 0, c[0].length(), 7)) {
+                        try {
+                            compiled.validate(now);
+                            Assert.fail("validate should fail: " + c[0]);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(c[1], "error: " + e.getFlyweightMessage());
+                        }
+                    }
+                }
+            }
+            final String reversedGlobalCal = "[$tomorrow..$today]#XNYS;1x";
+            Assert.assertEquals(rangeOrderError, parseTickExpr(driver, reversedGlobalCal, friday, IntervalUtils.TICK_CHECK_ALL));
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, reversedGlobalCal, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, reversedGlobalCal, friday, 0));
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, reversedGlobalCal, 0, reversedGlobalCal.length(), 7)) {
+                try {
+                    compiled.validate(friday);
+                    Assert.fail("validate should fail: " + reversedGlobalCal);
+                } catch (SqlException e) {
+                    Assert.assertEquals("Invalid duration unit: x", e.getFlyweightMessage().toString());
+                }
+            }
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd]#XNYS", saturday, "[]");
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd]#XNYS;1h", saturday, "[]");
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd]T15:00#XNYS;1h", saturday, "[]");
+            Assert.assertEquals("[]", evaluateCompiledTickExpr(driver, "[$today..$today + 0bd]T15:00#XNYS;1h", saturday));
+            assertParsedAtEveryCheckLevel(driver, "[$today..$today + 0bd]#XNYS;2147483647y", saturday, "[]");
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testExchangeFilterBinarySearchBoundaries() throws SqlException {
         // Tests microsecond-precision boundaries of the binary search in applyTickCalendarFilter.
         // XNYS Jan 24 2025 (Fri) schedule: open=14:30:00.000000, close=21:00:00.000000 (exclusive after -1).

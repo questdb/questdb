@@ -3982,6 +3982,99 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyDayLevelRangeCalendarAndOverflowSql() throws Exception {
+        // End-to-end SQL parity across designated timestamp (ts), non-designated timestamp (ts2),
+        // literals, STRING/VARCHAR bind variables, JIT on/off, TIMESTAMP and TIMESTAMP_NS for
+        // weekend-empty business-day ranges with tick calendars and overflowing durations.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 3_600_000_000L) ts,
+                               timestamp_sequence('2025-01-24T00:00:00.000000Z', 3_600_000_000L) ts2
+                        FROM long_sequence(120)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE tn AS (
+                        SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 3_600_000_000L)::TIMESTAMP_NS ts,
+                               timestamp_sequence('2025-01-24T00:00:00.000000Z', 3_600_000_000L)::TIMESTAMP_NS ts2
+                        FROM long_sequence(120)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final long saturday = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            final long monday = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+            final String microOverflow = "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+            final String nanoOverflow = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+            final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                final String[][] microCases = {
+                        {"[$today..$today + 0bd];1000000y", microOverflow},
+                        {"[$today..$today + 0bd]T10:00;1000000y", microOverflow},
+                        {"[$today..$today + 0bd]#XNYS;1x", "Invalid duration unit: x"},
+                        {"[$today..$today + 0bd]#XNYS;1h;bad;1", "Expected number before unit ';'"},
+                        {"[$today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1h", limitError},
+                        {"[2025-01-27, $today..$today + 0bd#XNYS]T[00..23]:[00..59]:00;1h", limitError}
+                };
+                for (long clock : new long[]{saturday, monday}) {
+                    setCurrentMicros(clock);
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        for (String[] c : microCases) {
+                            for (String col : new String[]{"ts", "ts2"}) {
+                                final String litSql = "SELECT count() FROM t WHERE " + col + " IN '" + c[0] + "'";
+                                assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), c[1]);
+                                for (boolean isVarchar : new boolean[]{false, true}) {
+                                    setTickExprBindVariable(c[0], isVarchar);
+                                    final String bindSql = "SELECT count() FROM t WHERE " + col + " IN $1";
+                                    assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), c[1]);
+                                }
+                                bindVariableService.clear();
+                            }
+                        }
+                    }
+                    // TIMESTAMP_NS overflow parity (literal and bind variable)
+                    for (String expr : new String[]{"[$today..$today + 0bd];1000y", "[$today..$today + 0bd]T10:00;1000y"}) {
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final String litSql = "SELECT count() FROM tn WHERE " + col + " IN '" + expr + "'";
+                            assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), nanoOverflow);
+                            setTickExprBindVariable(expr, false);
+                            final String bindSql = "SELECT count() FROM tn WHERE " + col + " IN $1";
+                            assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), nanoOverflow);
+                            bindVariableService.clear();
+                        }
+                    }
+                }
+
+                // Prepared query re-execution: valid bind on Saturday -> failing bind -> valid bind on Monday
+                final String prepared = "SELECT count() FROM t WHERE ts2 IN $1";
+                setCurrentMicros(saturday);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "[$today..$today + 0bd]#XNYS;1h");
+                try (RecordCursorFactory factory = select(prepared)) {
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n0\n");
+                    bindVariableService.setStr(0, "[$today..$today + 0bd]#XNYS;1x");
+                    try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("should fail on invalid duration unit");
+                    } catch (SqlException e) {
+                        TestUtils.assertEquals("Invalid duration unit: x", e.getFlyweightMessage());
+                        Assert.assertEquals(prepared.indexOf("$1"), e.getPosition());
+                    }
+                    setCurrentMicros(monday);
+                    bindVariableService.setStr(0, "[$today..$today + 0bd]#XNYS;1h");
+                    // XNYS Monday session 14:30..20:59:59.999999 + 1h = 14:30..21:59:59.999999 -> 15:00..21:00 (7 hourly rows)
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n7\n");
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testEmptyDayLevelRangeTimeAndDurationValidation() throws Exception {
         // Zero-day weekend business-day ranges and reversed day-level ranges must reject malformed
         // time/duration suffixes and >1,024 disjoint slots at compile time for literals (and at

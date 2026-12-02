@@ -8249,6 +8249,158 @@ public class TickExprTest {
     }
 
     @Test
+    public void testEmptyDayLevelRangeDurationOverflow() throws SqlException {
+        // Empty day-level ranges (weekend business-day ranges and reversed day ranges without
+        // TICK_CHECK_RANGE_ORDER) must check single non-calendar duration overflows against their
+        // fallback day consistently across both parseTickExpr() and CompiledTickExpression IR.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String overflowError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-26T12:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long earlyMonday = timestampDriver.parseFloorLiteral("2025-01-27T03:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String[] overflowDurations = isNano
+                ? new String[]{"1000y", "250y", "-400y", "300y-300y"}
+                : new String[]{"1000000y", "2000000000d", "-1000000y", "300000y-300000y"};
+
+        // 1. Sat..Sat, Sun..Sun, Sat..Sun ($yesterday..$today + 0bd on Sunday), with 0, 1, and
+        //    unsorted multi-slot time overrides, plus mixed point-in-time + empty day ranges.
+        for (String dur : overflowDurations) {
+            for (String expr : new String[]{
+                    "[$today..$today + 0bd];" + dur,
+                    "$today..$today + 0bd;" + dur,
+                    "[$today..$today + 0bd]T10:00;" + dur,
+                    "[$today..$today + 0bd]T[17:00,09:00,12:00];" + dur,
+                    "[$now..$now + 1h, $today..$today + 0bd];" + dur,
+                    "[$today..$today + 0bd, $now..$now + 1h];" + dur
+            }) {
+                for (long now : new long[]{saturday, sunday, monday}) {
+                    assertParseFailsAtEveryCheckLevel(expr, now, overflowError);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                        Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                        try {
+                            compiled.validate(now);
+                            Assert.fail("validate should fail: " + expr);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(overflowError, e.getFlyweightMessage().toString());
+                        }
+                        try {
+                            compiled.evaluate(new LongList(), now);
+                            Assert.fail("evaluate should fail: " + expr);
+                        } catch (CairoException e) {
+                            Assert.assertEquals(overflowError, e.getFlyweightMessage().toString());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sat..Sun (dow == SATURDAY && endDay == startDay + 1d) and multiple empty day ranges in one list.
+        final String ovf = overflowDurations[0];
+        for (String expr : new String[]{
+                "$yesterday..$today + 0bd;" + ovf,
+                "[$today..$today + 0bd, $yesterday..$today + 0bd];" + ovf
+        }) {
+            assertParseFailsAtEveryCheckLevel(expr, sunday, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, expr, sunday, overflowError);
+        }
+
+        // 2. Valid empty day-level ranges (with and without duration, repeating duration, bound-only
+        //    per-slot zone, non-empty weekend-spanning ranges, and active static+empty lists) must
+        //    keep succeeding cleanly across parser and compiled IR.
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]", saturday, true);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd];1h", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd];1h", saturday, true);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd];1h;1d;3", saturday);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday, false);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]"),
+                "[$now..$now + 1h];1h",
+                saturday
+        );
+        assertCompiledEvaluatesTo(
+                forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]"),
+                "[$now..$now + 1h];1h",
+                saturday,
+                true
+        );
+        final String expectedMon1h = forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T00:59:59.999999Z}]");
+        for (long now : new long[]{saturday, sunday}) {
+            assertParsedAtEveryCheckLevel(expectedMon1h, "$today..$today + 1bd;1h", now);
+            assertCompiledEvaluatesTo(expectedMon1h, "$today..$today + 1bd;1h", now, true);
+        }
+        for (String expr : new String[]{
+                "[2025-01-27, $today..$today + 0bd];1h",
+                "[$today..$today + 0bd, 2025-01-27];1h",
+                "[2025-01-27, $today..$today + 0bd]T10:00;1h"
+        }) {
+            final String expected = expr.contains("T10:00")
+                    ? forTimestampType("[{lo=2025-01-27T10:00:00.000000Z, hi=2025-01-27T10:59:59.999999Z}]")
+                    : expectedMon1h;
+            assertParsedAtEveryCheckLevel(expected, expr, saturday);
+            assertCompiledEvaluatesTo(expected, expr, saturday, true);
+        }
+
+        // 3. Reversed day-level ranges without TICK_CHECK_RANGE_ORDER catch duration overflow in
+        //    both parser and compiled IR, while reversed point-in-time ranges keep passing.
+        for (String expr : new String[]{
+                "[$today..$now - 6h];" + ovf,
+                "[$today..$now - 6h, $tomorrow..$today];" + ovf,
+                "[$today..$now - 6h]T[17:00,09:00];" + ovf
+        }) {
+            final int rangePos = 7 + expr.indexOf("..") - 1;
+            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_ALL, rangePos, RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, overflowError);
+            assertParseFails(expr, earlyMonday, 0, 7, overflowError);
+            assertCompiledIrValidateFails(timestampDriver, expr, earlyMonday, overflowError);
+        }
+        assertParsed("[]", "[$now..$now - 1h];" + ovf, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "[$now..$now - 1h];" + ovf, 0, ("[$now..$now - 1h];" + ovf).length(), 7)) {
+            compiled.validate(earlyMonday);
+        }
+
+        // 4. NANO boundary precision: minTimeOffset vs maxTimeOffset exact overflow detection
+        //    and reversed partial-day fallback ($now..$yesterday on 2262-04-11T23:40Z).
+        if (isNano) {
+            final long satNearMax = timestampDriver.parseFloorLiteral("2262-04-05T12:00:00.000000000Z");
+            final long satNearMin = timestampDriver.parseFloorLiteral("1678-01-01T12:00:00.000000000Z");
+            final long nanoBoundaryNow = timestampDriver.parseFloorLiteral("2262-04-11T23:40:00.000000000Z");
+
+            // minOffset (09:00) fits, maxOffset (23:50) overflows 2262-04-11T23:47:16.854775807Z
+            assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[09:00,23:50];6d", satNearMax, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, "[$today..$today + 0bd]T[09:00,23:50];6d", satNearMax, overflowError);
+            assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[09:00,23:00];6d", satNearMax);
+            assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00,23:00];6d", satNearMax, true);
+
+            // minOffset (00:05) underflows 1677-09-21T00:12:43.145224193Z, maxOffset (12:00) fits
+            assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[00:05,12:00];-102d", satNearMin, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, "[$today..$today + 0bd]T[00:05,12:00];-102d", satNearMin, overflowError);
+            assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[01:00,12:00];-102d", satNearMin);
+            assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[01:00,12:00];-102d", satNearMin, true);
+
+            // Reversed mixed range on max partial day falls back to 2262-04-10
+            assertParsed("[]", "[$now..$yesterday]T23:55;1h", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, "[$now..$yesterday]T23:55;1h", 0, "[$now..$yesterday]T23:55;1h".length(), 7)) {
+                compiled.validate(nanoBoundaryNow);
+            }
+            assertParseFails("[$now..$yesterday]T23:55;2d", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, overflowError);
+            assertCompiledIrValidateFails(timestampDriver, "[$now..$yesterday]T23:55;2d", nanoBoundaryNow, overflowError);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testEmptyDayLevelRangeValidatesTimeAndDurationSuffixes() throws SqlException {
         // Zero-day weekend business-day ranges and reversed day-level ranges (below
         // TICK_CHECK_RANGE_ORDER) must still validate list-level time/head suffixes, duration
@@ -15654,6 +15806,51 @@ public class TickExprTest {
      * keeps its IR, evaluate the expression to the single interval [lo, hi], which is given at the
      * precision of the timestamp type.
      */
+    private void assertCompiledIrValidateAndEvaluateFail(
+            TimestampDriver timestampDriver,
+            String expr,
+            long now,
+            String expectedError
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+            Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+            try {
+                compiled.evaluate(new LongList(), now);
+                Assert.fail("evaluate should fail: " + expr);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+        }
+    }
+
+    private void assertCompiledIrValidateFails(
+            TimestampDriver timestampDriver,
+            String expr,
+            long now,
+            String expectedError
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+            Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+        }
+    }
+
     private void assertCompiledIrWithNow(String expression, String nowTimestamp, String lo, String hi) throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral(nowTimestamp);

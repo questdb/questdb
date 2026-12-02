@@ -1009,7 +1009,8 @@ public class WalTickExprTest extends AbstractCairoTest {
                 final TableToken emptyToken = engine.verifyTableName("wt_ns_empty");
                 final long emptyTxnBefore = engine.getTableSequencerAPI().lastTxn(emptyToken);
 
-                // 1. Fresh client UPDATEs with overflowing durations fail before WAL commit.
+                // 1. Fresh client UPDATEs with overflowing durations fail before WAL commit
+                //    (including weekend-empty business-day ranges).
                 for (String expr : new String[]{
                         "$today - 127540dT03:15@Australia/Sydney;-7d",
                         "$today - 349yT03:15@Australia/Sydney;-78d",
@@ -1019,16 +1020,36 @@ public class WalTickExprTest extends AbstractCairoTest {
                     final String sql = "UPDATE wt_ns_empty SET k = 1 WHERE tn IN '" + expr + "'";
                     assertExceptionNoLeakCheck(sql, sql.indexOf("'$"), expectedNsErr);
                 }
+                final long saturday = MicrosFormatUtils.parseTimestamp("2026-12-05T12:00:00.000000Z");
+                setCurrentMicros(saturday);
+                for (String expr : new String[]{
+                        "[$today..$today + 0bd];1000y",
+                        "[$today..$today + 0bd]T10:00;1000y",
+                        "[$today..$today + 0bd, $now - 1h..$now];1000y"
+                }) {
+                    final String sql = "UPDATE wt_ns_empty SET k = 1 WHERE tn IN '" + expr + "'";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf("'["), expectedNsErr);
+                }
+                setCurrentMicros(dec2);
                 Assert.assertEquals(emptyTxnBefore, engine.getTableSequencerAPI().lastTxn(emptyToken));
                 Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(emptyToken));
 
                 // 2. Legacy / pre-sequenced WAL UPDATEs with overflowing durations (empty and
-                //    non-empty tables, IN and NOT IN, single-part wrap, bound-only, cancelling M)
-                //    apply cleanly under parallel JIT WAL apply without suspending the table.
+                //    non-empty tables, IN and NOT IN, single-part wrap, bound-only, cancelling M,
+                //    and weekend-empty 0bd ranges) apply cleanly under parallel JIT WAL apply
+                //    without suspending the table.
                 writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 1 WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'", "k");
                 writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 2 WHERE tn IN '[$today - 127540d]T[03:15@Australia/Sydney,04:00@UTC];-7d'", "k");
                 writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 3 WHERE tn IN '$todayT00:30@America/New_York;3000M-3000M-3470M3470M'", "k");
+                setCurrentMicros(saturday);
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 4 WHERE tn IN '[$today..$today + 0bd];1000y'", "k");
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 5 WHERE tn IN '[$today..$today + 0bd]T10:00;1000y'", "k");
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 6 WHERE tn IN '[$today..$today + 0bd, $now - 1h..$now];1000y'", "k");
                 drainWalQueueWithWorkers(2);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2262-04-05T12:00:00.000000Z"));
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 7 WHERE tn IN '[$today..$today + 0bd]T[09:00,23:50];6d'", "k");
+                drainWalQueueWithWorkers(2);
+                setCurrentMicros(dec2);
                 Assert.assertFalse("empty table suspended", engine.getTableSequencerAPI().isSuspended(emptyToken));
                 Assert.assertEquals(
                         engine.getTableSequencerAPI().lastTxn(emptyToken),

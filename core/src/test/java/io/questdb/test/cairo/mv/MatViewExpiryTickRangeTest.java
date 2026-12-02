@@ -945,16 +945,23 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
             disjoint1100.append(']');
             duplicate1100.append(']');
 
+            final String overflowErr = timestampType == TestTimestampType.NANO
+                    ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                    : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+            final String overflowDur = timestampType == TestTimestampType.NANO ? "1000y" : "1000000y";
             final Object[][] rejectedPolicies = {
                     {saturday, "$today..$today + 0bd;1h;bad;1", "Period not a number"},
                     {saturday, "[$today..$today + 0bd]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
                     {saturday, "$today..$today + 0bdT[00..23]:[00..59]:00", "Bracket expansion produces too many intervals (max 1024)"},
                     {saturday, "$today..$today + 0bd" + disjoint1100, "Bracket expansion produces too many intervals (max 1024)"},
                     {saturday, "$today" + disjoint1100 + "#Mon", "Bracket expansion produces too many intervals (max 1024)"},
+                    {saturday, "[$today..$today + 0bd];" + overflowDur, overflowErr},
+                    {saturday, "[$today..$today + 0bd]T10:00;" + overflowDur, overflowErr},
                     {NOW_0300, "[$today..$now - 6h]T[99:99@UTC]", "Invalid date: 2024-01-02T99:99"},
                     {NOW_0300, "[$today..$now - 6h]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
                     {NOW_0300, "$today..$now - 6h;1H", "Invalid duration unit: H"},
-                    {NOW_0300, "$today..$now - 6h" + disjoint1100, "Bracket expansion produces too many intervals (max 1024)"}
+                    {NOW_0300, "$today..$now - 6h" + disjoint1100, "Bracket expansion produces too many intervals (max 1024)"},
+                    {NOW_0300, "[$today..$now - 6h];" + overflowDur, overflowErr}
             };
             for (int i = 0; i < rejectedPolicies.length; i++) {
                 setCurrentMicros((Long) rejectedPolicies[i][0]);
