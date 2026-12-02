@@ -4823,9 +4823,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3BumpErrorCount(failure, true);
     }
 
-    public void o3BumpErrorCount(Throwable failure, boolean checkForOom) {
+    public void o3BumpErrorCount(Throwable failure, boolean isOomTracked) {
         recordO3DataSyncFailure(failure);
-        if (checkForOom && failure instanceof CairoException e && e.isOutOfMemory()) {
+        if (isOomTracked && failure instanceof CairoException e && e.isOutOfMemory()) {
             o3OutOfMemory = e;
         }
         o3ErrorCount.incrementAndGet();

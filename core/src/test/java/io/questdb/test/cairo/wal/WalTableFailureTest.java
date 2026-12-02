@@ -1293,6 +1293,53 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOomSuspendsTableAfterEveryBackoff() throws Exception {
+        AtomicBoolean failOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failOpen.get() && Utf8s.endsWithAscii(name, "v.d")) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("create table oom_backoff (v long, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into oom_backoff values (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            // One transaction into one partition leaves nothing to reduce, so each failure backs off
+            execute("insert into oom_backoff values (2, '2024-01-08')");
+            failOpen.set(true);
+            final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
+            // more failures than the five backoffs after which the table used to retry in a loop, unsuspended
+            for (int failure = 1; failure <= 7; failure++) {
+                drainWalQueue();
+                assertQuery("select suspended, errorTag, errorMessage, memoryPressure from wal_tables()")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                suspended\terrorTag\terrorMessage\tmemoryPressure
+                                true\tOUT OF MEMORY\tout of memory opening column\t2
+                                """);
+                setCurrentMicros(failure * backoffMicros);
+                execute("alter table oom_backoff resume wal");
+            }
+            failOpen.set(false);
+            drainWalQueue();
+            assertQuery("select suspended, memoryPressure from wal_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("select v from oom_backoff order by ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n0\n2\n1\n");
+        });
+    }
+
+    @Test
     public void testPendingRowsAfterOomRetry() throws Exception {
         AtomicBoolean failNextOpen = new AtomicBoolean();
         FilesFacade ff = new TestFilesFacadeImpl() {

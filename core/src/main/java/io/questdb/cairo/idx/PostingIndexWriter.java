@@ -48,9 +48,9 @@ import io.questdb.log.LogRecord;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
-import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -100,6 +100,11 @@ public class PostingIndexWriter implements IndexWriter {
     // Cap on the number of values drawn for training; with stride sampling
     // this lands the sample around 1024 values regardless of stride size.
     private static final int FSST_SAMPLE_TARGET_COUNT = 1024;
+    // add() indexes the pending buffers by key once the batch's distinct keys fill at least
+    // 1/DIRECT_KEY_DENSITY of the IDs up to its highest key, whatever order they arrive in.
+    // Until then the keys above the direct range take compact slots, so a partition that
+    // uses a few IDs of a large symbol table holds no buffers for the IDs it does not use.
+    private static final int DIRECT_KEY_DENSITY = 4;
     private static final int INITIAL_KEY_CAPACITY = 64;
     private static final Log LOG = LogFactory.getLog(PostingIndexWriter.class);
     // @TestOnly observability for the covering WAL-apply seal. A2 (fast-lag on
@@ -166,6 +171,8 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public static final java.util.concurrent.atomic.AtomicLong COVERING_COW_MIGRATE_COUNT = new java.util.concurrent.atomic.AtomicLong();
     private static final int MAX_GEN_COUNT = PostingIndexUtils.MAX_GEN_COUNT;
+    // Index keys are never negative, so -1 marks a free entry of sparseKeySlots.
+    private static final int NO_SPARSE_KEY = -1;
     private static final int PENDING_SLOT_CAPACITY = 8;
     private static final BooleanSupplier SEAL_NOT_COVERED = () -> false;
     private final double alignedBitWidthThreshold;
@@ -226,6 +233,12 @@ public class PostingIndexWriter implements IndexWriter {
     private final byte rowIdEncoding;
     private final MemoryMARW sealValueMem = Vm.getCMARWInstance();
     private final ObjList<MemoryMARW> sidecarMems = new ObjList<>();
+    // Compact pending slot of each key of the batch at or above directKeyLimit. It hashes the
+    // keys, so IDs with a common stride, such as the symbols of one of several partitions, do not
+    // collide. Opened on the first sparse key and closed with the pending buffers.
+    private final DirectIntIntHashMap sparseKeySlots = new DirectIntIntHashMap(
+            16, 0.5, NO_SPARSE_KEY, NO_SPARSE_KEY, MemoryTag.NATIVE_INDEX_READER, false
+    );
     // Staging for switchToSealedValueFile: new .pv is mapped here first, then
     // swapped into valueMem. On mmap failure valueMem keeps its old mapping so
     // rollback can still decode existing gens.
@@ -236,6 +249,9 @@ public class PostingIndexWriter implements IndexWriter {
     private final MemoryMARW valueMem = Vm.getCMARWInstance();
     private int activeKeyCount;
     private int[] activeKeyIds = new int[INITIAL_KEY_CAPACITY];
+    // Pending slot of each sparse key, at its index in activeKeyIds. sortActiveKeys() fills it
+    // once per flush, so the flush loops look no key up in sparseKeySlots.
+    private int[] activeKeySlots;
     private int blockCapacity;
     private int coverCount;
     private long[] coveredAuxReadAddrs;
@@ -253,8 +269,9 @@ public class PostingIndexWriter implements IndexWriter {
     // historical behaviour for callers that haven't been wired yet
     // (tests, fd-based opens, snapshot restore).
     private long currentTableTxn = -1L;
-    // Low, densely used symbol IDs can index the buffers directly. Other IDs share
-    // the remaining slots and keep their original IDs in the on-disk index.
+    // Keys below directKeyLimit use their own ID as their pending slot. Every other key of the
+    // batch has a compact slot from directKeyLimit up, in sparseKeySlots; the on-disk index
+    // keeps its original ID.
     private int directKeyLimit;
     private long flushHeaderBuf;
     private int flushHeaderBufCapacity;
@@ -291,6 +308,8 @@ public class PostingIndexWriter implements IndexWriter {
     // The commit mode this indexer flushes under. Seeded from the instance-global cairo.commit.mode and
     // overridden via setCommitMode() while the owning table is not yet enrolled in adaptive.
     private int indexCommitMode;
+    // Highest key in sparseKeySlots, or -1 while it holds none.
+    private int maxSparseKey = -1;
     // In-memory mirror of the head entry's MAX_VALUE field. setMaxValue
     // updates it directly; flush/seal callsites read it back without going
     // to mmap. Persisted to the head entry on every chain publish (or via
@@ -328,7 +347,6 @@ public class PostingIndexWriter implements IndexWriter {
     // an empty chain).
     private long sealTxn;
     private MemoryMARW sidecarInfoMem;
-    private IntIntHashMap sparseKeySlots;
     private int spillArraysCapacity;
     private long spillKeyAddrsAddr;
     private long spillKeyCapacitiesAddr;
@@ -1321,6 +1339,15 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public int getPendingPurgesSizeForTesting() {
         return pendingPurges.size();
+    }
+
+    /**
+     * Number of keys of the pending batch that have a compact slot rather than the slot of their
+     * own ID. Tests use it to tell whether add() indexes a batch directly.
+     */
+    @TestOnly
+    public int getSparseKeyCountForTesting() {
+        return sparseKeySlots.size();
     }
 
     @TestOnly
@@ -2410,6 +2437,12 @@ public class PostingIndexWriter implements IndexWriter {
         return (long) maxKeyCount * 26L + 2048L;
     }
 
+    // Copies a slot range aside and zeroes it where it was.
+    private static void moveToStash(long addr, long stashAddr, long size) {
+        Unsafe.copyMemory(addr, stashAddr, size);
+        Unsafe.setMemory(addr, size, (byte) 0);
+    }
+
     private static void putFixedValue(MemoryMARW mem, long addr, int valueSize) {
         if (valueSize == Long.BYTES) {
             mem.putLong(Unsafe.getLong(addr));
@@ -2757,14 +2790,15 @@ public class PostingIndexWriter implements IndexWriter {
 
     private void clearPendingCounts() {
         for (int i = 0; i < activeKeyCount; i++) {
-            int slot = getPendingSlot(activeKeyIds[i]);
+            int slot = getActiveKeySlot(i);
             Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, 0);
             if (slot < spillArraysCapacity) {
                 Unsafe.putInt(spillKeyCountsAddr + (long) slot * Integer.BYTES, 0);
             }
         }
-        if (sparseKeySlots != null && sparseKeySlots.size() > 0) {
+        if (sparseKeySlots.size() > 0) {
             sparseKeySlots.clear();
+            maxSparseKey = -1;
         }
         activeKeyCount = 0;
         hasPendingData = false;
@@ -3419,6 +3453,22 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     /**
+     * Makes every key below {@code limit} use its own ID as its pending slot. The batch's sparse
+     * keys move from their compact slots to those, with their pending rows and spill buffers.
+     */
+    private void extendDirectRange(int limit) {
+        if (limit > keyCapacity) {
+            growKeyBuffers(limit);
+        }
+        if (sparseKeySlots.size() > 0) {
+            moveSparseKeysToDirectSlots(limit);
+            sparseKeySlots.clear();
+            maxSparseKey = -1;
+        }
+        directKeyLimit = keyCapacity;
+    }
+
+    /**
      * Pass 1 of the streaming rollback (runs for all cover shapes).
      * Decodes each key from every generation into {@code keyBuffer},
      * binary-searches the rollback
@@ -3522,23 +3572,12 @@ public class PostingIndexWriter implements IndexWriter {
                     .put(", activeKeyCount=").put(activeKeyCount).put(']');
         }
 
-        // Sort active keys for the sparse format (requires ascending keyIds).
-        // Skip sort if keys were added in order (common for sequential writes).
-        boolean isSorted = true;
-        for (int i = 1; i < activeKeyCount; i++) {
-            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
-                isSorted = false;
-                break;
-            }
-        }
-        if (!isSorted) {
-            Arrays.sort(activeKeyIds, 0, activeKeyCount);
-        }
+        sortActiveKeys();
 
         // Count total values from active keys (pending + spilled)
         long totalValues = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int slot = getPendingSlot(activeKeyIds[i]);
+            int slot = getActiveKeySlot(i);
             totalValues += Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
             totalValues += getSpillCount(slot);
         }
@@ -3585,7 +3624,7 @@ public class PostingIndexWriter implements IndexWriter {
         long genOffset = valueMemSize;
         long maxDataSize = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int slot = getPendingSlot(activeKeyIds[i]);
+            int slot = getActiveKeySlot(i);
             int count = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES)
                     + getSpillCount(slot);
             maxDataSize += PostingIndexUtils.computeMaxEncodedSize(count);
@@ -3600,7 +3639,7 @@ public class PostingIndexWriter implements IndexWriter {
         long encodedOffset = 0;
         for (int idx = 0; idx < activeKeyCount; idx++) {
             int key = activeKeyIds[idx];
-            int slot = getPendingSlot(key);
+            int slot = getActiveKeySlot(idx);
             int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
             int spillCount = getSpillCount(slot);
             int count = pendingCount + spillCount;
@@ -3778,16 +3817,7 @@ public class PostingIndexWriter implements IndexWriter {
                     .put(", activeKeyCount=").put(activeKeyCount).put(']');
         }
 
-        boolean isSorted = true;
-        for (int i = 1; i < activeKeyCount; i++) {
-            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
-                isSorted = false;
-                break;
-            }
-        }
-        if (!isSorted) {
-            Arrays.sort(activeKeyIds, 0, activeKeyCount);
-        }
+        sortActiveKeys();
 
         long strideValsAddr = 0;
         long strideValsBytes = 0;
@@ -3799,7 +3829,7 @@ public class PostingIndexWriter implements IndexWriter {
             long maxValueAfter = this.maxValue;
             for (int i = 0; i < activeKeyCount; i++) {
                 int key = activeKeyIds[i];
-                int slot = getPendingSlot(key);
+                int slot = getActiveKeySlot(i);
                 int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
                 int spillCount = getSpillCount(slot);
                 int count = pendingCount + spillCount;
@@ -3871,8 +3901,8 @@ public class PostingIndexWriter implements IndexWriter {
                     Arrays.fill(keyCounts, 0, ks, 0);
                     int strideValCount = 0;
                     while (active < activeKeyCount && activeKeyIds[active] - strideStart < ks) {
+                        int slot = getActiveKeySlot(active);
                         int key = activeKeyIds[active++];
-                        int slot = getPendingSlot(key);
                         int j = key - strideStart;
                         int spillCount = getSpillCount(slot);
                         int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
@@ -3999,7 +4029,9 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void freePendingBuffers() {
-        sparseKeySlots = null;
+        sparseKeySlots.close();
+        activeKeySlots = null;
+        maxSparseKey = -1;
         if (pendingValuesAddr != 0) {
             Unsafe.free(pendingValuesAddr, (long) keyCapacity * PENDING_SLOT_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
             pendingValuesAddr = 0;
@@ -4032,6 +4064,12 @@ public class PostingIndexWriter implements IndexWriter {
         // counter consistent across the rebuild lifecycle without an explicit
         // hook in that helper.
         totalSpillBytes = 0;
+    }
+
+    // Valid during a flush, after sortActiveKeys().
+    private int getActiveKeySlot(int index) {
+        final int key = activeKeyIds[index];
+        return key < directKeyLimit ? key : activeKeySlots[index];
     }
 
     private long getCoveredAuxReadAddr(int covIdx, long offset, long needed) {
@@ -4114,35 +4152,31 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private int getOrCreatePendingSlot(int key) {
-        if (key < directKeyLimit) {
-            return key;
+        return key < directKeyLimit ? key : getOrCreateSparseSlot(key);
+    }
+
+    private int getOrCreateSparseSlot(int key) {
+        if (!sparseKeySlots.isOpen()) {
+            sparseKeySlots.reopen();
         }
-        // Grow the directly indexed range while at least half of it is in use.
-        // Once a sparse key has a slot, that boundary stays fixed until the flush.
-        if ((sparseKeySlots == null || sparseKeySlots.size() == 0) && key <= 2L * activeKeyCount) {
-            if (key >= keyCapacity) {
-                growKeyBuffers(key + 1);
-            }
-            directKeyLimit = keyCapacity;
-            return key;
-        }
-        if (sparseKeySlots == null) {
-            sparseKeySlots = new IntIntHashMap();
-        }
-        int index = sparseKeySlots.keyIndex(key);
+        final long index = sparseKeySlots.keyIndex(key);
         if (index < 0) {
             return sparseKeySlots.valueAt(index);
         }
-        int slot = directKeyLimit + sparseKeySlots.size();
+        // The key is new to the batch. Index the batch directly once its keys, this one included,
+        // fill enough of the IDs up to the highest of them.
+        final int maxKey = Math.max(key, maxSparseKey);
+        if (maxKey < (long) DIRECT_KEY_DENSITY * (activeKeyCount + 1)) {
+            extendDirectRange(maxKey + 1);
+            return key;
+        }
+        final int slot = directKeyLimit + sparseKeySlots.size();
         if (slot == keyCapacity) {
             growKeyBuffers(slot + 1);
         }
         sparseKeySlots.putAt(index, key, slot);
+        maxSparseKey = maxKey;
         return slot;
-    }
-
-    private int getPendingSlot(int key) {
-        return key < directKeyLimit ? key : sparseKeySlots.get(key);
     }
 
     private int getSpillCount(int slot) {
@@ -4187,8 +4221,8 @@ public class PostingIndexWriter implements IndexWriter {
             pendingValuesAddr = Unsafe.realloc(pendingValuesAddr, newValSize, oldValSize, MemoryTag.NATIVE_INDEX_READER);
             throw e;
         }
+        // A slot's values past its count are never read, so only the counts need zeroing.
         Unsafe.setMemory(pendingCountsAddr + oldCountSize, newCountSize - oldCountSize, (byte) 0);
-        Unsafe.setMemory(pendingValuesAddr + oldValSize, newValSize - oldValSize, (byte) 0);
         activeKeyIds = newKeyIds;
         keyCapacity = newCapacity;
     }
@@ -4416,6 +4450,66 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         return totalCount;
+    }
+
+    // Moves each sparse key from its compact slot to the slot of its own ID, which is below limit.
+    // Allocates before it moves anything, so a failed allocation leaves every slot as it was.
+    private void moveSparseKeysToDirectSlots(int limit) {
+        final int base = directKeyLimit;
+        final int sparseCount = sparseKeySlots.size();
+        // Only spill arrays that reach the compact slots can hold spilled rows of sparse keys.
+        final boolean hasSpillSlots = spillArraysCapacity > base;
+        if (hasSpillSlots) {
+            ensureSpillArrays(limit - 1);
+        }
+        // The compact slots [base, base + sparseCount) are among the keys' own slots, so they are
+        // copied aside first, and the moves read them from the copy.
+        final long slotBytes = (long) PENDING_SLOT_CAPACITY * Long.BYTES;
+        final long valuesSize = sparseCount * slotBytes;
+        final long intsSize = (long) sparseCount * Integer.BYTES;
+        final long stashSize = valuesSize + intsSize + (hasSpillSlots ? 2 * intsSize + (long) sparseCount * Long.BYTES : 0);
+        final long stashValues = Unsafe.malloc(stashSize, MemoryTag.NATIVE_INDEX_READER);
+        try {
+            final long stashCounts = stashValues + valuesSize;
+            final long stashSpillCounts = stashCounts + intsSize;
+            final long stashSpillCaps = stashSpillCounts + intsSize;
+            final long stashSpillAddrs = stashSpillCaps + intsSize;
+            Unsafe.copyMemory(pendingValuesAddr + base * slotBytes, stashValues, valuesSize);
+            moveToStash(pendingCountsAddr + (long) base * Integer.BYTES, stashCounts, intsSize);
+            if (hasSpillSlots) {
+                moveToStash(spillKeyCountsAddr + (long) base * Integer.BYTES, stashSpillCounts, intsSize);
+                moveToStash(spillKeyCapacitiesAddr + (long) base * Integer.BYTES, stashSpillCaps, intsSize);
+                moveToStash(spillKeyAddrsAddr + (long) base * Long.BYTES, stashSpillAddrs, (long) sparseCount * Long.BYTES);
+            }
+            for (int i = 0; i < activeKeyCount; i++) {
+                final int key = activeKeyIds[i];
+                if (key < base) {
+                    continue;
+                }
+                final long stashed = sparseKeySlots.get(key) - base;
+                final int count = Unsafe.getInt(stashCounts + stashed * Integer.BYTES);
+                Unsafe.copyMemory(stashValues + stashed * slotBytes, pendingValuesAddr + key * slotBytes, (long) count * Long.BYTES);
+                Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, count);
+                if (hasSpillSlots) {
+                    final long spillAddr = Unsafe.getLong(stashSpillAddrs + stashed * Long.BYTES);
+                    if (spillAddr != 0) {
+                        // The key's own slot holds no rows, but an earlier batch may have left its
+                        // emptied spill buffer there.
+                        final long staleAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                        if (staleAddr != 0) {
+                            final long staleSize = (long) Unsafe.getInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES) * Long.BYTES;
+                            Unsafe.free(staleAddr, staleSize, MemoryTag.NATIVE_INDEX_READER);
+                            totalSpillBytes -= staleSize;
+                        }
+                        Unsafe.putLong(spillKeyAddrsAddr + (long) key * Long.BYTES, spillAddr);
+                        Unsafe.putInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES, Unsafe.getInt(stashSpillCaps + stashed * Integer.BYTES));
+                        Unsafe.putInt(spillKeyCountsAddr + (long) key * Integer.BYTES, Unsafe.getInt(stashSpillCounts + stashed * Integer.BYTES));
+                    }
+                }
+            }
+        } finally {
+            Unsafe.free(stashValues, stashSize, MemoryTag.NATIVE_INDEX_READER);
+        }
     }
 
     private void openSealValueFile(long newTxn) {
@@ -6697,6 +6791,28 @@ public class PostingIndexWriter implements IndexWriter {
         sealFull(newSealTxn);
     }
 
+    // The generation formats need the batch's keys in ascending order; keys added in order skip
+    // the sort. Resolves the pending slots of the sparse keys too, once per flush.
+    private void sortActiveKeys() {
+        for (int i = 1; i < activeKeyCount; i++) {
+            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
+                Arrays.sort(activeKeyIds, 0, activeKeyCount);
+                break;
+            }
+        }
+        if (sparseKeySlots.size() > 0) {
+            if (activeKeySlots == null || activeKeySlots.length < activeKeyCount) {
+                activeKeySlots = new int[activeKeyIds.length];
+            }
+            for (int i = 0; i < activeKeyCount; i++) {
+                final int key = activeKeyIds[i];
+                if (key >= directKeyLimit) {
+                    activeKeySlots[i] = sparseKeySlots.get(key);
+                }
+            }
+        }
+    }
+
     private void spillKey(int key, int slot, int count) {
         ensureSpillArrays(slot);
         int prevCount = Unsafe.getInt(spillKeyCountsAddr + (long) slot * Integer.BYTES);
@@ -7653,7 +7769,7 @@ public class PostingIndexWriter implements IndexWriter {
                 mem.putInt(totalValues);
 
                 for (int idx = 0; idx < activeKeyCount; idx++) {
-                    int slot = getPendingSlot(activeKeyIds[idx]);
+                    int slot = getActiveKeySlot(idx);
                     int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
                     int spillCount = getSpillCount(slot);
 
@@ -7800,7 +7916,7 @@ public class PostingIndexWriter implements IndexWriter {
         int valueOrdinal = 0;
 
         for (int idx = 0; idx < activeKeyCount; idx++) {
-            int slot = getPendingSlot(activeKeyIds[idx]);
+            int slot = getActiveKeySlot(idx);
             int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
             int spillCount = getSpillCount(slot);
 

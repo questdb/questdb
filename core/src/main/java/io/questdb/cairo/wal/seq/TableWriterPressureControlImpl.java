@@ -43,7 +43,7 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
     private long maxBlockRowCount = Integer.MAX_VALUE;
     private int maxRecordedInflightPartitions = 1;
     // positive int: holds max parallelism
-    // negative int: holds backoff counter
+    // negative int: parallelism is at its minimum, and each out-of-memory error backs off
     private int memoryPressureRegulationValue = Integer.MAX_VALUE;
     // Read cross-thread by the live-view refresh readiness guard (isReadyToProcess)
     // while the apply worker writes it, so it must be volatile for visibility.
@@ -107,9 +107,12 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
     }
 
     /**
-     * Applies anti-OOM measures if possible, either by reducing job parallelism, or applying backoff.<br>
-     * If it was possible to apply more measures, returns true → the operation can retry.<br>
-     * If all measures were exhausted, returns false → the operation should now fail.
+     * Applies an anti-OOM measure. While the failed apply ran several partitions or a block of
+     * several transactions, it reduces them and leaves the table ready, so the apply retries at once.
+     * Otherwise nothing is left to reduce: it backs off for a random delay, during which
+     * {@link #isReadyToProcess()} returns false and the apply job suspends the table. It backs off
+     * after every later out-of-memory error at that level too, so the table is suspended again each
+     * time, until a successful apply calls {@link #onEnoughMemory()}.
      */
     @Override
     public void onOutOfMemory() {
@@ -117,19 +120,9 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
         inflightBlockRowCount = maxBlockRowCount = Math.max(1, inflightRows / TXN_COUNT_SCALE_DOWN_FACTOR);
 
         if (maxRecordedInflightPartitions == 1 && inflightTxnCount <= 1) {
-            // There was no parallelism and no multi transaction block
-            if (memoryPressureRegulationValue <= -5) {
-                // Maximum backoff already tried => fail
-                walBackoffUntilEpochMs = Long.MIN_VALUE;
-                return;
-            }
-            if (memoryPressureRegulationValue > 0) {
-                // Switch from reducing parallelism to backoff
-                memoryPressureRegulationValue = -1;
-            } else {
-                // Increase backoff counter
-                memoryPressureRegulationValue--;
-            }
+            // There was no parallelism and no multi transaction block. Reporting the table ready here
+            // would make the apply job retry it in a loop with no backoff and never suspend it.
+            memoryPressureRegulationValue = -1;
             long delayMillis = 1 + configuration.getRandom().nextLong(configuration.getWriteBackOffTimeoutOnMemPressureMs() - 1);
             walBackoffUntilEpochMs = getTicks() + delayMillis;
             return;

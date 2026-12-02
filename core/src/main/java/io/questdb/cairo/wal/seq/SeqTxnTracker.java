@@ -172,6 +172,8 @@ public class SeqTxnTracker {
     // cairo.wal.apply.suspended.tables config list is an additional source checked by the engine.
     private volatile boolean hardSuspended;
     private volatile ErrorTag errorTag = ErrorTag.NONE;
+    // Read and written only in initWalRowCountFloor(), under this tracker's monitor.
+    private boolean isWalRowCountFloorInitialized;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long seqTxn = UNINITIALIZED_TXN;
     // Published by TableSequencerImpl under its lock, after the txn log entry and
@@ -186,7 +188,6 @@ public class SeqTxnTracker {
     private volatile int suspendedState = 0;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long waiterRegistrationCount;
-    private boolean walRowCountFloorInitialized;
     private volatile long writerTxn = UNINITIALIZED_TXN;
 
     public SeqTxnTracker(CairoConfiguration configuration) {
@@ -964,11 +965,11 @@ public class SeqTxnTracker {
     // The first local WAL writer and the startup scan can race. Publish the floor before either
     // can queue a WAL apply. A later rescan must not move it past rows counted by this process.
     synchronized void initWalRowCountFloor(RecentWriteTracker recentWrites, TableToken token, long appliedTxn, long logTxn) {
-        if (!walRowCountFloorInitialized) {
+        if (!isWalRowCountFloorInitialized) {
             if (logTxn > 0 && appliedTxn < logTxn) {
                 recentWrites.setFloorSeqTxn(token, logTxn);
             }
-            walRowCountFloorInitialized = true;
+            isWalRowCountFloorInitialized = true;
         }
     }
 

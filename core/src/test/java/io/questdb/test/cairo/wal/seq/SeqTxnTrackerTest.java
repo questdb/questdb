@@ -237,6 +237,32 @@ public class SeqTxnTrackerTest {
     }
 
     @Test
+    public void testMemoryPressureRegulationKeepsBackingOff() {
+        var fixedClock = new MillisecondClock() {
+            private long time = 0;
+
+            @Override
+            public long getTicks() {
+                return time;
+            }
+        };
+        CairoConfiguration configuration = getConfiguration(fixedClock);
+        final var pressureControl = new TableWriterPressureControlImpl(configuration);
+        // Each apply of one partition and one transaction fails, more times than the five backoffs after
+        // which the control used to report the table ready at once
+        for (int failure = 1; failure <= 10; failure++) {
+            pressureControl.onOutOfMemory();
+            assertFalse("failure " + failure, pressureControl.isReadyToProcess());
+            assertEquals(2, pressureControl.getMemoryPressureLevel());
+            fixedClock.time += configuration.getWriteBackOffTimeoutOnMemPressureMs();
+            assertTrue("failure " + failure, pressureControl.isReadyToProcess());
+        }
+        assertTrue(pressureControl.onEnoughMemory());
+        assertEquals(1, pressureControl.getMemoryPressureLevel());
+        assertEquals(1, pressureControl.getMemoryPressureRegulationValue());
+    }
+
+    @Test
     public void testMemoryPressureRegulationRecoversWithFewPartitions() {
         for (int partitions = 1; partitions <= 3; partitions++) {
             final var pressureControl = createPressureControl();
