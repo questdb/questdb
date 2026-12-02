@@ -74,9 +74,12 @@ import io.questdb.test.griffin.fuzz.FuzzTableFactory.ParquetMode;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1560,6 +1563,45 @@ public class QueryRunner {
      * accepts always share this key, so it narrows the candidates for a row
      * without changing which rows match.
      */
+    private static boolean groupEqualsWithFpTolerance(ArrayList<FpLine> a, ArrayList<FpLine> b, boolean[] fpColumnMask) {
+        a.sort(FpLine.BY_FP_CELLS);
+        b.sort(FpLine.BY_FP_CELLS);
+        boolean isPaired = true;
+        for (int i = 0, n = a.size(); i < n; i++) {
+            if (!rowEqualsWithFpTolerance(a.get(i).line, b.get(i).line, fpColumnMask)) {
+                isPaired = false;
+                break;
+            }
+        }
+        if (isPaired) {
+            return true;
+        }
+        final ArrayDeque<FpLine> unpairedB = new ArrayDeque<>(b);
+        for (int i = 0, n = a.size(); i < n; i++) {
+            final String lineA = a.get(i).line;
+            boolean isMatched = false;
+            for (Iterator<FpLine> it = unpairedB.iterator(); it.hasNext(); ) {
+                if (rowEqualsWithFpTolerance(lineA, it.next().line, fpColumnMask)) {
+                    it.remove();
+                    isMatched = true;
+                    break;
+                }
+            }
+            if (!isMatched) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static HashMap<String, ArrayList<FpLine>> groupByExactCells(String[] lines, boolean[] fpColumnMask) {
+        final HashMap<String, ArrayList<FpLine>> groups = new HashMap<>();
+        for (String line : lines) {
+            groups.computeIfAbsent(exactCellsOf(line, fpColumnMask), k -> new ArrayList<>()).add(new FpLine(line, fpColumnMask));
+        }
+        return groups;
+    }
+
     private static String exactCellsOf(String line, boolean[] fpColumnMask) {
         final String[] tokens = line.split("\t", -1);
         final StringBuilder key = new StringBuilder();
@@ -1582,11 +1624,15 @@ public class QueryRunner {
      * drift in {@code SUM}/{@code AVG} aggregates whose last digits depend
      * on the access path the planner picks.
      * <p>
-     * Each line of {@code a} takes the first unmatched line of {@code b} that
-     * matches it. Only lines with the same exact cells can match, so the
-     * lines of {@code b} are grouped by those cells and a line of {@code a}
-     * searches its own group alone. Comparing every line with every other
-     * took over a minute on a 125k-row result and stalled the concurrent test.
+     * Only lines with the same exact cells can match, so both sides are grouped
+     * by those cells and each group pairs with its own. Comparing every line
+     * with every other took over a minute on a 125k-row result and stalled the
+     * concurrent test. A group pairs its lines in the order of their FP cells,
+     * which finds a pairing whenever one exists for one FP column: taking the
+     * first line that matches does not, when two values lie beyond the
+     * tolerance of each other and within it of a third. When the ordered
+     * pairing fails, as it can for several FP columns, each line takes the
+     * first unpaired line that matches it.
      */
     static boolean rowsetEqualsWithFpTolerance(CharSequence a, CharSequence b, boolean[] fpColumnMask) {
         String[] linesA = a.toString().split("\n", -1);
@@ -1594,24 +1640,15 @@ public class QueryRunner {
         if (linesA.length != linesB.length) {
             return false;
         }
-        final HashMap<String, ArrayDeque<String>> unmatchedB = new HashMap<>();
-        for (String lineB : linesB) {
-            unmatchedB.computeIfAbsent(exactCellsOf(lineB, fpColumnMask), k -> new ArrayDeque<>()).add(lineB);
+        final HashMap<String, ArrayList<FpLine>> groupsA = groupByExactCells(linesA, fpColumnMask);
+        final HashMap<String, ArrayList<FpLine>> groupsB = groupByExactCells(linesB, fpColumnMask);
+        if (groupsA.size() != groupsB.size()) {
+            return false;
         }
-        for (String lineA : linesA) {
-            final ArrayDeque<String> candidates = unmatchedB.get(exactCellsOf(lineA, fpColumnMask));
-            if (candidates == null) {
-                return false;
-            }
-            boolean matched = false;
-            for (Iterator<String> it = candidates.iterator(); it.hasNext(); ) {
-                if (rowEqualsWithFpTolerance(lineA, it.next(), fpColumnMask)) {
-                    it.remove();
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
+        for (Map.Entry<String, ArrayList<FpLine>> groupA : groupsA.entrySet()) {
+            final ArrayList<FpLine> groupB = groupsB.get(groupA.getKey());
+            if (groupB == null || groupB.size() != groupA.getValue().size()
+                    || !groupEqualsWithFpTolerance(groupA.getValue(), groupB, fpColumnMask)) {
                 return false;
             }
         }
@@ -2376,6 +2413,30 @@ public class QueryRunner {
      * the outcome rather than on the runner so a reconcile always intersects the
      * masks of the two runs it is actually comparing.
      */
+    // A line and the values of its FP cells, NaN for a cell that is not a number, such as null.
+    private record FpLine(String line, double[] fpCells) {
+        static final Comparator<FpLine> BY_FP_CELLS = (l, r) -> Arrays.compare(l.fpCells, r.fpCells);
+
+        FpLine(String line, boolean[] fpColumnMask) {
+            this(line, parseFpCells(line, fpColumnMask));
+        }
+
+        private static double[] parseFpCells(String line, boolean[] fpColumnMask) {
+            final String[] tokens = line.split("\t", -1);
+            final double[] values = new double[fpColumnMask.length];
+            for (int i = 0; i < fpColumnMask.length; i++) {
+                values[i] = Double.NaN;
+                if (fpColumnMask[i] && i < tokens.length) {
+                    try {
+                        values[i] = Double.parseDouble(tokens[i]);
+                    } catch (NumberFormatException ignore) {
+                    }
+                }
+            }
+            return values;
+        }
+    }
+
     private record Outcome(
             int rowsRead,
             boolean hasIndex,

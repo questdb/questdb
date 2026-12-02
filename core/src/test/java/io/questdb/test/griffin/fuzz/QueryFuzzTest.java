@@ -519,6 +519,32 @@ public class QueryFuzzTest extends AbstractCairoTest {
         ));
     }
 
+    // Found by testConcurrentFiberQueryFuzz: GROUPING SETS printed three FLOAT keys of one group, the
+    // UNION ALL reference printed them widened to DOUBLE in another order. The outer two differ by more
+    // than the FLOAT tolerance and each lies within it of the middle one, so pairing each row with the
+    // first row it matches took the middle one for an outer one and left the other outer one unpaired.
+    @Test
+    public void testFpTolerantRowSetComparisonOfChainedNeighbours() {
+        final boolean[] fpMask = {false, true};
+        final String floats = line("1", "0.9636272") + '\n' + line("1", "0.9636304") + '\n' + line("1", "0.96362144") + '\n';
+        final String doubles = line("1", "0.9636214375495911") + '\n' + line("1", "0.9636272192001343") + '\n' + line("1", "0.9636303782463074") + '\n';
+        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(floats, doubles, fpMask));
+        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(doubles, floats, fpMask));
+        // Two rows near the low end cannot both pair with the one low row of the other side.
+        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(
+                line("1", "0.96362144") + '\n' + line("1", "0.96362144") + '\n' + line("1", "0.9636304") + '\n',
+                line("1", "0.9636304") + '\n' + line("1", "0.9636304") + '\n' + line("1", "0.96362144") + '\n',
+                fpMask
+        ));
+        // With two FP cells the order of the first pairs rows the second tells apart; they pair up all the same.
+        final boolean[] twoFpMask = {false, true, true};
+        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(
+                line("1", "1.0", "5.0") + '\n' + line("1", "1.000001", "3.0") + '\n',
+                line("1", "1.0000005", "3.0") + '\n' + line("1", "1.0000015", "5.0") + '\n',
+                twoFpMask
+        ));
+    }
+
     // Comparing every row with every other row took over a minute at 125k rows and stalled
     // testConcurrentFiberQueryFuzz. The timeout turns a return of that into a failure, not a hang.
     @Test(timeout = 120_000)
