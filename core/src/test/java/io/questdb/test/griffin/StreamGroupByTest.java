@@ -1310,7 +1310,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                                 }
                                 Os.pause();
                             }
-                            throw CairoException.nonCritical().put("frame 1 failed");
+                            throw CairoException.critical(0).put("frame 1 failed");
                         }
                         return true;
                     }
