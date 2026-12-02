@@ -97,6 +97,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.IntLongHashMap;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.IntSortedList;
+import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseAsciiCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
@@ -431,6 +432,13 @@ public class SqlOptimiser implements Mutable {
     // keys of an outer join into its outer join expression. The expression reads the parent, which
     // loses the context edge of the dropped key.
     private final IntList outerJoinExpressionParents = new IntList();
+    // Scratch bitsets of constrainOuterJoinsAfterExpressionParents(), each O(N/64) longs:
+    // context-free RIGHT/FULL boundaries on the level, ancestors visited/pending in the current
+    // BFS, and pending partial-pin ordinal masks per 64-boundary block of outerJoinOrderingEdges.
+    private final LongList outerJoinExprCrossBoundaryWords = new LongList();
+    private final LongList outerJoinExprExpandWords = new LongList();
+    private final LongList outerJoinExprPartialBlockMasks = new LongList();
+    private final LongList outerJoinExprVisitedWords = new LongList();
     private final OuterJoinOnNameQualifier outerJoinOnNameQualifier = new OuterJoinOnNameQualifier();
     // The ordering edges that the RIGHT/FULL joins of the level that optimiseJoins orders add: the pins of
     // their prefixes and the edges from a non-equi one to the joins that consume its rows, each stored once.
@@ -634,6 +642,9 @@ public class SqlOptimiser implements Mutable {
     // deferredInnerKeyEdges, and the edges of outerJoinOrderingEdges that doReorderTables counts from
     // getParentCount() on the pass. clear() keeps it, so tests read the delta around a compile.
     private long orderingEdgeApplications;
+    // The number of ancestor-BFS and pre-scan steps executed by constrainOuterJoinsAfterExpressionParents()
+    // over the life of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long outerJoinExpressionConstraintSteps;
     // The number of getSetOperationColumnType() calls, memo hits included, over the life of the optimiser. It
     // counts on entry, before any work. clear() keeps it, so tests read the delta around a type query or a compile.
     private long setOperationColumnTypeCalls;
@@ -644,6 +655,8 @@ public class SqlOptimiser implements Mutable {
     // number of levels.
     private ObjObjHashMap<QueryColumn, IQueryModel> setOperationColumnTypeModels = new ObjObjHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY);
     private ObjIntHashMap<QueryColumn> setOperationColumnTypes = new ObjIntHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY, 0.5, -1);
+    // The number of swapJoinOrder() invocations over the life of the optimiser. clear() keeps it.
+    private long swapJoinOrderCalls;
     private CharSequence tempColumnAlias;
     private IQueryModel tempQueryModel;
     // The number of getVirtualColumnType() calls, each of which parses one expression at most, over the life of
@@ -855,6 +868,10 @@ public class SqlOptimiser implements Mutable {
         tmpStringSink.clear();
         clearWindowFunctionHashMap();
         lateralJoinRewriter.clear();
+        outerJoinExprCrossBoundaryWords.clear();
+        outerJoinExprExpandWords.clear();
+        outerJoinExprPartialBlockMasks.clear();
+        outerJoinExprVisitedWords.clear();
         outerJoinOrderingEdges.clear();
         // the scratch state of the last statement references pooled join contexts, sets and models
         savedJoinContexts.clear();
@@ -981,6 +998,19 @@ public class SqlOptimiser implements Mutable {
         return keyMoveEdgeLinks.size();
     }
 
+    @TestOnly
+    public long getOuterJoinExpressionConstraintStepsForTesting() {
+        return outerJoinExpressionConstraintSteps;
+    }
+
+    @TestOnly
+    public int getOuterJoinExpressionScratchCapacityForTesting() {
+        return outerJoinExprCrossBoundaryWords.capacity()
+                + outerJoinExprExpandWords.capacity()
+                + outerJoinExprPartialBlockMasks.capacity()
+                + outerJoinExprVisitedWords.capacity();
+    }
+
     // the number of prefix pins of the last level that optimiseJoins ordered
     @TestOnly
     public long getOuterJoinPinCountForTesting() {
@@ -1028,6 +1058,11 @@ public class SqlOptimiser implements Mutable {
     @TestOnly
     public int getSetOperationColumnTypesCapacityForTesting() {
         return setOperationColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public long getSwapJoinOrderCallsForTesting() {
+        return swapJoinOrderCalls;
     }
 
     @TestOnly
@@ -5102,23 +5137,6 @@ public class SqlOptimiser implements Mutable {
         collapseStackedChooseModels(model.getUnionModel());
     }
 
-    // Adds every ancestor of child in the ordering graph to ancestors, keeping its current content.
-    private void collectAncestors(ObjList<IQueryModel> joinModels, int child, IntHashSet ancestors) {
-        for (int a = -1; a < ancestors.size(); a++) {
-            final int node = a == -1 ? child : ancestors.get(a);
-            final JoinContext jc = joinModels.getQuick(node).getJoinContext();
-            if (jc != null) {
-                for (int i = 0, k = jc.parents.size(); i < k; i++) {
-                    ancestors.add(jc.parents.get(i));
-                }
-            }
-            outerJoinOrderingEdges.ofParents(node, false);
-            for (int p = outerJoinOrderingEdges.nextParent(); p != -1; p = outerJoinOrderingEdges.nextParent()) {
-                ancestors.add(p);
-            }
-        }
-    }
-
     private void collectModelAlias(IQueryModel parent, int modelIndex, IQueryModel model) throws SqlException {
         final ExpressionNode alias = model.getAlias() != null ? model.getAlias() : model.getTableNameExpr();
         if (parent.addModelAliasIndex(alias, modelIndex)) {
@@ -5882,29 +5900,89 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
-        final IntHashSet ancestors = intHashSetPool.next();
+        final int modelCount = joinModels.size();
+        final int wordCount = (modelCount + 63) >>> 6;
+        int firstCrossBoundary = -1;
+        for (int b = 1; b < modelCount; b++) {
+            final int joinType = joinModels.getQuick(b).getJoinType();
+            if (joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) {
+                if (firstCrossBoundary == -1) {
+                    firstCrossBoundary = b;
+                    outerJoinExprCrossBoundaryWords.setPos(wordCount);
+                    outerJoinExprCrossBoundaryWords.fill(0, wordCount, 0L);
+                }
+                final int w = b >>> 6;
+                outerJoinExprCrossBoundaryWords.setQuick(w, outerJoinExprCrossBoundaryWords.getQuick(w) | (1L << b));
+            }
+        }
+        if (firstCrossBoundary == -1) {
+            for (int i = 0, n = outerJoinExpressionParents.size(); i < n; i += 2) {
+                recordOrderingConstraint(parent, outerJoinExpressionParents.getQuick(i), outerJoinExpressionParents.getQuick(i + 1));
+            }
+            return;
+        }
+
+        // Precompute the highest unordered JOIN_CROSS_RIGHT/JOIN_CROSS_FULL strictly before the
+        // rightmost ordered model (hasRightOrFullJoinAppendedPastOrderedModel(fromIndex) holds iff
+        // fromIndex <= lastUnorderedCrossBoundary). outerJoinExpressionParents is appended in
+        // non-decreasing childIndex order (analyseEquals merges into a barrier context only when
+        // jc.slaveIndex == joinIndex), and mutations in the loop below only add edges (p -> childIndex)
+        // with p < childIndex, so ordered-model status at indices > childIndex never changes.
+        int exprCursor = outerJoinExpressionParents.size() - 1;
+        int rightmostOrdered = -1;
+        for (int k = modelCount - 1; k >= firstCrossBoundary; k--) {
+            outerJoinExpressionConstraintSteps++;
+            while (exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) > k) {
+                exprCursor -= 2;
+            }
+            if ((exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) == k)
+                    || hasOrderingParents(joinModels, k)
+                    || hasOrderingDependents(joinModels, k)) {
+                rightmostOrdered = k;
+                break;
+            }
+        }
+        int lastUnorderedCrossBoundary = -1;
+        for (int b = rightmostOrdered - 1; b >= firstCrossBoundary; b--) {
+            outerJoinExpressionConstraintSteps++;
+            final int joinType = joinModels.getQuick(b).getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            while (exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) > b) {
+                exprCursor -= 2;
+            }
+            if ((exprCursor < 1 || outerJoinExpressionParents.getQuick(exprCursor) != b)
+                    && !hasOrderingParents(joinModels, b)
+                    && !hasOrderingDependents(joinModels, b)) {
+                lastUnorderedCrossBoundary = b;
+                break;
+            }
+        }
+
+        // Lazily computed highest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL whose prefix is not fully pinned,
+        // or -1 if all are pinned. Loop mutations only touch equi outer joins, so this is invariant.
+        int lastUnpinnedCrossBoundary = Integer.MIN_VALUE;
+
         final IntHashSet refs = intHashSetPool.next();
+        int prevChildIndex = -1;
         for (int i = 0, n = outerJoinExpressionParents.size(); i < n; i += 2) {
             final int childIndex = outerJoinExpressionParents.getQuick(i + 1);
             if (i > 0 && outerJoinExpressionParents.getQuick(i - 1) == childIndex) {
                 continue;
             }
-            ancestors.clear();
-            int end = i;
+            assert childIndex > prevChildIndex;
+            prevChildIndex = childIndex;
+            int end = i + 2;
             for (; end < n && outerJoinExpressionParents.getQuick(end + 1) == childIndex; end += 2) {
-                ancestors.add(outerJoinExpressionParents.getQuick(end));
+                // advance past this childIndex's contiguous parent run
             }
-            collectAncestors(joinModels, childIndex, ancestors);
             int unorderedBoundaryIndex = -1;
-            for (int boundaryIndex = 1; boundaryIndex < childIndex; boundaryIndex++) {
-                final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
-                if ((joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) && !ancestors.contains(boundaryIndex)) {
-                    unorderedBoundaryIndex = boundaryIndex;
-                    break;
-                }
+            if (childIndex > firstCrossBoundary && !outerJoinOrderingEdges.isWholePrefixPinned(childIndex)) {
+                unorderedBoundaryIndex = findFirstUnorderedCrossBoundary(joinModels, wordCount, childIndex, i, end, firstCrossBoundary);
             }
             if (unorderedBoundaryIndex == -1) {
-                if (hasRightOrFullJoinAppendedPastOrderedModel(joinModels, childIndex + 1)) {
+                if (childIndex < lastUnorderedCrossBoundary) {
                     continue;
                 }
                 for (int j = i; j < end; j += 2) {
@@ -5914,14 +5992,19 @@ public class SqlOptimiser implements Mutable {
                 // the dependency that addOuterJoinExpression adds: the boundary right before the
                 // outer join becomes an ordering root, which keeps it ahead of the outer join
                 linkDependencies(parent, unorderedBoundaryIndex, childIndex);
-            } else if (hasPinnedRightOrFullJoinPrefixes(joinModels, unorderedBoundaryIndex)) {
-                // doReorderTables appends a model with no context parents and no dependencies after
-                // every ordered model, so the outer join would read it before it is joined. Restore
-                // the edge of such a parent only: the other parents keep their order.
-                for (int j = i; j < end; j += 2) {
-                    final int expressionParentIndex = outerJoinExpressionParents.getQuick(j);
-                    if (!hasOrderingParents(joinModels, expressionParentIndex) && !hasOrderingDependents(joinModels, expressionParentIndex)) {
-                        recordOrderingConstraint(parent, expressionParentIndex, childIndex);
+            } else {
+                if (lastUnpinnedCrossBoundary == Integer.MIN_VALUE) {
+                    lastUnpinnedCrossBoundary = findLastUnpinnedCrossBoundary(joinModels, firstCrossBoundary);
+                }
+                if (unorderedBoundaryIndex > lastUnpinnedCrossBoundary) {
+                    // doReorderTables appends a model with no context parents and no dependencies after
+                    // every ordered model, so the outer join would read it before it is joined. Restore
+                    // the edge of such a parent only: the other parents keep their order.
+                    for (int j = i; j < end; j += 2) {
+                        final int expressionParentIndex = outerJoinExpressionParents.getQuick(j);
+                        if (!hasOrderingParents(joinModels, expressionParentIndex) && !hasOrderingDependents(joinModels, expressionParentIndex)) {
+                            recordOrderingConstraint(parent, expressionParentIndex, childIndex);
+                        }
                     }
                 }
             }
@@ -8176,6 +8259,172 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // Returns the lowest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL index in [firstCrossBoundary, childIndex)
+    // that is not an ancestor of childIndex (including its candidate expression parents in
+    // outerJoinExpressionParents[exprStart..exprEnd)), or -1 when every such boundary is an ancestor.
+    // Uses a descending word-parallel bitset BFS with watermarks across all four dense edge families
+    // of outerJoinOrderingEdges plus 64-way block-batched partial-pin expansion, while always
+    // following explicit jc.parents (which may contain backward-index edges).
+    private int findFirstUnorderedCrossBoundary(
+            ObjList<IQueryModel> joinModels,
+            int wordCount,
+            int childIndex,
+            int exprStart,
+            int exprEnd,
+            int firstCrossBoundary
+    ) {
+        outerJoinExprVisitedWords.setPos(wordCount);
+        outerJoinExprVisitedWords.fill(0, wordCount, 0L);
+        outerJoinExprExpandWords.setPos(wordCount);
+        outerJoinExprExpandWords.fill(0, wordCount, 0L);
+
+        final int partialBlockCount = outerJoinOrderingEdges.getPartialBlockCount();
+        if (partialBlockCount > 0) {
+            outerJoinExprPartialBlockMasks.setPos(partialBlockCount);
+            outerJoinExprPartialBlockMasks.fill(0, partialBlockCount, 0L);
+        }
+
+        final int childWord = childIndex >>> 6;
+        final long childBit = 1L << childIndex;
+        outerJoinExprVisitedWords.setQuick(childWord, childBit);
+        outerJoinExprExpandWords.setQuick(childWord, childBit);
+        int w = childWord;
+        for (int j = exprStart; j < exprEnd; j += 2) {
+            final int p = outerJoinExpressionParents.getQuick(j);
+            final int pw = p >>> 6;
+            final long pm = 1L << p;
+            outerJoinExprVisitedWords.setQuick(pw, outerJoinExprVisitedWords.getQuick(pw) | pm);
+            outerJoinExprExpandWords.setQuick(pw, outerJoinExprExpandWords.getQuick(pw) | pm);
+            if (pw > w) {
+                w = pw;
+            }
+        }
+
+        final boolean hasOuterEdges = outerJoinOrderingEdges.hasEdges();
+        int maxWholePrefix = 0;
+        int maxInForceConsumer = 0;
+        int maxImpliedKeyLeft = 0;
+        int dirtyPartialBlockMax = -1;
+
+        while (true) {
+            // Phase 1: drain pending nodes in descending index order so dense prefix rules trigger
+            // at their highest index first and cover all lower nodes of the same rule in one pass.
+            while (w >= 0) {
+                final long word = outerJoinExprExpandWords.getQuick(w);
+                if (word == 0) {
+                    w--;
+                    continue;
+                }
+                final int bit = 63 - Long.numberOfLeadingZeros(word);
+                outerJoinExprExpandWords.setQuick(w, word & ~(1L << bit));
+                final int node = (w << 6) + bit;
+                outerJoinExpressionConstraintSteps++;
+
+                final JoinContext jc = joinModels.getQuick(node).getJoinContext();
+                if (jc != null) {
+                    for (int k = 0, ks = jc.parents.size(); k < ks; k++) {
+                        final int p = jc.parents.get(k);
+                        final int pw = p >>> 6;
+                        final long pm = 1L << p;
+                        final long prev = outerJoinExprVisitedWords.getQuick(pw);
+                        if ((prev & pm) == 0) {
+                            outerJoinExprVisitedWords.setQuick(pw, prev | pm);
+                            outerJoinExprExpandWords.setQuick(pw, outerJoinExprExpandWords.getQuick(pw) | pm);
+                            if (pw > w) {
+                                w = pw;
+                            }
+                        }
+                    }
+                }
+
+                if (hasOuterEdges && node > maxWholePrefix) {
+                    if (outerJoinOrderingEdges.isWholePrefixPinned(node)) {
+                        OuterJoinOrderingEdges.setBitsInRange(
+                                maxWholePrefix,
+                                node,
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        );
+                        maxWholePrefix = node;
+                        if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                            return -1;
+                        }
+                    } else {
+                        if (partialBlockCount > 0) {
+                            final int ord = outerJoinOrderingEdges.getPartialOrdinal(node);
+                            if (ord != -1) {
+                                final int blk = ord >>> 6;
+                                outerJoinExprPartialBlockMasks.setQuick(
+                                        blk,
+                                        outerJoinExprPartialBlockMasks.getQuick(blk) | (1L << ord)
+                                );
+                                if (blk > dirtyPartialBlockMax) {
+                                    dirtyPartialBlockMax = blk;
+                                }
+                            }
+                        }
+                        if (node > maxInForceConsumer
+                                && outerJoinOrderingEdges.orInForceConsumerParents(
+                                node,
+                                Math.max(maxInForceConsumer, maxWholePrefix),
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        )) {
+                            maxInForceConsumer = node;
+                            if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                                return -1;
+                            }
+                        }
+                        if (node > maxImpliedKeyLeft
+                                && outerJoinOrderingEdges.orImpliedKeyLeftParents(
+                                node,
+                                Math.max(maxImpliedKeyLeft, maxWholePrefix),
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        )) {
+                            maxImpliedKeyLeft = node;
+                            if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                                return -1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: all non-partial edges are drained; exit if every boundary < childIndex is covered.
+            final int missing = firstMissingCrossBoundary(firstCrossBoundary, childIndex);
+            if (missing == -1) {
+                return -1;
+            }
+
+            int updatedWord = -1;
+            while (dirtyPartialBlockMax >= 0) {
+                final long mask = outerJoinExprPartialBlockMasks.getQuick(dirtyPartialBlockMax);
+                if (mask == 0) {
+                    dirtyPartialBlockMax--;
+                    continue;
+                }
+                outerJoinExprPartialBlockMasks.setQuick(dirtyPartialBlockMax, 0L);
+                outerJoinExpressionConstraintSteps++;
+                updatedWord = outerJoinOrderingEdges.orPartialBlockParents(
+                        dirtyPartialBlockMax,
+                        mask,
+                        maxWholePrefix,
+                        outerJoinExprVisitedWords,
+                        outerJoinExprExpandWords
+                );
+                dirtyPartialBlockMax--;
+                if (updatedWord != -1) {
+                    break;
+                }
+            }
+            if (updatedWord == -1) {
+                return missing;
+            }
+            w = updatedWord;
+        }
+    }
+
     private int findInnerWindowModelOwnerIdx(ObjList<IQueryModel> innerWindowModels, CharSequence token) {
         for (int i = 0, n = innerWindowModels.size(); i < n; i++) {
             if (!innerWindowModels.getQuick(i).getAliasToColumnMap().excludes(token)) {
@@ -8253,6 +8502,30 @@ public class SqlOptimiser implements Mutable {
                     }
                 }
                 node = sqlNodeStack.isEmpty() ? null : sqlNodeStack.poll();
+            }
+        }
+        return -1;
+    }
+
+    // Returns the highest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL index >= firstCrossBoundary that does not
+    // have every model before it as an ordering parent, or -1 if every such boundary has its full prefix pinned.
+    private int findLastUnpinnedCrossBoundary(ObjList<IQueryModel> joinModels, int firstCrossBoundary) {
+        for (int b = joinModels.size() - 1; b >= firstCrossBoundary; b--) {
+            final IQueryModel boundaryModel = joinModels.getQuick(b);
+            final int joinType = boundaryModel.getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            if (boundaryModel.getJoinContext() == null) {
+                return b;
+            }
+            if (outerJoinOrderingEdges.isWholePrefixPinned(b)) {
+                continue;
+            }
+            for (int prefixIndex = 0; prefixIndex < b; prefixIndex++) {
+                if (!isOrderingParent(joinModels, b, prefixIndex)) {
+                    return b;
+                }
             }
         }
         return -1;
@@ -8598,6 +8871,24 @@ public class SqlOptimiser implements Mutable {
                     }
                 }
                 node = sqlNodeStack.isEmpty() ? null : sqlNodeStack.poll();
+            }
+        }
+        return -1;
+    }
+
+    private int firstMissingCrossBoundary(int firstCrossBoundary, int childIndex) {
+        final int startWord = firstCrossBoundary >>> 6;
+        final int endWord = (childIndex - 1) >>> 6;
+        for (int w = startWord; w <= endWord; w++) {
+            long missing = outerJoinExprCrossBoundaryWords.getQuick(w) & ~outerJoinExprVisitedWords.getQuick(w);
+            if (w == startWord) {
+                missing &= (-1L << firstCrossBoundary);
+            }
+            if (w == endWord && (childIndex & 63) != 0) {
+                missing &= (1L << childIndex) - 1;
+            }
+            if (missing != 0) {
+                return (w << 6) + Long.numberOfTrailingZeros(missing);
             }
         }
         return -1;
@@ -9362,49 +9653,6 @@ public class SqlOptimiser implements Mutable {
     private boolean hasOrderingParents(ObjList<IQueryModel> joinModels, int childIndex) {
         final JoinContext jc = joinModels.getQuick(childIndex).getJoinContext();
         return (jc != null && jc.parents.size() > 0) || outerJoinOrderingEdges.hasParents(childIndex, false);
-    }
-
-    // Returns true when every context-free RIGHT/FULL join at or after fromIndex has each model before it
-    // as an ordering parent, which constrainRightAndFullJoinsAfterPrefix and recordNullingJoinPrefix record
-    // unless a forward reference leaves the prefix unpinned.
-    private boolean hasPinnedRightOrFullJoinPrefixes(ObjList<IQueryModel> joinModels, int fromIndex) {
-        for (int boundaryIndex = fromIndex, n = joinModels.size(); boundaryIndex < n; boundaryIndex++) {
-            final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
-            final int joinType = boundaryModel.getJoinType();
-            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
-                continue;
-            }
-            if (boundaryModel.getJoinContext() == null) {
-                return false;
-            }
-            if (outerJoinOrderingEdges.isWholePrefixPinned(boundaryIndex)) {
-                continue;
-            }
-            for (int prefixIndex = 0; prefixIndex < boundaryIndex; prefixIndex++) {
-                if (!isOrderingParent(joinModels, boundaryIndex, prefixIndex)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    // Returns true when a context-free RIGHT/FULL join at or after fromIndex has no ordering edge while
-    // a later model has one, or gets one back through outerJoinExpressionParents. doReorderTables
-    // appends the former after the latter.
-    private boolean hasRightOrFullJoinAppendedPastOrderedModel(ObjList<IQueryModel> joinModels, int fromIndex) {
-        for (int boundaryIndex = fromIndex, n = joinModels.size(); boundaryIndex < n; boundaryIndex++) {
-            final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
-            if ((joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) && !isOrderedModel(joinModels, boundaryIndex)) {
-                for (int i = boundaryIndex + 1; i < n; i++) {
-                    if (isOrderedModel(joinModels, i)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        }
-        return false;
     }
 
     private boolean hasUnsupportedFunctionOrOperationInEquals(
@@ -10580,20 +10828,6 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return true;
-    }
-
-    // Returns true when doReorderTables orders the model at index through its context parents or
-    // dependencies, or when constrainOuterJoinsAfterExpressionParents may give it an edge back.
-    private boolean isOrderedModel(ObjList<IQueryModel> joinModels, int index) {
-        if (hasOrderingParents(joinModels, index) || hasOrderingDependents(joinModels, index)) {
-            return true;
-        }
-        for (int i = 1, n = outerJoinExpressionParents.size(); i < n; i += 2) {
-            if (outerJoinExpressionParents.getQuick(i) == index) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean isOrderingDependent(ObjList<IQueryModel> joinModels, int parentIndex, int childIndex) {
@@ -14292,6 +14526,11 @@ public class SqlOptimiser implements Mutable {
         int root = -1;
 
         // analyse state of tree for each set of n-1 crosses
+        // z == 0 always runs applyModelOnOrderingConstraints(), which may put pending edges in force;
+        // once two consecutive passes after the last graph change (z == 0 or a key move) move no keys,
+        // every cross i in [0, zc) has been tried against the unchanged graph with zero key moves, so
+        // no later pass can move a key either.
+        int lastGraphChangeZ = 0;
         for (int z = 0, zc = tempCrosses.size(); z < zc; z++) {
             hasMovedJoinKeys = false;
             for (int i = 0; i < zc; i++) {
@@ -14310,7 +14549,12 @@ public class SqlOptimiser implements Mutable {
             // cannot replace the kept order, so the loop skips it. Ordering every pass would apply all
             // ordering edges once per CROSS join, and the RIGHT/FULL joins of a level pin a quadratic
             // number of them, see constrainRightAndFullJoinsAfterPrefix.
-            if (z > 0 && !hasMovedJoinKeys) {
+            if (hasMovedJoinKeys) {
+                lastGraphChangeZ = z;
+            } else if (z > 0) {
+                if (z - lastGraphChangeZ >= 2) {
+                    break;
+                }
                 continue;
             }
             applyModelOnOrderingConstraints(model);
@@ -20564,6 +20808,7 @@ public class SqlOptimiser implements Mutable {
      * @return false if "from" or "to" is a join barrier (outer, time-series or UNNEST join), otherwise - true
      */
     private boolean swapJoinOrder(IQueryModel parent, int to, int from) {
+        swapJoinOrderCalls++;
         ObjList<IQueryModel> joinModels = parent.getJoinModels();
         IQueryModel jm = joinModels.getQuick(from);
         // A barrier join does not apply an inner join key moved onto it, so "to" must not be one.

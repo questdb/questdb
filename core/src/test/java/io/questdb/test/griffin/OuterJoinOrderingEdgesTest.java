@@ -26,6 +26,10 @@ package io.questdb.test.griffin;
 
 import io.questdb.griffin.OuterJoinOrderingEdges;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -35,6 +39,240 @@ import org.junit.Test;
  * of every later consumer, pending until the consumer edges are in force.
  */
 public class OuterJoinOrderingEdgesTest {
+
+    @Test
+    public void testBitsetParentHelpersMatchCursorAcrossRandomGraphs() {
+        final Rnd rnd = new Rnd(0xD11_CAFE_BABEL, 0x5EED_1234_5678L);
+        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
+        final IntHashSet unpinned = new IntHashSet();
+        final IntHashSet refAncestors = new IntHashSet();
+        final LongList visitedWords = new LongList();
+        final LongList expandWords = new LongList();
+        final LongList partialMasks = new LongList();
+        final ObjList<IntList> explicitParents = new ObjList<>();
+        final IntList seedParents = new IntList();
+
+        // Cover word boundaries (1..210) including 63/64/65/127/128/129 and multi-block (>128) partial pins.
+        final int[] sizes = {2, 8, 63, 64, 65, 128, 129, 195, 210};
+        for (int s = 0; s < sizes.length; s++) {
+            final int modelCount = sizes[s];
+            final int wordCount = (modelCount + 63) >>> 6;
+            for (int trial = 0; trial < 8; trial++) {
+                edges.of(modelCount);
+                explicitParents.clear();
+                for (int i = 0; i < modelCount; i++) {
+                    explicitParents.add(new IntList());
+                }
+
+                // Populate a rich mix of whole-prefix pins, multi-block partial pins, nulling boundaries,
+                // in-force/pending consumers, master-nulling joins, and implied-key LEFT joins.
+                final boolean heavyPartial = (trial & 1) == 0;
+                for (int i = 1; i < modelCount; i++) {
+                    final int roll = rnd.nextInt(100);
+                    if (heavyPartial && roll < 75) {
+                        unpinned.clear();
+                        // Leave 1..min(i, 6) random prefix models unpinned.
+                        final int unpinCount = 1 + rnd.nextInt(Math.min(i, 6));
+                        for (int u = 0; u < unpinCount; u++) {
+                            unpinned.add(rnd.nextInt(i));
+                        }
+                        if (unpinned.size() < i) {
+                            edges.pinPrefix(i, unpinned);
+                        }
+                    } else if (!heavyPartial && roll < 15) {
+                        edges.pinWholePrefix(i);
+                    } else if (!heavyPartial && roll < 45) {
+                        unpinned.clear();
+                        final int unpinCount = 1 + rnd.nextInt(Math.min(i, 4));
+                        for (int u = 0; u < unpinCount; u++) {
+                            unpinned.add(rnd.nextInt(i));
+                        }
+                        if (unpinned.size() < i) {
+                            edges.pinPrefix(i, unpinned);
+                        }
+                    }
+                    if (rnd.nextInt(10) == 0) {
+                        edges.addNullingJoinBoundary(i);
+                    }
+                    if (rnd.nextInt(10) == 0) {
+                        edges.addNullingJoinConsumer(i);
+                    }
+                    if (rnd.nextInt(10) == 0) {
+                        edges.addInForceNullingConsumer(i);
+                    }
+                    if (rnd.nextInt(10) == 0) {
+                        edges.addMasterNullingJoin(i);
+                    }
+                    if (rnd.nextInt(10) == 0) {
+                        edges.addImpliedKeyLeftJoin(i);
+                    }
+                    // Add forward and occasional backward-index explicit edges (modeling pinned LEFT -> later INNER/CROSS).
+                    final int expCount = rnd.nextInt(3);
+                    for (int e = 0; e < expCount; e++) {
+                        int p = rnd.nextInt(modelCount);
+                        if (p != i) {
+                            explicitParents.getQuick(i).add(p);
+                        }
+                    }
+                }
+                if ((trial & 2) != 0) {
+                    edges.putConsumerEdgesInForce();
+                }
+
+                // Verify hasDependents(p) against exact edge check across the entire level.
+                for (int p = 0; p < modelCount; p++) {
+                    boolean expectedDep = false;
+                    for (int c = p + 1; c < modelCount; c++) {
+                        if (edges.isEdge(p, c, false)) {
+                            expectedDep = true;
+                            break;
+                        }
+                    }
+                    Assert.assertEquals("hasDependents(" + p + ") size=" + modelCount + " trial=" + trial, expectedDep, edges.hasDependents(p));
+                }
+
+                // Run differential BFS comparison from several random (childIndex, seedParents) queries.
+                for (int q = 0; q < 6; q++) {
+                    final int childIndex = 1 + rnd.nextInt(modelCount - 1);
+                    seedParents.clear();
+                    final int seedCount = rnd.nextInt(4);
+                    for (int sp = 0; sp < seedCount; sp++) {
+                        seedParents.add(rnd.nextInt(childIndex));
+                    }
+
+                    // Reference BFS via ofParents(node, false) / nextParent()
+                    refAncestors.clear();
+                    for (int sp = 0; sp < seedParents.size(); sp++) {
+                        refAncestors.add(seedParents.getQuick(sp));
+                    }
+                    for (int a = -1; a < refAncestors.size(); a++) {
+                        final int node = a == -1 ? childIndex : refAncestors.get(a);
+                        final IntList ep = explicitParents.getQuick(node);
+                        for (int k = 0, ks = ep.size(); k < ks; k++) {
+                            refAncestors.add(ep.getQuick(k));
+                        }
+                        edges.ofParents(node, false);
+                        for (int p = edges.nextParent(); p != -1; p = edges.nextParent()) {
+                            refAncestors.add(p);
+                        }
+                    }
+
+                    // 2-phase descending bitset BFS using the new OuterJoinOrderingEdges helpers
+                    visitedWords.setPos(wordCount);
+                    visitedWords.fill(0, wordCount, 0L);
+                    expandWords.setPos(wordCount);
+                    expandWords.fill(0, wordCount, 0L);
+                    final int partialBlockCount = edges.getPartialBlockCount();
+                    if (partialBlockCount > 0) {
+                        partialMasks.setPos(partialBlockCount);
+                        partialMasks.fill(0, partialBlockCount, 0L);
+                    }
+                    final int childWord = childIndex >>> 6;
+                    visitedWords.setQuick(childWord, 1L << childIndex);
+                    expandWords.setQuick(childWord, 1L << childIndex);
+                    int w = childWord;
+                    for (int sp = 0; sp < seedParents.size(); sp++) {
+                        final int p = seedParents.getQuick(sp);
+                        final int pw = p >>> 6;
+                        final long pm = 1L << p;
+                        visitedWords.setQuick(pw, visitedWords.getQuick(pw) | pm);
+                        expandWords.setQuick(pw, expandWords.getQuick(pw) | pm);
+                        if (pw > w) {
+                            w = pw;
+                        }
+                    }
+
+                    int maxWholePrefix = 0;
+                    int maxInForceConsumer = 0;
+                    int maxImpliedKeyLeft = 0;
+                    int dirtyPartialBlockMax = -1;
+                    while (true) {
+                        while (w >= 0) {
+                            final long word = expandWords.getQuick(w);
+                            if (word == 0) {
+                                w--;
+                                continue;
+                            }
+                            final int bit = 63 - Long.numberOfLeadingZeros(word);
+                            expandWords.setQuick(w, word & ~(1L << bit));
+                            final int node = (w << 6) + bit;
+
+                            final IntList ep = explicitParents.getQuick(node);
+                            for (int k = 0, ks = ep.size(); k < ks; k++) {
+                                final int p = ep.getQuick(k);
+                                final int pw = p >>> 6;
+                                final long pm = 1L << p;
+                                final long prev = visitedWords.getQuick(pw);
+                                if ((prev & pm) == 0) {
+                                    visitedWords.setQuick(pw, prev | pm);
+                                    expandWords.setQuick(pw, expandWords.getQuick(pw) | pm);
+                                    if (pw > w) {
+                                        w = pw;
+                                    }
+                                }
+                            }
+
+                            if (edges.hasEdges() && node > maxWholePrefix) {
+                                if (edges.isWholePrefixPinned(node)) {
+                                    OuterJoinOrderingEdges.setBitsInRange(maxWholePrefix, node, visitedWords, expandWords);
+                                    maxWholePrefix = node;
+                                } else {
+                                    if (partialBlockCount > 0) {
+                                        final int ord = edges.getPartialOrdinal(node);
+                                        if (ord != -1) {
+                                            final int blk = ord >>> 6;
+                                            partialMasks.setQuick(blk, partialMasks.getQuick(blk) | (1L << ord));
+                                            if (blk > dirtyPartialBlockMax) {
+                                                dirtyPartialBlockMax = blk;
+                                            }
+                                        }
+                                    }
+                                    if (node > maxInForceConsumer
+                                            && edges.orInForceConsumerParents(node, Math.max(maxInForceConsumer, maxWholePrefix), visitedWords, expandWords)) {
+                                        maxInForceConsumer = node;
+                                    }
+                                    if (node > maxImpliedKeyLeft
+                                            && edges.orImpliedKeyLeftParents(node, Math.max(maxImpliedKeyLeft, maxWholePrefix), visitedWords, expandWords)) {
+                                        maxImpliedKeyLeft = node;
+                                    }
+                                }
+                            }
+                        }
+                        int updatedWord = -1;
+                        while (dirtyPartialBlockMax >= 0) {
+                            final long mask = partialMasks.getQuick(dirtyPartialBlockMax);
+                            if (mask == 0) {
+                                dirtyPartialBlockMax--;
+                                continue;
+                            }
+                            partialMasks.setQuick(dirtyPartialBlockMax, 0L);
+                            updatedWord = edges.orPartialBlockParents(dirtyPartialBlockMax, mask, maxWholePrefix, visitedWords, expandWords);
+                            dirtyPartialBlockMax--;
+                            if (updatedWord != -1) {
+                                break;
+                            }
+                        }
+                        if (updatedWord == -1) {
+                            break;
+                        }
+                        w = updatedWord;
+                    }
+
+                    for (int u = 0; u < modelCount; u++) {
+                        if (u == childIndex) {
+                            continue;
+                        }
+                        final boolean inBitset = (visitedWords.getQuick(u >>> 6) & (1L << u)) != 0;
+                        Assert.assertEquals(
+                                "ancestor mismatch node=" + u + " child=" + childIndex + " size=" + modelCount + " trial=" + trial,
+                                refAncestors.contains(u),
+                                inBitset
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     public void testClearTrimsPartialArenaPastThreshold() {
@@ -479,6 +717,43 @@ public class OuterJoinOrderingEdgesTest {
         recordLevel(edges);
         Assert.assertEquals(capacity, edges.getBufferCapacity());
         Assert.assertEquals(pinWordCapacity, edges.getPartialPinWordCapacity());
+    }
+
+    @Test
+    public void testSetBitsAndRangeMaskBoundaries() {
+        final LongList visited = new LongList();
+        final LongList expand = new LongList();
+        visited.seed(3, 0L);
+        expand.seed(3, 0L);
+
+        // Empty and inverted ranges are no-ops.
+        OuterJoinOrderingEdges.setBitsInRange(0, 0, visited, expand);
+        OuterJoinOrderingEdges.setBitsInRange(64, 64, visited, expand);
+        OuterJoinOrderingEdges.setBitsInRange(65, 64, visited, expand);
+        Assert.assertEquals(0L, visited.getQuick(0));
+        Assert.assertEquals(0L, visited.getQuick(1));
+        Assert.assertEquals(0L, visited.getQuick(2));
+
+        // Exact 64-bit word boundary [0, 64)
+        OuterJoinOrderingEdges.setBitsInRange(0, 64, visited, expand);
+        Assert.assertEquals(-1L, visited.getQuick(0));
+        Assert.assertEquals(0L, visited.getQuick(1));
+        Assert.assertEquals(-1L, expand.getQuick(0));
+
+        // Already-visited bits must not be re-added to expand.
+        expand.fill(0, 3, 0L);
+        OuterJoinOrderingEdges.setBitsInRange(63, 65, visited, expand);
+        Assert.assertEquals(0L, expand.getQuick(0));
+        Assert.assertEquals(1L, expand.getQuick(1));
+        Assert.assertEquals(1L, visited.getQuick(1));
+
+        // Cross-word range [65, 130)
+        expand.fill(0, 3, 0L);
+        OuterJoinOrderingEdges.setBitsInRange(65, 130, visited, expand);
+        Assert.assertEquals(-1L, visited.getQuick(1));
+        Assert.assertEquals(~1L, expand.getQuick(1));
+        Assert.assertEquals(3L, visited.getQuick(2));
+        Assert.assertEquals(3L, expand.getQuick(2));
     }
 
     @Test

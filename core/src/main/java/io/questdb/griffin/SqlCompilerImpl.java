@@ -846,6 +846,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getOuterJoinExpressionConstraintStepsForTesting() {
+        return optimiser.getOuterJoinExpressionConstraintStepsForTesting();
+    }
+
+    @TestOnly
+    public int getOuterJoinExpressionScratchCapacityForTesting() {
+        return optimiser.getOuterJoinExpressionScratchCapacityForTesting();
+    }
+
+    @TestOnly
     public long getOuterJoinPinCountForTesting() {
         return optimiser.getOuterJoinPinCountForTesting();
     }
@@ -858,6 +868,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getScratchReferenceCountForTesting() {
         return optimiser.getScratchReferenceCountForTesting();
+    }
+
+    @TestOnly
+    public long getSwapJoinOrderCallsForTesting() {
+        return optimiser.getSwapJoinOrderCallsForTesting();
     }
 
     @TestOnly

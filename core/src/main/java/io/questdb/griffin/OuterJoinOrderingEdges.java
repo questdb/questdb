@@ -116,6 +116,8 @@ public final class OuterJoinOrderingEdges implements Mutable {
     private int lastImpliedKeyLeft;
     // the highest model index of inForceConsumerWords, or -1 when it holds none
     private int lastInForceConsumer;
+    // the highest model index of wholePrefixWords, or -1 when it holds none
+    private int lastWholePrefix;
     private int modelCount;
     private int parentChild;
     private int parentNext;
@@ -126,6 +128,32 @@ public final class OuterJoinOrderingEdges implements Mutable {
 
     public OuterJoinOrderingEdges() {
         of(0);
+    }
+
+    /**
+     * Sets every bit in [fromInclusive, toExclusive) in visitedWords and marks newly added bits in toExpandWords.
+     */
+    public static void setBitsInRange(int fromInclusive, int toExclusive, LongList visitedWords, LongList toExpandWords) {
+        if (fromInclusive >= toExclusive) {
+            return;
+        }
+        final int startWord = fromInclusive >>> 6;
+        final int endWord = (toExclusive - 1) >>> 6;
+        for (int w = startWord; w <= endWord; w++) {
+            long mask = -1L;
+            if (w == startWord) {
+                mask &= (-1L << fromInclusive);
+            }
+            if (w == endWord && (toExclusive & 63) != 0) {
+                mask &= (1L << toExclusive) - 1;
+            }
+            final long prev = visitedWords.getQuick(w);
+            final long added = mask & ~prev;
+            if (added != 0) {
+                visitedWords.setQuick(w, prev | added);
+                toExpandWords.setQuick(w, toExpandWords.getQuick(w) | added);
+            }
+        }
     }
 
     public void addImpliedKeyLeftJoin(int childIndex) {
@@ -204,6 +232,14 @@ public final class OuterJoinOrderingEdges implements Mutable {
         return count;
     }
 
+    public int getPartialBlockCount() {
+        return partialBlockStarts.size();
+    }
+
+    public int getPartialOrdinal(int boundaryIndex) {
+        return partialOrdinals.size() > 0 ? partialOrdinals.getQuick(boundaryIndex) : -1;
+    }
+
     @TestOnly
     public int getPartialPinWordCapacity() {
         return partialPinWords.capacity();
@@ -226,7 +262,7 @@ public final class OuterJoinOrderingEdges implements Mutable {
         if (!hasEdges) {
             return false;
         }
-        if (nextSetBit(wholePrefixWords, parentIndex + 1) != -1) {
+        if (lastWholePrefix > parentIndex) {
             return true;
         }
         for (int block = 0, n = partialBlockStarts.size(); block < n; block++) {
@@ -239,6 +275,10 @@ public final class OuterJoinOrderingEdges implements Mutable {
             return true;
         }
         return lastImpliedKeyLeft > parentIndex && isBitSet(masterNullingWords, parentIndex);
+    }
+
+    public boolean hasEdges() {
+        return hasEdges;
     }
 
     public boolean hasNullingBoundaryInRange(int fromInclusive, int toExclusive) {
@@ -445,6 +485,7 @@ public final class OuterJoinOrderingEdges implements Mutable {
         lastConsumer = -1;
         lastImpliedKeyLeft = -1;
         lastInForceConsumer = -1;
+        lastWholePrefix = -1;
         pinCount = 0;
     }
 
@@ -477,6 +518,109 @@ public final class OuterJoinOrderingEdges implements Mutable {
             hasParentImpliedKeyLeftPhase = !isParentWholePrefix
                     && firstMasterNulling < childIndex && isBitSet(impliedKeyLeftWords, childIndex);
         }
+    }
+
+    /**
+     * When childIndex is an implied-key LEFT join, sets every master-nulling parent bit in
+     * [fromInclusive, childIndex) in visitedWords and marks newly added bits in toExpandWords.
+     * Returns true when childIndex is an implied-key LEFT join.
+     */
+    public boolean orImpliedKeyLeftParents(
+            int childIndex,
+            int fromInclusive,
+            LongList visitedWords,
+            LongList toExpandWords
+    ) {
+        if (!isBitSet(impliedKeyLeftWords, childIndex)) {
+            return false;
+        }
+        if (firstMasterNulling < childIndex) {
+            orWordsInRange(
+                    masterNullingWords,
+                    Math.max(fromInclusive, firstMasterNulling),
+                    childIndex,
+                    visitedWords,
+                    toExpandWords
+            );
+        }
+        return true;
+    }
+
+    /**
+     * When childIndex is an active consumer of non-equi RIGHT/FULL joins, sets every nulling
+     * boundary parent bit in [fromInclusive, childIndex) in visitedWords and marks newly added
+     * bits in toExpandWords. Returns true when childIndex is an active consumer.
+     */
+    public boolean orInForceConsumerParents(
+            int childIndex,
+            int fromInclusive,
+            LongList visitedWords,
+            LongList toExpandWords
+    ) {
+        final LongList activeConsumers = isConsumerEdgeInForce ? consumerWords : inForceConsumerWords;
+        if (!isBitSet(activeConsumers, childIndex)) {
+            return false;
+        }
+        if (firstNullingBoundary < childIndex) {
+            orWordsInRange(
+                    nullingBoundaryWords,
+                    Math.max(fromInclusive, firstNullingBoundary),
+                    childIndex,
+                    visitedWords,
+                    toExpandWords
+            );
+        }
+        return true;
+    }
+
+    /**
+     * Sets every unvisited parent bit p in [fromInclusive, blockLength) that is pinned by any
+     * partial-pin boundary in block whose ordinal bit is set in blockMask. Newly visited bits
+     * are also marked in toExpandWords. Returns the highest word index updated in toExpandWords,
+     * or -1 when no new parent was added.
+     */
+    public int orPartialBlockParents(
+            int block,
+            long blockMask,
+            int fromInclusive,
+            LongList visitedWords,
+            LongList toExpandWords
+    ) {
+        final int limit = getPartialBlockLength(block);
+        if (fromInclusive >= limit || blockMask == 0) {
+            return -1;
+        }
+        final int blockStart = partialBlockStarts.getQuick(block);
+        final int startWord = fromInclusive >>> 6;
+        final int endWord = (limit - 1) >>> 6;
+        int highestUpdatedWord = -1;
+        for (int w = startWord; w <= endWord; w++) {
+            long unvisited = ~visitedWords.getQuick(w);
+            if (w == startWord) {
+                unvisited &= (-1L << fromInclusive);
+            }
+            if (w == endWord && (limit & 63) != 0) {
+                unvisited &= (1L << limit) - 1;
+            }
+            if (unvisited == 0) {
+                continue;
+            }
+            long newlyVisited = 0;
+            final int baseParent = blockStart + (w << 6);
+            while (unvisited != 0) {
+                final int bitIdx = Long.numberOfTrailingZeros(unvisited);
+                unvisited &= unvisited - 1;
+                if ((partialPinWords.getQuick(baseParent + bitIdx) & blockMask) != 0) {
+                    newlyVisited |= (1L << bitIdx);
+                }
+            }
+            if (newlyVisited != 0) {
+                visitedWords.setQuick(w, visitedWords.getQuick(w) | newlyVisited);
+                toExpandWords.setQuick(w, toExpandWords.getQuick(w) | newlyVisited);
+                highestUpdatedWord = w;
+            }
+        }
+        return highestUpdatedWord;
     }
 
     /**
@@ -534,6 +678,7 @@ public final class OuterJoinOrderingEdges implements Mutable {
         assert boundaryIndex > 0 && getPartialOrdinal(boundaryIndex) == -1;
         if (!isWholePrefixPinned(boundaryIndex)) {
             setBit(wholePrefixWords, boundaryIndex);
+            lastWholePrefix = Math.max(lastWholePrefix, boundaryIndex);
             pinCount += boundaryIndex;
             hasEdges = true;
         }
@@ -580,6 +725,39 @@ public final class OuterJoinOrderingEdges implements Mutable {
         return (w << 6) + Long.numberOfTrailingZeros(word);
     }
 
+    private static void orWordsInRange(
+            LongList src,
+            int fromInclusive,
+            int toExclusive,
+            LongList visitedWords,
+            LongList toExpandWords
+    ) {
+        if (fromInclusive >= toExclusive || src.size() == 0) {
+            return;
+        }
+        final int startWord = fromInclusive >>> 6;
+        final int lastWord = (toExclusive - 1) >>> 6;
+        final int endWord = Math.min(lastWord, src.size() - 1);
+        for (int w = startWord; w <= endWord; w++) {
+            long mask = src.getQuick(w);
+            if (mask == 0) {
+                continue;
+            }
+            if (w == startWord) {
+                mask &= (-1L << fromInclusive);
+            }
+            if (w == lastWord && (toExclusive & 63) != 0) {
+                mask &= (1L << toExclusive) - 1;
+            }
+            final long prev = visitedWords.getQuick(w);
+            final long added = mask & ~prev;
+            if (added != 0) {
+                visitedWords.setQuick(w, prev | added);
+                toExpandWords.setQuick(w, toExpandWords.getQuick(w) | added);
+            }
+        }
+    }
+
     // the number of consumer edges in force into the consumer at childIndex that are not pins
     private int getConsumerParentCount(int childIndex, int ordinal) {
         if (ordinal == -1) {
@@ -611,10 +789,6 @@ public final class OuterJoinOrderingEdges implements Mutable {
     private int getPartialBlockLength(int block) {
         final int end = block + 1 < partialBlockStarts.size() ? partialBlockStarts.getQuick(block + 1) : partialPinWords.size();
         return end - partialBlockStarts.getQuick(block);
-    }
-
-    private int getPartialOrdinal(int boundaryIndex) {
-        return partialOrdinals.size() > 0 ? partialOrdinals.getQuick(boundaryIndex) : -1;
     }
 
     // parentIndex is before the join of the ordinal

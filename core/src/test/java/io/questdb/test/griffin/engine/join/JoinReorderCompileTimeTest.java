@@ -475,6 +475,259 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinExpressionParentsStaySubCubicBehindNonEquiBoundaries() throws Exception {
+        // When a level has a context-free RIGHT/FULL join before 2-equality outer joins,
+        // constrainOuterJoinsAfterExpressionParents() must run ancestor reachability across all
+        // four dense OuterJoinOrderingEdges families (whole-prefix pins, multi-block partial pins,
+        // in-force nulling consumers, and implied-key LEFT joins) without scaling cubically.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE td (d DOUBLE, d1 DOUBLE, d2 DOUBLE)");
+            execute("INSERT INTO td VALUES (1.0, 1.0, 2.0), (2.0, 2.0, 2.0)");
+            execute("CREATE TABLE ti (k INT, k2 INT)");
+            execute("INSERT INTO ti VALUES (1, 2), (2, 2)");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // 1) Whole-prefix pins behind an early non-equi RIGHT JOIN: early exit after hitting
+                // the highest whole-prefix ancestor keeps steps linear (old collectAncestors was cubic).
+                final long wholeSmall = compileAndCountReads(
+                        compiler,
+                        nonEquiThenEquiRightAndDoubleEqLeftIntChain(40, 40),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                final long wholeLarge = compileAndCountReads(
+                        compiler,
+                        nonEquiThenEquiRightAndDoubleEqLeftIntChain(80, 80),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue("expected non-zero steps, got " + wholeSmall, wholeSmall > 0);
+                Assert.assertTrue(
+                        "whole-prefix steps must grow linearly (small=" + wholeSmall + ", large=" + wholeLarge + ")",
+                        wholeLarge < 3 * wholeSmall
+                );
+
+                // 2) Multi-block partial pins (>64 partial boundaries) behind an early non-equi FULL
+                // JOIN: both pinned (movable LEFT JOIN makes every FULL JOIN a partial pin) and
+                // unpinned (forward-referencing prefix model leaves r0 unpinned so every partial
+                // block is flushed without early exit). 64-way block-batched partial-pin expansion
+                // keeps steps well below cubic growth and reuses O(N/64) scratch buffers.
+                final long pinnedPartialSmall = compileAndCountReads(
+                        compiler,
+                        nonEquiThenMovableLeftAndPartialPinDoubleChain(80),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue(compiler.getOuterJoinPinWordCountForTesting() > 0);
+                final long pinnedPartialLarge = compileAndCountReads(
+                        compiler,
+                        nonEquiThenMovableLeftAndPartialPinDoubleChain(160),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue(compiler.getOuterJoinPinWordCountForTesting() > 0);
+                Assert.assertTrue("expected non-zero pinned partial-pin steps, got " + pinnedPartialSmall, pinnedPartialSmall > 0);
+                Assert.assertTrue(
+                        "pinned partial-pin steps must stay sub-cubic (small=" + pinnedPartialSmall + ", large=" + pinnedPartialLarge + ")",
+                        pinnedPartialLarge < 5 * pinnedPartialSmall
+                );
+
+                final long partialSmall = compileAndCountReads(
+                        compiler,
+                        unpinnedNonEquiAndPartialPinDoubleChain(80),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue(compiler.getOuterJoinPinWordCountForTesting() > 0);
+                final long partialLarge = compileAndCountReads(
+                        compiler,
+                        unpinnedNonEquiAndPartialPinDoubleChain(160),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue(compiler.getOuterJoinPinWordCountForTesting() > 0);
+                Assert.assertTrue("expected non-zero partial-pin steps, got " + partialSmall, partialSmall > 0);
+                Assert.assertTrue(
+                        "partial-pin steps must stay sub-cubic (small=" + partialSmall + ", large=" + partialLarge + ")",
+                        partialLarge < 5 * partialSmall
+                );
+
+                final int scratchCap = compiler.getOuterJoinExpressionScratchCapacityForTesting();
+                Assert.assertTrue(scratchCap > 0);
+                for (int i = 0; i < 3; i++) {
+                    compileAndCountReads(
+                            compiler,
+                            unpinnedNonEquiAndPartialPinDoubleChain(160),
+                            SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                    );
+                    Assert.assertEquals(scratchCap, compiler.getOuterJoinExpressionScratchCapacityForTesting());
+                }
+
+                // 3) In-force nulling consumers (filtered INNER joins behind non-equi RIGHT joins)
+                // followed by 2-equality LEFT joins: watermark + word-parallel OR stays sub-cubic.
+                final long consumerSmall = compileAndCountReads(
+                        compiler,
+                        nonEquiRightFilteredInnerAndDoubleEqLeftChain(30, 30),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                final long consumerLarge = compileAndCountReads(
+                        compiler,
+                        nonEquiRightFilteredInnerAndDoubleEqLeftChain(60, 60),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue("expected non-zero consumer steps, got " + consumerSmall, consumerSmall > 0);
+                Assert.assertTrue(
+                        "in-force consumer steps must stay sub-cubic (small=" + consumerSmall + ", large=" + consumerLarge + ")",
+                        consumerLarge < 5 * consumerSmall
+                );
+
+                // 4) Master-nulling joins + implied-key LEFT joins + 2-equality LEFT joins behind an
+                // early non-equi RIGHT JOIN: watermark + word-parallel OR stays sub-cubic.
+                final long impliedSmall = compileAndCountReads(
+                        compiler,
+                        nonEquiRightImpliedLeftAndDoubleEqLeftChain(30, 30),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                final long impliedLarge = compileAndCountReads(
+                        compiler,
+                        nonEquiRightImpliedLeftAndDoubleEqLeftChain(60, 60),
+                        SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting
+                );
+                Assert.assertTrue("expected non-zero implied-left steps, got " + impliedSmall, impliedSmall > 0);
+                Assert.assertTrue(
+                        "implied-key LEFT steps must stay sub-cubic (small=" + impliedSmall + ", large=" + impliedLarge + ")",
+                        impliedLarge < 5 * impliedSmall
+                );
+            }
+
+            assertQuery(nonEquiThenEquiRightAndDoubleEqLeftIntChain(2, 2))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            2
+                            """);
+        });
+    }
+
+    @Test
+    public void testOuterJoinExpressionParentsStaySubCubicWithoutNonEquiBoundaries() throws Exception {
+        // Without any context-free RIGHT/FULL join on the level, constrainOuterJoinsAfterExpressionParents()
+        // takes the linear fast path and skips ancestor BFS and ordered-model scans completely.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE td (d DOUBLE, d1 DOUBLE, d2 DOUBLE)");
+            execute("INSERT INTO td VALUES (1.0, 1.0, 2.0), (2.0, 2.0, 2.0)");
+            execute("CREATE TABLE ti (k INT, k2 INT)");
+            execute("INSERT INTO ti VALUES (1, 2), (2, 2)");
+            execute("CREATE TABLE tl (k LONG, k2 LONG)");
+            execute("INSERT INTO tl VALUES (1, 2), (2, 2)");
+            execute("CREATE TABLE ts (k SYMBOL, k2 SYMBOL)");
+            execute("INSERT INTO ts VALUES ('a', 'b'), ('b', 'b')");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, fullDoubleSameMasterChain(160), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, equiOuterThenDoubleEqLeftChain("RIGHT", "ti", "k", 80, 80), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, equiOuterThenDoubleEqLeftChain("FULL", "ti", "k", 80, 80), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, equiOuterThenDoubleEqLeftChain("RIGHT", "tl", "k", 80, 80), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, equiOuterThenDoubleEqLeftChain("RIGHT", "ts", "k", 80, 80), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertEquals(
+                        0L,
+                        compileAndCountReads(compiler, partialPinDoubleChain(160), SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting)
+                );
+                Assert.assertTrue(compiler.getOuterJoinPinWordCountForTesting() > 0);
+            }
+
+            // Preserved unmatched outer-join rows must remain intact (unlike pushing a0.d1 = a0.d2 onto a0).
+            assertQuery(fullDoubleSameMasterChain(4))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            5
+                            """);
+            assertQuery(equiOuterThenDoubleEqLeftChain("RIGHT", "ti", "k", 2, 2))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            2
+                            """);
+            assertQuery(partialPinDoubleChain(4))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            6
+                            """);
+        });
+    }
+
+    @Test
+    public void testOuterJoinExpressionParentsWithUnpinnedRightJoinAndCrossJoins() throws Exception {
+        // M 2-equality LEFT JOINs + unpinned non-equi RIGHT JOIN + C CROSS JOINs + ordered tail:
+        // precomputing lastUnorderedCrossBoundary reduces the ordered-model check from O(M^2 * C)
+        // to O(M + C), and stopping reorderTables() after two consecutive key-move-free passes
+        // reduces swapJoinOrder() from O(C^3) to O(C^2).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ti (k INT, k2 INT)");
+            execute("INSERT INTO ti VALUES (1, 2), (2, 2)");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String tailJoin : new String[]{"JOIN", "LEFT JOIN"}) {
+                    final String smallSql = doubleEqLeftUnpinnedRightAndCrossChain(40, 37, tailJoin);
+                    final String largeSql = doubleEqLeftUnpinnedRightAndCrossChain(80, 77, tailJoin);
+
+                    final long smallSteps = compileAndCountReads(compiler, smallSql, SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting);
+                    final long largeSteps = compileAndCountReads(compiler, largeSql, SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting);
+                    Assert.assertTrue("expected non-zero pre-scan steps, got " + smallSteps, smallSteps > 0);
+                    Assert.assertTrue(
+                            "ordered-model scan must grow linearly for " + tailJoin + " (small=" + smallSteps + ", large=" + largeSteps + ")",
+                            largeSteps < 3 * smallSteps
+                    );
+
+                    final long smallSwaps = compileAndCountReads(compiler, smallSql, SqlCompilerImpl::getSwapJoinOrderCallsForTesting);
+                    final long largeSwaps = compileAndCountReads(compiler, largeSql, SqlCompilerImpl::getSwapJoinOrderCallsForTesting);
+                    Assert.assertTrue("expected non-zero swapJoinOrder calls, got " + smallSwaps, smallSwaps > 0);
+                    Assert.assertTrue(
+                            "swapJoinOrder calls must grow quadratically for " + tailJoin + " (small=" + smallSwaps + ", large=" + largeSwaps + ")",
+                            largeSwaps < 5 * smallSwaps
+                    );
+
+                    final int scratchCap = compiler.getOuterJoinExpressionScratchCapacityForTesting();
+                    for (int i = 0; i < 3; i++) {
+                        compileAndCountReads(compiler, largeSql, SqlCompilerImpl::getOuterJoinExpressionConstraintStepsForTesting);
+                        Assert.assertEquals(scratchCap, compiler.getOuterJoinExpressionScratchCapacityForTesting());
+                    }
+                }
+            }
+
+            for (String tailJoin : new String[]{"JOIN", "LEFT JOIN"}) {
+                assertQuery(doubleEqLeftUnpinnedRightAndCrossChain(2, 2, tailJoin))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count
+                                8
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testRepeatedCompileReusesOrderingEdgeBuffers() throws Exception {
         // A second compile of the same chains fits in the buffers that the first one grew: the optimiser keeps
         // them and starts every level and statement from empty, without growing them again.
@@ -613,6 +866,125 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
             appender.append(sb, b * blockSize + 1);
         }
         return sb.toString();
+    }
+
+    private static String doubleEqLeftUnpinnedRightAndCrossChain(int m, int c, String tailJoin) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM ti a0");
+        for (int i = 1; i <= m; i++) {
+            sb.append(" LEFT JOIN ti l").append(i)
+                    .append(" ON l").append(i).append(".k = a0.k AND l").append(i).append(".k = a0.k2");
+        }
+        sb.append(" RIGHT JOIN ti r ON r.k > tail.k");
+        for (int j = 1; j <= c; j++) {
+            sb.append(" CROSS JOIN ti c").append(j);
+        }
+        return sb.append(' ').append(tailJoin).append(" ti tail ON tail.k = a0.k").toString();
+    }
+
+    private static String equiOuterThenDoubleEqLeftChain(String prefixJoin, String table, String col, int k, int m) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM ").append(table).append(" a0");
+        for (int i = 1; i <= k; i++) {
+            final String prev = i == 1 ? "a0" : "r" + (i - 1);
+            sb.append(' ').append(prefixJoin).append(" JOIN ").append(table).append(" r").append(i)
+                    .append(" ON r").append(i).append('.').append(col).append(" = ").append(prev).append('.').append(col);
+        }
+        for (int j = 1; j <= m; j++) {
+            sb.append(" LEFT JOIN ").append(table).append(" l").append(j)
+                    .append(" ON l").append(j).append('.').append(col).append(" = r").append(k).append('.').append(col)
+                    .append(" AND l").append(j).append('.').append(col).append(" = a0.").append(col);
+        }
+        return sb.toString();
+    }
+
+    private static String fullDoubleSameMasterChain(int n) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM td a0");
+        for (int i = 1; i < n; i++) {
+            sb.append(" FULL JOIN td a").append(i)
+                    .append(" ON a").append(i).append(".d = a0.d1 AND a").append(i).append(".d = a0.d2");
+        }
+        return sb.toString();
+    }
+
+    private static String nonEquiRightFilteredInnerAndDoubleEqLeftChain(int k, int m) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM ti a0");
+        for (int i = 1; i <= k; i++) {
+            final String prev = i == 1 ? "a0" : "r" + (i - 1);
+            sb.append(" RIGHT JOIN ti r").append(i)
+                    .append(" ON r").append(i).append(".k > ").append(prev).append(".k");
+        }
+        for (int j = 1; j <= k; j++) {
+            final String prev = j == 1 ? "r" + k : "inn" + (j - 1);
+            sb.append(" JOIN ti inn").append(j)
+                    .append(" ON inn").append(j).append(".k = ").append(prev).append(".k AND inn").append(j).append(".k2 > 0");
+        }
+        for (int j = 1; j <= m; j++) {
+            sb.append(" LEFT JOIN ti l").append(j)
+                    .append(" ON l").append(j).append(".k = inn").append(k).append(".k AND l").append(j).append(".k = a0.k");
+        }
+        return sb.toString();
+    }
+
+    private static String nonEquiRightImpliedLeftAndDoubleEqLeftChain(int k, int m) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM ti a0 RIGHT JOIN ti r0 ON r0.k > a0.k");
+        for (int i = 1; i <= k; i++) {
+            sb.append(" RIGHT JOIN ti r").append(i).append(" ON r").append(i).append(".k = a0.k");
+        }
+        for (int j = 1; j <= k; j++) {
+            sb.append(" LEFT JOIN ti imp").append(j).append(" ON true");
+        }
+        for (int j = 1; j <= m; j++) {
+            sb.append(" LEFT JOIN ti l").append(j)
+                    .append(" ON l").append(j).append(".k = imp").append(k).append(".k AND l").append(j).append(".k = a0.k");
+        }
+        sb.append(" WHERE ");
+        for (int j = 1; j <= k; j++) {
+            if (j > 1) {
+                sb.append(" AND ");
+            }
+            sb.append("imp").append(j).append(".k = a0.k");
+        }
+        return sb.toString();
+    }
+
+    private static String nonEquiThenEquiRightAndDoubleEqLeftIntChain(int k, int m) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM ti a0 RIGHT JOIN ti r0 ON r0.k > a0.k");
+        for (int i = 1; i <= k; i++) {
+            final String prev = "r" + (i - 1);
+            sb.append(" RIGHT JOIN ti r").append(i)
+                    .append(" ON r").append(i).append(".k = ").append(prev).append(".k");
+        }
+        for (int j = 1; j <= m; j++) {
+            sb.append(" LEFT JOIN ti l").append(j)
+                    .append(" ON l").append(j).append(".k = r").append(k).append(".k AND l").append(j).append(".k = a0.k");
+        }
+        return sb.toString();
+    }
+
+    private static String nonEquiThenMovableLeftAndPartialPinDoubleChain(int k) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM td a0 FULL JOIN td r0 ON r0.d > a0.d LEFT JOIN td mov ON true");
+        for (int i = 1; i <= k; i++) {
+            sb.append(" FULL JOIN td f").append(i)
+                    .append(" ON f").append(i).append(".d = a0.d1 AND f").append(i).append(".d = a0.d2");
+        }
+        return sb.toString();
+    }
+
+    private static String partialPinDoubleChain(int n) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM td a0 LEFT JOIN td mov ON true");
+        for (int i = 2; i < n; i++) {
+            sb.append(" FULL JOIN td a").append(i)
+                    .append(" ON a").append(i).append(".d = a0.d1 AND a").append(i).append(".d = a0.d2");
+        }
+        return sb.toString();
+    }
+
+    private static String unpinnedNonEquiAndPartialPinDoubleChain(int k) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM td a0 JOIN td fwd ON fwd.d = tail.d FULL JOIN td r0 ON r0.d > fwd.d");
+        for (int i = 1; i <= k; i++) {
+            sb.append(" FULL JOIN td f").append(i)
+                    .append(" ON f").append(i).append(".d = a0.d1 AND f").append(i).append(".d = a0.d2");
+        }
+        return sb.append(" JOIN td tail ON tail.d = a0.d").toString();
     }
 
     // t0 JOIN t1 ON t1.k = t(J+2).k FULL JOIN t2 ON t2.k = t0.k ... FULL JOIN t(J+1) ON t(J+1).k = t0.k JOIN t(J+2) ON t(J+2).k = t0.k
