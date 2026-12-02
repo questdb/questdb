@@ -53,6 +53,8 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -699,6 +701,103 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPeriodRefreshRunningFloorRefusesRaceLoser() throws Exception {
+        // As testPeriodRefreshFoldsRowAcceptedBeforeItsPublication, with b's check and the refresh on two threads. The
+        // check passes against the own floor D-1 07:00 and the cap D 00:00 before the refresh publishes its floor.
+        // Between that check and b's record, the refresh publishes D-2 12:00, reads the accepted bucket end before the
+        // record, and commits its first bucket. The check then records b's bucket end D-1 06:00, reads the running
+        // floor again and refuses b: the record stays as the over-pin of a refused race. The refresh computes the
+        // period whole from D-2 12:00, the frozen base row at D-1 04:00 too.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 1);
+        assertMemoryLeak(() -> {
+            createLimitedNonPeriodView();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d)");
+            drainWalQueue();
+            final MatViewState state = viewState();
+            final CountDownLatch refreshAtPublish = new CountDownLatch(1);
+            final CountDownLatch publishReleased = new CountDownLatch(1);
+            final CountDownLatch refreshAtFirstBatch = new CountDownLatch(1);
+            final CountDownLatch firstBatchReleased = new CountDownLatch(1);
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> refreshFailure = new AtomicReference<>();
+            final LongList acceptedBucketEndsAtPublish = new LongList();
+            drainMatViewTimerQueue(timerJob);
+            try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(() -> {
+                    refreshAtPublish.countDown();
+                    await(publishReleased);
+                });
+                job.setOnRunningRefreshFloorPublishedForTesting(() -> acceptedBucketEndsAtPublish.add(state.getAcceptedBackfillBucketEnd()));
+                job.setOnBatchCommittedForTesting(() -> {
+                    if (batches.getAndIncrement() == 0) {
+                        refreshAtFirstBatch.countDown();
+                        await(firstBatchReleased);
+                    }
+                });
+                final Thread refreshThread = new Thread(() -> {
+                    try {
+                        drainMatViewQueue(job);
+                    } catch (Throwable th) {
+                        refreshFailure.set(th);
+                    } finally {
+                        publishReleased.countDown();
+                        refreshAtFirstBatch.countDown();
+                    }
+                });
+                refreshThread.start();
+                try {
+                    await(refreshAtPublish);
+                    Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                    try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken());
+                        validator.setOnBackfillCheckedForTesting(() -> {
+                            publishReleased.countDown();
+                            await(refreshAtFirstBatch);
+                            // the refresh waits at its first batch, past its read of the accepted bucket end
+                            Assert.assertEquals(1, batches.get());
+                        });
+                        writer.setPreCommitValidator(validator);
+                        appendViewRow(writer, "b", "2024-09-09T05:00:00");
+                        assertRefused(
+                                managedZoneMessage("2024-09-09T05:00:00", "2024-09-09T05:00:00", "2024-09-09T06:00:00", "2024-09-08T12:00:00"),
+                                writer::commit
+                        );
+                        Assert.assertEquals(ts("2024-09-09T06:00:00"), state.getAcceptedBackfillBucketEnd());
+                        Assert.assertFalse(writer.isDistressed());
+                        firstBatchReleased.countDown();
+                        refreshThread.join(TimeUnit.MINUTES.toMillis(1));
+                        Assert.assertFalse(refreshThread.isAlive());
+                        // the writer stays usable: after the run, the own floor and the cap take c
+                        appendViewRow(writer, "c", "2024-09-09T04:20:00");
+                        writer.commit();
+                    }
+                } finally {
+                    publishReleased.countDown();
+                    firstBatchReleased.countDown();
+                    refreshThread.join(TimeUnit.MINUTES.toMillis(1));
+                }
+            }
+            rethrow(refreshFailure);
+            // the refresh read the accepted bucket end before b's record
+            Assert.assertEquals(1, acceptedBucketEndsAtPublish.size());
+            Assert.assertEquals(Long.MIN_VALUE, acceptedBucketEndsAtPublish.getQuick(0));
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(ts("2024-09-10T00:00:00"), state.getLastPeriodHi());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-08T12:00:00.000000Z
+                    a\t2.0\t2024-09-09T03:00:00.000000Z
+                    a\t6.0\t2024-09-09T04:00:00.000000Z
+                    c\t99.0\t2024-09-09T04:20:00.000000Z
+                    a\t3.0\t2024-09-10T07:00:00.000000Z
+                    """);
+            assertPeriodMatchesBase("2024-09-08T12:00:00", "2024-09-10T00:00:00");
+        });
+    }
+
     private static void assertRefused(String expectedMessage, TestUtils.CheckedRunnable commit) {
         try {
             commit.run();
@@ -711,6 +810,14 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
             throw new AssertionError("expected the managed-zone refusal: " + expectedMessage, th);
         }
         Assert.fail("expected the managed-zone refusal: " + expectedMessage);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            Assert.assertTrue("timed out waiting for the other thread", latch.await(1, TimeUnit.MINUTES));
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private static Runnable guarded(AtomicReference<Throwable> failure, TestUtils.CheckedRunnable body) {
