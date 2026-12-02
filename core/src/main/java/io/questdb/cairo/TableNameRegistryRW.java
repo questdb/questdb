@@ -211,9 +211,9 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         if (!nameStore.isLocked()) {
             nameStore.lock();
         }
-        final boolean consistent = nameStore.reload(tableNameToTableTokenMap, dirNameToTableTokenMap, convertedTables);
+        final boolean isConsistent = nameStore.reload(tableNameToTableTokenMap, dirNameToTableTokenMap, convertedTables);
         engine.getTableDiskSizeCache().evictDroppedTables();
-        return consistent;
+        return isConsistent;
     }
 
     @Override
