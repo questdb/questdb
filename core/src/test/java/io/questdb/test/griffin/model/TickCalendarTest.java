@@ -1982,12 +1982,16 @@ public class TickCalendarTest {
             ) {
                 Assert.assertTrue(noIr, noIrCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(noIr, -1, noIrCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(noIr, noIrCompiled.hasSingleIntervalNormalCase());
                 Assert.assertTrue(parsesFirst, parsesFirstCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(parsesFirst, -1, parsesFirstCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(parsesFirst, parsesFirstCompiled.hasSingleIntervalNormalCase());
                 Assert.assertFalse(weekends, weekendsCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(weekends, -1, weekendsCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(weekends, weekendsCompiled.hasSingleIntervalNormalCase());
                 Assert.assertFalse(bareRange, bareRangeCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(bareRange, 1, bareRangeCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertTrue(bareRange, bareRangeCompiled.hasSingleIntervalNormalCase());
             }
         }
     }

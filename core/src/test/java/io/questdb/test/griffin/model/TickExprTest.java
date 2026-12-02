@@ -1286,6 +1286,146 @@ public class TickExprTest {
     }
 
     @Test
+    public void testHasSingleIntervalNormalCase() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isMicros = timestampType.getTimestampType() == ColumnType.TIMESTAMP_MICRO;
+
+        // No IR or non-contiguous / business-day range -> false (no JIT bound).
+        final String[] unboundExprs = {
+                "[$today#Mon]",
+                "[$today]T[09..10]:00",
+                "$today-5d..$today+0bd",
+                "[$today-5d..$today]T09:00",
+                "[$today-5d..$today]#workday",
+                "[$today-5d..$today]@Europe/London",
+                "[$today-5d..$today];1h"
+        };
+        for (String expr : unboundExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertEquals(expr, -1, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertFalse(expr, compiled.hasSingleIntervalNormalCase());
+            }
+        }
+
+        // Single-interval normal cases (DST splits, adjacent/overlapping fixed elements, partial
+        // day filters, variable offsets/durations, mixed anchors, bridgeable statics, mixed named
+        // DST per-slot zones, zero duration in named zones, and overflow fallback).
+        final String[] leanEligibleExprs = {
+                "$todayT01:30@Europe/London",
+                "$todayT02:30@Europe/London;84d",
+                "$today@America/St_Johns",
+                "$now@Europe/London",
+                "$now - 1h@Europe/London;1h",
+                "[$today]T[01:30@Europe/London]",
+                "[$yesterday, $today]",
+                "[$today, $tomorrow]",
+                "[$today + 0d, $today]",
+                "[$today - 2d, $today];48h",
+                "[$yesterday, $today]T09:00;24h",
+                "[$today]T[09:00,09:00]",
+                "[$today]T[09:00,09:01]",
+                "[$today]T[09:00,09:30];1h",
+                "[$today]T[09:00,14:00];-5h",
+                "[$today]T[09:00,14:00]@Europe/London;0m",
+                "[$today]T[09:00,14:00];1M",
+                "[$today]T[09:00,14:00]#workday",
+                "[$today - 2d, $today]#Mon",
+                "[$today - 1bd, $today]",
+                "[$today - 1M, $today - 30d]",
+                "[$today - 1y, $today - 365d]",
+                "[$now, $today]",
+                "[$now - 1h, $now];1h",
+                "[$today + 2h, $today + 4h];2h",
+                "[$today..$today+5d, $today+6d]",
+                "[$today+2d..$today, $today]",
+                "[$now-1h..$now, $now]",
+                "[$now-1h..$today, $today]",
+                "[$today..$now, $today]",
+                "[$today-1M..$today, $today+2d]",
+                "[$today..$today+1M, $today+40d]",
+                "[$today, 2024-10-28]",
+                "[2024-01-01, 2024-01-03, $today]",
+                "[2024-01-01T00:00, 2024-01-01T18:00, 2024-01-02T12:00, $today, $yesterday]",
+                "[2024-01-01, 2024-01-04, $today]@Europe/London",
+                "[2024-01-01, 2024-06-01, $today..$today+5d]",
+                "[2024-01-01, 2024-06-01, $today];1h",
+                "[2024-01-01, 2024-06-01, $today];0m",
+                "[$today]T[09:00@+00:00,10:00@+01:00]",
+                "[$today]T[09:00@+01:00,08:00]",
+                "[$today]T[09:00@+01:00,10:00]@+02:00",
+                "[$today]T[09:00@UTC,10:00@Etc/GMT+5];0m",
+                "[$today]T[09:00@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@+00:00,10:00]@Europe/London",
+                "[$today]T[09:00@Europe/London,10:00@UTC]",
+                "[$today - 200000000d, $today]"
+        };
+        for (String expr : leanEligibleExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(expr, compiled.hasSingleIntervalNormalCase());
+            }
+        }
+
+        // Structurally multi-interval on every normal day -> false.
+        final String[] multiIntervalExprs = {
+                "[$today]T[09:00,10:00,11:00,12:00]@Europe/London",
+                "[$today]T[09:00,14:00]",
+                "[$today]T[09:30,14:30];1h",
+                "[$today]T[09:00,14:00];-4h",
+                "[$today]T[09:00,14:00];0m",
+                "[$today]T[09:00,14:00]#Mon,Tue,Wed,Thu,Fri,Sat,Sun",
+                "[$today]T[09:00,10:00,11:00,12:00]@America/Juneau",
+                "[$today]T[01:10,01:20,01:30,01:40]@Europe/London",
+                "[$today - 2d, $today]",
+                "[$today - 2D, $today]",
+                "[$today - 1w, $today]",
+                "[$yesterday, $today]T09:00",
+                "[$yesterday, $today]T01:30@Europe/London",
+                "[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix",
+                "[$now - 2h, $now]",
+                "[$today + 2h, $today + 4h]",
+                "[$today..$today+5d, $today+7d]",
+                "[$today+2d..$today, $today-2d, $today]",
+                "[$now-2h..$now-1h, $now]",
+                "[$today..$today+1h, $today+3h]",
+                "[$today, 2020-01]#workday",
+                "[$today, 2020-01-[01..10]]#workday",
+                "[2024-01-01T00:00, 2024-01-02T12:00, $today]",
+                "[2024-01-01T00:00, 2024-01-01T18:00, 2024-01-02T12:00, $today]",
+                "[2024-01-01, 2024-01-05, $today]@Europe/London",
+                "[2024-01-01, 2024-01-04, $today]@UTC",
+                "[$today]T[09:00@+00:00,10:00@-05:00]",
+                "[$today]T[09:00@+01:00,10:00]",
+                "[$today]T[09:00@+01:00,10:00]@UTC",
+                "[$today]T[09:00@UTC,10:00@Etc/GMT+5]",
+                "[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]",
+                "[$today]T[09:00@Europe/London,10:00]@Europe/London"
+        };
+        final LongList evalOut = new LongList();
+        final long normalNoon = driver.parseFloorLiteral("2024-06-15T12:00:00.000000Z");
+        for (String expr : multiIntervalExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(expr + " bound", compiled.getMaxIntervalCount(Integer.MAX_VALUE) > 1);
+                Assert.assertFalse(expr, compiled.hasSingleIntervalNormalCase());
+                // Skip reversed-range strict error and verify every other expression emits >= 2 intervals.
+                if (!expr.contains("$today+2d..$today")) {
+                    evalOut.clear();
+                    compiled.evaluate(evalOut, normalNoon);
+                    Assert.assertTrue(expr + " intervals=" + (evalOut.size() / 2), evalOut.size() / 2 >= 2);
+                }
+            }
+        }
+
+        // Sub-microsecond offset collapses to 0 in MICRO (1 interval) and stays distinct in NANO (2 intervals).
+        final String subMicroExpr = "[$now - 500n, $now]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, subMicroExpr, 0, subMicroExpr.length(), 0)) {
+            Assert.assertEquals(subMicroExpr, isMicros, compiled.hasSingleIntervalNormalCase());
+            evalOut.clear();
+            compiled.evaluate(evalOut, normalNoon);
+            Assert.assertEquals(subMicroExpr, isMicros ? 1 : 2, evalOut.size() / 2);
+        }
+    }
+
+    @Test
     public void testCompiledDateRangeMergeCountExactlyWhereLimitCanBeExceeded() throws SqlException {
         // A range merges on each day where the merged and the new intervals together exceed the
         // limit, as only there can their union exceed it. It fails on the first day whose union

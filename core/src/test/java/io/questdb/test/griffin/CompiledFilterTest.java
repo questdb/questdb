@@ -38,7 +38,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.test.AbstractCairoTest;
@@ -642,7 +644,79 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 final String both = slot + " OR " + days;
                 assertFilterFollowsClock(both, true, oct26, keys(1, 2), oct27, keys(1, 2, 3, 4, 5, 6, 7, 8));
                 assertLeanSelectionFollowsClock(both, oct26, true, oct27, false);
+
+                // Mixed multi-IN: an always-multi-interval IN does not poison lean selection for
+                // the DST-splitting IN beside it.
+                final String mixed = slot + " OR " + c + " IN '[$today]T[09:00,11:00]@Europe/London'";
+                assertFilterFollowsClock(mixed, true, oct26, keys(1, 2), oct27, keys(4, 6, 7, 8));
+                assertLeanSelectionFollowsClock(mixed, oct26, true, oct27, false);
             }
+        });
+    }
+
+    @Test
+    public void testDateVariableStructurallyMultiIntervalSkipsDeadLeanFilter() throws Exception {
+        // Structurally disjoint multi-interval expressions always emit >= 2 intervals on normal
+        // days, so JIT compilation skips dead lean functions (2 NATIVE_JIT functions for
+        // filter + count-only instead of 4) while returning identical rows across all JIT modes.
+        assertMemoryLeak(() -> {
+            createFallBackTable();
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct28 = Micros.toMicros(2024, 10, 28, 12, 0);
+            setCurrentMicros(oct27);
+
+            final String[] multiSlotFilters = {
+                    "tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    "tm IN '[$today]T[09:00,11:00]'",
+                    "tm IN '[$today - 2d, $today]'"
+            };
+            for (String filter : multiSlotFilters) {
+                final long jitBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                try (RecordCursorFactory factory = select("SELECT k FROM x WHERE " + filter)) {
+                    Assert.assertTrue(filter, factory.usesCompiledFilter());
+                    // Only the primary filter and count-only filter compile (no lean pair).
+                    Assert.assertEquals(filter, 2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+                    RecordCursorFactory jitFactory = factory;
+                    while (jitFactory.getCompiledFilter() == null) {
+                        jitFactory = jitFactory.getBaseFactory();
+                        Assert.assertNotNull(filter, jitFactory);
+                    }
+                    assertLeanSelected(jitFactory, oct27, false);
+                }
+                Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+                try (RecordCursorFactory countFactory = select("SELECT count() FROM x WHERE " + filter)) {
+                    Assert.assertTrue(filter, countFactory.usesCompiledFilter());
+                    Assert.assertEquals(filter + " count()", 2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+                }
+                Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+            }
+
+            // Contrast with a DST-splitting single-slot expression, which compiles the lean pair.
+            final long jitBeforeLean = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '$todayT01:30@Europe/London'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(4, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBeforeLean);
+            }
+            Assert.assertEquals(jitBeforeLean, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            // Verify query results across JIT_MODE_ENABLED, FORCE_SCALAR, and DISABLED.
+            assertFilterFollowsClock(
+                    "tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    true, oct27, keys(7, 8), oct28, keys()
+            );
+            assertCountFollowsClock(
+                    "SELECT count() FROM x WHERE tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    true, oct27, 2, oct28, 0
+            );
+            assertFilterFollowsClock(
+                    "tm IN '[$today - 2d, $today]'",
+                    true, oct27, keys(3, 4, 5, 6, 7, 8), oct28, keys(1, 2)
+            );
+            assertFilterFollowsClock(
+                    "tm IN '[$today]T[09:00,11:00]'",
+                    true, oct27, keys(7, 8), oct28, keys()
+            );
         });
     }
 

@@ -954,7 +954,8 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     /**
      * Returns whether {@link #writeLeanFilter} has a lean filter to write for the filter that
      * {@link #serialize} wrote last: the filter has an IN over a date variable expression that it
-     * checks with more than one range.
+     * checks with more than one range and that can yield at most one interval on normal executions,
+     * see {@link CompiledTickExpression#hasSingleIntervalNormalCase()}.
      */
     public boolean hasLeanFilter() {
         return leanBounds.size() > 0;
@@ -5088,9 +5089,10 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         for (int i = 1; i < maxIntervalCount; i++) {
             putOperator(OR);
         }
-        if (maxIntervalCount > 1) {
+        if (maxIntervalCount > 1 && compiledExpr.hasSingleIntervalNormalCase()) {
             // The checks after the first one and their ORs follow it, so the lean filter leaves out
-            // one range of the IR.
+            // one range of the IR. Expressions that structurally emit >= 2 intervals skip lean
+            // compilation instead of building an unreachable native function.
             leanBounds.add(bounds);
             leanCuts.add(firstCheckHi, memory.getAppendOffset());
         }

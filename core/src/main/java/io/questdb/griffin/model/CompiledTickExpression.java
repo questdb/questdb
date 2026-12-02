@@ -317,6 +317,35 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
+    // Separates empty static intervals (lo > hi) from non-empty runs and unions the non-empty runs
+    // in place. Returns the number of empty intervals removed.
+    private static int compactAndUnionStaticIntervals(LongList staticIntervals) {
+        int emptyCount = 0;
+        int writeIndex = 0;
+        for (int i = 0, n = staticIntervals.size(); i < n; i += 2) {
+            final long lo = staticIntervals.getQuick(i);
+            final long hi = staticIntervals.getQuick(i + 1);
+            if (lo > hi) {
+                emptyCount++;
+            } else {
+                staticIntervals.setQuick(writeIndex++, lo);
+                staticIntervals.setQuick(writeIndex++, hi);
+            }
+        }
+        staticIntervals.setPos(writeIndex);
+        if (staticIntervals.size() > 2) {
+            IntervalUtils.unionBracketExpandedIntervals(staticIntervals, 0);
+        }
+        return emptyCount;
+    }
+
+    private static boolean isFixedOffsetExpr(long encoded) {
+        if ((encoded & IR_BD_BIT) != 0) {
+            return false;
+        }
+        final char unit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
+        return unit != 'M' && unit != 'y';
+    }
     /**
      * Evaluates the tick expression with the given "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. For callers that
@@ -533,28 +562,106 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         if (staticIntervals != null) {
-            int emptyCount = 0;
-            int writeIndex = 0;
-            for (int i = 0, n = staticIntervals.size(); i < n; i += 2) {
-                final long lo = staticIntervals.getQuick(i);
-                final long hi = staticIntervals.getQuick(i + 1);
-                if (lo > hi) {
-                    emptyCount++;
-                } else {
-                    staticIntervals.setQuick(writeIndex++, lo);
-                    staticIntervals.setQuick(writeIndex++, hi);
-                }
-            }
-            staticIntervals.setPos(writeIndex);
-            if (staticIntervals.size() > 2) {
-                IntervalUtils.unionBracketExpandedIntervals(staticIntervals, 0);
-            }
+            final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
             count += staticIntervals.size() / 2 + emptyCount;
             if (count > cap) {
                 return -1;
             }
         }
         return (int) count;
+    }
+
+    /**
+     * Returns whether this expression can yield at most one interval on a normal (non-DST-gap)
+     * execution, so a 1-range lean JIT filter can run instead of the padded multi-range filter.
+     * <p>
+     * Conservative: returns {@code true} whenever the expression may collapse or filter down to
+     * zero or one interval (a single element split by DST fall-back, adjacent or overlapping
+     * fixed-offset intervals, a partial weekday filter, variable-length offsets or durations, mixed
+     * {@code $now} and day-based elements, bridgeable static intervals, or mixed named DST per-slot
+     * timezones). Returns {@code false} only when the expression has no JIT interval bound or
+     * structurally emits at least two disjoint intervals on every normal day, ignoring rare DST
+     * spring-forward gaps that drop or join otherwise-disjoint slots on one transition day per year.
+     */
+    public boolean hasSingleIntervalNormalCase() {
+        if (ir == null || isParseFirst || exchangeSchedule != null) {
+            return false;
+        }
+        final boolean isContiguousRange = timeOverrideCount == 0
+                && durationPartCount == 0
+                && dayFilterMask == 0
+                && tzRules == null;
+        int dayVarCount = 0;
+        int pointVarCount = 0;
+        int rangeCount = 0;
+        boolean hasFixedDayBase = false;
+        boolean hasNowBase = false;
+        boolean hasVariableOffset = false;
+        LongList staticIntervals = null;
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                if (DateVariableExpr.isDayLevel(word)) {
+                    dayVarCount++;
+                } else {
+                    pointVarCount++;
+                }
+                if (((word >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
+                    hasNowBase = true;
+                } else {
+                    hasFixedDayBase = true;
+                }
+                if (!isFixedOffsetExpr(word)) {
+                    hasVariableOffset = true;
+                }
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                if (staticIntervals == null) {
+                    staticIntervals = new LongList();
+                }
+                staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                pos += 3;
+            } else {
+                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
+                    return false;
+                }
+                final long endWord = ir.getQuick(pos + 1);
+                rangeCount++;
+                final boolean isStartNow = ((word >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                final boolean isEndNow = ((endWord >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                if (isStartNow || isEndNow) {
+                    hasNowBase = true;
+                }
+                if (!isStartNow || !isEndNow) {
+                    hasFixedDayBase = true;
+                }
+                if (!isFixedOffsetExpr(word) || !isFixedOffsetExpr(endWord)) {
+                    hasVariableOffset = true;
+                }
+                pos += 2;
+            }
+        }
+        if (staticIntervals != null) {
+            return hasBridgeableStaticIntervals(staticIntervals, dayVarCount + pointVarCount, rangeCount);
+        }
+        // Fast path: a single dynamic element with at most one time slot only exceeds one interval
+        // when a DST fall-back splits it, so normal executions yield one interval.
+        final int dynamicCount = dayVarCount + pointVarCount + rangeCount;
+        if (dynamicCount <= 1 && (dayVarCount == 0 || timeOverrideCount <= 1)) {
+            return true;
+        }
+        // A partial weekday filter drops all dynamic intervals on excluded weekdays (0 <= 1).
+        if (dayFilterMask != 0 && dayFilterMask != HDR_DAY_MASK) {
+            return true;
+        }
+        // Variable offsets (bd, M, y), variable durations (M, y), or mixed $now and day anchors
+        // can overlap on some dates or times of day.
+        if (hasVariableOffset || (hasFixedDayBase && hasNowBase) || hasVariableLengthDuration()) {
+            return true;
+        }
+        return emitsAtMostOneReferenceInterval();
     }
 
     /**
@@ -692,6 +799,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return result;
     }
 
+    private long addFixedPeriodExact(long base, char unit, int value) {
+        if (unit == 0 || value == 0) {
+            return base;
+        }
+        final char normalizedUnit = unit == 'D' ? 'd' : unit;
+        final long unitSize = timestampDriver.add(0, normalizedUnit, 1);
+        final long delta = unitSize == 0
+                ? timestampDriver.add(0, normalizedUnit, value)
+                : Math.multiplyExact((long) value, unitSize);
+        return Math.addExact(base, delta);
+    }
+
     private long applyDuration(long timestamp) {
         long result = timestamp;
         for (int i = 0; i < durationPartCount; i++) {
@@ -743,6 +862,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache);
     }
 
+    private long applyFixedDurationExact(long timestamp) {
+        long result = timestamp;
+        for (int i = 0; i < durationPartCount; i++) {
+            final long encoded = ir.getQuick(durationOff + i);
+            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+            final int value = (int) encoded;
+            result = addFixedPeriodExact(result, unit, value);
+        }
+        return result;
+    }
+
     // The intervals that the timezone step makes at most of those of a day-aligned element, see
     // getMaxIntervalCount(). The element starts at a local midnight, as emitDayInterval() receives
     // it, so each interval starts and ends at the same times of day on every date. Each time slot
@@ -765,18 +895,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long count = 0;
         for (int j = 0; j < timeOverrideCount; j++) {
             final int slot = toOff + j * 3;
-            final long zoneMatch = ir.getQuick(slot + 2);
-            final TimeZoneRules slotRules;
-            if (zoneMatch == Long.MIN_VALUE) {
-                slotRules = tzRules;
-            } else if (zoneMatch == Long.MAX_VALUE) {
-                slotRules = null;
-            } else {
-                slotRules = dateLocale.getZoneRules(
-                        Numbers.decodeLowInt(zoneMatch),
-                        timestampDriver.getTZRuleResolution()
-                );
-            }
+            final TimeZoneRules slotRules = resolveSlotRules(ir.getQuick(slot + 2));
             if (slotRules == null || !slotRules.hasRepeatedTimesOfDay()) {
                 count++;
             } else {
@@ -1018,6 +1137,22 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return currentDay;
     }
 
+    private void emitReferenceInterval(long anchor, long width, boolean isNamedZone, LongList out) {
+        final long lo;
+        final long hi;
+        if (durationPartCount > 0) {
+            final long endExclusive = applyFixedDurationExact(anchor);
+            lo = IntervalUtils.resolveDurationLo(anchor, endExclusive);
+            hi = Math.subtractExact(Math.max(anchor, endExclusive), 1L);
+        } else {
+            lo = anchor;
+            hi = Math.addExact(anchor, width);
+        }
+        if (!isNamedZone || lo <= hi) {
+            out.add(lo, hi);
+        }
+    }
+
     private void emitSingleVar(long encoded, LongList out) {
         long timestamp = evaluateExpr(encoded);
 
@@ -1030,6 +1165,141 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } else {
             out.add(timestamp, timestamp);
         }
+    }
+
+    private boolean emitsAtMostOneReferenceInterval() {
+        long[] slotFixedOffsets = null;
+        boolean allSlotsNamedZone = tzRules != null;
+        if (isBoundOnly) {
+            boolean allFixed = true;
+            TimeZoneRules sharedDstRules = null;
+            for (int j = 0; j < timeOverrideCount; j++) {
+                final TimeZoneRules slotRules = resolveSlotRules(ir.getQuick(toOff + j * 3 + 2));
+                if (slotRules != null && !slotRules.hasFixedOffset()) {
+                    allFixed = false;
+                    if (sharedDstRules == null) {
+                        sharedDstRules = slotRules;
+                    } else if (sharedDstRules != slotRules) {
+                        // Distinct named DST zones can overlap during part of the year or DST skew.
+                        return true;
+                    }
+                }
+            }
+            if (allFixed) {
+                slotFixedOffsets = new long[timeOverrideCount];
+                for (int j = 0; j < timeOverrideCount; j++) {
+                    final long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
+                    if (zoneMatch == Long.MAX_VALUE) {
+                        // compileOneTimeOverride() already subtracted the numeric per-slot offset.
+                        slotFixedOffsets[j] = 0L;
+                    } else if (zoneMatch == Long.MIN_VALUE) {
+                        slotFixedOffsets[j] = numericTzOffset != Long.MIN_VALUE
+                                ? numericTzOffset
+                                : (tzRules != null ? tzRules.getOffset(0) : 0L);
+                    } else {
+                        slotFixedOffsets[j] = resolveSlotRules(zoneMatch).getOffset(0);
+                    }
+                }
+            } else {
+                // Verify every slot uses that same DST zone rather than mixing with a fixed offset.
+                for (int j = 0; j < timeOverrideCount; j++) {
+                    if (resolveSlotRules(ir.getQuick(toOff + j * 3 + 2)) != sharedDstRules) {
+                        return true;
+                    }
+                }
+                allSlotsNamedZone = true;
+            }
+        }
+
+        final long day = timestampDriver.fromDays(1);
+        final LongList tmp = new LongList();
+        try {
+            int pos = elemOff;
+            for (int i = 0; i < elemCount; i++) {
+                final long word = ir.getQuick(pos);
+                final long tag = word & TAG_MASK;
+                if (tag == TAG_SINGLE_VAR) {
+                    final long ts = evaluateFixedExprAtZero(word);
+                    if (DateVariableExpr.isDayLevel(word)) {
+                        if (timeOverrideCount > 0) {
+                            for (int j = 0; j < timeOverrideCount; j++) {
+                                final int slot = toOff + j * 3;
+                                long anchor = Math.addExact(ts, ir.getQuick(slot));
+                                final boolean isNamedSlot;
+                                if (slotFixedOffsets != null) {
+                                    anchor = Math.subtractExact(anchor, slotFixedOffsets[j]);
+                                    final long zoneMatch = ir.getQuick(slot + 2);
+                                    isNamedSlot = zoneMatch != Long.MAX_VALUE && (zoneMatch != Long.MIN_VALUE || tzRules != null);
+                                } else {
+                                    isNamedSlot = allSlotsNamedZone;
+                                }
+                                emitReferenceInterval(anchor, ir.getQuick(slot + 1), isNamedSlot, tmp);
+                            }
+                        } else {
+                            emitReferenceInterval(ts, day - 1, allSlotsNamedZone, tmp);
+                        }
+                    } else {
+                        emitReferenceInterval(ts, 0L, allSlotsNamedZone, tmp);
+                    }
+                    pos++;
+                } else {
+                    // Contiguous RANGE: no time override, duration, day filter, or named timezone.
+                    final long endWord = ir.getQuick(pos + 1);
+                    final long rangeLo = evaluateFixedExprAtZero(word);
+                    final long end = evaluateFixedExprAtZero(endWord);
+                    final long rangeHi = DateVariableExpr.isDayLevel(endWord) ? Math.addExact(end, day - 1) : end;
+                    if (rangeLo <= rangeHi) {
+                        tmp.add(rangeLo, rangeHi);
+                    }
+                    pos += 2;
+                }
+            }
+        } catch (ArithmeticException e) {
+            return true;
+        }
+        if (tmp.size() > 2) {
+            IntervalUtils.unionBracketExpandedIntervals(tmp, 0);
+        }
+        return tmp.size() / 2 <= 1;
+    }
+
+    private long evaluateFixedExprAtZero(long encoded) {
+        final int varType = (int) ((encoded >>> IR_VAR_SHIFT) & 0x3);
+        final long base = switch (varType) {
+            case DateVariableExpr.VAR_YESTERDAY -> -timestampDriver.fromDays(1);
+            case DateVariableExpr.VAR_TOMORROW -> timestampDriver.fromDays(1);
+            default -> 0L;
+        };
+        final char offsetUnit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
+        final int offsetValue = (int) (encoded & IR_OFFSET_MASK);
+        return addFixedPeriodExact(base, offsetUnit, offsetValue);
+    }
+
+    private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int singleVarCount, int rangeCount) {
+        final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
+        final int runCount = staticIntervals.size() / 2;
+        if (emptyCount > 0 || runCount <= 1 || rangeCount > 0 || durationPartCount > 0) {
+            return true;
+        }
+        final long day = timestampDriver.fromDays(1);
+        final long maxSpanPerVar = tzRules != null && !tzRules.hasFixedOffset() ? 2L * day : day;
+        long wholeSpans = 0;
+        long remainder = 0;
+        for (int i = 2, n = staticIntervals.size(); i < n; i += 2) {
+            // Unioned non-empty runs are strictly separated (nextLo > prevHi + 1), so the
+            // unsigned difference is the exact uncovered gap across the full signed long range.
+            final long gap = (staticIntervals.getQuick(i) - 1) - staticIntervals.getQuick(i - 1);
+            wholeSpans += Long.divideUnsigned(gap, maxSpanPerVar);
+            remainder += Long.remainderUnsigned(gap, maxSpanPerVar);
+            if (remainder >= maxSpanPerVar) {
+                wholeSpans++;
+                remainder -= maxSpanPerVar;
+            }
+            if (wholeSpans > singleVarCount || (wholeSpans == singleVarCount && remainder > 0)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean hasVariableLengthDuration() {
@@ -1102,6 +1372,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
             throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
         }
+    }
+
+    @Nullable
+    private TimeZoneRules resolveSlotRules(long zoneMatch) {
+        if (zoneMatch == Long.MIN_VALUE) {
+            return tzRules;
+        }
+        if (zoneMatch == Long.MAX_VALUE) {
+            return null;
+        }
+        return dateLocale.getZoneRules(
+                Numbers.decodeLowInt(zoneMatch),
+                timestampDriver.getTZRuleResolution()
+        );
     }
 
     /**
