@@ -14850,6 +14850,137 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledPreMergedStaticRunWithoutCalendar() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long friday = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long wednesday = driver.parseFloorLiteral("2025-01-22T12:00:00.000000Z");
+        final StringSink sink = new StringSink();
+
+        // 1. Pre-sorted carried static run without calendar: final union merges only $today (3 vs 781).
+        final String carried780 = "[$today, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, carried780, 0, carried780.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(781, compiled.getElementCount());
+            Assert.assertEquals(781, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            for (long now : new long[]{wednesday, friday, monday}) {
+                final LongList expected = new LongList();
+                IntervalUtils.parseTickExpr(driver, configuration, carried780, 0, carried780.length(), 0, expected, sink, now);
+                final LongList actual = new LongList();
+                final long before = compiled.getFinalUnionIntervalCountForTesting();
+                compiled.evaluate(actual, now);
+                Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+                if (now == monday) {
+                    Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+                }
+            }
+            // Non-empty outIntervals prefix (outStart > 0) stays intact.
+            final LongList expected = new LongList();
+            expected.add(10L, 20L);
+            IntervalUtils.parseTickExpr(driver, configuration, carried780, 0, carried780.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            actual.add(10L, 20L);
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 2. Unsorted multi-element and adjacent static runs pre-merge without altering elemCount or JIT bound.
+        final String twoUnsorted = "[$today, 2025-01-24T[00..04]:[00..59]:00, 2025-01-22T[00..04]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, twoUnsorted, 0, twoUnsorted.length(), 0)) {
+            Assert.assertEquals(601, compiled.getElementCount());
+            Assert.assertEquals(601, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, twoUnsorted, 0, twoUnsorted.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // Feb 2025 has 28 days, so 2025-[01..03]-[01..28] pre-merges into 2 runs ([Jan 1..28] and
+        // [Feb 1..Mar 28]): maxIntervalCount = 2 + 1 = 3, and Monday 2025-01-27 merges in 4 steps (vs 85).
+        final String adjacentDays = "[$today, 2025-[01..03]-[01..28]]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, adjacentDays, 0, adjacentDays.length(), 0)) {
+            Assert.assertEquals(85, compiled.getElementCount());
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, adjacentDays, 0, adjacentDays.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(4L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 3. Day filter dropping $today leaves out.size() == mergedEnd -> final union is O(1) no-op (0 count).
+        final String dayFiltered = "[$today, 2025-01-24T[00..12]:[00..59]:00]#Fri;1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0)) {
+            final LongList expectedMon = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0, expectedMon, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expectedMon), intervalToString(driver, actual));
+            Assert.assertEquals(0L, compiled.getFinalUnionIntervalCountForTesting() - before);
+
+            // On Friday, $today survives #Fri and matches parseTickExpr.
+            final LongList expectedFri = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0, expectedFri, sink, friday);
+            actual.clear();
+            compiled.evaluate(actual, friday);
+            Assert.assertEquals(intervalToString(driver, expectedFri), intervalToString(driver, actual));
+        }
+
+        // 4. Multiple dynamic single vars ($tomorrow, $today, $yesterday) exercise size - mergedEnd > 2 sort path.
+        final String multiDyn = "[$tomorrow, $today, $yesterday, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, multiDyn, 0, multiDyn.length(), 0)) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, multiDyn, 0, multiDyn.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(5L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 5. At the cap (1,024 static slots + $today): throws when disjoint, succeeds when $today overlaps.
+        final String atCap = "[$today, 2025-01-24T[00..16]:[00..59]:00, 2025-01-24T17:[00..03]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, atCap, 0, atCap.length(), 9)) {
+            final LongList actual = new LongList();
+            try {
+                compiled.evaluate(actual, monday);
+                Assert.fail("Expected maxIntervals error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+                Assert.assertEquals(9, e.getPosition());
+                Assert.assertEquals(0, actual.size());
+            }
+            actual.clear();
+            compiled.evaluate(actual, friday);
+            Assert.assertEquals(1_024, actual.size() / 2);
+        }
+
+        // 6. Single-var overflow rolls back already-emitted static prefix to outStart.
+        final String overflowExpr = "[$today + 999999999d, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overflowExpr, 0, overflowExpr.length(), 13)) {
+            final LongList actual = new LongList();
+            actual.add(3L, 4L);
+            try {
+                compiled.evaluate(actual, monday);
+                Assert.fail("Expected timestamp overflow");
+            } catch (CairoException e) {
+                Assert.assertEquals(13, e.getPosition());
+                Assert.assertEquals(2, actual.size());
+                Assert.assertEquals(3L, actual.getQuick(0));
+                Assert.assertEquals(4L, actual.getQuick(1));
+            }
+        }
+    }
+
+    @Test
     public void testZonedElementBehindCoverMatchesUnmergedOracle() throws SqlException {
         // The zoned elements and the zoned day below hold 5 hours x 60 minutes x 10 seconds x 10 =
         // 30,000 slots of 10 ms that never touch, in a merge range of their own, behind an element

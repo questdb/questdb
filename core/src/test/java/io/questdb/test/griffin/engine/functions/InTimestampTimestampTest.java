@@ -4101,6 +4101,49 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStaticDateCarriedTickCalendarAfterOtherCondition() throws Exception {
+        // Exercises pre-merged static runs in CompiledTickExpression end-to-end through SQL
+        // interval scans on both TIMESTAMP and TIMESTAMP_NS tables, standalone and combined with
+        // another range condition in either AND order (covering outStart == 0 and outStart > 0).
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            createMinuteTables();
+            setCurrentMicros(MONDAY_NOON);
+            try {
+                final String carried780 = "ts IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                final String carried1020 = "ts IN '[$today, 2025-01-24T[00..16]:[00..59]:00]#XNYS;1m'";
+                final String twoUnsorted = "ts IN '[$today, 2025-01-24T[00..04]:[00..59]:00, 2025-01-22T[00..04]:[00..59]:00]#XNYS;1m'";
+                final String manyDays = "ts IN '[$today, 2025-[01..03]-[01..28]]#XNYS;1h'";
+                // On Monday 2025-01-27:
+                // - carried780 and twoUnsorted have no static slots inside XNYS sessions -> Monday 14:30..21:00 (391 rows)
+                // - carried1020 has 150 Friday slots (14:30..16:59, +1m -> 14:30..17:00 = 151 rows) + Monday (391 rows) = 542 rows
+                // - manyDays covers Friday 14:30..21:59 (450 rows) + Monday 14:30..21:59 (450 rows) in the 2-day minute table = 900 rows
+                final String[][] cases = {
+                        {carried780, "ts >= '2025-01-24'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
+                        {twoUnsorted, "ts >= '2025-01-24'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
+                        {carried1020, "ts >= '2025-01-24'", "542", "2025-01-24T14:30", "2025-01-27T21:00"},
+                        {carried1020, "ts >= '2025-01-27'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
+                        {manyDays, "ts >= '2025-01-24'", "900", "2025-01-24T14:30", "2025-01-27T21:59"}
+                };
+                for (String[] c : cases) {
+                    for (String condition : new String[]{c[0] + " AND " + c[1], c[1] + " AND " + c[0]}) {
+                        for (String[] table : new String[][]{{"m", ":00.000000Z"}, {"mn", ":00.000000000Z"}}) {
+                            assertQuery("SELECT count(), min(ts), max(ts) FROM " + table[0] + " WHERE " + condition)
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .withPlanContaining("Interval forward scan")
+                                    .returns("count\tmin\tmax\n" + c[2] + '\t' + c[3] + table[1] + '\t' + c[4] + table[1] + '\n');
+                        }
+                    }
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testStaticDateTickCalendarOverflowAfterOtherCondition() throws Exception {
         // The interval scan applies the conditions of an AND from the last one: it evaluates a literal
         // listed first into the intervals of the condition after it, and a literal listed last into no

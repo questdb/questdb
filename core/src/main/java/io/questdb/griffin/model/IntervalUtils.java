@@ -487,7 +487,8 @@ public final class IntervalUtils {
                 position,
                 tzRules,
                 configuration.getDefaultDateLocale(),
-                exchangeSchedule
+                exchangeSchedule,
+                tmp
         );
     }
 
@@ -6918,6 +6919,14 @@ public final class IntervalUtils {
         }
     }
 
+    private static boolean isMaxHi(LongList out, int startIndex, long queryHi) {
+        long maxHi = out.getQuick(startIndex + 1);
+        for (int i = startIndex + 3, n = out.size(); i < n; i += 2) {
+            maxHi = Math.max(maxHi, out.getQuick(i));
+        }
+        return maxHi == queryHi;
+    }
+
     static int append(LongList list, int writePoint, long lo, long hi) {
         if (writePoint > 0) {
             long prevHi = list.getQuick(2 * writePoint - 1) + 1;
@@ -6948,9 +6957,27 @@ public final class IntervalUtils {
             LongList out,
             int startIndex
     ) {
+        applyTickCalendarFilter(timestampDriver, schedule, out, startIndex, startIndex);
+    }
+
+    /**
+     * Applies tick calendar filter by intersecting query intervals with trading schedule, where the
+     * intervals in [{@code startIndex}, {@code mergedEnd}) are already the sorted, non-overlapping,
+     * non-adjacent output of an earlier union (see {@link #unionAppendedIntervals(LongList, int, int)}).
+     *
+     * @return the number of intervals that the pre-intersection union sorted, merged, moved, or
+     * compared, or {@code 0} when no union was needed
+     */
+    static int applyTickCalendarFilter(
+            TimestampDriver timestampDriver,
+            LongList schedule,
+            LongList out,
+            int startIndex,
+            int mergedEnd
+    ) {
         int queryIntervalCount = (out.size() - startIndex) / 2;
         if (queryIntervalCount == 0 || schedule.size() == 0) {
-            return;
+            return 0;
         }
         assert schedule.size() % 2 == 0 : "odd element count in schedule";
 
@@ -6958,17 +6985,16 @@ public final class IntervalUtils {
         // an earlier one and ends inside a session would end the earlier one's piece of that session
         // at its own hi. The union sorts the query intervals and joins those that overlap or touch, so
         // the result depends on the set of the intervals only.
-        if (queryIntervalCount > 1) {
-            unionBracketExpandedIntervals(out, startIndex);
-        }
+        final int unionCount = queryIntervalCount > 1
+                ? unionAppendedIntervals(out, startIndex, mergedEnd)
+                : 0;
 
         // Determine the query time range to narrow the schedule scan. The union leaves the intervals
-        // sorted and apart, so the largest hi that the scan finds is the one of the last interval.
+        // sorted and apart (with every input interval satisfying hi >= lo - 1), so the largest hi is
+        // the one of the last interval.
         long queryLo = out.getQuick(startIndex);
-        long queryHi = out.getQuick(startIndex + 1);
-        for (int i = startIndex + 3, n = out.size(); i < n; i += 2) {
-            queryHi = Math.max(queryHi, out.getQuick(i));
-        }
+        long queryHi = out.getQuick(out.size() - 1);
+        assert isMaxHi(out, startIndex, queryHi);
 
         // Find the sub-range of the schedule that overlaps with [queryLo, queryHi].
         // Schedule is sorted chronologically as [lo0, hi0, lo1, hi1, ...] in microseconds.
@@ -7013,7 +7039,7 @@ public final class IntervalUtils {
         if (schedStart >= schedEnd) {
             // No overlap - remove all query intervals
             out.setPos(startIndex);
-            return;
+            return unionCount;
         }
 
         // Append the overlapping portion of the trading schedule.
@@ -7055,6 +7081,7 @@ public final class IntervalUtils {
                 out.add(temp.getQuick(i));
             }
         }
+        return unionCount;
     }
 
     /**
@@ -7346,7 +7373,9 @@ public final class IntervalUtils {
             // a union leaves its own output as it is
             return 0;
         }
-        LongGroupSort.quickSort(2, out, mergedEnd / 2, size / 2);
+        if (size - mergedEnd > 2) {
+            LongGroupSort.quickSort(2, out, mergedEnd / 2, size / 2);
+        }
         final long firstLo = out.getQuick(mergedEnd);
         final long firstHi = out.getQuick(mergedEnd + 1);
         int comparedCount = 1;

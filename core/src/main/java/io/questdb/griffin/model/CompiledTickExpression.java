@@ -146,6 +146,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final String expression;
     private final boolean hasDurationWithExchange;
     private final boolean hasElementSteps;
+    private final boolean hasPreMergedStaticRun;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
     // see HDR_BOUND_ONLY_BIT
@@ -159,12 +160,23 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final StringSink parseSink;
     // the position of the expression, for errors
     private final int position;
+    // Non-null only when a range-free IR has unsorted or touching STATIC intervals that are
+    // unioned once at compile time without mutating ir (preserving getElementCount/getMaxIntervalCount).
+    private final LongList preMergedStatic;
+    private final int preMergedStaticCount;
+    private final int preMergedStaticOff;
     private final int timeOverrideCount;
     private final TimestampDriver timestampDriver;
     private final int toOff;
     private final TimeZoneRules tzRules;
+    // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
+    // pre-calendar union in applyTickCalendarFilter() across evaluations of this expression.
+    private long calendarUnionIntervalCount;
     // the checks that evaluate() runs, see IntervalUtils.TICK_CHECK_ALL
     private int checks = IntervalUtils.TICK_CHECK_ALL;
+    // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
+    // final unionAndCheckLimit() across evaluations of this expression.
+    private long finalUnionIntervalCount;
     // see setExpiryPolicy()
     private boolean isExpiryPolicy;
     // set where IntervalUtils.isTickEvaluationLenient() holds: an expression that does not parse
@@ -187,7 +199,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             int position,
             TimeZoneRules tzRules,
             DateLocale dateLocale,
-            LongList exchangeSchedule
+            LongList exchangeSchedule,
+            LongList scratch
     ) {
         this.timestampDriver = timestampDriver;
         this.configuration = configuration;
@@ -219,6 +232,73 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationPartCount;
         this.elemOff = toOff + timeOverrideCount * 3;
+
+        boolean hasRange = false;
+        boolean hasEmptyStatic = false;
+        boolean staticContiguous = true;
+        boolean staticMerged = true;
+        boolean inStatic = false;
+        int staticStart = -1;
+        int staticCount = 0;
+        long prevHi = Long.MIN_VALUE;
+        if (!isBoundOnly && !isParseFirst) {
+            int p = elemOff;
+            for (int i = 0; i < elemCount; i++) {
+                final long word = ir.getQuick(p);
+                final long tag = word & TAG_MASK;
+                if (tag == TAG_STATIC) {
+                    if (staticStart < 0) {
+                        staticStart = p;
+                    } else if (!inStatic) {
+                        staticContiguous = false;
+                    }
+                    inStatic = true;
+                    final long lo = ir.getQuick(p + 1);
+                    final long hi = ir.getQuick(p + 2);
+                    if (lo > hi) {
+                        hasEmptyStatic = true;
+                        staticMerged = false;
+                    } else if (staticCount > 0 && (prevHi == Long.MAX_VALUE || lo <= prevHi + 1)) {
+                        staticMerged = false;
+                    }
+                    prevHi = hi;
+                    staticCount++;
+                    p += 3;
+                } else {
+                    inStatic = false;
+                    if (tag == TAG_SINGLE_VAR) {
+                        p++;
+                    } else {
+                        hasRange = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hasRange && staticCount > 1 && staticContiguous && !hasEmptyStatic) {
+            this.hasPreMergedStaticRun = true;
+            this.preMergedStaticOff = staticStart;
+            this.preMergedStaticCount = staticCount;
+            if (staticMerged) {
+                this.preMergedStatic = null;
+            } else {
+                scratch.clear();
+                final int staticEnd = staticStart + staticCount * 3;
+                for (int p = staticStart; p < staticEnd; p += 3) {
+                    scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+                }
+                IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+                final LongList merged = new LongList(scratch.size());
+                merged.add(scratch);
+                scratch.clear();
+                this.preMergedStatic = merged;
+            }
+        } else {
+            this.hasPreMergedStaticRun = false;
+            this.preMergedStaticOff = -1;
+            this.preMergedStaticCount = 0;
+            this.preMergedStatic = null;
+        }
     }
 
     /**
@@ -244,6 +324,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.exchangeSchedule = null;
         this.hasDurationWithExchange = false;
         this.hasElementSteps = false;
+        this.hasPreMergedStaticRun = false;
+        this.preMergedStatic = null;
+        this.preMergedStaticOff = -1;
+        this.preMergedStaticCount = 0;
         this.dayFilterMask = 0;
         this.numericTzOffset = Long.MIN_VALUE;
         this.nextDstCache = null;
@@ -505,26 +589,33 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // Emit the intervals of each date variable element, and run its day filter and timezone
         // steps on them, or on the intervals of each day of a range. The compiler applied the day
         // filter and the time zone to the STATIC entries, so they join the intervals as they are.
-        int pos = elemOff;
-        for (int i = 0; i < elemCount; i++) {
-            long word = ir.getQuick(pos);
-            long tag = word & TAG_MASK;
-            if (tag == TAG_SINGLE_VAR) {
-                final int elementStart = outIntervals.size();
-                if (!emitSingleVar(word, outIntervals, outStart)) {
-                    return;
+        if (hasPreMergedStaticRun) {
+            mergedEnd = emitPreMergedStaticAndVars(outIntervals, outStart);
+            if (mergedEnd < 0) {
+                return;
+            }
+        } else {
+            int pos = elemOff;
+            for (int i = 0; i < elemCount; i++) {
+                long word = ir.getQuick(pos);
+                long tag = word & TAG_MASK;
+                if (tag == TAG_SINGLE_VAR) {
+                    final int elementStart = outIntervals.size();
+                    if (!emitSingleVar(word, outIntervals, outStart)) {
+                        return;
+                    }
+                    applyElementSteps(outIntervals, elementStart);
+                    pos++;
+                } else if (tag == TAG_STATIC) {
+                    outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                    pos += 3;
+                } else {
+                    mergedEnd = emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, mergedEnd);
+                    if (mergedEnd < 0) {
+                        return;
+                    }
+                    pos += 2;
                 }
-                applyElementSteps(outIntervals, elementStart);
-                pos++;
-            } else if (tag == TAG_STATIC) {
-                outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
-                pos += 3;
-            } else {
-                mergedEnd = emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, mergedEnd);
-                if (mergedEnd < 0) {
-                    return;
-                }
-                pos += 2;
             }
         }
 
@@ -532,7 +623,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // can hold one another, as a day holds a minute of a static date, and the filter unions
         // them before it intersects them.
         if (exchangeSchedule != null) {
-            IntervalUtils.applyTickCalendarFilter(timestampDriver, exchangeSchedule, outIntervals, outStart);
+            final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
+                    timestampDriver,
+                    exchangeSchedule,
+                    outIntervals,
+                    outStart,
+                    mergedEnd
+            );
+            assert recordCalendarUnionIntervalCount(calendarUnionCount);
             if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
                 return;
             }
@@ -540,12 +638,31 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
         // Sort and merge the intervals, then check the final count, as the parser does. Without the
         // tick calendar filter, the intervals before mergedEnd are still the output of the last merge
-        // of a range, so the union sorts only the ones after them, which can land before them.
+        // of a range (or pre-merged static run), so the union sorts only the ones after them.
         if (outIntervals.size() > outStart + 2) {
-            final int finalMergedEnd = exchangeSchedule == null ? mergedEnd : outStart;
+            final int finalMergedEnd;
+            if (exchangeSchedule == null || exchangeSchedule.size() == 0) {
+                finalMergedEnd = mergedEnd;
+            } else if (hasDurationWithExchange) {
+                finalMergedEnd = outStart;
+            } else {
+                finalMergedEnd = outIntervals.size();
+                assert isSortedAndDisjoint(outIntervals, outStart);
+            }
             assert countUnsortedMerge(outIntervals, finalMergedEnd);
-            unionAndCheckLimit(outIntervals, outStart, finalMergedEnd, "Bracket expansion");
+            final int finalUnionCount = unionAndCheckLimit(outIntervals, outStart, finalMergedEnd, "Bracket expansion");
+            assert recordFinalUnionIntervalCount(finalUnionCount);
         }
+    }
+
+    /**
+     * Returns the cumulative number of intervals sorted, merged, moved, or compared by the
+     * pre-intersection union in {@link IntervalUtils#applyTickCalendarFilter} over all evaluations
+     * of this expression. Only evaluations with assertions enabled count them.
+     */
+    @TestOnly
+    public long getCalendarUnionIntervalCountForTesting() {
+        return calendarUnionIntervalCount;
     }
 
     /**
@@ -558,6 +675,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     public String getExpression() {
         return expression;
+    }
+
+    /**
+     * Returns the cumulative number of intervals sorted, merged, moved, or compared by the final
+     * union in {@link #evaluate(LongList)} over all evaluations of this expression. Only
+     * evaluations with assertions enabled count them.
+     */
+    @TestOnly
+    public long getFinalUnionIntervalCountForTesting() {
+        return finalUnionIntervalCount;
     }
 
     /**
@@ -912,6 +1039,23 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
+    private static boolean isSortedAndDisjoint(LongList out, int startIndex) {
+        for (int i = startIndex, n = out.size(); i < n; i += 2) {
+            final long lo = out.getQuick(i);
+            final long hi = out.getQuick(i + 1);
+            if (lo > hi) {
+                return false;
+            }
+            if (i > startIndex) {
+                final long prevHi = out.getQuick(i - 1);
+                if (prevHi == Long.MAX_VALUE || lo <= prevHi + 1) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private static boolean recordEvaluateCallForTesting() {
         evaluateCallCount.incrementAndGet();
         return true;
@@ -1136,6 +1280,35 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             out.add(dayStart, timestampDriver.endOfDay(dayStart));
         }
         return true;
+    }
+
+    private int emitPreMergedStaticAndVars(LongList outIntervals, int outStart) {
+        final int staticEnd = preMergedStaticOff + preMergedStaticCount * 3;
+        if (preMergedStatic != null) {
+            outIntervals.add(preMergedStatic);
+        } else {
+            for (int p = preMergedStaticOff; p < staticEnd; p += 3) {
+                outIntervals.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+            }
+        }
+        final int mergedEnd = outIntervals.size();
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            if (pos == preMergedStaticOff) {
+                pos = staticEnd;
+                i += preMergedStaticCount - 1;
+                continue;
+            }
+            final long word = ir.getQuick(pos);
+            assert (word & TAG_MASK) == TAG_SINGLE_VAR;
+            final int elementStart = outIntervals.size();
+            if (!emitSingleVar(word, outIntervals, outStart)) {
+                return -1;
+            }
+            applyElementSteps(outIntervals, elementStart);
+            pos++;
+        }
+        return mergedEnd;
     }
 
     /**
@@ -1627,6 +1800,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
             throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
         }
+    }
+
+    private boolean recordCalendarUnionIntervalCount(int count) {
+        calendarUnionIntervalCount += count;
+        return true;
+    }
+
+    private boolean recordFinalUnionIntervalCount(int count) {
+        finalUnionIntervalCount += count;
+        return true;
     }
 
     @Nullable
