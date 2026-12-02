@@ -154,6 +154,9 @@ class LateralJoinRewriter implements Mutable {
     private final IntList orderByDirSave;
     private final ObjList<ExpressionNode> orderBySave;
     private final ObjList<CharSequence> outerAliasSaveStack;
+    // outer column token -> disambiguated suffix when createColumnAlias() had to
+    // rename a duplicate unqualified outer column name (empty on the common path)
+    private final LowerCaseCharSequenceObjHashMap<CharSequence> outerColSuffix = new LowerCaseCharSequenceObjHashMap<>();
     private final ObjList<ExpressionNode> outerCols;
     // the outer-ref join that decorrelate() creates for each lateral join, as opposed to its copies
     private final ObjList<IQueryModel> mainOuterRefJoins = new ObjList<>();
@@ -296,6 +299,9 @@ class LateralJoinRewriter implements Mutable {
         liftCarrierSources.clear();
         liftedOuterRefAliases.clear();
         mainOuterRefJoins.clear();
+        if (outerColSuffix.size() > 0) {
+            outerColSuffix.clear();
+        }
         outerReductionJoinIndexes.clear();
         outerReductionModels.clear();
         outerRefCopyWrappers.clear();
@@ -324,6 +330,9 @@ class LateralJoinRewriter implements Mutable {
 
     public void rewrite(IQueryModel model, SqlExecutionContext sqlExecutionContext) throws SqlException {
         mainOuterRefJoins.clear();
+        if (outerColSuffix.size() > 0) {
+            outerColSuffix.clear();
+        }
         outerReductionJoinIndexes.clear();
         outerReductionModels.clear();
         outerRefCopyWrappers.clear();
@@ -1035,6 +1044,23 @@ class LateralJoinRewriter implements Mutable {
         };
     }
 
+    // Returns the start index of the unique column suffix after a leading
+    // __qdb_outer_ref__<digits>_ prefix, or 0 when colName does not carry one.
+    private static int outerRefSuffixStart(CharSequence colName) {
+        if (!Chars.startsWith(colName, OUTER_REF_PREFIX)) {
+            return 0;
+        }
+        int p = OUTER_REF_PREFIX.length();
+        int n = colName.length();
+        while (p < n && colName.charAt(p) >= '0' && colName.charAt(p) <= '9') {
+            p++;
+        }
+        if (p < n && colName.charAt(p) == '_' && p + 1 < n) {
+            return p + 1;
+        }
+        return 0;
+    }
+
     // Returns the first layer from m down to scope that has a projection, or scope when none has. The nested
     // models of the layers of a LATERAL body lead down to scope. A layer without a projection passes on the
     // columns of the layer below, and one that joins relations passes on those of its first relation, which
@@ -1069,25 +1095,6 @@ class LateralJoinRewriter implements Mutable {
             throw SqlException.position(limit.position)
                     .put("negative LIMIT is not supported in a correlated lateral sub-query");
         }
-    }
-
-    // A clone of a clone reads the previous clone's column names as its source
-    // tokens; stripping the previous __qdb_outer_ref__N_ prefix keeps every
-    // clone's projection on the <cloneAlias>_<base column> convention that all
-    // reference minting sites assume.
-    private static CharSequence stripOuterRefPrefix(CharSequence colName) {
-        if (!Chars.startsWith(colName, OUTER_REF_PREFIX)) {
-            return colName;
-        }
-        int p = OUTER_REF_PREFIX.length();
-        int n = colName.length();
-        while (p < n && colName.charAt(p) >= '0' && colName.charAt(p) <= '9') {
-            p++;
-        }
-        if (p < n && colName.charAt(p) == '_' && p + 1 < n) {
-            return colName.subSequence(p + 1, n);
-        }
-        return colName;
     }
 
     private static int toDegradedJoinType(int lateralJoinType) {
@@ -1159,13 +1166,17 @@ class LateralJoinRewriter implements Mutable {
     }
 
     private void addColumnToOuterRefSelect(CharSequence outerRefAlias, IQueryModel outerRefSubquery, ExpressionNode outerCol) {
-        int dotPos = Chars.indexOf(outerCol.token, '.');
-        CharSequence colName = dotPos > 0
-                ? outerCol.token.subSequence(dotPos + 1, outerCol.token.length())
-                : outerCol.token;
+        final CharSequence colName = unqualify(outerCol.token);
         final CharacterStoreEntry characterStoreEntry = characterStore.newEntry();
-        characterStoreEntry.put(outerRefAlias).put("_").put(colName);
-        CharSequence alias = createColumnAlias(characterStoreEntry.toImmutable(), outerRefSubquery);
+        characterStoreEntry.put(outerRefAlias).put('_').put(colName);
+        final CharSequence baseAlias = characterStoreEntry.toImmutable();
+        final CharSequence alias = createColumnAlias(baseAlias, outerRefSubquery);
+        if (alias != baseAlias) {
+            assert Chars.startsWith(alias, outerRefAlias)
+                    && alias.length() > outerRefAlias.length() + 1
+                    && alias.charAt(outerRefAlias.length()) == '_';
+            outerColSuffix.put(outerCol.token, alias.subSequence(outerRefAlias.length() + 1, alias.length()));
+        }
         ExpressionNode ref = expressionNodePool.next().of(
                 ExpressionNode.LITERAL, outerCol.token, 0, outerCol.position
         );
@@ -1304,9 +1315,7 @@ class LateralJoinRewriter implements Mutable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final CharSequence key = keys.getQuick(i);
             if (key != null) {
-                final CharacterStoreEntry name = characterStore.newEntry();
-                name.put(copyAlias).put('_').put(unqualify(key));
-                final CharSequence columnName = name.toImmutable();
+                final CharSequence columnName = cloneColumnName(copyAlias, key);
                 final CharacterStoreEntry ref = characterStore.newEntry();
                 ref.put(copyAlias).put('.').put(columnName);
                 final QueryColumn column = queryColumnPool.next().of(
@@ -1990,6 +1999,12 @@ class LateralJoinRewriter implements Mutable {
         return ROW_KEPT;
     }
 
+    private CharSequence cloneColumnName(CharSequence cloneAlias, CharSequence outerKey) {
+        final CharacterStoreEntry cse = characterStore.newEntry();
+        cse.put(cloneAlias).put('_').put(outerColSuffix(outerKey));
+        return cse.toImmutable();
+    }
+
     private IQueryModel cloneOuterRef(IQueryModel outerRefJoinModel) {
         return cloneOuterRef(outerRefJoinModel, OUTER_REF_PREFIX, null);
     }
@@ -2027,12 +2042,13 @@ class LateralJoinRewriter implements Mutable {
         ObjList<QueryColumn> origCols = origSubquery.getBottomUpColumns();
         for (int oc = 0, ocn = origCols.size(); oc < ocn; oc++) {
             QueryColumn origCol = origCols.getQuick(oc);
-            CharSequence colName = stripOuterRefPrefix(unqualify(origCol.getAst().token));
+            CharSequence origAlias = origCol.getAlias();
+            int suffixStart = outerRefSuffixStart(origAlias);
             CharacterStoreEntry cse = characterStore.newEntry();
-            cse.put(cloneAlias).put("_").put(colName);
+            cse.put(cloneAlias).put('_').put(origAlias, suffixStart, origAlias.length());
             CharSequence newColAlias = cse.toImmutable();
             ExpressionNode ref = expressionNodePool.next().of(
-                    ExpressionNode.LITERAL, origCol.getAlias(), 0, 0
+                    ExpressionNode.LITERAL, origAlias, 0, 0
             );
             QueryColumn generatedColumn = queryColumnPool.next().of(newColAlias, ref);
             generatedColumn.setGenerated(true);
@@ -2090,7 +2106,7 @@ class LateralJoinRewriter implements Mutable {
             final CharSequence key = keys.getQuick(i);
             if (key != null) {
                 final CharacterStoreEntry entry = characterStore.newEntry();
-                entry.put(relationAlias).put('.').put(copyAlias).put('_').put(unqualify(key));
+                entry.put(relationAlias).put('.').put(copyAlias).put('_').put(outerColSuffix(key));
                 tag.add(expressionNodePool.next().of(ExpressionNode.LITERAL, entry.toImmutable(), 0, 0));
             }
         }
@@ -2898,6 +2914,9 @@ class LateralJoinRewriter implements Mutable {
 
                 int depth = lateralDepth + 1;
                 outerToInnerAlias.clear();
+                if (outerColSuffix.size() > 0) {
+                    outerColSuffix.clear();
+                }
                 IQueryModel outerRefSubquery = queryModelPool.next();
                 outerRefSubquery.setDistinct(true);
                 characterStore.newEntry();
@@ -2999,9 +3018,7 @@ class LateralJoinRewriter implements Mutable {
                             );
                             selectAlias = ensureColumnInSelect(topInner, outerRefNode, outerRefColAlias);
                         }
-                        characterStore.newEntry();
-                        characterStore.put(driverAlias).put('_').put(unqualify(outerCol.token));
-                        final CharSequence driverColName = characterStore.toImmutable();
+                        final CharSequence driverColName = cloneColumnName(driverAlias, outerCol.token);
                         final CharSequence qualifiedDriverCol = qualifyWithAlias(driverAlias, driverColName);
                         tagAliasMap.put(outerCol.token, qualifiedDriverCol);
 
@@ -4847,6 +4864,16 @@ class LateralJoinRewriter implements Mutable {
         return liftBindingSources.size() - 1;
     }
 
+    private CharSequence outerColSuffix(CharSequence outerKey) {
+        if (outerColSuffix.size() > 0) {
+            final CharSequence suffix = outerColSuffix.get(outerKey);
+            if (suffix != null) {
+                return suffix;
+            }
+        }
+        return unqualify(outerKey);
+    }
+
     // Returns the join-model index at which terminateHere() inserts the outer-ref join.
     // A RIGHT or FULL OUTER join emits each unmatched slave row once, with NULL master
     // columns. When the outer-ref join runs before it, those rows carry a NULL outer-ref
@@ -5233,9 +5260,7 @@ class LateralJoinRewriter implements Mutable {
                         ExpressionNode.LITERAL, cloneColAlias, 0, 0
                 );
                 final CharSequence subAlias = ensureColumnInSelect(sInnerTop, cloneColNode, cloneColAlias);
-                characterStore.newEntry();
-                characterStore.put(driverAlias).put('_').put(unqualify(key));
-                final CharSequence driverColName = characterStore.toImmutable();
+                final CharSequence driverColName = cloneColumnName(driverAlias, key);
                 final CharSequence qualifiedDriverCol = qualifyWithAlias(driverAlias, driverColName);
                 tagAliasMap.put(key, qualifiedDriverCol);
 
@@ -5285,9 +5310,7 @@ class LateralJoinRewriter implements Mutable {
                 if (key == null) {
                     continue;
                 }
-                characterStore.newEntry();
-                characterStore.put(driverAlias).put('_').put(unqualify(key));
-                final CharSequence driverColName = characterStore.toImmutable();
+                final CharSequence driverColName = cloneColumnName(driverAlias, key);
                 final CharSequence qualifiedDriverCol = qualifyWithAlias(jmAlias, driverColName);
                 branchTag.add(expressionNodePool.next().of(ExpressionNode.LITERAL, qualifiedDriverCol, 0, 0));
                 if (alignTo == null) {
@@ -5524,9 +5547,7 @@ class LateralJoinRewriter implements Mutable {
                         continue;
                     }
                     CharSequence branchKey = outerToInnerAlias.get(outerKey);
-                    characterStore.newEntry();
-                    characterStore.put(driverAlias).put('_').put(unqualify(outerKey));
-                    CharSequence driverKey = characterStore.toImmutable();
+                    CharSequence driverKey = cloneColumnName(driverAlias, outerKey);
                     ExpressionNode branchRef = expressionNodePool.next().of(
                             ExpressionNode.LITERAL, qualifyWithAlias(branchAlias, branchKey), 0, 0
                     );
@@ -5601,10 +5622,7 @@ class LateralJoinRewriter implements Mutable {
                 if (key == null) {
                     continue;
                 }
-                CharSequence cn = unqualify(key);
-                characterStore.newEntry();
-                characterStore.put(firstCloneAlias).put("_").put(cn);
-                CharSequence cloneColAlias = characterStore.toImmutable();
+                CharSequence cloneColAlias = cloneColumnName(firstCloneAlias, key);
                 CharSequence seedToken = scalarCountDriver != null
                         ? qualifyWithAlias(firstCloneAlias, cloneColAlias)
                         : cloneColAlias;
@@ -6631,10 +6649,7 @@ class LateralJoinRewriter implements Mutable {
             CharSequence key = oKeys.getQuick(ok);
             if (key == null) continue;
             outerAliasSaveStack.add(outerToInnerAlias.get(key));
-            CharSequence colName = unqualify(key);
-            CharacterStoreEntry cse = characterStore.newEntry();
-            cse.put(cloneAlias).put("_").put(colName);
-            outerToInnerAlias.put(key, cse.toImmutable());
+            outerToInnerAlias.put(key, cloneColumnName(cloneAlias, key));
         }
         return aliasSaveBase;
     }

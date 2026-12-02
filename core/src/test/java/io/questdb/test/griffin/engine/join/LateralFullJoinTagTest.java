@@ -30,6 +30,489 @@ import org.junit.Test;
 public class LateralFullJoinTagTest extends AbstractCairoTest {
 
     @Test
+    public void testDuplicateOuterRefColumnNamesInScalarCountAndPerSidePaths() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT)");
+            execute("INSERT INTO a VALUES (10, 1), (30, 2), (40, 3), (60, 4)");
+            execute("CREATE TABLE b (id INT, k INT)");
+            execute("INSERT INTO b VALUES (20, 1), (30, 2), (50, 3), (70, 4)");
+            execute("CREATE TABLE b_upper (ID INT, k INT)");
+            execute("INSERT INTO b_upper VALUES (20, 1), (30, 2), (50, 3), (70, 4)");
+            execute("CREATE TABLE b_diff (other_id INT, k INT)");
+            execute("INSERT INTO b_diff VALUES (20, 1), (30, 2), (50, 3), (70, 4)");
+            execute("CREATE TABLE c_id1 (id1 INT, k INT)");
+            execute("INSERT INTO c_id1 VALUES (200, 1), (300, 2), (500, 3), (700, 4)");
+            execute("CREATE TABLE c_diff (cid1 INT, k INT)");
+            execute("INSERT INTO c_diff VALUES (200, 1), (300, 2), (500, 3), (700, 4)");
+            execute("CREATE TABLE d_upper (ID INT, k INT)");
+            execute("INSERT INTO d_upper VALUES (2000, 1), (3000, 2), (5000, 3), (7000, 4)");
+            execute("CREATE TABLE d_diff (did INT, k INT)");
+            execute("INSERT INTO d_diff VALUES (2000, 1), (3000, 2), (5000, 3), (7000, 4)");
+            execute("CREATE TABLE r (cid INT, cv INT)");
+            execute("INSERT INTO r VALUES (10, 100), (30, 300), (60, 600), (99, 999)");
+            execute("CREATE TABLE t1 (m INT, x INT, y INT, v1 INT)");
+            execute("INSERT INTO t1 VALUES (1, 10, 20, 101), (2, 30, 30, 102), (3, 40, 50, 103)");
+            execute("CREATE TABLE t2 (m INT, x INT, y INT, v2 INT)");
+            execute("INSERT INTO t2 VALUES (1, 10, 20, 201), (2, 30, 30, 202), (4, 40, 50, 204)");
+            execute("CREATE TABLE t3 (m INT, v3 INT)");
+            execute("INSERT INTO t3 VALUES (1, 301), (2, 302), (5, 305)");
+
+            // Direct scalar count(*) lateral followed by outer RIGHT JOIN (exact & case-insensitive)
+            final String expectedRight = """
+                    aid\tbid\tcnt\tcv
+                    10\t20\t1\t100
+                    30\t30\t1\t300
+                    60\t70\t0\t600
+                    null\tnull\tnull\t999
+                    """;
+            assertQuery("""
+                    SELECT a.id aid, b.id bid, lat.cnt, r.cv
+                    FROM a JOIN b ON a.v = b.k
+                    CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b.id) lat
+                    RIGHT JOIN r ON a.id = r.cid
+                    ORDER BY r.cid, aid, bid
+                    """)
+                    .returns(expectedRight);
+            assertQuery("""
+                    SELECT a.id aid, b_upper.ID bid, lat.cnt, r.cv
+                    FROM a JOIN b_upper ON a.v = b_upper.k
+                    CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b_upper.ID) lat
+                    RIGHT JOIN r ON a.id = r.cid
+                    ORDER BY r.cid, aid, bid
+                    """)
+                    .returns(expectedRight);
+
+            // Direct scalar count(*) LEFT JOIN LATERAL followed by outer FULL JOIN
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.cnt, r.cv
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            LEFT JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id) lat ON true
+                            FULL JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.cnt, r.cv
+                            FROM a JOIN b ON a.v = b.k
+                            LEFT JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b.id) lat ON true
+                            FULL JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid"""
+            );
+
+            // Self-compensated scalar branch inside lateral body before RIGHT JOIN
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.cnt, lat.v3
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.cnt, t3.v3
+                                FROM t1
+                                LEFT JOIN (SELECT count(*) cnt FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON true
+                                RIGHT JOIN t3 ON t1.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.cnt, lat.v3
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.cnt, t3.v3
+                                FROM t1
+                                LEFT JOIN (SELECT count(*) cnt FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON true
+                                RIGHT JOIN t3 ON t1.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+
+            // Combined isPerSidePush + isSelfCompensatedOuter (pushDownPerSidePush mutates outerToInnerAlias with COUNT_DRIVER_PREFIX)
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.cnt, r.cv
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            LEFT JOIN LATERAL (
+                                SELECT count(*) cnt
+                                FROM t1
+                                JOIN (SELECT count(*) c2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON s.c2 > 0
+                            ) lat ON true
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.cnt, r.cv
+                            FROM a JOIN b ON a.v = b.k
+                            LEFT JOIN LATERAL (
+                                SELECT count(*) cnt
+                                FROM t1
+                                JOIN (SELECT count(*) c2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON s.c2 > 0
+                            ) lat ON true
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid"""
+            );
+
+            // pushDownPerSidePush with scalarCountDriver (no outer nulling join)
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.c2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            LEFT JOIN LATERAL (
+                                SELECT t1.v1, s.c2
+                                FROM t1
+                                JOIN (SELECT count(*) c2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON true
+                            ) lat ON true
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.c2
+                            FROM a JOIN b ON a.v = b.k
+                            LEFT JOIN LATERAL (
+                                SELECT t1.v1, s.c2
+                                FROM t1
+                                JOIN (SELECT count(*) c2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON true
+                            ) lat ON true
+                            ORDER BY 1, 2, 3, 4"""
+            );
+
+            // 4-way collision including pre-existing id1 and uppercase ID
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, c_diff.cid1 c1, d_diff.did did, lat.cnt, r.cv
+                            FROM a JOIN b_diff ON a.v = b_diff.k JOIN c_diff ON a.v = c_diff.k JOIN d_diff ON a.v = d_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT count(*) cnt FROM t1
+                                WHERE t1.x = a.id AND t1.y = b_diff.other_id AND c_diff.cid1 > 0 AND d_diff.did > 0
+                            ) lat
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, c_id1.id1 c1, d_upper.ID did, lat.cnt, r.cv
+                            FROM a JOIN b ON a.v = b.k JOIN c_id1 ON a.v = c_id1.k JOIN d_upper ON a.v = d_upper.k
+                            CROSS JOIN LATERAL (
+                                SELECT count(*) cnt FROM t1
+                                WHERE t1.x = a.id AND t1.y = b.id AND c_id1.id1 > 0 AND d_upper.ID > 0
+                            ) lat
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, 1, 2, 3, 4"""
+            );
+
+            // Sibling LATERAL joins: colliding, non-colliding, then case-insensitive colliding
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, l1.cnt c1, l2.cnt c2, l3.cnt c3, r.cv
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id) l1
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t2 WHERE t2.x = a.id AND t2.m = a.v) l2
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id) l3
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid""",
+                    """
+                            SELECT a.id aid, b.id bid, l1.cnt c1, l2.cnt c2, l3.cnt c3, r.cv
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b.id) l1
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t2 WHERE t2.x = a.id AND t2.m = a.v) l2
+                            CROSS JOIN LATERAL (SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b.ID) l3
+                            RIGHT JOIN r ON a.id = r.cid
+                            ORDER BY r.cid, aid, bid"""
+            );
+
+            // 2-level nested LATERAL hitting isOuterRefCopyWrapper with duplicate outer column names
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.cnt
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT lat2.cnt FROM t1
+                                CROSS JOIN LATERAL (SELECT count(*) cnt FROM t2 WHERE t2.m = t1.m AND t2.x = a.id AND t2.y = b_diff.other_id) lat2
+                                RIGHT JOIN t3 ON t1.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.cnt
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT lat2.cnt FROM t1
+                                CROSS JOIN LATERAL (SELECT count(*) cnt FROM t2 WHERE t2.m = t1.m AND t2.x = a.id AND t2.y = b.id) lat2
+                                RIGHT JOIN t3 ON t1.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3"""
+            );
+        });
+    }
+
+    @Test
+    public void testDuplicateOuterRefColumnNamesInTaggedAndCopyPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT)");
+            execute("INSERT INTO a VALUES (10, 1), (30, 2), (40, 3)");
+            execute("CREATE TABLE b (id INT, k INT)");
+            execute("INSERT INTO b VALUES (20, 1), (30, 2), (50, 3)");
+            execute("CREATE TABLE b_upper (ID INT, k INT)");
+            execute("INSERT INTO b_upper VALUES (20, 1), (30, 2), (50, 3)");
+            execute("CREATE TABLE b_diff (other_id INT, k INT)");
+            execute("INSERT INTO b_diff VALUES (20, 1), (30, 2), (50, 3)");
+            execute("CREATE TABLE c_id1 (id1 INT, k INT)");
+            execute("INSERT INTO c_id1 VALUES (200, 1), (300, 2), (500, 3)");
+            execute("CREATE TABLE c_diff (cid1 INT, k INT)");
+            execute("INSERT INTO c_diff VALUES (200, 1), (300, 2), (500, 3)");
+            execute("CREATE TABLE d_upper (ID INT, k INT)");
+            execute("INSERT INTO d_upper VALUES (2000, 1), (3000, 2), (5000, 3)");
+            execute("CREATE TABLE d_diff (did INT, k INT)");
+            execute("INSERT INTO d_diff VALUES (2000, 1), (3000, 2), (5000, 3)");
+            execute("CREATE TABLE t1 (m INT, x INT, y INT, v1 INT)");
+            execute("INSERT INTO t1 VALUES (1, 10, 20, 101), (2, 30, 30, 102), (3, 40, 50, 103)");
+            execute("CREATE TABLE t2 (m INT, x INT, y INT, v2 INT)");
+            execute("INSERT INTO t2 VALUES (1, 10, 20, 201), (2, 30, 30, 202), (4, 40, 50, 204)");
+            execute("CREATE TABLE t3 (m INT, v3 INT)");
+            execute("INSERT INTO t3 VALUES (1, 301), (2, 302), (5, 305)");
+            execute("CREATE TABLE ia (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ia VALUES (10, 10, 1::timestamp), (11, 30, 2::timestamp), (12, 40, 3::timestamp)");
+            execute("CREATE TABLE ic (id INT, sid INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ic VALUES (100, 21, 1::timestamp), (101, 22, 2::timestamp), (102, 23, 3::timestamp)");
+            execute("CREATE TABLE ib (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ib VALUES (20, 5, 1::timestamp), (21, 1, 2::timestamp), (24, 3, 3::timestamp)");
+
+            // addCopyColumns via wrapWithOuterRefCopy: RIGHT JOIN and FULL JOIN in body (exact & case-insensitive)
+            final String rightControl = """
+                    SELECT a.id aid, b_diff.other_id bid, lat.bid2, lat.v1, lat.v2
+                    FROM a JOIN b_diff ON a.v = b_diff.k
+                    CROSS JOIN LATERAL (SELECT b_diff.other_id bid2, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat
+                    ORDER BY 1, 2, 3, 4, 5""";
+            assertSqlCursors(
+                    rightControl,
+                    """
+                            SELECT a.id aid, b.id bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (SELECT b.id bid2, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+            assertSqlCursors(
+                    rightControl,
+                    """
+                            SELECT a.id aid, b_upper.ID bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b_upper ON a.v = b_upper.k
+                            CROSS JOIN LATERAL (SELECT b_upper.ID bid2, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            LEFT JOIN LATERAL (SELECT b_diff.other_id bid2, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat ON true
+                            ORDER BY 1, 2, 3, 4, 5""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            LEFT JOIN LATERAL (SELECT b.id bid2, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat ON true
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (SELECT b_diff.other_id bid2, t1.v1, t2.v2 FROM t1 FULL JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat
+                            ORDER BY 1, 2, 3, 4, 5""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.bid2, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (SELECT b.id bid2, t1.v1, t2.v2 FROM t1 FULL JOIN t2 ON t1.m = t2.m AND t1.x = a.id) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+
+            // addBranchTagMarker: correlated FROM and INNER subqueries followed by FULL JOIN
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT s.v1, t2.v2
+                                FROM (SELECT t1.m, t1.v1 FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id) s
+                                FULL JOIN t2 ON s.m = t2.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT s.v1, t2.v2
+                                FROM (SELECT t1.m, t1.v1 FROM t1 WHERE t1.x = a.id AND t1.y = b.id) s
+                                FULL JOIN t2 ON s.m = t2.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4"""
+            );
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2, lat.v3
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2, t3.v3
+                                FROM t1
+                                INNER JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON t1.m = s.m
+                                FULL JOIN t3 ON s.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.v2, lat.v3
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2, t3.v3
+                                FROM t1
+                                INNER JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON t1.m = s.m
+                                FULL JOIN t3 ON s.m = t3.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+
+            // collectCopyTag + cloneOuterRef silent-drop paths: FULL / RIGHT / INNER correlated subqueries & SPLICE JOIN
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                FULL JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                FULL JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4"""
+            );
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                RIGHT JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                RIGHT JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4"""
+            );
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                INNER JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v1, lat.v2
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1, s.v2
+                                FROM t1
+                                INNER JOIN (SELECT t2.m, t2.v2 FROM t2 WHERE t2.x = a.id AND t2.y = b.id) s ON t1.m = s.m
+                            ) lat
+                            ORDER BY 1, 2, 3, 4"""
+            );
+            assertQuery("""
+                    SELECT a.id aid, b.id bid, l.bid2, l.aid2, l.sid
+                    FROM a JOIN b ON a.v = b.k
+                    CROSS JOIN LATERAL (
+                        SELECT b.id bid2, ia.id aid2, ib.id sid
+                        FROM ia JOIN ic ON ic.sid = ia.id + 11 AND a.id > 0
+                        SPLICE JOIN ib
+                        WHERE ia.x = a.id
+                    ) l
+                    ORDER BY 1, 2, 3, 4, 5
+                    """)
+                    .expectSize()
+                    .returns("""
+                            aid\tbid\tbid2\taid2\tsid
+                            10\t20\t20\t10\t20
+                            30\t30\t30\t11\t21
+                            40\t50\t50\t12\t24
+                            """);
+
+            // 4-way collision where id1 precedes the second id (id, id1, id, ID)
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, c_diff.cid1 c1, b_diff.other_id bid, d_diff.did did, lat.v1, lat.v2, lat.s
+                            FROM a JOIN c_diff ON a.v = c_diff.k JOIN b_diff ON a.v = b_diff.k JOIN d_diff ON a.v = d_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT c_diff.cid1 + b_diff.other_id + d_diff.did s, t1.v1, t2.v2
+                                FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5, 6, 7""",
+                    """
+                            SELECT a.id aid, c_id1.id1 c1, b.id bid, d_upper.ID did, lat.v1, lat.v2, lat.s
+                            FROM a JOIN c_id1 ON a.v = c_id1.k JOIN b ON a.v = b.k JOIN d_upper ON a.v = d_upper.k
+                            CROSS JOIN LATERAL (
+                                SELECT c_id1.id1 + b.id + d_upper.ID s, t1.v1, t2.v2
+                                FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5, 6, 7"""
+            );
+
+            // Set operations (compensateSetOp) with duplicate outer column names
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.v
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1 v FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id
+                                UNION ALL
+                                SELECT t2.v2 v FROM t2 WHERE t2.x = a.id AND t2.y = b_diff.other_id
+                            ) lat
+                            ORDER BY 1, 2, 3""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.v
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (
+                                SELECT t1.v1 v FROM t1 WHERE t1.x = a.id AND t1.y = b.id
+                                UNION ALL
+                                SELECT t2.v2 v FROM t2 WHERE t2.x = a.id AND t2.y = b.id
+                            ) lat
+                            ORDER BY 1, 2, 3"""
+            );
+
+            // Pathological user column starting with __qdb_outer_ref__ on both outer tables
+            execute("CREATE TABLE p1 (\"__qdb_outer_ref__9_id\" INT, v INT)");
+            execute("INSERT INTO p1 VALUES (10, 1), (30, 2), (40, 3)");
+            execute("CREATE TABLE p2 (\"__qdb_outer_ref__9_id\" INT, k INT)");
+            execute("INSERT INTO p2 VALUES (20, 1), (30, 2), (50, 3)");
+            assertSqlCursors(
+                    rightControl,
+                    """
+                            SELECT p1."__qdb_outer_ref__9_id" aid, p2."__qdb_outer_ref__9_id" bid, lat.bid2, lat.v1, lat.v2
+                            FROM p1 JOIN p2 ON p1.v = p2.k
+                            CROSS JOIN LATERAL (
+                                SELECT p2."__qdb_outer_ref__9_id" bid2, t1.v1, t2.v2
+                                FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = p1."__qdb_outer_ref__9_id"
+                            ) lat
+                            ORDER BY 1, 2, 3, 4, 5"""
+            );
+
+            // Pass 3 expression lifting with duplicate outer column names
+            assertSqlCursors(
+                    """
+                            SELECT a.id aid, b_diff.other_id bid, lat.s, lat.v1
+                            FROM a JOIN b_diff ON a.v = b_diff.k
+                            CROSS JOIN LATERAL (SELECT a.id + b_diff.other_id s, t1.v1 FROM t1 WHERE t1.x = a.id AND t1.y = b_diff.other_id) lat
+                            ORDER BY 1, 2, 3, 4""",
+                    """
+                            SELECT a.id aid, b.id bid, lat.s, lat.v1
+                            FROM a JOIN b ON a.v = b.k
+                            CROSS JOIN LATERAL (SELECT a.id + b.id s, t1.v1 FROM t1 WHERE t1.x = a.id AND t1.y = b.id) lat
+                            ORDER BY 1, 2, 3, 4"""
+            );
+        });
+    }
+
+    @Test
     public void testFullJoinByteShortBooleanCharNoPhantoms() throws Exception {
         assertMemoryLeak(() -> {
             // BYTE: o={0,1,2}, l={(0,10)}, r={(0,100)}
