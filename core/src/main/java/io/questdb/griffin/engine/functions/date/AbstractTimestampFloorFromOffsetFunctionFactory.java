@@ -525,7 +525,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                     return false;
                 }
             }
-            if ((shift > 0 && bound < Long.MIN_VALUE + shift) || (shift < 0 && bound > Long.MAX_VALUE + shift)) {
+            if ((shift > 0 && bound <= Long.MIN_VALUE + shift) || (shift < 0 && bound >= Long.MAX_VALUE + shift)) {
                 return false;
             }
             lo = bound - shift;
@@ -536,7 +536,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 return false;
             }
             final long bound = c - 1;
-            if ((shift > 0 && bound < Long.MIN_VALUE + shift) || (shift < 0 && bound > Long.MAX_VALUE + shift)) {
+            if ((shift > 0 && bound <= Long.MIN_VALUE + shift) || (shift < 0 && bound >= Long.MAX_VALUE + shift)) {
                 return false;
             }
             hi = bound - shift;

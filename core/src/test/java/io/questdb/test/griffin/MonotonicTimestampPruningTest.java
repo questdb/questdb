@@ -2521,6 +2521,41 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideningCastOpenLowerOnInnerExpressionPreservesOverflowError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tm (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY YEAR;");
+            execute("INSERT INTO tm VALUES (1, '2026-06-06T12:00:00.000000Z');");
+            // When cast(expr AS timestamp_ns) wraps an inner monotonic expression rather than the
+            // bare non-negative designated timestamp, an open lower bound can admit negative micros
+            // below Long.MIN_VALUE / 1000 that throw ImplicitCastException at runtime; keeping the
+            // residual filter preserves that error instead of silently returning the row.
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM tm WHERE (timestamp - 12_000_000_000_000_000L)::timestamp_ns <= '2000-01-01'",
+                    -1,
+                    "inconvertible value"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM tm WHERE ((timestamp - 12_000_000_000_000_000L)::timestamp_ns + 9_222_335_236_854_775_808L) IN '1969-12-20'",
+                    -1,
+                    "inconvertible value"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM tm WHERE year((timestamp - 12_000_000_000_000_000L)::timestamp_ns) <= 2000",
+                    -1,
+                    "inconvertible value"
+            );
+            // Finite bounds on a wrapped widening cast still prune cleanly without a row filter.
+            assertQuery("SELECT count() FROM tm WHERE (timestamp - 12_000_000_000_000_000L)::timestamp_ns BETWEEN '2000-01-01' AND '2000-01-02'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: tm")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n0\n");
+        });
+    }
+
+    @Test
     public void testWideningCastOpenUpperPreservesOverflowError() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tm (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY YEAR;");

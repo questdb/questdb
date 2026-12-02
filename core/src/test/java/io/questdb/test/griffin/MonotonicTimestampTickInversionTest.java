@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
@@ -50,6 +51,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -1057,6 +1059,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 );
                 final String[] microExactChains = {
                         "timestamp_floor('1h', {ts}, " + origin + ")",
+                        "timestamp_floor('1h', {ts}::timestamp_ns, " + origin + ")",
                         "timestamp_floor('1h', timestamp_floor('15m', {ts}), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, 'Europe/London'), " + origin + ")",
@@ -1340,6 +1343,151 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 // the factory keeps working on a day that maps back within range
                 setCurrentMicros(parseMicros("1970-01-03T00:00:00.000000Z"));
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n0\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testShiftSentinelBoundariesAndWrappedCastUnderflow() throws Exception {
+        // Finite bounds shifted onto Long.MIN_VALUE (Numbers.LONG_NULL) or Long.MAX_VALUE must
+        // decline rather than impersonating open sentinels for inner functions, and an open lower
+        // bound on a widening cast wrapping an inner monotonic expression must keep the filter.
+        final Interval io = new Interval();
+        final long posShift = 7_200_000_000L;
+        final long negShift = -7_200_000_000L;
+
+        // invertConstantShift: null shift and exact sentinel hits decline; one step inside stays EXACT
+        io.of(0L, 1_000L);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, Numbers.LONG_NULL, Long.MAX_VALUE));
+
+        io.of(Long.MIN_VALUE + posShift, Long.MIN_VALUE + posShift + 1_000L);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, Long.MAX_VALUE));
+        io.of(Long.MIN_VALUE + posShift + 1L, Long.MIN_VALUE + posShift + 1_000L);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, Long.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1L, io.getLo());
+        Assert.assertEquals(Long.MIN_VALUE + 1_000L, io.getHi());
+
+        io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L));
+        io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift + 1L);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L));
+        Assert.assertEquals(Numbers.LONG_NULL, io.getLo());
+        Assert.assertEquals(Long.MIN_VALUE + 1L, io.getHi());
+
+        io.of(Long.MAX_VALUE + negShift, Long.MAX_VALUE);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        io.of(Long.MAX_VALUE + negShift - 1L, Long.MAX_VALUE);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE - 1L, io.getLo());
+        Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+
+        io.of(0L, Long.MAX_VALUE + negShift);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        io.of(0L, Long.MAX_VALUE + negShift - 1L);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(-negShift, io.getLo());
+        Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+
+        // invertZoneOffsetShift: exact margin boundary declines; one step inside stays SUPERSET
+        final TimeZoneRules london = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
+        final long margin = MicrosTimestampDriver.INSTANCE.fromHours(24);
+        io.of(Long.MIN_VALUE + margin, 0L);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1));
+        io.of(Long.MIN_VALUE + margin + 1L, 0L);
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1));
+        Assert.assertEquals(Long.MIN_VALUE + 1L, io.getLo());
+
+        io.of(0L, Long.MAX_VALUE - margin);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1));
+        io.of(0L, Long.MAX_VALUE - margin - 1L);
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1));
+        Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+
+        assertMemoryLeak(() -> {
+            // floorPreimageShifted (fixed-offset timestamp_floor): exact sentinel hits decline exactness
+            final ObjList<Function> plusArgs = new ObjList<>();
+            plusArgs.add(new StrConstant("1U"));
+            plusArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            plusArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            plusArgs.add(new StrConstant("00:00"));
+            plusArgs.add(new StrConstant("+02:00"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, plusArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                io.of(Long.MIN_VALUE + posShift, Long.MIN_VALUE + posShift + 1_000L);
+                Assert.assertNotEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                io.of(Long.MIN_VALUE + posShift + 1L, Long.MIN_VALUE + posShift + 1_000L);
+                Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                Assert.assertEquals(Long.MIN_VALUE + 1L, io.getLo());
+
+                io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift);
+                Assert.assertNotEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift + 1L);
+                Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                Assert.assertEquals(Long.MIN_VALUE + 1L, io.getHi());
+            }
+
+            final ObjList<Function> minusArgs = new ObjList<>();
+            minusArgs.add(new StrConstant("1U"));
+            minusArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            minusArgs.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            minusArgs.add(new StrConstant("00:00"));
+            minusArgs.add(new StrConstant("-02:00"));
+            try (Function fn = new TimestampFloorFromOffsetFunctionFactory().newInstance(0, minusArgs, positions(5), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                io.of(Long.MAX_VALUE + negShift, Long.MAX_VALUE);
+                Assert.assertNotEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                io.of(Long.MAX_VALUE + negShift - 1L, Long.MAX_VALUE);
+                Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                Assert.assertEquals(Long.MAX_VALUE - 1L, io.getLo());
+
+                io.of(0L, Long.MAX_VALUE + negShift);
+                Assert.assertNotEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                io.of(0L, Long.MAX_VALUE + negShift - 1L);
+                Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+            }
+
+            // End-to-end TICK inversion: shift hitting Long.MIN_VALUE and non-zero-origin floor
+            // widening onto a wrapped widening cast must keep the filter and preserve ImplicitCastException.
+            execute("CREATE TABLE t_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('2026-06-06T12:00:00.000000Z')");
+            execute("CREATE TABLE t_us_1970 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us_1970 VALUES ('1970-01-01T00:00:00.000000Z')");
+            try {
+                setCurrentMicros(parseMicros("2026-06-06T12:00:00.000000Z"));
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM t_us WHERE ((ts - 12_000_000_000_000_000L)::timestamp_ns + 9_222_335_236_854_775_808L) IN '$today - 20622d'",
+                        -1,
+                        "inconvertible value"
+                );
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM t_us WHERE ((ts - 12_000_000_000_000_000L)::timestamp_ns + 9_222_335_236_854_775_808L) IN '[$today - 20622d, 2026-06-06]'",
+                        -1,
+                        "inconvertible value"
+                );
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM t_us_1970 WHERE ((ts - 10_000_000_000_000_000L)::timestamp_ns + 9_222_335_236_854_775_808L) IN '[$today - 20622d, 2026-06-06]'",
+                        -1,
+                        "inconvertible value"
+                );
+                final String floorCastSql = "SELECT count() FROM t_us WHERE timestamp_floor('1h', (ts - 12_000_000_000_000_000L)::timestamp_ns, '2026-06-06T00:00:00.000000000Z') IN '[$today, 2026-06-01]'";
+                assertExceptionNoLeakCheck(floorCastSql, -1, "inconvertible value");
+
+                // Cached factory compiled before the floor origin must also retain the filter across the origin.
+                setCurrentMicros(parseMicros("2026-06-05T12:00:00.000000Z"));
+                try (RecordCursorFactory factory = select(floorCastSql)) {
+                    planSink.of(factory, sqlExecutionContext);
+                    Assert.assertTrue("expected residual row filter\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                    setCurrentMicros(parseMicros("2026-06-06T12:00:00.000000Z"));
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                        Assert.fail("expected ImplicitCastException");
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                    }
+                }
             } finally {
                 setCurrentMicros(-1);
             }

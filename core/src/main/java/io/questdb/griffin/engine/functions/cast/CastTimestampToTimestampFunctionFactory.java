@@ -106,7 +106,10 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
                 }
                 if (hi != Long.MAX_VALUE) {
                     hi = Math.floorDiv(hi, NANOS_PER_MICRO);
-                    soundness = EXACT;
+                    // an open lower bound stays exact directly on a non-negative designated timestamp,
+                    // but an inner monotonic expression (e.g. ts - k) can underflow the nano domain and
+                    // throw on cast at runtime, so keep the filter to preserve that error
+                    soundness = lo == Numbers.LONG_NULL && arg instanceof MonotonicTimestampFunction ? SUPERSET : EXACT;
                 } else {
                     // a micro value beyond the nano domain throws on cast at runtime; leaving the upper
                     // bound open and keeping the filter preserves that error rather than pruning the row

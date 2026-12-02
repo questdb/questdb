@@ -100,6 +100,9 @@ public interface MonotonicTimestampFunction {
      * it decides whether the forward shift can actually reach a storable overflow value.
      */
     static int invertConstantShift(Interval io, long shift, long maxTimestamp) {
+        if (shift == Numbers.LONG_NULL) {
+            return NONE;
+        }
         final long inLo = io.getLo();
         final long inHi = io.getHi();
         if (inLo == Numbers.LONG_NULL && inHi == Long.MAX_VALUE) {
@@ -116,7 +119,7 @@ public interface MonotonicTimestampFunction {
         long lo = inLo;
         long hi = inHi;
         if (lo != Numbers.LONG_NULL) {
-            if ((shift > 0 && lo < Long.MIN_VALUE + shift) || (shift < 0 && lo > Long.MAX_VALUE + shift)) {
+            if ((shift > 0 && lo <= Long.MIN_VALUE + shift) || (shift < 0 && lo >= Long.MAX_VALUE + shift)) {
                 return NONE;
             }
             lo -= shift;
@@ -124,7 +127,7 @@ public interface MonotonicTimestampFunction {
             lo = Long.MIN_VALUE - shift;
         }
         if (hi != Long.MAX_VALUE) {
-            if ((shift > 0 && hi < Long.MIN_VALUE + shift) || (shift < 0 && hi > Long.MAX_VALUE + shift)) {
+            if ((shift > 0 && hi <= Long.MIN_VALUE + shift) || (shift < 0 && hi >= Long.MAX_VALUE + shift)) {
                 return NONE;
             }
             hi -= shift;
@@ -156,13 +159,13 @@ public interface MonotonicTimestampFunction {
         long widenedLo = lo;
         long widenedHi = hi;
         if (isLoFinite) {
-            if (lo < Long.MIN_VALUE + margin) {
+            if (lo <= Long.MIN_VALUE + margin) {
                 return NONE;
             }
             widenedLo = lo - margin;
         }
         if (isHiFinite) {
-            if (hi > Long.MAX_VALUE - margin) {
+            if (hi >= Long.MAX_VALUE - margin) {
                 return NONE;
             }
             widenedHi = hi + margin;
