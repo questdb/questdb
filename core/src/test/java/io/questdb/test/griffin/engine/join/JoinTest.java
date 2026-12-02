@@ -15690,7 +15690,7 @@ public class JoinTest extends AbstractCairoTest {
         // u reads z, which c precedes, so c pins t0 only, leaving u and r, which reads u, unpinned. c and z
         // consume the rows of the non-equi FULL join r: the consumer edge 2 -> 3 adds a parent to the pin 0 -> 3,
         // and c must count each of its two parents once to run. z also gets the edge 2 -> 4 of the conjunct it
-        // filters by, the same as its consumer edge.
+        // filters by, which OuterJoinOrderingEdges deduplicates with its consumer edge.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (k INT, j INT)");
             execute("CREATE TABLE u (k INT, j INT)");
@@ -15704,9 +15704,9 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO z VALUES (1, 1), (2, 2), (null, 3)");
             final String query = "SELECT t0.k k0, u.k ku, r.k kr, c.k kc, z.k kz FROM t0 JOIN u ON u.k = z.k"
                     + " FULL JOIN r ON r.k > u.k FULL JOIN c ON c.k = t0.k JOIN z ON z.k = t0.k";
-            // the pin 0 -> 3, the pins 0 -> 2 and 1 -> 2, the consumer edges 2 -> 3 and 2 -> 4, the edge 2 -> 4 of
-            // the conjunct u.k = t0.k that z filters by, and the deferred edge 0 -> 1 of its implied key
-            Assert.assertEquals(7, countOrderingEdges(query));
+            // the pin 0 -> 3, the pins 0 -> 2 and 1 -> 2, the consumer edges 2 -> 3 and 2 -> 4 (deduplicated with
+            // the in-force edge of the conjunct u.k = t0.k that z filters by), and the deferred edge 0 -> 1
+            Assert.assertEquals(6, countOrderingEdges(query));
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""

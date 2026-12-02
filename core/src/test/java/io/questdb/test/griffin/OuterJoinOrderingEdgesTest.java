@@ -254,6 +254,92 @@ public class OuterJoinOrderingEdgesTest {
     }
 
     @Test
+    public void testInForceNullingConsumerEdgesAndDeduplication() {
+        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
+        edges.of(140);
+        edges.pinWholePrefix(4);
+        Assert.assertTrue(edges.pinPrefix(5, set(1, 3)));
+        edges.addNullingJoinConsumer(6);
+        edges.addNullingJoinConsumer(7);
+        edges.addNullingJoinBoundary(1);
+        edges.addNullingJoinBoundary(2);
+        edges.addMasterNullingJoin(1);
+        edges.addMasterNullingJoin(3);
+        edges.addImpliedKeyLeftJoin(5);
+        edges.addImpliedKeyLeftJoin(6);
+        // 4 (whole pin), 5 (partial pin + implied-key LEFT), 6 (pending consumer + implied-key LEFT),
+        // 8 (in-force consumer only, not in pending consumers beforehand), and 130 across word boundary.
+        edges.addInForceNullingConsumer(4);
+        edges.addInForceNullingConsumer(5);
+        edges.addInForceNullingConsumer(6);
+        edges.addInForceNullingConsumer(8);
+        edges.addInForceNullingConsumer(130);
+        // pending consumer 7 stays hidden from in-force readers until putConsumerEdgesInForce()
+        Assert.assertFalse(edges.isEdge(1, 7, false));
+        Assert.assertTrue(edges.isEdge(1, 7, true));
+        Assert.assertFalse(edges.hasParents(7, false));
+        Assert.assertTrue(edges.hasParents(7, true));
+        Assert.assertEquals(0, edges.getParentCount(7));
+        Assert.assertEquals("[]", parents(edges, 7, false));
+        Assert.assertEquals("[1, 2]", parents(edges, 7, true));
+
+        // in-force consumers are visible immediately and deduplicate against pins and implied-key LEFT
+        Assert.assertTrue(edges.isEdge(1, 8, false));
+        Assert.assertTrue(edges.isEdge(2, 8, false));
+        Assert.assertTrue(edges.isEdge(2, 130, false));
+        Assert.assertFalse(edges.isEdge(2, 1, false));
+        Assert.assertTrue(edges.hasParents(8, false));
+        Assert.assertTrue(edges.hasDependents(1));
+        Assert.assertTrue(edges.hasDependents(2));
+        Assert.assertEquals(4, edges.getParentCount(4));
+        Assert.assertEquals(5, edges.getParentCount(5));
+        // child 6 has in-force boundaries {1, 2} + implied-key LEFT {1, 3} -> {1, 2, 3} counted once
+        Assert.assertEquals(3, edges.getParentCount(6));
+        Assert.assertEquals("[1, 2, 3]", parents(edges, 6, false));
+        Assert.assertEquals("[1, 2]", parents(edges, 8, false));
+        Assert.assertEquals("[1, 2]", parents(edges, 130, false));
+        Assert.assertEquals("[4, 5, 6, 8, 130]", dependents(edges, 1));
+        Assert.assertEquals("[4, 5, 6, 8, 130]", dependents(edges, 2));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 3));
+        Assert.assertEquals(4 + 5 + 3 + 2 + 2, sumParentCounts(edges, 140));
+        Assert.assertEquals(countEdges(edges, 140), sumParentCounts(edges, 140));
+
+        // After putConsumerEdgesInForce(): pending consumer 7 joins in; in-force consumers are not double-counted.
+        edges.putConsumerEdgesInForce();
+        Assert.assertEquals(2, edges.getParentCount(7));
+        Assert.assertEquals("[1, 2]", parents(edges, 7, false));
+        Assert.assertEquals("[4, 5, 6, 7, 8, 130]", dependents(edges, 1));
+        Assert.assertEquals("[4, 5, 6, 7, 8, 130]", dependents(edges, 2));
+        Assert.assertEquals(4 + 5 + 3 + 2 + 2 + 2, sumParentCounts(edges, 140));
+        Assert.assertEquals(countEdges(edges, 140), sumParentCounts(edges, 140));
+
+        // Range and cursor helpers across 64-bit word boundaries.
+        edges.addNullingJoinBoundary(64);
+        edges.addNullingJoinBoundary(129);
+        Assert.assertFalse(edges.hasNullingBoundaryInRange(5, 5));
+        Assert.assertFalse(edges.hasNullingBoundaryInRange(10, 5));
+        Assert.assertFalse(edges.hasNullingBoundaryInRange(3, 64));
+        Assert.assertTrue(edges.hasNullingBoundaryInRange(3, 65));
+        Assert.assertTrue(edges.hasNullingBoundaryInRange(64, 65));
+        Assert.assertFalse(edges.hasNullingBoundaryInRange(65, 129));
+        Assert.assertTrue(edges.hasNullingBoundaryInRange(65, 130));
+        Assert.assertEquals(1, edges.nextNullingBoundary(0));
+        Assert.assertEquals(2, edges.nextNullingBoundary(2));
+        Assert.assertEquals(64, edges.nextNullingBoundary(3));
+        Assert.assertEquals(129, edges.nextNullingBoundary(65));
+        Assert.assertEquals(-1, edges.nextNullingBoundary(130));
+
+        // of() resets in-force consumer state cleanly.
+        edges.of(10);
+        Assert.assertFalse(edges.isEdge(1, 8, true));
+        Assert.assertFalse(edges.hasParents(8, true));
+        Assert.assertFalse(edges.hasDependents(1));
+        Assert.assertFalse(edges.hasNullingBoundaryInRange(0, 10));
+        Assert.assertEquals(-1, edges.nextNullingBoundary(0));
+        Assert.assertEquals(0, sumParentCounts(edges, 10));
+    }
+
+    @Test
     public void testOfStartsEmptyLevel() {
         final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
         edges.of(200);
@@ -487,12 +573,13 @@ public class OuterJoinOrderingEdgesTest {
         pinPrefixesExceptModel1(edges, 11, 200);
         edges.addNullingJoinConsumer(250);
         edges.addNullingJoinBoundary(220);
+        edges.addInForceNullingConsumer(255);
         edges.pinWholePrefix(220);
         edges.addMasterNullingJoin(10);
         edges.addMasterNullingJoin(220);
         edges.addImpliedKeyLeftJoin(260);
         edges.putConsumerEdgesInForce();
-        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1 + 2, sumParentCounts(edges, 300));
+        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1 + 1 + 2, sumParentCounts(edges, 300));
     }
 
     private static IntHashSet set(int... values) {

@@ -220,7 +220,9 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
         //    leaves the LEFT join unpinned and pins the B boundaries, giving B * (2B + 1) pins and 0 extra consumer edges.
         // 2) forward-referencing t1 read by B non-equi FULL joins followed by B equi FULL joins and t(2B+2): each
         //    equi FULL join leaves t1 and the B boundaries unpinned, giving B * (B + 2) pins and B * (B + 1) non-pin
-        //    consumer edges, plus B + 1 explicit ordering edges from tempIntList/deferredInnerKeyEdges.
+        //    consumer edges, plus 1 explicit ordering edge from deferredInnerKeyEdges (the B Loop 3 edges into t(2B+2)
+        //    stay in OuterJoinOrderingEdges and are deduplicated against the consumer edges instead of duplicating
+        //    into tempIntList, JoinContext.parents and QueryModel.dependencies).
         // Both shapes run a second deferral pass of doReorderTables, which must not double-count the outer edges.
         assertMemoryLeak(() -> {
             createChainTables(82);
@@ -241,17 +243,17 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
 
                     final long unpinnedBoundaryPinCount = (long) boundaryCount * (boundaryCount + 2);
                     final long unpinnedBoundaryConsumerEdges = (long) boundaryCount * (boundaryCount + 1);
-                    final long explicitEdges = boundaryCount + 1;
+                    final long explicitEdges = 1;
                     final int unpinnedBoundaryPinWords = 2 * boundaryCount + 1;
                     assertPinFootprint(
                             compiler,
                             nonEquiFullAndUnpinnedBoundaryPartialPinChain(boundaryCount),
+                            boundaryCount + 2L,
                             2L * boundaryCount + 2,
-                            3L * boundaryCount + 2,
                             unpinnedBoundaryPinCount,
                             unpinnedBoundaryPinWords,
                             unpinnedBoundaryPinCount + unpinnedBoundaryConsumerEdges + explicitEdges,
-                            boundaryCount
+                            0
                     );
                 }
             }
@@ -295,6 +297,160 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
                     .returns("""
                             count
                             1
+                            """);
+        });
+    }
+
+    @Test
+    public void testNonEquiOuterAndFilteredInnerJoinChainKeepsPoolAndEdgesCompact() throws Exception {
+        // Non-equi RIGHT/FULL joins mixed with filtered INNER joins (keyed with single-table/multi-table/derived
+        // ON filters, keyless JOIN ... ON a_j.x > 0, and multi-conjunct ON clauses): constrainJoinsAfterReorderedNullingJoins()
+        // memoizes forward-ref checks using tempIntHashSet (zero intHashSetPool growth) and keeps the ordering edges
+        // in OuterJoinOrderingEdges (zero explicit edges in tempIntList/keyMoveEdgeLinks, linear parents/dependencies).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, x INT)");
+            execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String outerJoin : new String[]{"RIGHT", "FULL"}) {
+                    for (int m = 40; m <= 80; m += 40) {
+                        final long pinCount = m * (m + 1L) / 2;
+                        final long consumerEdges = (long) m * m;
+                        // Keyed filtered INNER joins (ON a_j.k = a_{j-1}.k AND a_j.x > 0):
+                        // parents hold the m INNER keys; dependencies hold those m keys + m outer-join links.
+                        assertPinFootprint(
+                                compiler,
+                                nonEquiOuterAndFilteredInnerChain(outerJoin, m, m, 1, 1, "single_gt"),
+                                m,
+                                2L * m,
+                                pinCount,
+                                0,
+                                pinCount + consumerEdges,
+                                0
+                        );
+                        Assert.assertTrue(
+                                "intHashSetPool pos must stay linear in filter count, got " + compiler.getIntHashSetPoolPosForTesting(),
+                                compiler.getIntHashSetPoolPosForTesting() <= m + 16
+                        );
+
+                        // Keyless filtered INNER joins (ON a_j.x > 0, homogenized to JOIN_CROSS with no dependents):
+                        // 0 key parents; dependencies hold only the m outer-join links.
+                        assertPinFootprint(
+                                compiler,
+                                nonEquiOuterAndFilteredInnerChain(outerJoin, m, m, 1, 1, "keyless_gt"),
+                                0,
+                                m,
+                                pinCount,
+                                0,
+                                pinCount + consumerEdges,
+                                0
+                        );
+                        Assert.assertTrue(
+                                "intHashSetPool pos must stay linear for keyless filtered INNER joins, got " + compiler.getIntHashSetPoolPosForTesting(),
+                                compiler.getIntHashSetPoolPosForTesting() <= m + 16
+                        );
+                    }
+                }
+
+                // Multi-table ON filter (AND a0.x < a1.x) and derived multi-key equality (AND a_j.x = a0.x AND a_j.x = a1.x).
+                final int m = 40;
+                final long pinCount = m * (m + 1L) / 2;
+                final long consumerEdges = (long) m * m;
+                assertPinFootprint(
+                        compiler,
+                        nonEquiOuterAndFilteredInnerChain("RIGHT", m, m, 1, 1, "multi_lt"),
+                        m,
+                        2L * m,
+                        pinCount,
+                        0,
+                        pinCount + consumerEdges,
+                        0
+                );
+                Assert.assertTrue(compiler.getIntHashSetPoolPosForTesting() <= m + 16);
+
+                // Each of the m INNER joins derives a0.x = a1.x behind the RIGHT joins, adding m deferred edges.
+                assertPinFootprint(
+                        compiler,
+                        nonEquiOuterAndFilteredInnerChain("RIGHT", m, m, 1, 1, "derived_eq"),
+                        2L * m + 1,
+                        3L * m,
+                        pinCount,
+                        0,
+                        pinCount + consumerEdges + m,
+                        0
+                );
+                Assert.assertTrue(compiler.getIntHashSetPoolPosForTesting() <= m + 16);
+
+                // Multi-conjunct ON clauses (M=32 boundaries x C=8 conjuncts, K=8 INNER joins x P=16 filters = 128 filters):
+                // previously allocated 32 * 128 = 4,096 IntHashSets and walked each boundary ON 128 times.
+                final String multiConjunctSql = nonEquiOuterAndFilteredInnerChain("RIGHT", 32, 8, 8, 16, "single_gt");
+                final long checksBefore = compiler.getForwardRefOuterJoinChecksForTesting();
+                assertPinFootprint(
+                        compiler,
+                        multiConjunctSql,
+                        8,
+                        32 + 8,
+                        32L * 33 / 2,
+                        0,
+                        32L * 33 / 2 + 32L * 8,
+                        0
+                );
+                Assert.assertEquals(32, compiler.getForwardRefOuterJoinChecksForTesting() - checksBefore);
+                Assert.assertTrue(
+                        "expected bounded intHashSetPool pos, got " + compiler.getIntHashSetPoolPosForTesting(),
+                        compiler.getIntHashSetPoolPosForTesting() <= 128 + 16
+                );
+
+                // Repeat compiles reuse buffers without growing and clear() releases all scratch references.
+                final int edgeCapacity = compiler.getOrderingEdgeCapacityForTesting();
+                final int poolPos = compiler.getIntHashSetPoolPosForTesting();
+                for (int i = 0; i < 3; i++) {
+                    compileAndCountReads(compiler, multiConjunctSql, SqlCompilerImpl::getOrderingEdgeApplicationsForTesting);
+                    Assert.assertEquals(edgeCapacity, compiler.getOrderingEdgeCapacityForTesting());
+                    Assert.assertEquals(poolPos, compiler.getIntHashSetPoolPosForTesting());
+                }
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            // Verify non-empty rows match nested sub-query ground truth for keyed and keyless shapes.
+            assertQuery(nonEquiOuterAndFilteredInnerChain("RIGHT", 2, 2, 1, 1, "single_gt"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            15
+                            """);
+            assertQuery("SELECT count() FROM ("
+                    + "SELECT a2.k a2k FROM (SELECT a1.k a1k FROM t a0 RIGHT JOIN t a1 ON a1.k > a0.k) p0 "
+                    + "RIGHT JOIN t a2 ON a2.k > p0.a1k) p1 "
+                    + "JOIN t a3 ON a3.k = p1.a2k AND a3.x > 0 JOIN t a4 ON a4.k = a3.k AND a4.x > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            15
+                            """);
+            assertQuery(nonEquiOuterAndFilteredInnerChain("FULL", 2, 2, 1, 1, "keyless_gt"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            500
+                            """);
+            assertQuery("SELECT count() FROM ("
+                    + "SELECT a2.k a2k FROM (SELECT a1.k a1k FROM t a0 FULL JOIN t a1 ON a1.k > a0.k) p0 "
+                    + "FULL JOIN t a2 ON a2.k > p0.a1k) p1 "
+                    + "JOIN t a3 ON a3.x > 0 JOIN t a4 ON a4.x > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            500
                             """);
         });
     }
@@ -523,6 +679,47 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
             sb.append(" FULL JOIN t").append(idx).append(" ON t").append(idx).append(".k = t0.k");
         }
         return sb.append(" JOIN t").append(last).append(" ON t").append(last).append(".k = t0.k").toString();
+    }
+
+    private static String nonEquiOuterAndFilteredInnerChain(
+            String outerJoin,
+            int m,
+            int k,
+            int c,
+            int pPerInner,
+            String innerFilterMode
+    ) {
+        final StringBuilder sb = new StringBuilder("SELECT count() FROM t a0");
+        int idx = 1;
+        for (int i = 0; i < m; i++, idx++) {
+            sb.append(' ').append(outerJoin).append(" JOIN t a").append(idx)
+                    .append(" ON a").append(idx).append(".k > a").append(idx - 1).append(".k");
+            for (int ci = 1; ci < c; ci++) {
+                sb.append(" AND a").append(idx).append(".x + ").append(ci).append(" > a").append(idx - 1).append(".x");
+            }
+        }
+        for (int j = 0; j < k; j++, idx++) {
+            if ("keyless_gt".equals(innerFilterMode)) {
+                sb.append(" JOIN t a").append(idx).append(" ON a").append(idx).append(".x > 0");
+                for (int pi = 1; pi < pPerInner; pi++) {
+                    sb.append(" AND a").append(idx).append(".x > ").append(pi);
+                }
+            } else {
+                sb.append(" JOIN t a").append(idx).append(" ON a").append(idx).append(".k = a").append(idx - 1).append(".k");
+                if ("single_gt".equals(innerFilterMode)) {
+                    for (int pi = 0; pi < pPerInner; pi++) {
+                        sb.append(" AND a").append(idx).append(".x > ").append(pi);
+                    }
+                } else if ("multi_lt".equals(innerFilterMode)) {
+                    for (int pi = 0; pi < pPerInner; pi++) {
+                        sb.append(" AND a0.x + ").append(pi).append(" < a1.x");
+                    }
+                } else if ("derived_eq".equals(innerFilterMode)) {
+                    sb.append(" AND a").append(idx).append(".x = a0.x AND a").append(idx).append(".x = a1.x");
+                }
+            }
+        }
+        return sb.toString();
     }
 
     // t a0 {RIGHT|FULL} JOIN t a1 ON ... ... LEFT JOIN t a(M+1) ON true ... WHERE a(M+1).k = a0.k AND ...

@@ -287,7 +287,8 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
-    // Per-call lazy tri-state memo of isForwardReferencingOuterJoin(parent, p) for attachImpliedOuterJoinKeys().
+    // Per-call lazy tri-state memo of forward-referencing outer joins for attachImpliedOuterJoinKeys()
+    // and constrainJoinsAfterReorderedNullingJoins().
     private final ByteList forwardRefOuterJoins = new ByteList();
     // Scratch state of runFromModelFirst: the models that model 0 waits for, and by join model index the
     // position at which it places them, or -1.
@@ -5676,9 +5677,11 @@ public class SqlOptimiser implements Mutable {
         // can still take over a join key from a later model. The pins that this loop records go into
         // earlier models only, so whether a later model consumes the outer join's rows does not change
         // while it runs, and the consumers are the same for every outer join.
+        boolean hasNonEquiBoundary = false;
         for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
             final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
             if (joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) {
+                hasNonEquiBoundary = true;
                 for (int i = 1; i < n; i++) {
                     if (isNullingJoinConsumer(joinModels, i)) {
                         outerJoinOrderingEdges.addNullingJoinConsumer(i);
@@ -5687,48 +5690,135 @@ public class SqlOptimiser implements Mutable {
                 break;
             }
         }
+        if (!hasNonEquiBoundary) {
+            return;
+        }
+
+        final int predicateCount = tempExprs.size();
+        boolean hasForwardRefCache = false;
         for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
             final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
             // An ON clause that references a later model needs that model joined first, and
             // the outer join then NULL-extends it by design; keep such a join's current order.
             if ((joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL)
-                    && outerJoinOrderingEdges.hasNullingJoinConsumerAfter(boundaryIndex)
-                    && !isForwardReferencingOuterJoin(parent, boundaryIndex)) {
-                recordNullingJoinPrefix(parent, boundaryIndex);
-                outerJoinOrderingEdges.addNullingJoinBoundary(boundaryIndex);
+                    && outerJoinOrderingEdges.hasNullingJoinConsumerAfter(boundaryIndex)) {
+                final boolean isForwardRef = isForwardReferencingOuterJoin(parent, boundaryIndex);
+                if (predicateCount > 0) {
+                    if (!hasForwardRefCache) {
+                        forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                        hasForwardRefCache = true;
+                    }
+                    forwardRefOuterJoins.setQuick(boundaryIndex, isForwardRef ? FORWARD_REF_TRUE : FORWARD_REF_FALSE);
+                }
+                if (!isForwardRef) {
+                    recordNullingJoinPrefix(parent, boundaryIndex);
+                    outerJoinOrderingEdges.addNullingJoinBoundary(boundaryIndex);
+                }
             }
         }
 
-        for (int i = 0, m = tempExprs.size(); i < m; i++) {
+        if (predicateCount == 0) {
+            return;
+        }
+
+        int maxOrigin = 0;
+        for (int i = 0; i < predicateCount; i++) {
+            final int originIndex = tempIntList.getQuick(2 * i + 1);
+            if (originIndex > maxOrigin) {
+                maxOrigin = originIndex;
+            }
+        }
+        if (maxOrigin <= 1) {
+            return;
+        }
+
+        int firstPredicateBoundary = -1;
+        for (int boundaryIndex = 1; boundaryIndex < maxOrigin; boundaryIndex++) {
+            final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
+            final int joinType = boundaryModel.getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            byte state = hasForwardRefCache ? forwardRefOuterJoins.getQuick(boundaryIndex) : FORWARD_REF_UNCHECKED;
+            if (state == FORWARD_REF_UNCHECKED) {
+                // an ON clause that references a later model keeps the outer join's current order;
+                // collectReferencedJoinModels avoids throwing on unresolved/ambiguous names that the loop
+                // above never probed because no consumer followed this boundary
+                final ExpressionNode boundaryOnClause = boundaryModel.getOuterJoinExpressionClause();
+                boolean isForwardRef = false;
+                if (boundaryOnClause != null) {
+                    tempIntHashSet.clear();
+                    isForwardRef = collectReferencedJoinModels(parent, boundaryOnClause, tempIntHashSet)
+                            && hasModelAfter(tempIntHashSet, boundaryIndex);
+                }
+                state = isForwardRef ? FORWARD_REF_TRUE : FORWARD_REF_FALSE;
+            }
+            if (state == FORWARD_REF_TRUE) {
+                continue;
+            }
+
+            // Keep every prefix model before the boundary, regardless of which model the
+            // later INNER-ON predicate references.
+            recordNullingJoinPrefix(parent, boundaryIndex);
+            outerJoinOrderingEdges.addNullingJoinBoundary(boundaryIndex);
+            if (firstPredicateBoundary == -1) {
+                firstPredicateBoundary = boundaryIndex;
+            }
+        }
+        if (firstPredicateBoundary == -1) {
+            return;
+        }
+
+        // When the source belongs to the prefix, the boundary must execute before the
+        // logical INNER origin so assignFilters keeps the gate at that origin. When the
+        // source follows the boundary, only keep the source after it; source pushdown is
+        // then safe because it cannot alter the outer join's already-established match set.
+        // A time-series join that runs ahead of the boundary has a lower priority and belongs
+        // to the prefix. Keep the edges in OuterJoinOrderingEdges (in-force immediately) so
+        // many non-equi outer joins mixed with filtered INNER joins stay O(N/64) instead of
+        // materializing quadratic entries into intHashSetPool, tempIntList, keyMoveEdgeLinks,
+        // JoinContext.parents and QueryModel.dependencies.
+        final boolean isPrioritised = joinModelsByPriority.size() > 0;
+        final int firstBoundaryPriority = getJoinModelPriority(firstPredicateBoundary);
+        for (int i = 0; i < predicateCount; i++) {
             final int sourceIndex = tempIntList.getQuick(2 * i);
             final int originIndex = tempIntList.getQuick(2 * i + 1);
-            for (int boundaryIndex = 1; boundaryIndex < originIndex; boundaryIndex++) {
-                final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
-                final int joinType = boundaryModel.getJoinType();
-                if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+            if (originIndex <= firstPredicateBoundary) {
+                continue;
+            }
+            if (getJoinModelPriority(sourceIndex) <= firstBoundaryPriority) {
+                outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                ensureOrderingContext(parent, originIndex);
+                continue;
+            }
+            if (!isPrioritised) {
+                if (sourceIndex == originIndex) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                    ensureOrderingContext(parent, originIndex);
                     continue;
                 }
-                // an ON clause that references a later model keeps the outer join's current order
-                final ExpressionNode boundaryOnClause = boundaryModel.getOuterJoinExpressionClause();
-                if (boundaryOnClause != null) {
-                    final IntHashSet boundaryRefs = intHashSetPool.next();
-                    if (collectReferencedJoinModels(parent, boundaryOnClause, boundaryRefs) && hasModelAfter(boundaryRefs, boundaryIndex)) {
-                        continue;
+                if (sourceIndex < originIndex) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(sourceIndex);
+                    ensureOrderingContext(parent, sourceIndex);
+                    if (outerJoinOrderingEdges.hasNullingBoundaryInRange(sourceIndex, originIndex)) {
+                        outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                        ensureOrderingContext(parent, originIndex);
                     }
+                    continue;
                 }
-
-                // Keep every prefix model before the boundary, regardless of which model the
-                // later INNER-ON predicate references.
-                recordNullingJoinPrefix(parent, boundaryIndex);
-
-                // When the source belongs to the prefix, the boundary must execute before the
-                // logical INNER origin so assignFilters keeps the gate at that origin. When the
-                // source follows the boundary, only keep the source after it; source pushdown is
-                // then safe because it cannot alter the outer join's already-established match set.
-                // A time-series join that runs ahead of the boundary has a lower priority and belongs
-                // to the prefix.
-                final int constrainedIndex = getJoinModelPriority(sourceIndex) <= getJoinModelPriority(boundaryIndex) ? originIndex : sourceIndex;
-                recordOrderingConstraint(parent, boundaryIndex, constrainedIndex);
+                if (!outerJoinOrderingEdges.hasNullingBoundaryInRange(originIndex, sourceIndex)) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(sourceIndex);
+                    ensureOrderingContext(parent, sourceIndex);
+                    continue;
+                }
+            }
+            for (int b = outerJoinOrderingEdges.nextNullingBoundary(firstPredicateBoundary);
+                 b != -1 && b < originIndex;
+                 b = outerJoinOrderingEdges.nextNullingBoundary(b + 1)) {
+                final int constrainedIndex = getJoinModelPriority(sourceIndex) <= getJoinModelPriority(b) ? originIndex : sourceIndex;
+                if (!isOrderingParent(joinModels, constrainedIndex, b)) {
+                    recordOrderingConstraint(parent, b, constrainedIndex);
+                }
             }
         }
     }

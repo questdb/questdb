@@ -7213,6 +7213,167 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonEquiOuterAndFilteredInnerJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r1 (k INT, x INT)");
+            execute("CREATE TABLE l1 (k INT, x INT)");
+            execute("CREATE TABLE r2 (k INT, x INT)");
+            execute("CREATE TABLE m (k INT, x INT)");
+            execute("CREATE TABLE q (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES (1, 10, '2024-01-01T00:00:02.000000Z'), (2, 20, '2024-01-01T00:00:04.000000Z')");
+            execute("INSERT INTO r1 VALUES (1, 5), (2, 25)");
+            execute("INSERT INTO l1 VALUES (1, 1), (2, 100)");
+            execute("INSERT INTO r2 VALUES (1, 2), (2, 30)");
+            execute("INSERT INTO m VALUES (1, 10), (2, 20), (3, -5)");
+            execute("INSERT INTO q VALUES (1, 7, '2024-01-01T00:00:01.000000Z'), (2, 9, '2024-01-01T00:00:03.000000Z')");
+
+            // 1. Non-equi RIGHT JOIN chain followed by keyed filtered INNER JOIN (a_j.x > 0):
+            //    OuterJoinOrderingEdges keeps both non-equi boundaries ahead of the Hash Join Light.
+            assertQuery("SELECT a.k ak, r1.k r1k, r2.k r2k, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x RIGHT JOIN r2 ON r2.x > r1.x JOIN m ON m.k = r2.k AND m.x > 0 ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, r2k, mk]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: m.k=r2.k
+                                        Nested Loop Right Join
+                                          filter: r1.x<r2.x
+                                            Nested Loop Right Join
+                                              filter: a.x<r1.x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r2
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: 0<x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tr2k\tmk
+                            null\tnull\t1\t1
+                            null\t1\t2\t2
+                            1\t2\t2\t2
+                            2\t2\t2\t2
+                            """);
+
+            // 2. Non-equi FULL JOIN followed by keyless filtered INNER JOIN (homogenized to JOIN_CROSS without dependents):
+            //    in-force consumer edge keeps the Cross Join strictly after the Nested Loop Full Join.
+            assertQuery("SELECT a.k ak, r1.k r1k, m.k mk FROM a FULL JOIN r1 ON r1.x > a.x JOIN m ON m.x > 15 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, mk]
+                                SelectedRecord
+                                    Cross Join
+                                        Nested Loop Full Join
+                                          filter: a.x<r1.x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r1
+                                        Async JIT Filter workers: 1
+                                          filter: 15<x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tmk
+                            null\t1\t2
+                            1\t2\t2
+                            2\t2\t2
+                            """);
+
+            // 3. Intervening LEFT JOIN between two non-equi RIGHT JOINs with a later INNER JOIN filtering the LEFT JOIN
+            //    (sourceIndex < originIndex with boundary in [sourceIndex, originIndex)).
+            assertQuery("SELECT a.k ak, r1.k r1k, l1.k l1k, r2.k r2k, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x LEFT JOIN l1 ON l1.k = r1.k RIGHT JOIN r2 ON r2.x > l1.x JOIN m ON m.k = r2.k AND l1.x > 0 ORDER BY 1, 2, 3, 4, 5")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, l1k, r2k, mk]
+                                SelectedRecord
+                                    Filter filter: 0<l1.x
+                                        Hash Join Light
+                                          condition: m.k=r2.k
+                                            Nested Loop Right Join
+                                              filter: l1.x<r2.x
+                                                Hash Left Outer Join Light
+                                                  condition: l1.k=r1.k
+                                                    Nested Loop Right Join
+                                                      filter: a.x<r1.x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: r1
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: l1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r2
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tl1k\tr2k\tmk
+                            null\t1\t1\t1\t1
+                            null\t1\t1\t2\t2
+                            """);
+
+            // 4. ASOF JOIN prioritised ahead of non-equi RIGHT JOIN with a later filtered INNER JOIN reading the ASOF JOIN.
+            assertQuery("SELECT a.k ak, r1.k r1k, q.v qv, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x ASOF JOIN q ON (q.k = a.k) JOIN m ON m.k = r1.k AND q.v > 0 ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, qv, mk]
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        Hash Join Light
+                                          condition: m.k=r1.k
+                                            Nested Loop Right Join
+                                              filter: a.x<r1.x
+                                                AsOf Join Fast
+                                                  condition: q.k=a.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r1
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tqv\tmk
+                            1\t2\t7\t2
+                            2\t2\t9\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testNonKeyedGroupByMinMaxTimestamp() throws Exception {
         assertQuery("select min(ts), max(ts), min(ts1), max(ts1) from x")
                 .ddl("create table x (ts timestamp, ts1 timestamp) timestamp(ts) partition by day;")
