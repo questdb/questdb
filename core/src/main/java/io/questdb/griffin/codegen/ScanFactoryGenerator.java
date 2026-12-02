@@ -752,9 +752,9 @@ final class ScanFactoryGenerator {
                                                  TableDescriptor descriptor, int order) {
         final PartitionFrameCursorFactory frames = intervalModel == null
                 ? new FullPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), descriptor, order,
-                scan.getViewName(), scan.getViewPosition(), scan.isUpdate())
+                scan.getViewName(), scan.getViewPosition(), false, scan.isUpdate())
                 : new IntervalPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), intervalModel,
-                descriptor, order, scan.getViewName(), scan.getViewPosition(), scan.isUpdate());
+                descriptor, order, scan.getViewName(), scan.getViewPosition(), false, scan.isUpdate());
         try {
             frames.setAuthorizedColumnIndexes(scan.getAuthorizedColumnIndexes());
             frames.setRowCountProbe(scan.getRowCountProbe());

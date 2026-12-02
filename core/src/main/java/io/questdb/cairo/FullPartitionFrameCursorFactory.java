@@ -53,9 +53,10 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
             int order,
             String viewName,
             int viewPosition,
+            boolean isViewReadOverridden,
             boolean updateQuery
     ) {
-        super(tableToken, metadataVersion, table, viewName, viewPosition, updateQuery);
+        super(tableToken, metadataVersion, table, viewName, viewPosition, isViewReadOverridden, updateQuery);
         this.baseOrder = order;
     }
 

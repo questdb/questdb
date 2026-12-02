@@ -633,6 +633,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
+        }
+
+        @Override
         public void releaseOpenPartitions() {
             baseCursor.releaseOpenPartitions();
         }

@@ -48,6 +48,8 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final IntHashSet authorizedColumns = new IntHashSet();
     private final IntList checkedColumnIndexes = new IntList();
     private final ObjList<CharSequence> columnNames = new ObjList<>();
+    // whether the statement sets an OVERRIDABLE variable of the view the scan reads through, see authorizeSelect()
+    private final boolean isViewReadOverridden;
     private final long metadataVersion;
     private final TableDescriptor table;
     private final TableToken tableToken;
@@ -67,6 +69,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             TableDescriptor table,
             @Nullable String viewName,
             int viewPosition,
+            boolean isViewReadOverridden,
             boolean updateQuery
     ) {
         this.tableToken = tableToken;
@@ -74,6 +77,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         this.table = table;
         this.viewName = viewName;
         this.viewPosition = viewPosition;
+        this.isViewReadOverridden = isViewReadOverridden;
         this.updateQuery = updateQuery;
         this.viewReadColumns = viewName != null ? new LowerCaseCharSequenceHashSet() : null;
     }
@@ -173,13 +177,17 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             }
             securityContext.authorizeSelect(viewDefinition);
 
-            // Columns the view does not read, directly or through the views it reads, require explicit
-            // permission. That includes every column of a table the dependency maps do not record, which
-            // a dependency-collector gap or a rename of the table after the view was created can cause.
+            // Columns the view does not lend require explicit permission. That includes every column of a table the
+            // dependency maps do not record, which a dependency-collector gap or a rename of the table after the
+            // view was created can cause. A read that sets none of the OVERRIDABLE variables of the view reads what
+            // the view lends to every read, what it lends only to such reads, see
+            // ViewDefinition.OTHER_READ_COLUMN_PREFIX, and what the views it reads lend as they are defined now. A
+            // read that sets one can make the view read any column the variable sees, so it reads only the columns
+            // the plan of the view's own SELECT reads, see ViewGraph.collectReadColumns().
             columnNames.clear();
             if (columnIndexes.size() > 0) {
                 viewReadColumns.clear();
-                engine.getViewGraph().collectReadColumns(engine, viewDefinition, tableToken.getTableName(), viewReadColumns);
+                engine.getViewGraph().collectReadColumns(engine, viewDefinition, tableToken.getTableName(), !isViewReadOverridden, viewReadColumns);
                 if (viewReadColumns.excludes("*")) {
                     for (int i = 0, n = columnIndexes.size(); i < n; i++) {
                         final String columnName = table.getColumnName(columnIndexes.getQuick(i));

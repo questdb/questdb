@@ -451,11 +451,12 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     /**
      * Returns true while a statement opens a cursor only to check a SELECT, not to hand anyone its
-     * rows: {@code CREATE VIEW} derives the view's column types from it, and
-     * {@code CREATE MATERIALIZED VIEW} and {@code ALTER VIEW} validate their SELECT with it, and a WAL
-     * {@code UPDATE} checks the values of its statement with it before the WAL records the statement. No
-     * principal is reading data through such a cursor, so view auditing skips it: an audit row for
-     * it would assert an access to rows that nobody asked for.
+     * rows: {@code CREATE MATERIALIZED VIEW} validates its SELECT with it, a row-expiry policy of a
+     * materialized view is checked against the view with it, and a WAL {@code UPDATE} checks the values
+     * of its statement with it before the WAL records the statement. {@code CREATE VIEW} and
+     * {@code ALTER VIEW} open no cursor of their SELECT. No principal is reading data through such a
+     * cursor, so view auditing skips it: an audit row for it would assert an access to rows that nobody
+     * asked for.
      */
     default boolean isMetadataProbe() {
         return false;
@@ -785,8 +786,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
     }
 
-    // the view definition, as of the compile, that a table-name function or SHOW statement reads through
-    record TableFunctionView(ViewDefinition definition) {
+    /**
+     * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
+     *
+     * @param definition       the definition the parser expanded the view from
+     * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
+     *                         the declarations in effect where the view is read, those of the statement or of a view
+     *                         whose expression reads it, or from the body of a view it reads, which the view lends
+     *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
+     */
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
 
         /**
          * Returns whether the view's definition names the object, directly or through the views it reads as

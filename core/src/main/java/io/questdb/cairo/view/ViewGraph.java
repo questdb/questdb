@@ -77,13 +77,29 @@ public class ViewGraph implements Mutable {
     }
 
     /**
-     * Adds to the sink the columns of the table that the view reads, directly or through the views it reads as they
-     * are defined now, which is what the view lends its authority to. A view records what it reads through another
-     * view as of its own CREATE VIEW or ALTER VIEW, which a later ALTER VIEW of the other view does not update, so the
-     * dependencies of the views it reads count as they are now. A recorded {@code *} stands for every column: it
-     * lands in the sink as {@code *} and ends the walk.
+     * Adds to the sink the columns of the table that the view lends to a read of it. A read that sets an OVERRIDABLE
+     * variable of the view, isOtherReadLent false, can make the view read any column the variable sees, so the view
+     * lends it only the columns the plan of its own SELECT reads with every value of its variables, those its
+     * dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. Any other read also takes the columns
+     * the view lends only to such reads, and those the views it reads lend such reads as they are defined now: a view
+     * records what it reads through another view as of its own CREATE VIEW or ALTER VIEW, which a later ALTER VIEW of
+     * the other view does not update. A {@code *} stands for every column: it lands in the sink as {@code *} and ends
+     * the walk.
      */
-    public void collectReadColumns(CairoEngine engine, ViewDefinition view, CharSequence tableName, LowerCaseCharSequenceHashSet sink) {
+    public void collectReadColumns(
+            CairoEngine engine,
+            ViewDefinition view,
+            CharSequence tableName,
+            boolean isOtherReadLent,
+            LowerCaseCharSequenceHashSet sink
+    ) {
+        if (!isOtherReadLent) {
+            final LowerCaseCharSequenceHashSet columns = view.getDependencies().get(tableName);
+            if (columns != null) {
+                addReadColumns(columns, false, sink);
+            }
+            return;
+        }
         final LowerCaseCharSequenceHashSet visitedViews = tlVisitedViews.get();
         visitedViews.clear();
         walkReads(engine, view, tableName, sink, visitedViews);
@@ -195,6 +211,29 @@ public class ViewGraph implements Mutable {
         }
     }
 
+    /**
+     * Adds the columns a dependency entry lends to the sink, with those it lends only to the reads that set none of the
+     * view's OVERRIDABLE variables when isOtherReadLent holds, without their mark. Returns true once the sink holds
+     * {@code *}.
+     */
+    private static boolean addReadColumns(LowerCaseCharSequenceHashSet columns, boolean isOtherReadLent, LowerCaseCharSequenceHashSet sink) {
+        if (columns.contains("*") || isOtherReadLent && columns.contains(ViewDefinition.OTHER_READ_WILDCARD)) {
+            sink.add("*");
+            return true;
+        }
+        for (int i = 0, n = columns.getKeyCount(); i < n; i++) {
+            final CharSequence column = columns.getKey(i);
+            if (column != null) {
+                if (column.charAt(0) != ViewDefinition.OTHER_READ_COLUMN_PREFIX) {
+                    sink.add(column);
+                } else if (isOtherReadLent) {
+                    sink.add(column.subSequence(1, column.length()));
+                }
+            }
+        }
+        return false;
+    }
+
     @NotNull
     private ViewDependencyList getOrCreateDependentViews(CharSequence tableName) {
         return dependentViewsByTableName.computeIfAbsent(tableName, CREATE_DEPENDENCY_LIST);
@@ -236,20 +275,8 @@ public class ViewGraph implements Mutable {
         }
         final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = view.getDependencies();
         final LowerCaseCharSequenceHashSet columns = dependencies.get(tableName);
-        if (columns != null) {
-            if (sink == null) {
-                return true;
-            }
-            if (columns.contains("*")) {
-                sink.add("*");
-                return true;
-            }
-            for (int i = 0, n = columns.getKeyCount(); i < n; i++) {
-                final CharSequence column = columns.getKey(i);
-                if (column != null) {
-                    sink.add(column);
-                }
-            }
+        if (columns != null && (sink == null || addReadColumns(columns, true, sink))) {
+            return true;
         }
         final ObjList<CharSequence> names = dependencies.keys();
         for (int i = 0, n = names.size(); i < n; i++) {

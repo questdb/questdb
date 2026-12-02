@@ -1143,7 +1143,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         dispatched = true;
                         break;
                     } else if (cursor == -1) {
-                        if (!shouldStealPublishedTask()) {
+                        if (!workStealingStrategy.shouldSteal(collectedTaskCount)) {
                             return dispatched;
                         }
                         // start stealing work to unload the queue
@@ -1391,13 +1391,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
                 continue;
             }
-            // Once the owner published every task, or stopped publishing, it joins the workers.
-            final boolean hasTasksToPublish = isActive() && dispatchStartTaskIndex < taskCount;
-            if (!hasTasksToPublish || shouldStealPublishedTask()) {
-                workStealingStrategy.onBeforeDirectSteal();
-                if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
-                    continue;
-                }
+            // The owner steals without asking the work-stealing strategy. Leaving published tasks to busy workers made
+            // short ordered queries slower, alone and beside a scan (AsyncFilterBenchmark,
+            // AsyncFilterConcurrencyBenchmark): an idle owner leaves every task to the workers, so a LIMIT waits for the
+            // slowest of them, and its own tasks queue behind other queries' tasks. A read that parks in a task the
+            // owner stole from its own query still sees the query's timeout, see enterReducerCancellationScope().
+            workStealingStrategy.onBeforeDirectSteal();
+            if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                continue;
             }
             if (canPark) {
                 awaitProgress(dispatcher, observedProgress, false);
@@ -1573,14 +1574,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     private void reduceStagedLocally(int taskIndex) {
         unstageTask(taskIndex);
         reduceLocally(getResultTask(taskIndex));
-    }
-
-    // While tasks remain to publish, the owner takes a task that it published only when the strategy finds too few
-    // tasks in flight: dispatch0() asks when the shard is full, nextReduced() when the task it waits for is not reduced
-    // yet. A completion-tracked task counts as finished once reduced, any other task once collected.
-    private boolean shouldStealPublishedTask() {
-        final int finishedCount = isCompletionTracked ? reduceFinishedCounter.get() : collectedTaskIndex + 1;
-        return workStealingStrategy.shouldSteal(finishedCount);
     }
 
     // Once the owner stops, it ends the staged tasks of the free lanes, which no thread took, without reducing them. A

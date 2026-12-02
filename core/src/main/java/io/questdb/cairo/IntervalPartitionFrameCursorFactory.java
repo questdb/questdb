@@ -47,9 +47,10 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
             int baseOrder,
             String viewName,
             int viewPosition,
+            boolean isViewReadOverridden,
             boolean updateQuery
     ) {
-        super(tableToken, metadataVersion, table, viewName, viewPosition, updateQuery);
+        super(tableToken, metadataVersion, table, viewName, viewPosition, isViewReadOverridden, updateQuery);
         this.intervalModel = intervalModel;
         this.baseOrder = baseOrder;
     }

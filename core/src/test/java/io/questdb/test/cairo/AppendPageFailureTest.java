@@ -2228,19 +2228,22 @@ public class AppendPageFailureTest extends AbstractCairoTest {
     public void testSymbolMapFailedPutTouchesOnlyFailedKey() throws Exception {
         // At high symbol capacity, a failed put skips the index rollback altogether when s.c could not grow, rolls back
         // only the failed symbol's hash bucket when s.v, s.k or s.o could not grow, and keeps the index's published
-        // value-memory size unchanged across repeated failures (after TRUNCATE included). Poisoning another key's
+        // value-memory size unchanged across repeated failures (after TRUNCATE included, and after a TRUNCATE that
+        // leaves s.k its length, as Windows does while another mapping of the file is open). Poisoning another key's
         // last-value-block offset in s.k (and the failed key's own offset when s.c fails) proves no other key is
         // visited during take-back.
         setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
         setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
         final int capacity = 1_048_576;
         final int maxHash = capacity / 2 - 1;
-        for (String file : new String[]{"s.c", "s.v", "s.k", "s.o", "s.k@truncated"}) {
-            final boolean afterTruncate = file.endsWith("@truncated");
+        for (String file : new String[]{"s.c", "s.v", "s.k", "s.o", "s.k@truncated", "s.k@truncated-keeping-length"}) {
+            final boolean afterTruncate = file.startsWith("s.k@");
+            final boolean isKeyFileLengthKept = file.endsWith("@truncated-keeping-length");
             final String fileName = afterTruncate ? "s.k" : file;
             final TableFile target = new TableFile("t", fileName);
             final TableFile keyFile = new TableFile("t", "s.k");
             final AtomicBoolean failAlloc = new AtomicBoolean();
+            final AtomicBoolean isKeyFileTruncateRefused = new AtomicBoolean();
             final AtomicLong trackedKeyFd = new AtomicLong(-1);
             final FilesFacade ff = new TestFilesFacadeImpl() {
                 @Override
@@ -2249,6 +2252,16 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                         return false;
                     }
                     return super.allocate(fd, size);
+                }
+
+                @Override
+                public boolean truncate(long fd, long size) {
+                    // Windows refuses to shrink a file while another mapping of it is open, so TRUNCATE leaves s.k
+                    // its length and keys within it need no allocation.
+                    if (isKeyFileTruncateRefused.get() && keyFile.is(fd)) {
+                        return false;
+                    }
+                    return super.truncate(fd, size);
                 }
 
                 @Override
@@ -2266,7 +2279,9 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                 executeOnBoth("CREATE TABLE %t (s SYMBOL CAPACITY " + capacity + ", x LONG)");
                 if (afterTruncate) {
                     executeOnBoth("INSERT INTO %t VALUES ('seed', 0)");
+                    isKeyFileTruncateRefused.set(isKeyFileLengthKept);
                     executeOnBoth("TRUNCATE TABLE %t");
+                    isKeyFileTruncateRefused.set(false);
                 }
                 try (
                         TableWriter writer = getWriter("t");
@@ -2352,17 +2367,23 @@ public class AppendPageFailureTest extends AbstractCairoTest {
 
                         try {
                             int repeatedFailures = 0;
+                            int retrySuccesses = 0;
                             for (int attempt = 0; attempt < 500 && repeatedFailures < 20; attempt++) {
                                 final String candidate = attempt == 0 ? firstFailedSym : "retry_fail_" + attempt + "_xxxxxxxxxxxx";
                                 final int candidateHash = Hash.boundedHash(Chars.hashCode(candidate), maxHash);
                                 if (candidateHash == poisonedKey) {
                                     continue;
                                 }
+                                // A put that succeeds may add a value block, so a failed put is held to the size it
+                                // started from rather than to the size before the first retry.
+                                Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_VALUE_MEM_SIZE));
+                                final long valueMemSizeBeforePut = Unsafe.getLong(buf);
                                 final TableWriter.Row row = writer.newRow();
                                 try {
                                     row.putSym(0, candidate);
-                                    // For s.k or s.v, a candidate whose hash lands in an already-mapped page and
-                                    // non-full block can succeed; mirror it to ref and keep probing failing hashes.
+                                    // For s.k or s.v, a candidate whose key entry or value block fits what the file
+                                    // already holds succeeds, and a new key adds a value block; mirror it to ref and
+                                    // keep probing failing hashes.
                                     row.putLong(1, 100_000 + attempt);
                                     row.append();
                                     final TableWriter.Row refRow = refWriter.newRow();
@@ -2370,6 +2391,7 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                                     refRow.putLong(1, 100_000 + attempt);
                                     refRow.append();
                                     insertedSymbols.add(candidate);
+                                    retrySuccesses++;
                                     // Reset sentinel if a non-failing put updated MAX_VALUE_OFFSET.
                                     Unsafe.putLong(buf, maxValueSentinel);
                                     Assert.assertEquals(Long.BYTES, ff.write(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
@@ -2378,7 +2400,7 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                                     row.cancel();
                                     repeatedFailures++;
                                     Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_VALUE_MEM_SIZE));
-                                    Assert.assertEquals(steadyValueMemSize, Unsafe.getLong(buf));
+                                    Assert.assertEquals(valueMemSizeBeforePut, Unsafe.getLong(buf));
                                     Assert.assertEquals(Long.BYTES, ff.read(kFd, buf, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
                                     final long expectedMaxValue = "s.c".equals(fileName)
                                             ? maxValueSentinel
@@ -2387,6 +2409,10 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                                 }
                             }
                             Assert.assertEquals(20, repeatedFailures);
+                            if (isKeyFileLengthKept) {
+                                // s.k kept its length, so retries that succeed come between the failed ones.
+                                Assert.assertTrue(retrySuccesses > 0);
+                            }
                             Assert.assertFalse(writer.isDistressed());
                         } finally {
                             if (poisonedKey >= 0) {
