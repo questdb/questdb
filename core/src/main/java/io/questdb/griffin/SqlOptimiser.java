@@ -4309,8 +4309,27 @@ public class SqlOptimiser implements Mutable {
 
         // Record ordering constraints for every promoted outer join so doReorderTables() keeps
         // every earlier dependency (e.g. from addOuterJoinExpression()), every table its ON filter
-        // reads, and (for LEFT joins) every earlier RIGHT/FULL join ahead of it, and so its
-        // inCount matches every incoming dependency edge.
+        // reads, and (for LEFT joins) every earlier RIGHT/FULL/SPLICE join ahead of it, and so its
+        // inCount matches every incoming dependency edge. Keep the (master-nulling -> implied-key LEFT)
+        // edges in outerJoinOrderingEdges so they stay O(N/64) instead of materializing quadratic
+        // explicit edges into tempIntList, JoinContext.parents and QueryModel.dependencies.
+        for (int p = 0; p < n; p++) {
+            final IQueryModel prior = joinModels.getQuick(p);
+            final IntHashSet deps = prior.getDependencies();
+            final boolean isPriorMasterNulling = isMasterNullingJoinType(prior.getJoinType());
+            for (int d = 0, dn = deps.size(); d < dn; d++) {
+                final int child = deps.get(d);
+                if (child > p) {
+                    final IQueryModel m = joinModels.getQuick(child);
+                    if (m.isImpliedKeyOuterJoin()
+                            && !(isPriorMasterNulling && m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER)
+                            && m.getJoinContext().parents.excludes(p)) {
+                        recordOrderingConstraint(parent, p, child);
+                    }
+                }
+            }
+        }
+        int lastImpliedKeyLeft = -1;
         for (int i = 1; i < n; i++) {
             final IQueryModel m = joinModels.getQuick(i);
             if (m.isImpliedKeyOuterJoin()) {
@@ -4319,13 +4338,33 @@ public class SqlOptimiser implements Mutable {
                 assert resolved;
                 final JoinContext jc = m.getJoinContext();
                 final boolean isLeft = m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
-                for (int p = 0; p < i; p++) {
-                    final IQueryModel prior = joinModels.getQuick(p);
-                    if (jc.parents.excludes(p)
-                            && (prior.getDependencies().contains(i)
-                            || onRefs.contains(p)
-                            || (isLeft && isMasterNullingJoinType(prior.getJoinType())))) {
+                if (isLeft) {
+                    lastImpliedKeyLeft = i;
+                }
+                for (int r = 0, rn = onRefs.size(); r < rn; r++) {
+                    final int p = onRefs.get(r);
+                    if (p < i
+                            && jc.parents.excludes(p)
+                            && !(isLeft && isMasterNullingJoinType(joinModels.getQuick(p).getJoinType()))) {
                         recordOrderingConstraint(parent, p, i);
+                    }
+                }
+            }
+        }
+        if (lastImpliedKeyLeft > 1) {
+            assert !isMasterNullingJoinType(joinModels.getQuick(0).getJoinType());
+            boolean hasMasterNullingBeforeLeft = false;
+            for (int p = 1; p < lastImpliedKeyLeft; p++) {
+                if (isMasterNullingJoinType(joinModels.getQuick(p).getJoinType())) {
+                    outerJoinOrderingEdges.addMasterNullingJoin(p);
+                    hasMasterNullingBeforeLeft = true;
+                }
+            }
+            if (hasMasterNullingBeforeLeft) {
+                for (int i = 1; i <= lastImpliedKeyLeft; i++) {
+                    final IQueryModel m = joinModels.getQuick(i);
+                    if (m.isImpliedKeyOuterJoin() && m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER) {
+                        outerJoinOrderingEdges.addImpliedKeyLeftJoin(i);
                     }
                 }
             }

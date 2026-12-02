@@ -98,6 +98,67 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyLeftJoinsAfterRightAndFullJoinsStayCompact() throws Exception {
+        // M RIGHT/FULL joins followed by M keyless LEFT JOIN t a_i ON true with WHERE a_i.k = a0.k:
+        // attachImpliedOuterJoinKeys() keeps the M * M (master-nulling -> implied-key LEFT) ordering edges in
+        // OuterJoinOrderingEdges instead of materializing them into tempIntList, JoinContext.parents and
+        // QueryModel.dependencies. Only the M - 1 explicit (i - 1 -> i) edges between consecutive LEFT joins
+        // enter tempIntList, and repeated compiles reuse the O(M) buffers without growing.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT)");
+            execute("INSERT INTO t VALUES (1), (null)");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String prefixJoin : new String[]{"RIGHT", "FULL"}) {
+                    for (int m = 40; m <= 80; m += 40) {
+                        final long pinCount = m * (m + 1L) / 2;
+                        final long impliedLeftEdges = (long) m * m;
+                        final int explicitEdges = m - 1;
+                        assertPinFootprint(
+                                compiler,
+                                rightOrFullThenImpliedLeftChain(prefixJoin, m, false),
+                                3L * m - 1,
+                                3L * m,
+                                pinCount,
+                                0,
+                                pinCount + impliedLeftEdges + explicitEdges,
+                                explicitEdges
+                        );
+                    }
+                }
+                // Non-equi RIGHT JOIN prefix (ON a_p.k > a0.k): RIGHT joins have no join-context parents,
+                // while addOuterJoinExpression links (p - 1 -> p) in dependencies.
+                final int m = 80;
+                final long pinCount = m * (m + 1L) / 2;
+                assertPinFootprint(
+                        compiler,
+                        rightOrFullThenImpliedLeftChain("RIGHT", m, true),
+                        2L * m - 1,
+                        3L * m,
+                        pinCount,
+                        0,
+                        pinCount + (long) m * m + (m - 1),
+                        m - 1
+                );
+                // Repeated compiles fit in the O(M) ordering-edge buffers without growing.
+                final int capacity = compiler.getOrderingEdgeCapacityForTesting();
+                for (int i = 0; i < 3; i++) {
+                    compileAndCountReads(compiler, rightOrFullThenImpliedLeftChain("RIGHT", m, false), SqlCompilerImpl::getOrderingEdgeApplicationsForTesting);
+                    Assert.assertEquals(capacity, compiler.getOrderingEdgeCapacityForTesting());
+                }
+            }
+            assertQuery(rightOrFullThenImpliedLeftChain("RIGHT", 10, false))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .returns("""
+                            count
+                            2
+                            """);
+        });
+    }
+
+    @Test
     public void testInnerJoinKeyedToCrossJoinBehindNonEquiFullJoins() throws Exception {
         // t0 CROSS JOIN t1 JOIN t2 ON t2.k = t1.k FULL JOIN t3 ON t3.k > t2.k CROSS JOIN t4 ...
         assertEdgeReadsGrowAsCube(80, 3, "FULL", (sb, a) -> sb
@@ -462,6 +523,26 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
             sb.append(" FULL JOIN t").append(idx).append(" ON t").append(idx).append(".k = t0.k");
         }
         return sb.append(" JOIN t").append(last).append(" ON t").append(last).append(".k = t0.k").toString();
+    }
+
+    // t a0 {RIGHT|FULL} JOIN t a1 ON ... ... LEFT JOIN t a(M+1) ON true ... WHERE a(M+1).k = a0.k AND ...
+    private static String rightOrFullThenImpliedLeftChain(String prefixJoin, int m, boolean nonEquiPrefix) {
+        final StringBuilder sb = new StringBuilder("SELECT count(*) FROM t a0");
+        for (int p = 1; p <= m; p++) {
+            sb.append(' ').append(prefixJoin).append(" JOIN t a").append(p)
+                    .append(" ON a").append(p).append(nonEquiPrefix ? ".k > a0.k" : ".k = a0.k");
+        }
+        for (int j = 1; j <= m; j++) {
+            sb.append(" LEFT JOIN t a").append(m + j).append(" ON true");
+        }
+        sb.append(" WHERE ");
+        for (int j = 1; j <= m; j++) {
+            if (j > 1) {
+                sb.append(" AND ");
+            }
+            sb.append('a').append(m + j).append(".k = a0.k");
+        }
+        return sb.toString();
     }
 
     private static String timeSeriesJoinAfterChain(int chainLength, int deferredKeyCount) {

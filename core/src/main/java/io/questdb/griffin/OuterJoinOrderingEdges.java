@@ -31,10 +31,11 @@ import io.questdb.std.Mutable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
- * The ordering edges that RIGHT and FULL OUTER joins add to the join level that SqlOptimiser orders, each
- * stored once. A RIGHT or FULL join takes its whole logical prefix as its master, so every model before it is
- * an ordering parent of the join, a pin, except the models that a forward reference leaves unpinned. A
- * non-equi RIGHT or FULL join also runs before every later join that consumes its rows, a consumer edge.
+ * The ordering edges that RIGHT, FULL OUTER and SPLICE joins add to the join level that SqlOptimiser orders,
+ * each stored once. A RIGHT or FULL join takes its whole logical prefix as its master, so every model before
+ * it is an ordering parent of the join, a pin, except the models that a forward reference leaves unpinned. A
+ * non-equi RIGHT or FULL join also runs before every later join that consumes its rows, a consumer edge. Every
+ * master-nulling join (RIGHT, FULL or SPLICE) also runs before every later promoted implied-key LEFT join.
  * One edge per pair in the join contexts and dependencies made a chain of such joins keep a quadratic
  * number of ints in the pooled sets and lists of each compiler. The store keeps instead:
  * <ul>
@@ -44,24 +45,37 @@ import org.jetbrains.annotations.TestOnly;
  *     parent runs before, so the dependents of a model take one word per block to read;</li>
  *     <li>the consumer edges as a rule: every recorded non-equi join, see
  *     {@link #addNullingJoinBoundary(int)}, is a parent of every later consumer, see
- *     {@link #addNullingJoinConsumer(int)}.</li>
+ *     {@link #addNullingJoinConsumer(int)};</li>
+ *     <li>the implied-key LEFT join edges as a rule: every recorded master-nulling join, see
+ *     {@link #addMasterNullingJoin(int)}, is an in-force parent of every later implied-key LEFT join, see
+ *     {@link #addImpliedKeyLeftJoin(int)}.</li>
  * </ul>
  * Consumer edges stay pending until {@link #putConsumerEdgesInForce()}: SqlOptimiser applies them at its
  * first ordering pass, as it applies the edges it records without applying them, and before that only the
- * readers that ask for pending edges see them. Every reader yields each edge once, so a consumer edge that is
- * also a pin counts once. The parent and dependent cursors are fields, used one at a time. The store belongs to
- * one SqlOptimiser, which belongs to one compiler, which serves one thread at a time.
+ * readers that ask for pending edges see them. Pins and implied-key LEFT join edges are in force as soon as
+ * they are recorded. Every reader yields each edge once, so an edge covered by more than one rule counts once.
+ * The parent and dependent cursors are fields, used one at a time. The store belongs to one SqlOptimiser,
+ * which belongs to one compiler, which serves one thread at a time.
  */
 public final class OuterJoinOrderingEdges implements Mutable {
     private static final int DEPENDENTS_CONSUMER = 2;
-    private static final int DEPENDENTS_DONE = 3;
+    private static final int DEPENDENTS_DONE = 4;
+    private static final int DEPENDENTS_IMPLIED_KEY_LEFT = 3;
     private static final int DEPENDENTS_PARTIAL = 1;
     private static final int DEPENDENTS_WHOLE_PREFIX = 0;
+    private static final int PARENTS_CONSUMER = 1;
+    private static final int PARENTS_DONE = 3;
+    private static final int PARENTS_IMPLIED_KEY_LEFT = 2;
+    private static final int PARENTS_PINS = 0;
     // clear() gives the partial pin words back past this capacity, which no ordinary statement reaches: a
     // level of 2,048 joins that each leave a prefix model unpinned fills half of it
     private static final int PARTIAL_PIN_WORDS_TRIM_CAPACITY = 1 << 16;
     // bit c: the model at c consumes the rows of an earlier non-equi RIGHT/FULL join
     private final LongList consumerWords = new LongList();
+    // bit c: the promoted implied-key LEFT join at c must execute after every earlier master-nulling join
+    private final LongList impliedKeyLeftWords = new LongList();
+    // bit r: the master-nulling join (RIGHT/FULL/SPLICE) at r must execute before every later implied-key LEFT join
+    private final LongList masterNullingWords = new LongList();
     // bit r: the non-equi RIGHT/FULL join at r is a parent of every later consumer
     private final LongList nullingBoundaryWords = new LongList();
     // by block of 64 partial joins: the position of the first word of the block in partialPinWords
@@ -82,26 +96,46 @@ public final class OuterJoinOrderingEdges implements Mutable {
     private int dependentNext;
     private int dependentParent;
     private int dependentPhase;
+    // the lowest model index of masterNullingWords, or modelCount when it holds none
+    private int firstMasterNulling;
     // the lowest model index of nullingBoundaryWords, or modelCount when it holds none
     private int firstNullingBoundary;
-    // true once the level records a pin or a nulling boundary: the readers of a level without them return at once
+    // true once the level records an edge: the readers of a level without them return at once
     private boolean hasEdges;
     private boolean hasParentConsumerPhase;
+    private boolean hasParentImpliedKeyLeftPhase;
     private boolean isConsumerEdgeInForce;
-    private boolean isParentConsumerPhase;
-    private boolean isParentDone;
     private boolean isParentWholePrefix;
     // the highest model index of consumerWords, or -1 when it holds none
     private int lastConsumer;
+    // the highest model index of impliedKeyLeftWords, or -1 when it holds none
+    private int lastImpliedKeyLeft;
     private int modelCount;
     private int parentChild;
     private int parentNext;
     private int parentOrdinal;
+    private int parentPhase;
     private long pinCount;
     private int wordCount;
 
     public OuterJoinOrderingEdges() {
         of(0);
+    }
+
+    public void addImpliedKeyLeftJoin(int childIndex) {
+        setBit(impliedKeyLeftWords, childIndex);
+        lastImpliedKeyLeft = Math.max(lastImpliedKeyLeft, childIndex);
+        if (firstMasterNulling < lastImpliedKeyLeft) {
+            hasEdges = true;
+        }
+    }
+
+    public void addMasterNullingJoin(int boundaryIndex) {
+        setBit(masterNullingWords, boundaryIndex);
+        firstMasterNulling = Math.min(firstMasterNulling, boundaryIndex);
+        if (firstMasterNulling < lastImpliedKeyLeft) {
+            hasEdges = true;
+        }
     }
 
     public void addNullingJoinBoundary(int boundaryIndex) {
@@ -125,7 +159,8 @@ public final class OuterJoinOrderingEdges implements Mutable {
 
     @TestOnly
     public int getBufferCapacity() {
-        return consumerWords.capacity() + nullingBoundaryWords.capacity() + partialBlockStarts.capacity()
+        return consumerWords.capacity() + impliedKeyLeftWords.capacity() + masterNullingWords.capacity()
+                + nullingBoundaryWords.capacity() + partialBlockStarts.capacity()
                 + partialBoundaries.capacity() + partialPinCounts.capacity() + partialPinWords.capacity()
                 + partialOrdinals.capacity() + wholePrefixWords.capacity();
     }
@@ -142,8 +177,12 @@ public final class OuterJoinOrderingEdges implements Mutable {
         }
         final int ordinal = getPartialOrdinal(childIndex);
         int count = ordinal != -1 ? partialPinCounts.getQuick(ordinal) : 0;
-        if (isConsumerEdgeInForce && isBitSet(consumerWords, childIndex)) {
-            count += getConsumerParentCount(childIndex);
+        final boolean hasConsumer = isConsumerEdgeInForce && isBitSet(consumerWords, childIndex);
+        if (hasConsumer) {
+            count += getConsumerParentCount(childIndex, ordinal);
+        }
+        if (firstMasterNulling < childIndex && isBitSet(impliedKeyLeftWords, childIndex)) {
+            count += getImpliedKeyLeftParentCount(childIndex, ordinal, hasConsumer);
         }
         return count;
     }
@@ -178,7 +217,10 @@ public final class OuterJoinOrderingEdges implements Mutable {
                 return true;
             }
         }
-        return isConsumerEdgeInForce && isBitSet(nullingBoundaryWords, parentIndex) && lastConsumer > parentIndex;
+        if (isConsumerEdgeInForce && lastConsumer > parentIndex && isBitSet(nullingBoundaryWords, parentIndex)) {
+            return true;
+        }
+        return lastImpliedKeyLeft > parentIndex && isBitSet(masterNullingWords, parentIndex);
     }
 
     public boolean hasNullingJoinConsumerAfter(int boundaryIndex) {
@@ -191,7 +233,8 @@ public final class OuterJoinOrderingEdges implements Mutable {
     public boolean hasParents(int childIndex, boolean isPendingIncluded) {
         return hasEdges && (isWholePrefixPinned(childIndex)
                 || getPartialOrdinal(childIndex) != -1
-                || ((isConsumerEdgeInForce || isPendingIncluded) && isBitSet(consumerWords, childIndex) && firstNullingBoundary < childIndex));
+                || ((isConsumerEdgeInForce || isPendingIncluded) && firstNullingBoundary < childIndex && isBitSet(consumerWords, childIndex))
+                || (firstMasterNulling < childIndex && isBitSet(impliedKeyLeftWords, childIndex)));
     }
 
     /**
@@ -207,7 +250,9 @@ public final class OuterJoinOrderingEdges implements Mutable {
         }
         final int ordinal = getPartialOrdinal(childIndex);
         return (ordinal != -1 && isPartialPin(parentIndex, ordinal))
-                || ((isConsumerEdgeInForce || isPendingIncluded) && isBitSet(consumerWords, childIndex) && isBitSet(nullingBoundaryWords, parentIndex));
+                || ((isConsumerEdgeInForce || isPendingIncluded) && isBitSet(consumerWords, childIndex) && isBitSet(nullingBoundaryWords, parentIndex))
+                || (firstMasterNulling <= parentIndex && lastImpliedKeyLeft >= childIndex
+                && isBitSet(impliedKeyLeftWords, childIndex) && isBitSet(masterNullingWords, parentIndex));
     }
 
     public boolean isWholePrefixPinned(int boundaryIndex) {
@@ -217,7 +262,8 @@ public final class OuterJoinOrderingEdges implements Mutable {
     /**
      * Returns the next dependent in force of the model that {@link #ofDependents(int)} names, or -1 after the
      * last one. The dependents of the pins come first, the joins that pin the whole prefix in ascending order,
-     * then the others, followed by the consumers that the model is not a pin of.
+     * then the others, followed by the consumers and implied-key LEFT joins not already yielded by an earlier
+     * phase.
      */
     public int nextDependent() {
         if (dependentPhase == DEPENDENTS_WHOLE_PREFIX) {
@@ -239,12 +285,33 @@ public final class OuterJoinOrderingEdges implements Mutable {
                 dependentBits &= dependentBits - 1;
                 return partialBoundaries.getQuick(ordinal);
             }
-            dependentPhase = isConsumerEdgeInForce && isBitSet(nullingBoundaryWords, dependentParent) ? DEPENDENTS_CONSUMER : DEPENDENTS_DONE;
+            if (isConsumerEdgeInForce && lastConsumer > dependentParent && isBitSet(nullingBoundaryWords, dependentParent)) {
+                dependentPhase = DEPENDENTS_CONSUMER;
+            } else if (lastImpliedKeyLeft > dependentParent && isBitSet(masterNullingWords, dependentParent)) {
+                dependentPhase = DEPENDENTS_IMPLIED_KEY_LEFT;
+            } else {
+                dependentPhase = DEPENDENTS_DONE;
+            }
             dependentNext = dependentParent + 1;
         }
         if (dependentPhase == DEPENDENTS_CONSUMER) {
             for (int c = nextSetBit(consumerWords, dependentNext); c != -1; c = nextSetBit(consumerWords, c + 1)) {
                 if (!isPin(dependentParent, c)) {
+                    dependentNext = c + 1;
+                    return c;
+                }
+            }
+            if (lastImpliedKeyLeft > dependentParent && isBitSet(masterNullingWords, dependentParent)) {
+                dependentPhase = DEPENDENTS_IMPLIED_KEY_LEFT;
+                dependentNext = dependentParent + 1;
+            } else {
+                dependentPhase = DEPENDENTS_DONE;
+            }
+        }
+        if (dependentPhase == DEPENDENTS_IMPLIED_KEY_LEFT) {
+            final boolean hasConsumerFromParent = isConsumerEdgeInForce && lastConsumer > dependentParent && isBitSet(nullingBoundaryWords, dependentParent);
+            for (int c = nextSetBit(impliedKeyLeftWords, dependentNext); c != -1; c = nextSetBit(impliedKeyLeftWords, c + 1)) {
+                if (!isPin(dependentParent, c) && (!hasConsumerFromParent || !isBitSet(consumerWords, c))) {
                     dependentNext = c + 1;
                     return c;
                 }
@@ -256,15 +323,20 @@ public final class OuterJoinOrderingEdges implements Mutable {
 
     /**
      * Returns the next parent of the model that {@link #ofParents(int, boolean)} names, or -1 after the last
-     * one: the pins in ascending order, then the consumer edges that are not pins.
+     * one: the pins in ascending order, then the consumer edges, then the master-nulling parents of an
+     * implied-key LEFT join, each yielded once.
      */
     public int nextParent() {
-        if (isParentDone) {
+        if (parentPhase == PARENTS_DONE) {
             return -1;
         }
-        if (!isParentConsumerPhase) {
+        if (parentPhase == PARENTS_PINS) {
             if (isParentWholePrefix) {
-                return parentNext < parentChild ? parentNext++ : -1;
+                if (parentNext < parentChild) {
+                    return parentNext++;
+                }
+                parentPhase = PARENTS_DONE;
+                return -1;
             }
             if (parentOrdinal != -1) {
                 while (parentNext < parentChild) {
@@ -274,19 +346,42 @@ public final class OuterJoinOrderingEdges implements Mutable {
                     }
                 }
             }
-            if (!hasParentConsumerPhase) {
+            if (hasParentConsumerPhase) {
+                parentPhase = PARENTS_CONSUMER;
+                parentNext = 0;
+            } else if (hasParentImpliedKeyLeftPhase) {
+                parentPhase = PARENTS_IMPLIED_KEY_LEFT;
+                parentNext = 0;
+            } else {
+                parentPhase = PARENTS_DONE;
                 return -1;
             }
-            isParentConsumerPhase = true;
-            parentNext = 0;
         }
-        for (int r = nextSetBit(nullingBoundaryWords, parentNext); r != -1 && r < parentChild; r = nextSetBit(nullingBoundaryWords, r + 1)) {
-            if (parentOrdinal == -1 || !isPartialPin(r, parentOrdinal)) {
-                parentNext = r + 1;
-                return r;
+        if (parentPhase == PARENTS_CONSUMER) {
+            for (int r = nextSetBit(nullingBoundaryWords, parentNext); r != -1 && r < parentChild; r = nextSetBit(nullingBoundaryWords, r + 1)) {
+                if (parentOrdinal == -1 || !isPartialPin(r, parentOrdinal)) {
+                    parentNext = r + 1;
+                    return r;
+                }
+            }
+            if (hasParentImpliedKeyLeftPhase) {
+                parentPhase = PARENTS_IMPLIED_KEY_LEFT;
+                parentNext = 0;
+            } else {
+                parentPhase = PARENTS_DONE;
+                return -1;
             }
         }
-        parentNext = parentChild;
+        if (parentPhase == PARENTS_IMPLIED_KEY_LEFT) {
+            for (int r = nextSetBit(masterNullingWords, parentNext); r != -1 && r < parentChild; r = nextSetBit(masterNullingWords, r + 1)) {
+                if ((parentOrdinal == -1 || !isPartialPin(r, parentOrdinal))
+                        && (!hasParentConsumerPhase || !isBitSet(nullingBoundaryWords, r))) {
+                    parentNext = r + 1;
+                    return r;
+                }
+            }
+            parentPhase = PARENTS_DONE;
+        }
         return -1;
     }
 
@@ -297,6 +392,8 @@ public final class OuterJoinOrderingEdges implements Mutable {
         this.modelCount = modelCount;
         wordCount = (modelCount + 63) >>> 6;
         consumerWords.clear();
+        impliedKeyLeftWords.clear();
+        masterNullingWords.clear();
         nullingBoundaryWords.clear();
         partialBlockStarts.clear();
         partialBoundaries.clear();
@@ -304,10 +401,12 @@ public final class OuterJoinOrderingEdges implements Mutable {
         partialPinWords.clear();
         partialOrdinals.clear();
         wholePrefixWords.clear();
+        firstMasterNulling = modelCount;
         firstNullingBoundary = modelCount;
         hasEdges = false;
         isConsumerEdgeInForce = false;
         lastConsumer = -1;
+        lastImpliedKeyLeft = -1;
         pinCount = 0;
     }
 
@@ -327,15 +426,17 @@ public final class OuterJoinOrderingEdges implements Mutable {
      * parents too, see {@link #nextParent()}.
      */
     public void ofParents(int childIndex, boolean isPendingIncluded) {
-        isParentDone = !hasEdges;
+        parentPhase = hasEdges ? PARENTS_PINS : PARENTS_DONE;
         if (hasEdges) {
             parentChild = childIndex;
             parentNext = 0;
             isParentWholePrefix = isWholePrefixPinned(childIndex);
             parentOrdinal = getPartialOrdinal(childIndex);
-            isParentConsumerPhase = false;
-            // the whole prefix holds every consumer edge into the model
-            hasParentConsumerPhase = !isParentWholePrefix && (isConsumerEdgeInForce || isPendingIncluded) && isBitSet(consumerWords, childIndex);
+            // the whole prefix holds every consumer and implied-key-left edge into the model
+            hasParentConsumerPhase = !isParentWholePrefix && (isConsumerEdgeInForce || isPendingIncluded)
+                    && firstNullingBoundary < childIndex && isBitSet(consumerWords, childIndex);
+            hasParentImpliedKeyLeftPhase = !isParentWholePrefix
+                    && firstMasterNulling < childIndex && isBitSet(impliedKeyLeftWords, childIndex);
         }
     }
 
@@ -441,17 +542,27 @@ public final class OuterJoinOrderingEdges implements Mutable {
     }
 
     // the number of consumer edges in force into the consumer at childIndex that are not pins
-    private int getConsumerParentCount(int childIndex) {
-        if (isWholePrefixPinned(childIndex)) {
-            return 0;
-        }
-        final int ordinal = getPartialOrdinal(childIndex);
+    private int getConsumerParentCount(int childIndex, int ordinal) {
         if (ordinal == -1) {
             return countBitsBelow(nullingBoundaryWords, childIndex);
         }
         int count = 0;
         for (int r = nextSetBit(nullingBoundaryWords, 0); r != -1 && r < childIndex; r = nextSetBit(nullingBoundaryWords, r + 1)) {
             if (!isPartialPin(r, ordinal)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // the number of master-nulling parents of the implied-key LEFT join at childIndex not already counted
+    private int getImpliedKeyLeftParentCount(int childIndex, int ordinal, boolean hasConsumer) {
+        if (ordinal == -1 && !hasConsumer) {
+            return countBitsBelow(masterNullingWords, childIndex);
+        }
+        int count = 0;
+        for (int r = nextSetBit(masterNullingWords, 0); r != -1 && r < childIndex; r = nextSetBit(masterNullingWords, r + 1)) {
+            if ((ordinal == -1 || !isPartialPin(r, ordinal)) && (!hasConsumer || !isBitSet(nullingBoundaryWords, r))) {
                 count++;
             }
         }

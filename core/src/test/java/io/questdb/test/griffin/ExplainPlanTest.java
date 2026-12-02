@@ -4419,6 +4419,153 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyLeftJoinAfterMasterNullingJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (x int, k int)");
+            execute("create table r (y int, k int)");
+            execute("create table m (k int)");
+            execute("create table l1 (x int, k int)");
+            execute("create table l2 (x int, k int)");
+            execute("create table a_ts (x int, k int, ts timestamp) timestamp(ts) partition by day");
+            execute("create table s_ts (y int, ts timestamp) timestamp(ts) partition by day");
+
+            // 1. Equi RIGHT JOIN followed by implied-key LEFT JOIN (light and full-fat).
+            assertQuery("select count() from a right join r on r.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Hash Right Outer Join Light
+                                      condition: r.k=a.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                assertQuery("select count() from a right join r on r.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Left Outer Join
+                                      condition: l1.k=a.k
+                                      impliedKey: true
+                                      filter: 1<l1.x
+                                        Hash Right Outer Join
+                                          condition: r.k=a.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l1
+                                """);
+            }
+
+            // 2. Non-equi RIGHT JOIN + intervening INNER JOIN + implied-key LEFT JOIN.
+            assertQuery("select count() from a right join r on r.y > a.x join m on m.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Hash Join Light
+                                      condition: m.k=a.k
+                                        Nested Loop Right Join
+                                          filter: a.x<r.y
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+
+            // 3. FULL JOIN followed by two chained implied-key LEFT JOINs.
+            assertQuery("select count() from a full join r on r.k = a.k left join l1 on true left join l2 on true where l1.k = a.k and l2.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l2.k=a.k
+                                  impliedKey: true
+                                  filter: true
+                                    Hash Left Outer Join Light
+                                      condition: l1.k=a.k
+                                      impliedKey: true
+                                      filter: true
+                                        Hash Full Outer Join Light
+                                          condition: r.k=a.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l1
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l2
+                            """);
+
+            // 4. SPLICE JOIN followed by an implied-key LEFT JOIN.
+            assertQuery("select count() from a_ts splice join s_ts left join l1 on l1.x > 1 where l1.k = a_ts.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a_ts.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Splice Join
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a_ts
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: s_ts
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+        });
+    }
+
+    @Test
     public void testImpliedKeyOuterJoinVolatileOnPlans() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table a (id int, k int, ts timestamp, d date)");

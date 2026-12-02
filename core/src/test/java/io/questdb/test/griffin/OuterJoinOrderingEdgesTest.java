@@ -163,6 +163,97 @@ public class OuterJoinOrderingEdgesTest {
     }
 
     @Test
+    public void testImpliedKeyLeftEdgesAreInForceImmediately() {
+        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
+        edges.of(140);
+        // master-nulling joins after every implied-key LEFT join create no edges
+        edges.addImpliedKeyLeftJoin(2);
+        edges.addMasterNullingJoin(5);
+        Assert.assertFalse(edges.hasParents(2, true));
+        Assert.assertFalse(edges.hasDependents(5));
+        Assert.assertEquals(0, sumParentCounts(edges, 140));
+
+        // reset and test across 64-bit word boundaries, in both insertion orders
+        edges.of(140);
+        edges.addMasterNullingJoin(1);
+        edges.addMasterNullingJoin(63);
+        edges.addMasterNullingJoin(64);
+        edges.addImpliedKeyLeftJoin(2);
+        edges.addImpliedKeyLeftJoin(64);
+        edges.addImpliedKeyLeftJoin(130);
+        // in force immediately, before putConsumerEdgesInForce()
+        Assert.assertTrue(edges.isEdge(1, 2, false));
+        Assert.assertFalse(edges.isEdge(63, 2, true));
+        Assert.assertFalse(edges.isEdge(64, 64, true));
+        Assert.assertTrue(edges.isEdge(63, 64, false));
+        Assert.assertTrue(edges.isEdge(64, 130, false));
+        Assert.assertEquals("[1]", parents(edges, 2, false));
+        Assert.assertEquals("[1, 63]", parents(edges, 64, false));
+        Assert.assertEquals("[1, 63, 64]", parents(edges, 130, false));
+        Assert.assertEquals("[2, 64, 130]", dependents(edges, 1));
+        Assert.assertEquals("[64, 130]", dependents(edges, 63));
+        Assert.assertEquals("[130]", dependents(edges, 64));
+        Assert.assertFalse(edges.hasDependents(130));
+        Assert.assertEquals(1 + 2 + 3, sumParentCounts(edges, 140));
+        Assert.assertEquals(countEdges(edges, 140), sumParentCounts(edges, 140));
+
+        // of() resets implied-key LEFT state cleanly
+        edges.of(10);
+        Assert.assertFalse(edges.isEdge(1, 2, true));
+        Assert.assertFalse(edges.hasParents(2, true));
+        Assert.assertFalse(edges.hasDependents(1));
+        Assert.assertEquals(0, sumParentCounts(edges, 10));
+    }
+
+    @Test
+    public void testImpliedKeyLeftEdgesDeduplicateAgainstPinsAndConsumers() {
+        final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
+        edges.of(10);
+        edges.pinWholePrefix(4);
+        Assert.assertTrue(edges.pinPrefix(5, set(1, 3)));
+        edges.addNullingJoinConsumer(4);
+        edges.addNullingJoinConsumer(5);
+        edges.addNullingJoinConsumer(6);
+        edges.addNullingJoinBoundary(1);
+        edges.addNullingJoinBoundary(2);
+        edges.addMasterNullingJoin(1);
+        edges.addMasterNullingJoin(3);
+        edges.addImpliedKeyLeftJoin(4);
+        edges.addImpliedKeyLeftJoin(5);
+        edges.addImpliedKeyLeftJoin(6);
+
+        // Before putConsumerEdgesInForce(): pins + implied-key LEFT edges are in force; consumer edges are pending.
+        // child 4: whole-prefix pin covers {0, 1, 2, 3}.
+        Assert.assertEquals(4, edges.getParentCount(4));
+        Assert.assertEquals("[0, 1, 2, 3]", parents(edges, 4, false));
+        Assert.assertEquals("[0, 1, 2, 3]", parents(edges, 4, true));
+        // child 5: partial pin {0, 2, 4} + implied-key LEFT {1, 3}; with pending included, consumer {1} is deduped.
+        Assert.assertEquals(5, edges.getParentCount(5));
+        Assert.assertEquals("[0, 2, 4, 1, 3]", parents(edges, 5, false));
+        Assert.assertEquals("[0, 2, 4, 1, 3]", parents(edges, 5, true));
+        // child 6: implied-key LEFT {1, 3} in force; pending adds consumer {2} while deduping {1}.
+        Assert.assertEquals(2, edges.getParentCount(6));
+        Assert.assertEquals("[1, 3]", parents(edges, 6, false));
+        Assert.assertEquals("[1, 2, 3]", parents(edges, 6, true));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 1));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 3));
+        Assert.assertEquals(4 + 5 + 2, sumParentCounts(edges, 10));
+        Assert.assertEquals(countEdges(edges, 10), sumParentCounts(edges, 10));
+
+        // After putConsumerEdgesInForce(): consumer edge 2 -> 6 joins in; 1 -> {4, 5, 6} stays counted once.
+        edges.putConsumerEdgesInForce();
+        Assert.assertEquals(4, edges.getParentCount(4));
+        Assert.assertEquals(5, edges.getParentCount(5));
+        Assert.assertEquals(3, edges.getParentCount(6));
+        Assert.assertEquals("[1, 2, 3]", parents(edges, 6, false));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 1));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 2));
+        Assert.assertEquals("[4, 5, 6]", dependents(edges, 3));
+        Assert.assertEquals(4 + 5 + 3, sumParentCounts(edges, 10));
+        Assert.assertEquals(countEdges(edges, 10), sumParentCounts(edges, 10));
+    }
+
+    @Test
     public void testOfStartsEmptyLevel() {
         final OuterJoinOrderingEdges edges = new OuterJoinOrderingEdges();
         edges.of(200);
@@ -397,8 +488,11 @@ public class OuterJoinOrderingEdgesTest {
         edges.addNullingJoinConsumer(250);
         edges.addNullingJoinBoundary(220);
         edges.pinWholePrefix(220);
+        edges.addMasterNullingJoin(10);
+        edges.addMasterNullingJoin(220);
+        edges.addImpliedKeyLeftJoin(260);
         edges.putConsumerEdgesInForce();
-        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1, sumParentCounts(edges, 300));
+        Assert.assertEquals(10 + (199 * 200 / 2 - 9 * 10 / 2) + 220 + 1 + 2, sumParentCounts(edges, 300));
     }
 
     private static IntHashSet set(int... values) {

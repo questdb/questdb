@@ -2158,6 +2158,109 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             0\tnull
                             4\t2
                             """);
+
+            // 6. Master-nulling joins (non-equi RIGHT, FULL + CROSS, SPLICE) ahead of implied-key LEFT joins:
+            // OuterJoinOrderingEdges must keep every preceding master-nulling join ahead of every later
+            // implied-key LEFT join, including across intervening INNER/CROSS joins and expression parents.
+            execute("CREATE TABLE r_ord (y INT, v INT)");
+            execute("INSERT INTO r_ord VALUES (0, 20), (5, 30)");
+            execute("CREATE TABLE r_full (y INT, v INT)");
+            execute("INSERT INTO r_full VALUES (0, 20), (4, 30), (9, 40)");
+            execute("CREATE TABLE m_ord (k INT, tag INT)");
+            execute("INSERT INTO m_ord VALUES (1, 100), (null, 200)");
+            execute("CREATE TABLE l1_ord (x INT, k INT)");
+            execute("INSERT INTO l1_ord VALUES (2, 1), (3, null), (0, null)");
+            execute("CREATE TABLE l2_ord (z INT, k INT)");
+            execute("INSERT INTO l2_ord VALUES (7, 1), (8, null)");
+            execute("CREATE TABLE u_ord (z INT)");
+            execute("INSERT INTO u_ord VALUES (50)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+
+                // 6a. Non-equi RIGHT JOIN + intervening INNER JOIN + implied-key LEFT JOIN.
+                assertQuery("""
+                        SELECT a.x ax, r_ord.y ry, m_ord.tag mtag, l1_ord.x l1x
+                        FROM a
+                        RIGHT JOIN r_ord ON r_ord.y > a.x
+                        JOIN m_ord ON m_ord.k = a.w
+                        LEFT JOIN l1_ord ON l1_ord.x > 1
+                        WHERE l1_ord.k = a.w
+                        ORDER BY 1, 2, 3, 4
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .withPlanContaining("Nested Loop Right Join", "Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\try\tmtag\tl1x
+                                null\t0\t200\t3
+                                0\t5\t200\t3
+                                4\t5\t100\t2
+                                """);
+
+                // 6b. FULL JOIN (with unmatched slave row y=9) + intervening CROSS JOIN + two chained implied-key
+                // LEFT JOINs (exercises saveJoinContexts() alongside OuterJoinOrderingEdges).
+                assertQuery("""
+                        SELECT a.x ax, r_full.y ry, u_ord.z uz, l1_ord.x l1x, l2_ord.z l2z
+                        FROM a
+                        FULL JOIN r_full ON r_full.y = a.x
+                        CROSS JOIN u_ord
+                        LEFT JOIN l1_ord ON l1_ord.x > 1
+                        LEFT JOIN l2_ord ON l2_ord.z > 0
+                        WHERE l1_ord.k = a.w AND l2_ord.k = a.w
+                        ORDER BY 1, 2, 3, 4, 5
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .withPlanContaining("Hash Full Outer Join" + modeSuffix, "Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\try\tuz\tl1x\tl2z
+                                null\t9\t50\t3\t8
+                                0\t0\t50\t3\t8
+                                4\t4\t50\t2\t7
+                                """);
+
+                // 6c. Non-equi RIGHT JOIN + implied-key LEFT JOIN + trailing LEFT JOIN reading r_ord in its ON filter
+                // (exercises constrainOuterJoinsAfterExpressionParents() -> collectAncestors() seeing the in-force edge).
+                assertQuery("""
+                        SELECT a.x ax, r_ord.y ry, l1_ord.x l1x, l2_ord.z l2z
+                        FROM a
+                        RIGHT JOIN r_ord ON r_ord.y > a.x
+                        LEFT JOIN l1_ord ON l1_ord.x > 1
+                        LEFT JOIN l2_ord ON l2_ord.k = l1_ord.k AND l2_ord.z > r_ord.y
+                        WHERE l1_ord.k = a.w
+                        ORDER BY 1, 2, 3, 4
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .withPlanContaining("Nested Loop Right Join", "Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\try\tl1x\tl2z
+                                null\t0\t3\t8
+                                0\t5\t3\t8
+                                4\t5\t2\t7
+                                """);
+            }
+
+            // 6d. SPLICE JOIN ahead of an implied-key LEFT JOIN (unmatched leading SPLICE row has NULL a_ts.w).
+            execute("CREATE TABLE s_ts (y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO s_ts VALUES (20, '2025-01-01T00:00:00Z'), (10, '2025-01-01T00:01:00Z')");
+            assertQuery("""
+                    SELECT a_ts.x ax, s_ts.y sy, l1_ord.x l1x
+                    FROM a_ts
+                    SPLICE JOIN s_ts
+                    LEFT JOIN l1_ord ON l1_ord.x > 1
+                    WHERE l1_ord.k = a_ts.w
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Splice Join", "Hash Left Outer Join Light", "impliedKey: true")
+                    .returns("""
+                            ax\tsy\tl1x
+                            null\t20\t3
+                            0\t10\t3
+                            4\t10\t2
+                            """);
         });
     }
 
