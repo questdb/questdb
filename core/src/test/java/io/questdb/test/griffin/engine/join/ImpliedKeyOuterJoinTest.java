@@ -30,6 +30,8 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -37,6 +39,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -48,8 +51,10 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1496,6 +1501,271 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyRightFactory));
                     TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyFullFactory));
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPhase3LazyScatteredHintOnParquetMaster() throws Exception {
+        // Verifies shouldEmitUnmatchedSlave() lazily upgrades a multi-partition Parquet master from
+        // MONOTONIC (4-buffer cap) to SCATTERED before rewinding via masterCursor.toTop(), while
+        // keeping MONOTONIC when Phase 3 never rewinds.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_pq_m (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("INSERT INTO a_pq_m SELECT "
+                    + "(1 + (x % 20))::INT, "
+                    + "(x % 50)::INT, "
+                    + "('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 50) * 3_600_000_000L + ((x - 1) % 50) * 1000L) "
+                    + "FROM long_sequence(1050)");
+            execute("ALTER TABLE a_pq_m CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+            execute("CREATE TABLE b_unmatched (k INT, v INT)");
+            execute("INSERT INTO b_unmatched SELECT NULL::INT, 999 FROM long_sequence(40)");
+
+            execute("CREATE TABLE b_no_null (k INT, v INT)");
+            execute("INSERT INTO b_no_null VALUES (1, 10), (2, 10)");
+
+            final String[] rewindSqls = {
+                    "SELECT count(a.v), count(b.v) FROM a_pq_m a RIGHT JOIN b_unmatched b ON a.v > b.v WHERE a.k = b.k",
+                    "SELECT count(a.v), count(b.v) FROM a_pq_m a FULL JOIN b_unmatched b ON a.v > b.v WHERE a.k = b.k",
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String sql : rewindSqls) {
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                            collectFrameMemoryPools(cursor, pools);
+                            Assert.assertTrue(pools.size() >= 1);
+                            final PageFrameMemoryPool masterPool = pools.getQuick(0);
+                            Assert.assertEquals("master should start MONOTONIC before Phase 3 rewind",
+                                    ParquetDecodeHint.MONOTONIC, masterPool.getDecodeHint());
+                            final long genBefore = masterPool.getBindGeneration();
+                            while (cursor.hasNext()) {
+                                cursor.getRecord().getLong(0);
+                            }
+                            final long evictions = masterPool.getBindGeneration() - genBefore;
+                            Assert.assertEquals("master should lazily upgrade to SCATTERED on Phase 3 rewind",
+                                    ParquetDecodeHint.SCATTERED, masterPool.getDecodeHint());
+                            Assert.assertTrue("expected all 20 Parquet frames cached on default budget, got " + masterPool.getCachedFrameCount(),
+                                    masterPool.getCachedFrameCount() >= 20);
+                            Assert.assertTrue("expected <= 32 evictions (initial MONOTONIC pass only), got " + evictions,
+                                    evictions <= 32L);
+                        }
+                    }
+                }
+
+                // When Phase 3 never rewinds master (no NULL-key slave rows), master stays MONOTONIC.
+                final String noRewindSql = "SELECT a.v, b.v FROM a_pq_m a RIGHT JOIN b_no_null b ON a.v > b.v WHERE a.k = b.k";
+                try (RecordCursorFactory factory = compile(noRewindSql, isFullFat)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                        collectFrameMemoryPools(cursor, pools);
+                        final PageFrameMemoryPool masterPool = pools.getQuick(0);
+                        while (cursor.hasNext()) {
+                            cursor.getRecord().getInt(0);
+                        }
+                        Assert.assertEquals("master should remain MONOTONIC when Phase 3 never rewinds",
+                                ParquetDecodeHint.MONOTONIC, masterPool.getDecodeHint());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPingPongScanWhenSlaveHasNoNullKeys() throws Exception {
+        // When a >256-frame Parquet slave has no NULL-sentinel rows (skippedChainHead == CHAIN_END),
+        // alternating forward/reverse scans over LongChain reuse the 256 LRU-hot frames instead of
+        // cycling through all 300 frames on every unmatched NULL master row.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE b_300_nonull (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("INSERT INTO b_300_nonull SELECT "
+                    + "(1 + (x % 30))::INT, "
+                    + "(x % 50)::INT, "
+                    + "('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 30) * 3_600_000_000L + ((x - 1) % 30) * 1000L) "
+                    + "FROM long_sequence(9030)");
+            execute("ALTER TABLE b_300_nonull CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+            // Mix of consecutive and interleaved unmatched NULL master rows plus matching non-NULL rows.
+            execute("CREATE TABLE a_pp (id INT, k INT, v INT)");
+            execute("INSERT INTO a_pp SELECT "
+                    + "x::INT, "
+                    + "CASE WHEN x <= 25 OR x % 2 = 0 THEN NULL ELSE (1 + (x % 30))::INT END, "
+                    + "CASE WHEN x <= 25 OR x % 2 = 0 THEN -1 ELSE 100 END "
+                    + "FROM long_sequence(60)");
+
+            final String sql = "SELECT a.id, a.v, b.v FROM a_pp a LEFT JOIN b_300_nonull b ON a.v > b.v WHERE a.k = b.k ORDER BY 1, 3";
+            try (
+                    RecordCursorFactory lightFactory = compile(sql, false);
+                    RecordCursorFactory fullFatFactory = compile(sql, true)
+            ) {
+                assertPlanContains(lightFactory, "Hash Left Outer Join Light");
+                assertPlanContains(lightFactory, "impliedKey: true");
+                TestUtils.assertEquals(fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
+            }
+
+            // Without ping-pong, 43 unmatched NULL rows x 300 frames + 17 non-NULL rows x 300 frames
+            // causes ~18,000 evictions; with ping-pong, each turnaround evicts only ~44 frames.
+            final String countSql = "SELECT count(b.v), count() FROM a_pp a LEFT JOIN b_300_nonull b ON a.v > b.v WHERE a.k = b.k";
+            try (RecordCursorFactory lightFactory = compile(countSql, false)) {
+                try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
+                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                    collectFrameMemoryPools(cursor, pools);
+                    Assert.assertEquals(2, pools.size());
+                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
+                    final long genBefore = slavePool.getBindGeneration();
+                    Assert.assertTrue(cursor.hasNext());
+                    final long matched = cursor.getRecord().getLong(0);
+                    final long total = cursor.getRecord().getLong(1);
+                    Assert.assertFalse(cursor.hasNext());
+                    final long evictions = slavePool.getBindGeneration() - genBefore;
+                    Assert.assertTrue(matched > 0 && total > matched);
+                    Assert.assertTrue("expected ping-pong to keep evictions < 6000 (vs ~18000 cyclic), got " + evictions,
+                            evictions < 6_000L);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSinglePassNullKeyScanCorrectnessVolatileAndEvictionReduction() throws Exception {
+        // Exercises all three exit paths of scanNullKeySinglePass() (unmatched NULL-extension,
+        // NULL-bucket match with remaining chain handoff, and non-NULL suppression with/without a
+        // remaining NULL-bucket match), verifies zero double-evaluation of volatile ON predicates
+        // after single-pass activates, and asserts ~1-pass Parquet eviction count on 90%-unmatched BOOL.
+        assertMemoryLeak(() -> {
+            // 1. All single-pass exit paths across LEFT and FULL joins (exact parity with full-fat + toTop).
+            //    Slave b has insertion order (low -> high offset):
+            //      row 1: (id=1, k=null, u=15)  <- lower-offset NULL row
+            //      row 2: (id=2, k=1,    u=20)  <- non-NULL row
+            //      row 3: (id=3, k=null, u=40)  <- higher-offset NULL row
+            //      row 4: (id=4, k=2,    u=25)  <- non-NULL row
+            //      row 5: (id=5, k=null, u=90)  <- highest-offset NULL row (never matched)
+            //    Master a has 7 NULL-key rows exercising:
+            //      a1(v=0), a2(v=0): 2 unmatched misses -> arms single-pass (consecutiveNullMisses == 2)
+            //      a3(v=0):  SINGLE_PASS_EMIT_NULL_EXTENDED (0 matches)
+            //      a4(v=22): matches non-NULL row 2 (22>20) BEFORE lower NULL row 1 (22>15) -> handoff emits (a4, b1) & marks b1 matched!
+            //      a5(v=0), a6(v=0): re-arm single-pass after a4 reset consecutiveNullMisses
+            //      a7(v=26): matches non-NULL row 4 (26>25) while higher NULL row 5 fails (26>90) and lower NULL row 1 matches (26>15)
+            //      a8(v=0), a9(v=0): re-arm single-pass
+            //      a10(v=50): matches higher NULL row 3 (50>40) directly -> emits (a10, b3) and resumes chain for (a10, b1)!
+            //      a11(v=0), a12(v=0): re-arm single-pass
+            //      a13(v=27) with a.v=b.u+2 -> only non-NULL row 4 (25+2=27) matches, NO NULL row matches -> SINGLE_PASS_SUPPRESSED!
+            execute("CREATE TABLE sp_b (id INT, k INT, u INT)");
+            execute("INSERT INTO sp_b VALUES (1, null, 15), (2, 1, 20), (3, null, 40), (4, 2, 25), (5, null, 90)");
+
+            execute("CREATE TABLE sp_a (id INT, k INT, v INT)");
+            execute("INSERT INTO sp_a VALUES "
+                    + "(1, null, 0), (2, null, 0), (3, null, 0), "
+                    + "(4, null, 22), "
+                    + "(5, null, 0), (6, null, 0), (7, null, 26), "
+                    + "(8, null, 0), (9, null, 0), (10, null, 50), "
+                    + "(11, null, 0), (12, null, 0), (13, null, 27), "
+                    + "(14, 1, 30)");
+
+            final String[] paritySqls = {
+                    "SELECT a.id aid, b.id bid FROM sp_a a LEFT JOIN sp_b b ON a.v > b.u WHERE a.k = b.k ORDER BY 1, 2",
+                    "SELECT a.id aid, b.id bid FROM sp_a a FULL JOIN sp_b b ON a.v > b.u WHERE a.k = b.k ORDER BY 1, 2",
+                    "SELECT a.id aid, b.id bid FROM sp_a a LEFT JOIN sp_b b ON a.v = b.u + 2 WHERE a.k = b.k ORDER BY 1, 2",
+                    "SELECT a.id aid, b.id bid FROM sp_a a FULL JOIN sp_b b ON a.v = b.u + 2 WHERE a.k = b.k ORDER BY 1, 2",
+            };
+            for (String sql : paritySqls) {
+                try (
+                        RecordCursorFactory lightFactory = compile(sql, false);
+                        RecordCursorFactory fullFatFactory = compile(sql, true)
+                ) {
+                    assertPlanContains(lightFactory, "impliedKey: true");
+                    TestUtils.assertEquals(sql, fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
+                }
+            }
+
+            // 2. Volatile ON predicate with 4 consecutive unmatched NULL master rows (rows 3 & 4 execute
+            //    scanNullKeySinglePass): each (NULL a, NULL b) pair must still be evaluated at most once.
+            final long baseMicros = 1_700_000_000_000_000L;
+            final long oneMinMicros = 60_000_000L;
+            final long crossTs = baseMicros - oneMinMicros + 21_000L;
+            execute("CREATE TABLE sp_va (id INT, k INT)");
+            execute("INSERT INTO sp_va VALUES (0, null), (1, null), (2, null), (3, null), (4, 1)");
+            execute("CREATE TABLE sp_vb (id INT, k INT, ts TIMESTAMP)");
+            execute("INSERT INTO sp_vb VALUES "
+                    + "(0, null, " + crossTs + "::TIMESTAMP), "
+                    + "(1, null, " + crossTs + "::TIMESTAMP), "
+                    + "(2, 1, " + (crossTs + 1_000_000L) + "::TIMESTAMP)");
+
+            final AtomicLong onClockCalls = new AtomicLong();
+            // 4 NULL master rows x 2 NULL slave rows = 8 evaluations (reaching base + 20_000us < 21_000us);
+            // any 9th evaluation (double-eval) crosses crossTs and would falsely suppress a NULL-extended row.
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public long getMicrosecondTimestamp() {
+                    return baseMicros + onClockCalls.incrementAndGet() * 2_500L;
+                }
+            }) {
+                ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                final String leftVolSql = "SELECT a.id aid, b.id bid FROM sp_va a LEFT JOIN sp_vb b "
+                        + "ON a.id < 4 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                        + "WHERE a.k = b.k ORDER BY 1, 2";
+                final String fullVolSql = "SELECT a.id aid, b.id bid FROM sp_va a FULL JOIN sp_vb b "
+                        + "ON a.id < 4 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                        + "WHERE a.k = b.k ORDER BY 1, 2";
+
+                assertQueryWithEvalCount(leftVolSql, false, ctx, "Hash Left Outer Join Light", onClockCalls, 8L, """
+                        aid\tbid
+                        0\tnull
+                        1\tnull
+                        2\tnull
+                        3\tnull
+                        """);
+                assertQueryWithEvalCount(fullVolSql, false, ctx, "Hash Full Outer Join Light", onClockCalls, 8L, """
+                        aid\tbid
+                        null\t0
+                        null\t1
+                        0\tnull
+                        1\tnull
+                        2\tnull
+                        3\tnull
+                        """);
+            }
+
+            // 3. Multi-partition Parquet cache eviction check on 90%-unmatched BOOL (K=2):
+            //    20 Parquet partitions with tight cache (~4 frames) and 60 master rows (54 unmatched false).
+            //    Two-pass causes ~2,300 evictions (54*40 + 6*20); single-pass cuts it to ~1,260 (~1 pass/row).
+            final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
+            try {
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
+                execute("CREATE TABLE sp_b_pq (k BOOLEAN, v INT, p1 LONG, p2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO sp_b_pq SELECT "
+                        + "(x % 2 = 0), (x % 50)::INT, x, x * 2, "
+                        + "('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 500) * 86_400_000_000L + ((x - 1) % 500) * 1000L) "
+                        + "FROM long_sequence(10500)");
+                execute("ALTER TABLE sp_b_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+                execute("CREATE TABLE sp_a_pq (k BOOLEAN, v INT)");
+                execute("INSERT INTO sp_a_pq SELECT (x % 10 = 0), CASE WHEN x % 10 = 0 THEN 100 ELSE -1 END FROM long_sequence(60)");
+
+                final String pqSql = "SELECT count(b.p1), count(b.p2), count() FROM sp_a_pq a LEFT JOIN sp_b_pq b ON a.v > b.v WHERE a.k = b.k";
+                try (
+                        RecordCursorFactory lightFactory = compile(pqSql, false);
+                        RecordCursorFactory fullFatFactory = compile(pqSql, true)
+                ) {
+                    TestUtils.assertEquals(fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
+                    try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
+                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                        collectFrameMemoryPools(cursor, pools);
+                        Assert.assertEquals(2, pools.size());
+                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
+                        final long genBefore = slavePool.getBindGeneration();
+                        Assert.assertTrue(cursor.hasNext());
+                        cursor.getRecord().getLong(0);
+                        Assert.assertFalse(cursor.hasNext());
+                        final long evictions = slavePool.getBindGeneration() - genBefore;
+                        Assert.assertTrue("expected single-pass evictions < 1600 (vs ~2300 two-pass), got " + evictions,
+                                evictions < 1_600L);
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
         });
     }
@@ -3338,6 +3608,29 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
         planSink.of(factory, sqlExecutionContext);
         TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+    }
+
+    private static void collectFrameMemoryPools(RecordCursor cursor, ObjList<PageFrameMemoryPool> out) throws Exception {
+        collectFrameMemoryPools(cursor, out, new IdentityHashMap<>(), 0);
+    }
+
+    private static void collectFrameMemoryPools(Object obj, ObjList<PageFrameMemoryPool> out, IdentityHashMap<Object, Object> seen, int depth) throws Exception {
+        if (obj == null || depth > 32 || seen.put(obj, obj) != null) {
+            return;
+        }
+        if (obj instanceof AbstractPageFrameRecordCursor pageFrameCursor) {
+            out.add(pageFrameCursor.getFrameMemoryPool());
+            return;
+        }
+        for (Class<?> k = obj.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+            for (Field f : k.getDeclaredFields()) {
+                if (!RecordCursor.class.isAssignableFrom(f.getType())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                collectFrameMemoryPools(f.get(obj), out, seen, depth + 1);
+            }
+        }
     }
 
     private void assertQueryWithEvalCount(

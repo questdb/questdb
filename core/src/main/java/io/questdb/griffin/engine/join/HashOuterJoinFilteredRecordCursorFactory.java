@@ -38,6 +38,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -739,6 +740,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         private boolean hasAnyNonNullMasterRow;
         private boolean isCurrentMasterKeyNull;
         private boolean isKnownEmpty;
+        private boolean isMasterHintScattered;
         private boolean isMasterNullChecked;
         private boolean isPhase3PrunedByMasterNull;
         private boolean isScanningUnmatchedSlave;
@@ -1103,6 +1105,10 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 record.hasSlave(true);
                 return true;
             }
+            if (!isMasterHintScattered) {
+                masterCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+                isMasterHintScattered = true;
+            }
             masterCursor.toTop();
             record.hasMaster(true);
             record.hasSlave(true);
@@ -1143,6 +1149,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             hasAnyNonNullMasterRow = false;
             masterHasAnyFilterMatch = false;
             isCurrentMasterKeyNull = false;
+            isMasterHintScattered = false;
             isMasterNullChecked = false;
             isPhase3PrunedByMasterNull = false;
             isScanningUnmatchedSlave = false;

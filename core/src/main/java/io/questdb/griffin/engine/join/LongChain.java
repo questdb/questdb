@@ -50,7 +50,7 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     // Marks the end of a chain. Compressed offsets are unsigned, so callers test this for
     // equality: every offset from the 8GB mark upwards has its top bit set.
     static final int CHAIN_END = -1;
-    private static final long CHAIN_VALUE_SIZE = 12;
+    static final long CHAIN_VALUE_SIZE = 12;
     // Upper bound enforced by the compressed-offset encoding (offsets are 4-byte-aligned and
     // stored as 32-bit ints), independent of any user-supplied byte cap.
     private static final long MAX_HEAP_SIZE_LIMIT = CompressedOffsets.MAX_ALIGNED4_HEAP_SIZE;
@@ -154,6 +154,20 @@ public class LongChain implements Closeable, Mutable, Reopenable {
 
     public long size() {
         return (heapPos - heapStart) / CHAIN_VALUE_SIZE;
+    }
+
+    int getParentAtRawOffset(long rawOffset) {
+        assert heapStart != 0 && rawOffset >= 0 && rawOffset + CHAIN_VALUE_SIZE <= heapPos - heapStart;
+        return Unsafe.getInt(heapStart + rawOffset + 8);
+    }
+
+    long getUsedBytes() {
+        return heapPos - heapStart;
+    }
+
+    long getValueAtRawOffset(long rawOffset) {
+        assert heapStart != 0 && rawOffset >= 0 && rawOffset + CHAIN_VALUE_SIZE <= heapPos - heapStart;
+        return Unsafe.getLong(heapStart + rawOffset);
     }
 
     private void checkCapacity() {
