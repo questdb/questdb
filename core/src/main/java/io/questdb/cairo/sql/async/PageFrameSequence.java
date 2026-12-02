@@ -493,6 +493,34 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return taskType;
     }
 
+    /**
+     * Returns the average unfiltered row count per task across up to {@code clamp(windowSize, 4, 32)}
+     * undispatched tasks starting at {@code dispatchStartTaskIndex}, or {@code 0} when no undispatched
+     * tasks remain. Owner thread only.
+     */
+    public long getUpcomingAverageFrameRowCount(int windowSize) {
+        if (dispatchStartTaskIndex >= taskCount || frameCount == 0) {
+            return 0;
+        }
+        final int maxTasks = Math.min(taskCount - dispatchStartTaskIndex, Math.min(Math.max(windowSize, 4), 32));
+        long totalRows = 0;
+        int tasksSummed = 0;
+        int framesSummed = 0;
+        for (int t = dispatchStartTaskIndex; t < dispatchStartTaskIndex + maxTasks; t++) {
+            final int startFrame = runFirstFrames.getQuick(t);
+            final int endFrame = t + 1 < taskCount ? runFirstFrames.getQuick(t + 1) : frameCount;
+            if (tasksSummed > 0 && framesSummed + (endFrame - startFrame) > 64) {
+                break;
+            }
+            for (int f = startFrame; f < endFrame; f++) {
+                totalRows += frameRowCounts.getQuick(f);
+            }
+            framesSummed += endFrame - startFrame;
+            tasksSummed++;
+        }
+        return tasksSummed > 0 ? Math.max(1, totalRows / tasksSummed) : 0;
+    }
+
     public boolean isReadyToDispatch() {
         return readyToDispatch;
     }

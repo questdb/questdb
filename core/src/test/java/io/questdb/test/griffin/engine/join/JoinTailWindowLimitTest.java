@@ -976,6 +976,79 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMidScanTailWindowDoesNotOverDispatchRampedFrames() throws Exception {
+        // High worker count (W=32) with ramped frames on a mid-scan INNER JOIN ... LIMIT -5:
+        // 1) MAX_RAMP_WORKER_DIVISOR (16) bounds total ramped frames instead of dividing by W=32.
+        // 2) Row-weighted effectiveFrameCount prevents tiny trailing empty ramped frames from
+        //    inflating AdaptiveDispatchLimit and dispatching the entire table ahead of the hit.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mid_t AS ("
+                    + "SELECT x::INT id, (x % 5)::INT k, x::INT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 100_000L) ts "
+                    + "FROM long_sequence(600_000)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE mid_w (k INT)");
+            execute("INSERT INTO mid_w VALUES (1), (2)");
+
+            final String sql = "SELECT t.id, w.k FROM mid_t t JOIN mid_w w ON t.k = w.k WHERE t.x <= 560_000 LIMIT -5";
+            final int[] expectedIds = {559_987, 559_991, 559_992, 559_996, 559_997};
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 32)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    try (RecordCursorFactory factory = engine.select(sql, ctx);
+                         RecordCursor cursor = factory.getCursor(ctx)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(expectedIds[count], cursor.getRecord().getInt(0));
+                            count++;
+                        }
+                        Assert.assertEquals(expectedIds.length, count);
+
+                        final int frameCount;
+                        final int dispatched;
+                        long dispatchedRows = 0;
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
+                            final AsyncJitFilteredRecordCursorFactory anchor = findFactory(factory, AsyncJitFilteredRecordCursorFactory.class);
+                            Assert.assertNotNull(anchor);
+                            frameCount = anchor.getFrameCount();
+                            dispatched = anchor.getDispatchedTaskCount();
+                            for (int i = 0; i < dispatched; i++) {
+                                dispatchedRows += anchor.getFrameRowCount(i);
+                            }
+                        } else {
+                            final AsyncFilteredRecordCursorFactory anchor = findFactory(factory, AsyncFilteredRecordCursorFactory.class);
+                            Assert.assertNotNull(anchor);
+                            frameCount = anchor.getFrameCount();
+                            dispatched = anchor.getDispatchedTaskCount();
+                            for (int i = 0; i < dispatched; i++) {
+                                dispatchedRows += anchor.getFrameRowCount(i);
+                            }
+                        }
+
+                        // Capped divisor (16) keeps total frames well below uncapped W=32 (~210 frames).
+                        Assert.assertTrue("expected bounded frameCount (<= 150), got " + frameCount, frameCount <= 150);
+                        // Row-weighted effectiveFrameCount prevents dispatching the entire table on the empty trailing prefix.
+                        Assert.assertTrue(
+                                "expected bounded dispatchedTaskCount (< frameCount - 30), got " + dispatched + " of " + frameCount,
+                                dispatched < frameCount - 30
+                        );
+                        Assert.assertTrue(
+                                "expected dispatchedRows < 300_000 (50% of table), got " + dispatchedRows,
+                                dispatchedRows < 300_000
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testMultiJoinChainsAndOrderByDesc() throws Exception {
         assertMemoryLeak(() -> {
             createBaseTables();

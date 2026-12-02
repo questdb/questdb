@@ -131,7 +131,13 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
 
         try {
             do {
-                cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), false);
+                cursor = frameSequence.next(
+                        dispatchLimit.get(
+                                frameSequence.getTaskCount(),
+                                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                        ),
+                        false
+                );
                 if (cursor > -1) {
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -159,7 +165,7 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
                         return true;
                     }
                     frameRowCount = 0;
-                    dispatchLimit.onFrameCollected(0);
+                    dispatchLimit.onFrameCollected(0, frameSequence.getFrameRowCount(frameIndex));
                     collectCursor(false);
                 } else if (cursor == -2) {
                     break;
@@ -295,7 +301,7 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
 
     @Override
     public void onFrameCollected(long joinedRowCount) {
-        dispatchLimit.onFrameCollected(joinedRowCount);
+        dispatchLimit.onFrameCollected(joinedRowCount, frameSequence.getFrameRowCount(frameIndex));
     }
 
     @Override

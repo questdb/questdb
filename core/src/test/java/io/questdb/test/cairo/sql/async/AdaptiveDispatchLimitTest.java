@@ -276,6 +276,93 @@ public class AdaptiveDispatchLimitTest {
     }
 
     @Test
+    public void testRowWeightedEffectiveFrameCountBoundsRampedFrames() {
+        // Tiny ramped leading frames ahead of full-size upcoming frames must not inflate rampCap,
+        // highestOneBit, known-row-count projections, or unknown-row-count zero-match ramping.
+        final int init = 16;
+        final long fullFrameRows = 250_000;
+
+        final AdaptiveDispatchLimit known = new AdaptiveDispatchLimit(init, init);
+        Assert.assertEquals(init, known.getInitialLimit());
+        known.of(10);
+
+        final AdaptiveDispatchLimit unknown = new AdaptiveDispatchLimit(init, init);
+        unknown.of(Long.MAX_VALUE);
+        unknown.expectLimitedRead();
+
+        // 50 empty tiny frames of 1_000 rows each -> 50_000 scanned rows < 250_000 upcoming rows,
+        // so effectiveFrameCount = 0 and both known and unknown stay at initialLimit = 16
+        // (whereas raw collectedFrameCount = 50 would inflate rampCap to 66).
+        for (int i = 0; i < 50; i++) {
+            known.onFrameCollected(0, 1_000);
+            unknown.onFrameCollected(0, 1_000);
+        }
+        Assert.assertEquals(init, known.get(200, fullFrameRows));
+        Assert.assertEquals(init, unknown.get(200, fullFrameRows));
+        // Without upcoming row count (0 or negative), callers fall back to raw collectedFrameCount.
+        Assert.assertEquals(init + 50, known.get(200, 0));
+        Assert.assertEquals(init + 50, known.get(200, -1));
+        Assert.assertEquals(init + 50, unknown.get(200, 0));
+
+        // 10 more empty frames of 100_000 rows each -> 1_050_000 scanned rows, effectiveFrameCount = 4.
+        // Known: needed 10 * 4 / 1 = 40, capped by rampCap = 16 + 4 = 20.
+        // Unknown: effectiveFrameCount (4) < initialLimit (16), so zero-match ramp does not trigger.
+        for (int i = 0; i < 10; i++) {
+            known.onFrameCollected(0, 100_000);
+            unknown.onFrameCollected(0, 100_000);
+        }
+        Assert.assertEquals(init + 4, known.get(200, fullFrameRows));
+        Assert.assertEquals(init, unknown.get(200, fullFrameRows));
+
+        // 12 more empty full-size frames -> 4_050_000 scanned rows, effectiveFrameCount = 16 == initialLimit.
+        // Unknown now crosses effectiveFrameCount >= initialLimit and ramps cleanly to 16 + 16 = 32.
+        for (int i = 0; i < 12; i++) {
+            known.onFrameCollected(0, fullFrameRows);
+            unknown.onFrameCollected(0, fullFrameRows);
+        }
+        Assert.assertEquals(init + 16, known.get(200, fullFrameRows));
+        Assert.assertEquals(init + 16, unknown.get(200, fullFrameRows));
+
+        // toTop() resets collectedScannedRowCount alongside collectedFrameCount.
+        known.toTop();
+        unknown.toTop();
+        Assert.assertEquals(init, known.get(200, fullFrameRows));
+        Assert.assertEquals(init, unknown.get(200, fullFrameRows));
+        // A legacy caller that does not report scanned rows (scannedRowCount = 0) falls back to raw count.
+        collect(known, 5, 0);
+        Assert.assertEquals(init + 5, known.get(200, fullFrameRows));
+
+        // Uniform frames match raw collectedFrameCount identically.
+        final AdaptiveDispatchLimit uniform = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        uniform.of(100);
+        for (int i = 1; i <= 12; i++) {
+            uniform.onFrameCollected(0, 10_000);
+            Assert.assertEquals(uniform.get(200), uniform.get(200, 10_000));
+        }
+
+        // Large leading frames ahead of small upcoming frames are capped by collectedFrameCount.
+        final AdaptiveDispatchLimit shrinking = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        shrinking.of(100);
+        shrinking.onFrameCollected(0, 1_000_000);
+        shrinking.onFrameCollected(0, 1_000_000);
+        Assert.assertEquals(INITIAL_LIMIT + 2, shrinking.get(200, 1_000));
+
+        // Wave-1 single-tail rule checks raw collectedFrameCount == 0 and never re-triggers after a tiny frame.
+        final AdaptiveDispatchLimit tail = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        tail.of(10);
+        Assert.assertEquals(INITIAL_LIMIT + 1, tail.get(INITIAL_LIMIT + 1, fullFrameRows));
+        tail.onFrameCollected(0, 100);
+        Assert.assertEquals(INITIAL_LIMIT, tail.get(INITIAL_LIMIT + 1, fullFrameRows));
+
+        // Scanned row accumulation saturates at Long.MAX_VALUE without overflowing negative.
+        final AdaptiveDispatchLimit saturated = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        saturated.of(100);
+        saturated.onFrameCollected(0, Long.MAX_VALUE / 2 + 10);
+        saturated.onFrameCollected(0, Long.MAX_VALUE / 2 + 10);
+        Assert.assertEquals(INITIAL_LIMIT + 2, saturated.get(200, 1_000));
+    }
+
+    @Test
     public void testSingleTailTaskDispatchesInFirstWave() {
         // F = initialLimit + 1 <= workerCount + 1 absorbs the single stranded tail task on Wave 1
         final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);

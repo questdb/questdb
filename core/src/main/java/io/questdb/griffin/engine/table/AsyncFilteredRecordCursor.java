@@ -431,10 +431,22 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                             frameRowCount = 0;
                             break;
                         }
-                        cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), countOnly);
+                        cursor = frameSequence.next(
+                                dispatchLimit.get(
+                                        frameSequence.getTaskCount(),
+                                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                                ),
+                                countOnly
+                        );
                     }
                 } else {
-                    cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), countOnly);
+                    cursor = frameSequence.next(
+                            dispatchLimit.get(
+                                    frameSequence.getTaskCount(),
+                                    frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                            ),
+                            countOnly
+                    );
                 }
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
@@ -461,17 +473,18 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                     }
                     frameIndex = task.getFrameIndex();
                     frameRowIndex = 0;
+                    final long scannedFrameRows = frameSequence.getFrameRowCount(frameIndex);
                     if (!frameSequence.isReadyToDispatch()) {
-                        localScannedRows += frameSequence.getFrameRowCount(frameIndex);
+                        localScannedRows += scannedFrameRows;
                     }
                     if (frameRowCount > 0 && frameSequence.isActive()) {
-                        dispatchLimit.onFrameCollected(frameRowCount);
+                        dispatchLimit.onFrameCollected(frameRowCount, scannedFrameRows);
                         record.init(task.getFrameMemory());
                         break;
                     } else {
                         // Force reset frame size if frameSequence was canceled or failed.
                         frameRowCount = 0;
-                        dispatchLimit.onFrameCollected(0);
+                        dispatchLimit.onFrameCollected(0, scannedFrameRows);
                         collectCursor(false);
                     }
                 } else if (cursor == -2) {
@@ -520,7 +533,12 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     }
 
     int getDispatchLimit() {
-        return dispatchLimit.get();
+        return frameSequence != null
+                ? dispatchLimit.get(
+                        AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                )
+                : dispatchLimit.get();
     }
 
     void of(PageFrameSequence<?> frameSequence, long rowsRemaining) {

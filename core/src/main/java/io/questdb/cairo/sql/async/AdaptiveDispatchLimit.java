@@ -52,14 +52,20 @@ import io.questdb.cairo.sql.RecordCursor;
  * frames of the initial limit held no row at all, ramping smoothly to full queue depth on
  * zero-match scans while bounding over-dispatch when a hit arrives after sparse leading frames.</li>
  * </ul>
+ * When callers report unfiltered scanned row counts via {@link #onFrameCollected(long, long)} and
+ * pass the average upcoming task size to {@link #get(int, long)}, the growth terms normalize
+ * {@code collectedFrameCount} down to {@code min(collectedFrameCount, collectedScannedRowCount / upcomingFrameRowCount)}
+ * so tiny ramped frames or small active tail partitions cannot inflate dispatch limits ahead of
+ * much larger upcoming frames.
+ * <p>
  * A read that nobody announced as limited keeps the limit unbounded, as does a reader that
  * announces that it reads every row.
  * <p>
  * The owner thread alone calls the methods of this class.
  */
 public final class AdaptiveDispatchLimit {
+    public static final int UNKNOWN_TASK_COUNT = 0;
     private static final long NO_ROW_COUNT = -1;
-    private static final int UNKNOWN_TASK_COUNT = 0;
     private final int initialLimit;
     private final int workerCount;
     // Rows that the reader announced to read from the start of the read, NO_ROW_COUNT when it did not.
@@ -68,6 +74,8 @@ public final class AdaptiveDispatchLimit {
     private int collectedFrameCount;
     // Rows of the collected frames that the reader reads.
     private long collectedRowCount;
+    // Unfiltered rows scanned across collected frames, 0 when callers do not report them.
+    private long collectedScannedRowCount;
     private boolean isLimitedRead;
     // The LIMIT of the cursor itself, Long.MAX_VALUE when it has none.
     private long limitRowCount = Long.MAX_VALUE;
@@ -90,10 +98,14 @@ public final class AdaptiveDispatchLimit {
     }
 
     public int get() {
-        return get(UNKNOWN_TASK_COUNT);
+        return get(UNKNOWN_TASK_COUNT, 0);
     }
 
     public int get(int taskCount) {
+        return get(taskCount, 0);
+    }
+
+    public int get(int taskCount, long upcomingFrameRowCount) {
         if (!isLimitedRead) {
             return Integer.MAX_VALUE;
         }
@@ -109,21 +121,27 @@ public final class AdaptiveDispatchLimit {
             }
             expectedRowCount = Math.min(expectedRowCount, announcedRowCount);
         }
-        final long rampCap = (long) initialLimit + collectedFrameCount;
-        long limit = Math.max(initialLimit, Integer.highestOneBit(collectedFrameCount));
+        // Normalize collected frames by upcoming task size when callers report scanned rows so
+        // tiny ramped frames or small active tail partitions cannot inflate rampCap or yield
+        // projections ahead of much larger upcoming frames.
+        final int effectiveFrameCount = upcomingFrameRowCount > 0 && collectedScannedRowCount > 0
+                ? (int) Math.min(collectedFrameCount, collectedScannedRowCount / upcomingFrameRowCount)
+                : collectedFrameCount;
+        final long rampCap = (long) initialLimit + effectiveFrameCount;
+        long limit = Math.max(initialLimit, Integer.highestOneBit(effectiveFrameCount));
         if (expectedRowCount == Long.MAX_VALUE) {
-            if (collectedRowCount == 0 && collectedFrameCount >= initialLimit) {
+            if (collectedRowCount == 0 && effectiveFrameCount >= initialLimit) {
                 limit = Math.max(limit, rampCap);
             }
-        } else if (collectedFrameCount > 0) {
+        } else if (effectiveFrameCount > 0) {
             final long neededRowCount = Math.max(expectedRowCount - collectedRowCount, 1);
             final long foundRowCount = Math.max(collectedRowCount, 1);
             // The frames that the needed rows take at the yield of the collected frames, rounded up,
             // bounded by rampCap so sparse or empty leading frames ramp smoothly rather than
             // saturating the reduce queue in a single step.
-            final long frameCount = neededRowCount > (Long.MAX_VALUE - foundRowCount) / collectedFrameCount
+            final long frameCount = neededRowCount > (Long.MAX_VALUE - foundRowCount) / effectiveFrameCount
                     ? Long.MAX_VALUE
-                    : (neededRowCount * collectedFrameCount + foundRowCount - 1) / foundRowCount;
+                    : (neededRowCount * effectiveFrameCount + foundRowCount - 1) / foundRowCount;
             limit = Math.max(limit, Math.min(frameCount, rampCap));
         }
         // When a single tail task sits beyond the initial window and fits alongside the workers
@@ -138,6 +156,10 @@ public final class AdaptiveDispatchLimit {
             limit = Math.max(limit, taskCount);
         }
         return (int) Math.min(limit, Integer.MAX_VALUE);
+    }
+
+    public int getInitialLimit() {
+        return initialLimit;
     }
 
     /**
@@ -166,8 +188,24 @@ public final class AdaptiveDispatchLimit {
      *                 a frame of a cancelled sequence
      */
     public void onFrameCollected(long rowCount) {
+        onFrameCollected(rowCount, 0);
+    }
+
+    /**
+     * Accounts for a collected frame along with its unfiltered scanned row count.
+     *
+     * @param rowCount        the rows of the frame that the reader reads, zero for an empty frame
+     *                        and for a frame of a cancelled sequence
+     * @param scannedRowCount unfiltered rows scanned in the frame, or {@code 0} when unavailable
+     */
+    public void onFrameCollected(long rowCount, long scannedRowCount) {
         collectedFrameCount++;
         collectedRowCount += rowCount;
+        if (scannedRowCount > 0) {
+            collectedScannedRowCount = scannedRowCount > Long.MAX_VALUE - collectedScannedRowCount
+                    ? Long.MAX_VALUE
+                    : collectedScannedRowCount + scannedRowCount;
+        }
     }
 
     /**
@@ -198,6 +236,7 @@ public final class AdaptiveDispatchLimit {
         announcedRowCount = NO_ROW_COUNT;
         collectedFrameCount = 0;
         collectedRowCount = 0;
+        collectedScannedRowCount = 0;
     }
 
     /**

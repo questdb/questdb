@@ -709,10 +709,12 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     // The rows that the next native frame may hold: its regular size, and while frames ramp up, the
-    // rows of the frames before it divided by the workers, but no fewer than the first frame holds.
+    // rows of the frames before it divided by min(workers, MAX_RAMP_WORKER_DIVISOR), but no fewer
+    // than the first frame holds.
     private long getNativeFrameRowLimit() {
         if (rampFirstFrameRowCount > 0) {
-            final long rampRowLimit = Math.max(rampFirstFrameRowCount, rampRowCount / Math.max(sharedQueryWorkerCount, 1));
+            final int rampDivisor = Math.min(Math.max(sharedQueryWorkerCount, 1), NativeFrameBoundaries.MAX_RAMP_WORKER_DIVISOR);
+            final long rampRowLimit = Math.max(rampFirstFrameRowCount, rampRowCount / rampDivisor);
             return Math.min(reenterPageFrameRowLimit, rampRowLimit);
         }
         return reenterPageFrameRowLimit;

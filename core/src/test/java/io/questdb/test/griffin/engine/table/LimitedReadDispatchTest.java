@@ -319,6 +319,92 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRampedFramesDoNotInflateDispatchLimit() throws Exception {
+        // High worker count (W=32) with ramped frames on a mid-scan RIGHT JOIN ... LIMIT 5:
+        // 1) MAX_RAMP_WORKER_DIVISOR (16) bounds the ramped frame count instead of dividing by W=32.
+        // 2) Row-weighted effectiveFrameCount keeps AdaptiveDispatchLimit from inflating on tiny
+        //    leading empty ramped frames ahead of full-size 10_000-row frames, preventing full-table
+        //    over-dispatch into the 128-slot reduce queue.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ramped_t AS ("
+                    + "SELECT x::INT id, (x % 5)::INT k, x::INT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 100_000L) ts "
+                    + "FROM long_sequence(600_000)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE ramped_w (k INT)");
+            execute("INSERT INTO ramped_w VALUES (1), (2), (7)");
+
+            final String sql = "SELECT t.id, w.k FROM ramped_t t RIGHT JOIN ramped_w w ON t.k = w.k WHERE t.x > 40_000 LIMIT 5";
+            final int[] expectedIds = {40_001, 40_002, 40_006, 40_007, 40_011};
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 32)) {
+                ctx.with(
+                        configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                        bindVariableService,
+                        null,
+                        -1,
+                        null
+                );
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    try (RecordCursorFactory factory = select(sql, ctx)) {
+                        final RecordCursorFactory filter = findAsyncFilterInPlan(factory, ctx);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            int count = 0;
+                            while (cursor.hasNext()) {
+                                Assert.assertEquals(expectedIds[count], cursor.getRecord().getInt(0));
+                                count++;
+                            }
+                            Assert.assertEquals(expectedIds.length, count);
+
+                            final int frameCount;
+                            final int dispatched;
+                            final int dispatchLimit;
+                            long dispatchedRows = 0;
+                            if (filter instanceof AsyncJitFilteredRecordCursorFactory jit) {
+                                frameCount = jit.getFrameCount();
+                                dispatched = jit.getDispatchedTaskCount();
+                                dispatchLimit = jit.getDispatchLimit();
+                                for (int i = 0; i < dispatched; i++) {
+                                    dispatchedRows += jit.getFrameRowCount(i);
+                                }
+                            } else {
+                                final AsyncFilteredRecordCursorFactory java = (AsyncFilteredRecordCursorFactory) filter;
+                                frameCount = java.getFrameCount();
+                                dispatched = java.getDispatchedTaskCount();
+                                dispatchLimit = java.getDispatchLimit();
+                                for (int i = 0; i < dispatched; i++) {
+                                    dispatchedRows += java.getFrameRowCount(i);
+                                }
+                            }
+
+                            // Capped divisor (16) keeps total frames well below uncapped W=32 (~210 frames).
+                            Assert.assertTrue("expected bounded frameCount (<= 150), got " + frameCount, frameCount <= 150);
+                            // Row-weighted effectiveFrameCount prevents saturating QCAP (128) or dispatching the whole table.
+                            Assert.assertTrue(
+                                    "expected bounded dispatchedTaskCount (< frameCount - 30), got " + dispatched + " of " + frameCount,
+                                    dispatched < frameCount - 30
+                            );
+                            Assert.assertTrue(
+                                    "expected dispatchedRows < 300_000 (50% of table), got " + dispatchedRows,
+                                    dispatchedRows < 300_000
+                            );
+                            Assert.assertTrue(
+                                    "expected bounded dispatchLimit (<= 24), got " + dispatchLimit,
+                                    dispatchLimit <= 24
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testReadOfEveryRowIsUnlimited() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -660,6 +746,23 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             }
         }
         throw new AssertionError("no parallel cursor under " + factory.getClass().getName());
+    }
+
+    private static RecordCursorFactory findAsyncFilterInPlan(RecordCursorFactory factory, SqlExecutionContext ctx) {
+        final RecordCursorFactory[] found = new RecordCursorFactory[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof AsyncJitFilteredRecordCursorFactory || p instanceof AsyncFilteredRecordCursorFactory) {
+                    Assert.assertNull("one parallel filter", found[0]);
+                    found[0] = (RecordCursorFactory) p;
+                }
+                return super.child(p);
+            }
+        };
+        sink.of(factory, ctx);
+        Assert.assertNotNull("no parallel filter under " + factory.getClass().getName(), found[0]);
+        return found[0];
     }
 
     // the dispatch limit of the negative LIMIT cursor of the filter under UNNEST

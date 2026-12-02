@@ -249,6 +249,44 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRampUpCapsWorkerDivisorAtHighWorkerCount() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000) ts FROM long_sequence(200_000))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            try (
+                    SqlExecutionContextImpl ctx4 = TestUtils.createSqlExecutionCtx(engine, 4);
+                    SqlExecutionContextImpl ctx16 = TestUtils.createSqlExecutionCtx(engine, 16);
+                    SqlExecutionContextImpl ctx32 = TestUtils.createSqlExecutionCtx(engine, 32);
+                    SqlExecutionContextImpl ctx64 = TestUtils.createSqlExecutionCtx(engine, 64);
+                    RecordCursorFactory factory4 = engine.select("SELECT * FROM t", ctx4);
+                    RecordCursorFactory factory16 = engine.select("SELECT * FROM t", ctx16);
+                    RecordCursorFactory factory32 = engine.select("SELECT * FROM t", ctx32);
+                    RecordCursorFactory factory64 = engine.select("SELECT * FROM t", ctx64)
+            ) {
+                for (int order : new int[]{PartitionFrameCursorFactory.ORDER_ASC, PartitionFrameCursorFactory.ORDER_DESC}) {
+                    final String frames4 = framesOf(factory4, ctx4, order, 100);
+                    final String frames16 = framesOf(factory16, ctx16, order, 100);
+                    final String frames32 = framesOf(factory32, ctx32, order, 100);
+                    final String frames64 = framesOf(factory64, ctx64, order, 100);
+
+                    // Worker counts above MAX_RAMP_WORKER_DIVISOR (16) keep the exact same ramped frame sequence as W=16.
+                    Assert.assertEquals("W=32 should match W=16 for order=" + order, frames16, frames32);
+                    Assert.assertEquals("W=64 should match W=16 for order=" + order, frames16, frames64);
+
+                    final int count4 = frames4.split(" ").length;
+                    final int count16 = frames16.split(" ").length;
+                    // W <= 16 still scales with worker count (W=4 ramps faster than W=16),
+                    // while W=64 stays capped well below uncapped rampRowCount / 64 (~300+ frames).
+                    Assert.assertTrue("expected W=4 (" + count4 + ") < W=16 (" + count16 + ")", count4 < count16);
+                    Assert.assertTrue("expected W=64 frame count bounded (< 115), got " + count16, count16 < 115);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRampUpCountsRowsOfDeltaWindowsWithLateRows() throws Exception {
         setPageFrameRows(20);
         assertMemoryLeak(() -> {
@@ -423,6 +461,20 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
         return sink.toString();
     }
 
+    private static String framesOf(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            int order,
+            int firstFrameRowCount
+    ) throws Exception {
+        try (PageFrameCursor cursor = factory.getPageFrameCursor(context, order)) {
+            if (firstFrameRowCount > 0) {
+                cursor.rampUpFrameSizes(firstFrameRowCount);
+            }
+            return frames(cursor);
+        }
+    }
+
     // a table scan of all columns, which shares its frames among one worker, as the test execution context does
     private static TablePageFrameCursor newPageFrameCursor(TableReader reader, int order) {
         final IntList columnIndexes = new IntList();
@@ -493,12 +545,7 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
             int firstFrameRowCount,
             String expected
     ) throws Exception {
-        try (PageFrameCursor cursor = factory.getPageFrameCursor(context, order)) {
-            if (firstFrameRowCount > 0) {
-                cursor.rampUpFrameSizes(firstFrameRowCount);
-            }
-            Assert.assertEquals(expected, frames(cursor));
-        }
+        Assert.assertEquals(expected, framesOf(factory, context, order, firstFrameRowCount));
     }
 
     // Hands out every partition of a table in scan order as one frame over all its rows, and partition

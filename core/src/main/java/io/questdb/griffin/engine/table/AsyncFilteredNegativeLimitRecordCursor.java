@@ -275,7 +275,15 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(fanOut != null ? fanOutDispatchLimit.get(frameSequence.getTaskCount()) : dispatchLimit, false);
+                final long cursor = frameSequence.next(
+                        fanOut != null
+                                ? fanOutDispatchLimit.get(
+                                        frameSequence.getTaskCount(),
+                                        frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
+                                )
+                                : dispatchLimit,
+                        false
+                );
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     // the frames that the cursor drains once it reached the LIMIT are not part of the read
@@ -329,7 +337,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                         }
                     }
                     if (fanOut != null && isReading) {
-                        fanOutDispatchLimit.onFrameCollected(fanOutRowCount - fanOutRowCountBefore);
+                        fanOutDispatchLimit.onFrameCollected(
+                                fanOutRowCount - fanOutRowCountBefore,
+                                frameSequence.getFrameRowCount(frameIndex)
+                        );
                     }
 
                     frameSequence.collect(cursor, false);
@@ -367,7 +378,15 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
 
     // the tasks in flight that the cursor asks for when it fetches its next frame
     int getDispatchLimit() {
-        return fanOut != null ? fanOutDispatchLimit.get() : dispatchLimit;
+        if (fanOut == null) {
+            return dispatchLimit;
+        }
+        return frameSequence != null
+                ? fanOutDispatchLimit.get(
+                        AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                        frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
+                )
+                : fanOutDispatchLimit.get();
     }
 
     void of(

@@ -431,7 +431,13 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         prepareForDispatchConditionally();
         try {
             do {
-                cursor = frameSequence.next(dispatchLimit.get(frameSequence.getTaskCount()), isCountOnly);
+                cursor = frameSequence.next(
+                        dispatchLimit.get(
+                                frameSequence.getTaskCount(),
+                                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                        ),
+                        isCountOnly
+                );
                 if (cursor > -1) {
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -451,8 +457,9 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     frameRowCount = task.getFilteredRowCount();
                     rowPosition = 0;
                     offsetPosition = 0;
+                    final long scannedFrameRows = frameSequence.getFrameRowCount(frameIndex);
                     if (frameRowCount > 0 && frameSequence.isActive()) {
-                        dispatchLimit.onFrameCollected(frameRowCount * offsetCount);
+                        dispatchLimit.onFrameCollected(frameRowCount * offsetCount, scannedFrameRows);
                         if (!isCountOnly) {
                             final PageFrameMemory frameMemory = task.getFrameMemory();
                             masterRecord.init(frameMemory);
@@ -469,7 +476,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     } else {
                         // Force reset the frame size if the frame sequence was cancelled or failed.
                         frameRowCount = 0;
-                        dispatchLimit.onFrameCollected(0);
+                        dispatchLimit.onFrameCollected(0, scannedFrameRows);
                         collectCursor(false);
                     }
                 } else if (cursor == -2) {
@@ -537,7 +544,12 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     }
 
     int getDispatchLimit() {
-        return dispatchLimit.get();
+        return frameSequence != null
+                ? dispatchLimit.get(
+                        AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                )
+                : dispatchLimit.get();
     }
 
     void of(PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
