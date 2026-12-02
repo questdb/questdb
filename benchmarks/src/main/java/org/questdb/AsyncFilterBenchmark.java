@@ -78,11 +78,16 @@ public class AsyncFilterBenchmark {
     public boolean isJit;
     // legacy runs the reducers on worker threads; fiber runs them on the fibers of a fiber host pool, as the server
     // does by default.
-    @Param({"legacy"})
+    @Param({"legacy", "fiber"})
     public String poolMode;
     @Param({"10_000_000"})
     public String rowCount;
-    @Param({"4"})
+    // At least four times the threshold in workers selects AdaptiveWorkStealingStrategy, which holds the owner back
+    // from published tasks while enough of them are in flight: 8 workers at a threshold of 2 run it as 64 workers do
+    // at the default of 16, and the default with 8 workers runs AlwaysWorkStealingStrategy.
+    @Param({"2", "16"})
+    public int stealingThreshold;
+    @Param({"8"})
     public int workers;
     @Param({"rows", "limit", "negative_limit"})
     public String workload;
@@ -130,6 +135,11 @@ public class AsyncFilterBenchmark {
                 @Override
                 public int getSqlParallelFilterDispatchLimit() {
                     return workers;
+                }
+
+                @Override
+                public int getSqlParallelWorkStealingThreshold() {
+                    return stealingThreshold;
                 }
 
                 @Override
