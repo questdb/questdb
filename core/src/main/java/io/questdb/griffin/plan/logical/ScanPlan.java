@@ -27,6 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableRowCountProbe;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -77,6 +78,7 @@ public final class ScanPlan extends LogicalPlan {
     private boolean isRewound;
     private boolean isTimestampDropped;
     private boolean isUpdate;
+    private boolean isViewReadOverridden;
     private WindowJoinStep joinIntervalStep;
     private FunctionExpression keyPattern;
     private CursorExpression keySubquery;
@@ -93,6 +95,7 @@ public final class ScanPlan extends LogicalPlan {
     private RowOrder rowOrder = RowOrder.REQUIRED;
     private SortDirection scanDirection = SortDirection.ASCENDING;
     private TableToken tableToken;
+    private ViewDefinition viewDefinition;
     private String viewName;
     private int viewPosition = -1;
     private FunctionExpression within;
@@ -115,8 +118,10 @@ public final class ScanPlan extends LogicalPlan {
         nativeTimestampColumnId = -1;
         nativeTimestampType = ColumnType.UNDEFINED;
         tableToken = null;
+        viewDefinition = null;
         viewName = null;
         viewPosition = -1;
+        isViewReadOverridden = false;
         isExpiringRead = false;
         isUpdate = false;
         isSequencedUpdate = false;
@@ -443,6 +448,14 @@ public final class ScanPlan extends LogicalPlan {
         return tableToken;
     }
 
+    /**
+     * The definition of the view the scan reads its table through, as the parser expanded it, or null for a scan that
+     * reads its table directly.
+     */
+    public ViewDefinition getViewDefinition() {
+        return viewDefinition;
+    }
+
     public String getViewName() {
         return viewName;
     }
@@ -582,6 +595,14 @@ public final class ScanPlan extends LogicalPlan {
      */
     public boolean isUpdate() {
         return isUpdate;
+    }
+
+    /**
+     * Whether the statement sets an OVERRIDABLE variable of the view the scan reads its table through, or of a view it
+     * reads, see {@link #setView}.
+     */
+    public boolean isViewReadOverridden() {
+        return isViewReadOverridden;
     }
 
     /**
@@ -754,9 +775,17 @@ public final class ScanPlan extends LogicalPlan {
         this.isTimestampDropped = isTimestampDropped;
     }
 
-    public void setView(String viewName, int viewPosition) {
+    /**
+     * Records the view the scan reads its table through: its name and position in the statement, the definition the
+     * parser expanded it from, and whether the statement sets an OVERRIDABLE variable of the view or of a view it
+     * reads, which the view lends only the columns its own plan reads, see
+     * {@link io.questdb.griffin.SqlExecutionContext.TableFunctionView#isReadOverridden()}.
+     */
+    public void setView(String viewName, int viewPosition, ViewDefinition viewDefinition, boolean isViewReadOverridden) {
         this.viewName = viewName;
         this.viewPosition = viewPosition;
+        this.viewDefinition = viewDefinition;
+        this.isViewReadOverridden = isViewReadOverridden;
     }
 
     public void setWithin(FunctionExpression within) {
@@ -801,6 +830,7 @@ public final class ScanPlan extends LogicalPlan {
         visitor.fact("isExpiringRead", isExpiringRead);
         visitor.fact("viewName", viewName);
         visitor.fact("viewPosition", viewPosition);
+        visitor.fact("isViewReadOverridden", isViewReadOverridden);
     }
 
     @Override

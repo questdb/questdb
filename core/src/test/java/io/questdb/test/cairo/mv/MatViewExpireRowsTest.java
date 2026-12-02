@@ -79,6 +79,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -4477,6 +4478,24 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testViewDefinitionCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
+        // A policy change that lands after the compile, while CREATE VIEW records the view, makes CREATE VIEW compile
+        // the SELECT once more for the definition the view keeps, under the policy in force: that compile reads mv
+        // again, and the view reads what the policy keeps.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            final int onceReaderBorrows = createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false);
+            final int againReaderBorrows = createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true);
+            Assert.assertTrue(againReaderBorrows + " readers of mv borrowed against " + onceReaderBorrows, againReaderBorrows > onceReaderBorrows);
+            drainWalAndViewQueues();
+            final LowerCaseCharSequenceHashSet columns = engine.getViewGraph().getViewDefinition(engine.verifyTableName("v1")).getDependencies().get("mv");
+            assertEquals(2, columns.size());
+            Assert.assertTrue(columns.contains("k") && columns.contains("v"));
+            assertQuery("SELECT k, v FROM v1 ORDER BY k").noLeakCheck().returns("k\tv\nB\t9.0\n");
+        });
+    }
+
+    @Test
     public void testViewExecutionModelRecordsCreateViewDependencies() throws Exception {
         // A view definition stored outside CREATE VIEW - the dependent-view refresh after a policy change,
         // and Enterprise's in-place replacement of a system view - must grant the view the authority CREATE
@@ -4575,6 +4594,45 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 future.await();
             }
         }
+    }
+
+    // Runs a CREATE VIEW and returns how many readers of mv it borrowed. With isPolicyChanged, the view's creation
+    // publishes a row-expiry policy change as the statement records the view, after it compiled the view's query, as a
+    // concurrent SET EXPIRE on another view does.
+    private static int createViewReadingMv(String ddl, boolean isPolicyChanged) throws Exception {
+        final AtomicInteger readerBorrows = new AtomicInteger();
+        final AtomicBoolean isPublished = new AtomicBoolean(!isPolicyChanged);
+        final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+            @Override
+            public void authorizeViewCreate() {
+                if (isPublished.compareAndSet(false, true)) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+            }
+        };
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public TableReader getReader(TableToken tableToken, long version) {
+                onBorrow(tableToken);
+                return super.getReader(tableToken, version);
+            }
+
+            @Override
+            public TableReader getReader(TableToken tableToken) {
+                onBorrow(tableToken);
+                return super.getReader(tableToken);
+            }
+
+            private void onBorrow(TableToken tableToken) {
+                if (tableToken.getTableName().equals("mv")) {
+                    readerBorrows.incrementAndGet();
+                }
+            }
+        }.with(securityContext)) {
+            execute(ddl, context);
+        }
+        Assert.assertTrue(isPublished.get());
+        return readerBorrows.get();
     }
 
     // Runs a CREATE MATERIALIZED VIEW and returns how many base table readers it borrowed while compiling the

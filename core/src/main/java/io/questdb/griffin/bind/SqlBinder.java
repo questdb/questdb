@@ -115,6 +115,7 @@ public final class SqlBinder implements Mutable {
     private final IntHashSet tmpIds;
     private final IntList tmpOutputColumns;
     private final UpdateBinder updateBinder;
+    private final WildcardReads wildcardReads = new WildcardReads();
     private final WindowBinder windowBinder;
     private int consumedSubqueryDepth;
     private int modelDepth;
@@ -208,6 +209,14 @@ public final class SqlBinder implements Mutable {
         return ctx.functionBinder.bindClassifyingRoot(expression, scope, null, executionContext);
     }
 
+    /**
+     * Marks on the plan's tables the ones the bound statement reads every column of, whatever columns they have, see
+     * {@link WildcardReads}. Reads the bound plan, before any pass prunes its columns.
+     */
+    public void markWildcardReads(LogicalPlan root) {
+        wildcardReads.mark(root, ctx.wildcardColumnIds, ctx.planTables);
+    }
+
     public void setBareNoArgCallSink(@Nullable ObjList<String> names, @Nullable IntList positions) {
         ctx.bareNoArgCallNames = names;
         ctx.bareNoArgCallPositions = positions;
@@ -254,6 +263,15 @@ public final class SqlBinder implements Mutable {
      */
     public CallBinder getCallBinder() {
         return ctx.functionBinder;
+    }
+
+    /**
+     * The objects the bound statement names besides the tables it binds: the views it expands, the objects its
+     * table-name functions and SHOW statements name, and a name in a FROM clause that a function rather than a table
+     * answers. A view records them as dependencies with no columns.
+     */
+    public ObjList<String> getNamedObjects() {
+        return ctx.namedObjects;
     }
 
     public IntList getOutputColumnPositions(LogicalPlan root) {
@@ -417,6 +435,7 @@ public final class SqlBinder implements Mutable {
         for (int i = 0, n = scope.cursorSources.size(); i < n; i++) {
             final CharSequence name = uniqueCursorName(scope.cursorNames.getQuick(i), join.getOutput());
             scope.cursorNames.setQuick(i, name);
+            ctx.addTableNameFunctionObject(scope.cursorSources.getQuick(i));
             final FunctionSourcePlan record = ctx.functionSources.bindRecord(scope.cursorSources.getQuick(i), name, executionContext);
             final CharacterStoreEntry entry = ctx.characterStore.newEntry();
             entry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put(i + 1);
@@ -471,6 +490,7 @@ public final class SqlBinder implements Mutable {
     }
 
     private LogicalPlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
+        ctx.addTableNameFunctionObject(expression);
         return ctx.functionSources.bind(expression, executionContext);
     }
 
@@ -483,6 +503,7 @@ public final class SqlBinder implements Mutable {
                 : functionParser.getFunctionResolver().enterExecutionRequirementPosition(originatingView.position);
         if (originatingView != null) {
             ctx.viewTextDepth++;
+            ctx.namedObjects.add(Chars.toString(GenericLexer.unquote(originatingView.token)));
         }
         final ExpressionNode view = model.getViewNameExpr();
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
@@ -673,7 +694,7 @@ public final class SqlBinder implements Mutable {
                 for (int k = 0, count = output.getColumnCount(); k < count; k++) {
                     final int index = horizon != null ? TemporalJoinBinder.horizonWildcardIndex(horizon, k) : k;
                     if (isWildcardColumn(expression, output, index, sourceAlias(source))) {
-                        ctx.addProjection(project, output, index, output.getColumnName(index), expression.position, true);
+                        ctx.addWildcardProjection(project, output, index, expression.position);
                         if (isHorizonJoin && index == output.getTimestampIndex()) {
                             bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(project.getExpressions().size() - 1);
                         }
@@ -818,6 +839,10 @@ public final class SqlBinder implements Mutable {
         if (model.getShowKind() == -1) {
             return null;
         }
+        final ExpressionNode object = model.getTableNameExpr();
+        if (object != null && object.type == ExpressionNode.LITERAL) {
+            ctx.namedObjects.add(Chars.toString(GenericLexer.unquote(object.token)));
+        }
         return ctx.functionSources.bindShow(model, executionContext, parserCallback);
     }
 
@@ -847,6 +872,8 @@ public final class SqlBinder implements Mutable {
                 // zero-argument catalogue function. Keep the parser AST unchanged.
                 final ExpressionNode call = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, name,
                         tableName.precedence, tableName.position);
+                // the name stays a dependency of a view: a table that takes it later replaces the function
+                ctx.namedObjects.add(Chars.toString(name));
                 final LogicalPlan functionSource;
                 try {
                     functionSource = bindFunctionSource(call, executionContext);
@@ -866,6 +893,9 @@ public final class SqlBinder implements Mutable {
             assert !token.isView();
             final MetadataCache.ExpiryPolicyInfo expiryPolicy = expiryReadBinder.policyOf(token, tableName.position, executionContext);
             final PlanTable table = ctx.planTables.acquire(token, tableName.position, executionContext);
+            if (ctx.valueSubqueryDepth == 0) {
+                table.markReadByPlan();
+            }
             final String expiryPredicate = expiryPolicy == null ? null : expiryReadBinder.predicateAt(expiryPolicy, table.getMetadataVersion());
             if (expiryPredicate != null && ExpiryReadBinder.isQueryPolicy(expiryPredicate)) {
                 return bindTimestamp(expiryReadBinder.bindQueryRead(table.getTableToken(), expiryPolicy, source.getViewNameExpr(), tableName.position, executionContext), source);
@@ -1380,7 +1410,10 @@ public final class SqlBinder implements Mutable {
         scan.setHints(scanHints(source));
         final ExpressionNode view = source.getViewNameExpr();
         if (view != null) {
-            scan.setView(Chars.toString(view.token), view.position);
+            // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
+            final SqlExecutionContext.TableFunctionView expanded = view.tableFunctionView;
+            assert expanded != null;
+            scan.setView(Chars.toString(view.token), view.position, expanded.definition(), expanded.isReadOverridden());
         }
         return scan;
     }

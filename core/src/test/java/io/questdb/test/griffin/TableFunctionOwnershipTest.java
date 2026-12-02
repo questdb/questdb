@@ -655,22 +655,19 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPivotInSubQueryReplayedForViewMetadataClosesTableFunctionFactoryOnce() throws Exception {
+    public void testPivotInSubQueryOfViewClosesTableFunctionFactoryOnce() throws Exception {
         assertMemoryLeak(() -> {
             createParquetFile();
 
             final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
             try {
                 TableFunctionTestUtils.register(engine, FUNCTION_NAME, SqlExecutionRequirements.NONE, factories);
-                // The window function makes CREATE VIEW compile the SELECT once more, as a query of its own, for the
-                // metadata of the view. Both compiles optimise the IN sub-query, which opens its table function. The
-                // first one runs the sub-query, whose plan takes the factory over. The second one takes the IN values
-                // from the first, and so generates no plan of the sub-query: the sweep that follows the generation of
-                // the plan of the SELECT closes the factory.
+                // CREATE VIEW compiles the SELECT once, as a query of its own, whose metadata the view records. Binding
+                // the IN sub-query opens its table function, and runs the sub-query, whose plan takes the factory over.
                 final String viewSql = "SELECT k, sum(a) OVER () s FROM (SELECT * FROM src PIVOT (sum(v) FOR g IN (" + PIVOT_IN_ONE_VALUE + ") GROUP BY k))";
                 execute("CREATE VIEW v AS (" + viewSql + ")");
-                assertEquals(2, factories.size());
-                assertEachClosedOnce(factories, 2);
+                assertEquals(1, factories.size());
+                assertEachClosedOnce(factories, 1);
 
                 assertQuery("SELECT * FROM v ORDER BY k")
                         .noLeakCheck()
@@ -681,7 +678,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                                 2\t60.0
                                 3\t60.0
                                 """);
-                assertEachClosedOnce(factories, 3);
+                assertEachClosedOnce(factories, 2);
 
                 // the next compile borrows a pooled compiler, and must not close a factory a second time
                 final int factoryCount = factories.size();
@@ -753,9 +750,8 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             execute("CREATE VIEW v_ok AS (SELECT x FROM long_sequence(1))");
             drainWalAndViewQueues();
 
-            // The statement closes the factory of its second compile, which throws, before it generates
-            // the model of the first compile, so it closes the factory of that one too, which throws the
-            // same failure. The statement fails with it, and leaves no view behind.
+            // The statement compiles the SELECT once, and closes the plan it generated, whose close of the
+            // factory throws. The statement fails with the failure, and leaves no view behind.
             final String viewSql = "SELECT t.x, p.n FROM long_sequence(2) t CROSS JOIN (SELECT count() n FROM " + FAILING_FUNCTION_NAME + "()) p";
             for (String statement : new String[]{"CREATE VIEW v", "ALTER VIEW v_ok"}) {
                 try {
@@ -766,7 +762,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                     assertEquals(statement, 0, e.getSuppressed().length);
                 }
             }
-            assertEquals(4, fixture.failingFactories.size());
+            assertEquals(2, fixture.failingFactories.size());
             assertEachClosedOnce(fixture);
             assertNull(engine.getTableTokenIfExists("v"));
             assertQuery("SELECT * FROM v_ok")
@@ -789,20 +785,20 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
             TableFunctionTestUtils.register(engine, FUNCTION_NAME, SqlExecutionRequirements.NONE, factories);
             try {
-                // CREATE VIEW and ALTER VIEW compile a SELECT that joins a sub-query without a key again,
-                // with the sub-query kept whole, and never generate the model of that compile, so they
-                // close the factory it opened. The plan of the first compile closes the other factory.
+                // CREATE VIEW and ALTER VIEW compile the SELECT once: no read of the view keeps the sub-query
+                // the SELECT joins without a key whole, so nothing compiles it again. The plan closes the
+                // factory binding opened.
                 final String viewSql = "SELECT t.x, p.n FROM long_sequence(2) t CROSS JOIN (SELECT count() n, max(permission) mp FROM " + FUNCTION_NAME + "()) p";
                 for (String statement : new String[]{"CREATE VIEW v", "ALTER VIEW v_ok"}) {
                     factories.clear();
                     execute(statement + " AS (" + viewSql + ")");
-                    assertEquals(statement, 2, factories.size());
-                    assertEachClosedOnce(factories, 2);
+                    assertEquals(statement, 1, factories.size());
+                    assertEachClosedOnce(factories, 1);
                 }
 
                 // the next compile borrows a pooled compiler, and must not close a factory a second time
                 execute("CREATE TABLE other (x LONG)");
-                assertEachClosedOnce(factories, 2);
+                assertEachClosedOnce(factories, 1);
             } finally {
                 TableFunctionTestUtils.unregister(engine, FUNCTION_NAME);
             }

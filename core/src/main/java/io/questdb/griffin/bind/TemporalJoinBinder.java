@@ -1164,7 +1164,7 @@ final class TemporalJoinBinder {
                 }
                 for (int k = 0, count = output.getColumnCount(); k < count; k++) {
                     if (isWildcardColumn(expression, output, k, masterAlias)) {
-                        ctx.addProjection(project, output, k, output.getColumnName(k), expression.position, true);
+                        ctx.addWildcardProjection(project, output, k, expression.position);
                     }
                 }
             } else if (expression.type == ExpressionNode.LITERAL) {

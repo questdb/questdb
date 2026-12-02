@@ -233,7 +233,8 @@ final class UpdateBinder implements Mutable {
                         metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());
             }
             if (!isSequenced) {
-                ctx.planTables.acquire(metadata.getTableToken(), metadata.getMetadataVersion(), tableName.position, executionContext);
+                ctx.planTables.acquire(metadata.getTableToken(), metadata.getMetadataVersion(), tableName.position, executionContext)
+                        .markReadByPlan();
             }
             targetScan = scan;
             return scan;

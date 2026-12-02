@@ -274,7 +274,7 @@ final class PivotBinder implements Mutable {
         // runs it again detached from any caller whenever it recompiles the view, so it flags the sub-query.
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         executionContext.setViewMetadataSubquery(wasViewMetadataSubquery || executionContext.isViewCompile());
-        try (RecordCursorFactory factory = compiler.compileSubqueryFactory(subquery.queryModel, position, executionContext)) {
+        try (RecordCursorFactory factory = compileValueSubquery(subquery, position, executionContext)) {
             final RecordMetadata metadata = factory.getMetadata();
             if (metadata.getColumnCount() != 1) {
                 throw SqlException.$(position, "PIVOT IN subquery must return exactly one column, got ").put(metadata.getColumnCount());
@@ -315,6 +315,18 @@ final class PivotBinder implements Mutable {
             }
         } finally {
             executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+        }
+    }
+
+    // Compiles a sub-query whose rows binding reads, of which the plan keeps only the values, see
+    // BindContext.valueSubqueryDepth.
+    private RecordCursorFactory compileValueSubquery(ExpressionNode subquery, int position, SqlExecutionContext executionContext)
+            throws SqlException {
+        ctx.valueSubqueryDepth++;
+        try {
+            return compiler.compileSubqueryFactory(subquery.queryModel, position, executionContext);
+        } finally {
+            ctx.valueSubqueryDepth--;
         }
     }
 

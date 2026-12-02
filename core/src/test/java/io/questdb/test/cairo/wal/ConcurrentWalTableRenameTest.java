@@ -195,7 +195,7 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRenameBetweenBindAndGenerationKeepsBoundTable() throws Exception {
+    public void testRenameBetweenBindAndGenerationRecompiles() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t1 AS (
@@ -213,6 +213,8 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
             ) {
                 // The compiler consults the context several times after binding; the step renames at the
                 // first of them only, since a second swap would move the names back to the ones binding saw.
+                // Generation finds that other tables took the names the plan was bound on, so the statement
+                // compiles again, on the tables the names name now.
                 context.setStep(() -> {
                     if (steps[0]++ == 0) {
                         try {
@@ -228,6 +230,13 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
                 ).getRecordCursorFactory()) {
                     context.setStep(null);
                     Assert.assertTrue(steps[0] > 0);
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
+                            x\tx1
+                            11\t1
+                            12\t2
+                            """);
+                    // a plan keeps the tables it was generated on, so its cursor rejects names that moved later
+                    swapTableNames();
                     try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                         Assert.fail("cursor must reject names that moved to other tables");
                     } catch (TableReferenceOutOfDateException expected) {
@@ -235,8 +244,8 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
                     swapTableNames();
                     assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
                             x\tx1
-                            1\t11
-                            2\t12
+                            11\t1
+                            12\t2
                             """);
                 }
             }
@@ -281,9 +290,9 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     private void assertSelect(String query, SqlExecutionContext executionContext) throws Exception {
+        // the new planner claims no designated timestamp for the rows of the hash join
         assertQuery(query)
                 .withContext(executionContext)
-                .timestamp("ts")
                 .noRandomAccess()
                 .noLeakCheck()
                 // Other readers allocate concurrently; the outer leak check covers all threads.

@@ -94,6 +94,9 @@ final class BindContext implements Mutable {
     IntList bareNoArgCallPositions;
     // The models binding now that a regular view inlined into the query, see promoteNoArgFunctions().
     int viewTextDepth;
+    // The sub-queries binding now whose rows binding reads and keeps only the values of, such as a PIVOT IN sub-query:
+    // the plan reads none of their tables, see PlanTable.isReadByPlan().
+    int valueSubqueryDepth;
     final FunctionInstantiator functionInstantiator;
     final TableFunctionSources functionSources;
     final PlanNodePools planNodes;
@@ -101,6 +104,17 @@ final class BindContext implements Mutable {
     final PlanTables planTables;
     final PreparedFunctions preparedFunctions;
     final ObjectPool<ExpressionNode> syntheticNodes;
+    /**
+     * The views the statement expands, and the objects its table-name functions and SHOW statements name, each as the
+     * statement writes it, see {@link SqlBinder#getNamedObjects()}. Each is a string of its own, which outlives the
+     * tokens of the parsed text.
+     */
+    final ObjList<String> namedObjects = new ObjList<>();
+    /**
+     * The ids of the output columns the binder creates by expanding a wildcard of a SELECT list, see
+     * {@link WildcardReads}.
+     */
+    final IntHashSet wildcardColumnIds = new IntHashSet();
     final ObjList<BoundExpression> tmpArguments;
     final IntList tmpOuterColumns;
     final IntList tmpPositions;
@@ -166,7 +180,10 @@ final class BindContext implements Mutable {
     @Override
     public void clear() {
         viewTextDepth = 0;
+        valueSubqueryDepth = 0;
         functionBinder.clear();
+        namedObjects.clear();
+        wildcardColumnIds.clear();
         rowCountAnswers.clear();
         rowCountCalls.clear();
         syntheticNodes.clear();
@@ -358,6 +375,25 @@ final class BindContext implements Mutable {
         } else {
             project.getOutput().add(planNodes.nextColumnId(), createOutputName(requestedName), expression.getDataType(), nestedSchema, isVisible);
         }
+    }
+
+    /**
+     * Records the object a table-name function names, such as {@code t} in {@code table_columns('t')}: a reader of a
+     * view that calls it reads the metadata of that object through the view.
+     */
+    void addTableNameFunctionObject(ExpressionNode call) {
+        if (functionFactoryCache.isTableNameFunction(call.token) && call.paramCount == 1 && call.rhs.type == ExpressionNode.CONSTANT) {
+            namedObjects.add(Chars.toString(GenericLexer.unquote(call.rhs.token)));
+        }
+    }
+
+    /**
+     * Adds the column at {@code index} of {@code input} to the projection, as the expansion of a wildcard of a SELECT
+     * list, see {@link #wildcardColumnIds}.
+     */
+    void addWildcardProjection(ProjectPlan project, OutputSchema input, int index, int position) {
+        addProjection(project, input, index, input.getColumnName(index), position, true);
+        wildcardColumnIds.add(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
     }
 
     void addProjection(ProjectPlan project, OutputSchema input, int index, CharSequence requestedName, int position, boolean isSourceAliasReusable) {

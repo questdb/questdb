@@ -5399,8 +5399,6 @@ public class SqlParser {
         tableOpBuilder.setSelectText(viewSql, startOfQuery);
         tableOpBuilder.setSelectModel(queryModel); // transient model, for toSink() purposes only
 
-        SqlUtil.collectTableAndColumnReferences(cairoEngine, queryModel, vOpBuilder.getDependencies());
-
         if (enclosedInParentheses) {
             expectTok(lexer, ')');
         } else {

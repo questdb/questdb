@@ -143,6 +143,17 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
             boolean generateProgressLogger
     ) throws SqlException;
 
+    /**
+     * Generates the query this compiler prepared last, like {@link #generateSelectWithRetries}, but retries nothing: a
+     * table out of date reaches the caller, which compiles the statement again, with whatever it collected from the
+     * compile, such as the dependencies of a view.
+     */
+    RecordCursorFactory generateSelectWithoutRetries(
+            @Transient QueryModel queryModel,
+            @Transient SqlExecutionContext executionContext,
+            boolean generateProgressLogger
+    ) throws SqlException;
+
     BytecodeAssembler getAsm();
 
     CairoEngine getEngine();

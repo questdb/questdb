@@ -151,21 +151,23 @@ public class AlterViewTest extends AbstractViewTest {
 
     @Test
     public void testAlterViewReadsNoRowOfTheBody() throws Exception {
-        // A read of the view keeps the ORDER BY of the sub-query under the aggregate, and the sort holds every row of
-        // x, more than the sort memory allows. ALTER VIEW and CREATE OR REPLACE VIEW, like CREATE VIEW, open no cursor
-        // of the plan of the body, so they record the body, which a read then runs out of memory for.
+        // A read of the view keeps the ORDER BY of the sub-query under the aggregate, whose result depends on the
+        // order, and the sort holds every row of x, more than the sort memory allows. ALTER VIEW and CREATE OR REPLACE
+        // VIEW, like CREATE VIEW, open no cursor of the plan of the body, so they record the body, which a read then
+        // runs out of memory for. The new planner drops an ORDER BY under an aggregate whose result does not depend on
+        // the order, such as sum(), so the body aggregates with first().
         setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 16_384);
         setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 16_384);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x a, x * 7 % 10_000 b, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
             drainWalQueue();
-            final String viewSql = "SELECT sum(a) s FROM (SELECT * FROM x ORDER BY b)";
-            execute("CREATE VIEW v AS (SELECT sum(a) s FROM x)");
+            final String viewSql = "SELECT first(a) s FROM (SELECT * FROM x ORDER BY b)";
+            execute("CREATE VIEW v AS (SELECT first(a) s FROM x)");
             drainWalAndViewQueues();
             execute("ALTER VIEW v AS (" + viewSql + ")");
             drainWalAndViewQueues();
             assertViewDefinition("v", viewSql, "x");
-            execute("ALTER VIEW v AS (SELECT sum(a) s FROM x)");
+            execute("ALTER VIEW v AS (SELECT first(a) s FROM x)");
             drainWalAndViewQueues();
             execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
             drainWalAndViewQueues();

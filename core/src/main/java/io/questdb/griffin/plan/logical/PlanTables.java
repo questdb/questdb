@@ -30,6 +30,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
@@ -79,6 +80,17 @@ public final class PlanTables implements Mutable {
         tableCount = 0;
     }
 
+    public PlanTable getQuick(int index) {
+        return tables.getQuick(index);
+    }
+
+    /**
+     * The number of tables the statement binds, those only a sub-query whose values binding keeps reads included.
+     */
+    public int getTableCount() {
+        return tableCount;
+    }
+
     /**
      * The table the scan was bound from, found by its bound token and metadata version rather than by name; the
      * factories keep the bound token, so cursor open rejects a name that has moved to another table.
@@ -92,16 +104,26 @@ public final class PlanTables implements Mutable {
     }
 
     /**
-     * Re-reads the access facts of every table at its latest transaction, or at the one the execution context pins,
-     * before the plan is optimised and generated, and rejects the plan when a table's metadata changed since binding
-     * read it, so the compiler binds it again.
+     * Re-reads the access facts of every table the plan reads at its latest transaction, or at the one the execution
+     * context pins, before the plan is generated, and rejects the plan when a table's metadata changed since binding
+     * read it, or when another table took its name, so the compiler binds it again. A table only a sub-query whose
+     * values binding keeps read, such as a PIVOT IN sub-query, is read no more: the sub-query ran, and the plan holds
+     * its values.
      */
     public void refresh(SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0; i < tableCount; i++) {
             final PlanTable table = tables.getQuick(i);
-            // a table renamed since binding stays the bound table; its factories keep the bound token, so the cursor
-            // rejects the moved name, while a dropped or recreated table fails or rebinds here
+            if (!table.isReadByPlan()) {
+                continue;
+            }
             final TableToken boundToken = table.getTableToken();
+            // A table that took the name of the bound one, even at the same metadata version, has columns the plan
+            // does not know of. A table renamed later stays the bound table: its factories keep the bound token, so
+            // the cursor rejects the moved name.
+            final TableToken nameToken = executionContext.getTableToken(boundToken.getTableName());
+            if (nameToken.getTableId() != boundToken.getTableId()) {
+                throw TableReferenceOutOfDateException.ofReplacedTable(nameToken, boundToken.getTableId(), nameToken.getTableId());
+            }
             final TableToken currentToken = executionContext.getCairoEngine().getUpdatedTableToken(boundToken);
             try (TableReader reader = getReader(currentToken != null ? currentToken : boundToken, table.getMetadataVersion(),
                     table.getPosition(), executionContext)) {

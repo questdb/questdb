@@ -246,93 +246,6 @@ public class SqlUtil {
         } while (m != null);
     }
 
-    public static void collectTableAndColumnReferences(
-            @NotNull CairoEngine engine,
-            @NotNull QueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        QueryModel m = model;
-        do {
-            // Process columns in SELECT clause
-            final ObjList<QueryColumn> columns = m.getColumns();
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                if (column != null && column.getAst() != null) {
-                    collectColumnReferencesFromExpression(engine, column.getAst(), m, depMap);
-                }
-            }
-
-            // Process WHERE clause
-            final ExpressionNode whereClause = m.getWhereClause();
-            if (whereClause != null) {
-                collectColumnReferencesFromExpression(engine, whereClause, m, depMap);
-            }
-
-            // Process JOIN conditions
-            final ObjList<ExpressionNode> joinColumns = m.getJoinColumns();
-            collectColumnReferencesFromJoinColumns(engine, joinColumns, m, depMap);
-
-            // Process GROUP BY
-            final ObjList<ExpressionNode> groupBy = m.getGroupBy();
-            for (int i = 0, n = groupBy.size(); i < n; i++) {
-                final ExpressionNode groupByExpr = groupBy.getQuick(i);
-                if (groupByExpr != null) {
-                    collectColumnReferencesFromExpression(engine, groupByExpr, m, depMap);
-                }
-            }
-
-            // Process ORDER BY
-            final ObjList<ExpressionNode> orderBy = m.getOrderBy();
-            for (int i = 0, n = orderBy.size(); i < n; i++) {
-                final ExpressionNode orderByExpr = orderBy.getQuick(i);
-                if (orderByExpr != null) {
-                    collectColumnReferencesFromExpression(engine, orderByExpr, m, depMap);
-                }
-            }
-
-            // Process tables directly referenced, a SHOW statement's object included, and the tables that
-            // table-name functions in the FROM clause name
-            final ExpressionNode tableNameExpr = m.getTableNameExpr();
-            if (tableNameExpr != null) {
-                if (tableNameExpr.type == ExpressionNode.LITERAL) {
-                    String tableName = unquote(tableNameExpr.token).toString();
-                    if (!depMap.contains(tableName)) {
-                        depMap.put(tableName, new LowerCaseCharSequenceHashSet());
-                    }
-                } else {
-                    collectTableNameFunctionReference(engine, tableNameExpr, depMap);
-                }
-            }
-
-            // Process views
-            final ExpressionNode viewNameExpr = m.getOriginatingViewNameExpr();
-            if (viewNameExpr != null) {
-                String viewName = unquote(viewNameExpr.token).toString();
-                if (!depMap.contains(viewName)) {
-                    depMap.put(viewName, new LowerCaseCharSequenceHashSet());
-                }
-            }
-
-            // Process join models
-            final ObjList<QueryModel> joinModels = m.getJoinModels();
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final QueryModel joinModel = joinModels.getQuick(i);
-                if (joinModel != m) {
-                    collectColumnReferencesFromJoinColumns(engine, joinModel.getJoinColumns(), m, depMap);
-                    collectTableAndColumnReferences(engine, joinModel, depMap);
-                }
-            }
-
-            // Process union models
-            final QueryModel unionModel = m.getUnionModel();
-            if (unionModel != null) {
-                collectTableAndColumnReferences(engine, unionModel, depMap);
-            }
-
-            m = m.getNestedModel();
-        } while (m != null);
-    }
-
     /**
      * Creates a unique column alias with O(1) amortized complexity by tracking the next sequence
      * number for each base alias in the provided map.
@@ -2507,17 +2420,6 @@ public class SqlUtil {
         return percentile;
     }
 
-    // tableName and columnName have to be string objects,
-    // they will be used in the view definition
-    private static void addDependency(@NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap, String tableName, String columnName) {
-        LowerCaseCharSequenceHashSet columns = depMap.get(tableName);
-        if (columns == null) {
-            columns = new LowerCaseCharSequenceHashSet();
-            depMap.put(tableName, columns);
-        }
-        columns.add(columnName);
-    }
-
     private static byte checkByte(int value) throws NumericException {
         if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
             return (byte) value;
@@ -2572,94 +2474,6 @@ public class SqlUtil {
             final QueryColumn column = columns.getQuick(i);
             if (column != null) {
                 collectSubQueryModels(column.getAst(), pending);
-            }
-        }
-    }
-
-    private static void collectColumnReferencesFromExpression(
-            @NotNull CairoEngine engine,
-            @NotNull ExpressionNode expr,
-            @NotNull QueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        // A sub-query embedded in an expression (e.g. WHERE col IN (SELECT ... FROM t),
-        // EXISTS (SELECT ... FROM t), or a scalar sub-select) carries its own table and
-        // column references, so descend into them here.
-        if (expr.queryModel != null) {
-            collectTableAndColumnReferences(engine, expr.queryModel, depMap);
-        }
-
-        // a table-name function in an expression, e.g. SELECT table_partitions('t')
-        collectTableNameFunctionReference(engine, expr, depMap);
-
-        // Handle column literals (e.g., table.column or column)
-        if (expr.type == ExpressionNode.LITERAL) {
-            CharSequence token = expr.token;
-            if (token != null) {
-                int dot = Chars.indexOfLastUnquoted(token, '.');
-                if (dot > -1) {
-                    // This is a qualified column reference: table.column
-                    String tableName = unquote(token.subSequence(0, dot)).toString();
-                    String columnName = unquote(token.subSequence(dot + 1, token.length())).toString();
-                    if (engine.getTableTokenIfExists(tableName) != null) {
-                        addDependency(depMap, tableName, columnName);
-                    }
-                } else {
-                    final QueryModel nestedModel = model.getNestedModel();
-                    final CharSequence tableName = nestedModel != null ? nestedModel.getTableName() : model.getTableName();
-                    if (tableName != null && engine.getTableTokenIfExists(tableName) != null) {
-                        addDependency(depMap, tableName.toString(), expr.token.toString());
-                    }
-                }
-            }
-        }
-
-        // Recursively process function arguments and operators
-        for (int i = 0, n = expr.args.size(); i < n; i++) {
-            collectColumnReferencesFromExpression(engine, expr.args.getQuick(i), model, depMap);
-        }
-
-        // Process left and right hand sides for operators
-        if (expr.lhs != null) {
-            collectColumnReferencesFromExpression(engine, expr.lhs, model, depMap);
-        }
-        if (expr.rhs != null) {
-            collectColumnReferencesFromExpression(engine, expr.rhs, model, depMap);
-        }
-    }
-
-    private static void collectColumnReferencesFromJoinColumns(
-            @NotNull CairoEngine engine,
-            @NotNull ObjList<ExpressionNode> joinColumns,
-            @NotNull QueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        for (int i = 0, n = joinColumns.size(); i < n; i++) {
-            final ExpressionNode joinColumn = joinColumns.getQuick(i);
-            if (joinColumn != null) {
-                collectColumnReferencesFromExpression(engine, joinColumn, model, depMap);
-            }
-        }
-    }
-
-    // A table-name function, such as table_columns('t'), reads the metadata of the object its constant
-    // argument names. The object is recorded as a dependency of the view with no columns: a reader of the
-    // view may read its metadata through the view, see SqlExecutionContext.TableFunctionView.isDependency(),
-    // but none of its data. The argument is recorded as the view's definition writes it, so a caller that
-    // later overrides an OVERRIDABLE variable of the view does not change it.
-    private static void collectTableNameFunctionReference(
-            @NotNull CairoEngine engine,
-            @NotNull ExpressionNode node,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        if (node.type == ExpressionNode.FUNCTION
-                && node.paramCount == 1
-                && node.rhs != null
-                && node.rhs.type == ExpressionNode.CONSTANT
-                && engine.getFunctionFactoryCache().isTableNameFunction(node.token)) {
-            final String tableName = unquote(node.rhs.token).toString();
-            if (!depMap.contains(tableName)) {
-                depMap.put(tableName, new LowerCaseCharSequenceHashSet());
             }
         }
     }
