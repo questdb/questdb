@@ -55,6 +55,13 @@ import org.jetbrains.annotations.Nullable;
  * and {@code baseRowsToTake} via its standard negative-limit bounds logic.
  */
 final class TailWindowDriver implements QuietCloseable {
+    // Maximum need (rows) whose native buffers are retained across executions
+    // (~24.6 KiB total: 8 KiB keptRowIds + 16 KiB frameRing). Larger buffers are
+    // freed on completion so SelectCache entries and one-off large negative LIMIT
+    // binds do not pin 240 KiB - 24 MiB per cached factory.
+    private static final long RETAIN_MAX_ROWS = 1_024;
+    private static final long RETAIN_MAX_RING_LONGS = (RETAIN_MAX_ROWS + 1L) << 1;
+
     // Per-frame circular buffer storing pairs of (masterRowId, emittedJoinCount).
     // Capacity is 2 * (need + 1) so inserting the (remaining + 1)-th entry never
     // overwrites ringHead before eviction runs.
@@ -109,25 +116,39 @@ final class TailWindowDriver implements QuietCloseable {
         final long need = this.need;
         assert anchorCursor != null;
         assert need > 0 && need <= maxNegativeLimit;
-        assert keptRowIds.getCapacity() >= need;
-        assert frameRing.getCapacity() >= ((need + 1) << 1);
 
         final long ringCap = need + 1;
         long keptWritePos = need;
         long totalCollected = 0;
+        boolean buffersPrepared = false;
 
         if (!base.isKnownEmpty()) {
             while (totalCollected < need && anchorCursor.advanceBackwardFrame()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 base.toTop();
+                if (!base.hasNext()) {
+                    anchorCursor.onFrameCollected(0);
+                    if (!anchorCursor.wasCurrentFrameRead()) {
+                        // An operator above (such as an INNER hash join with an empty build
+                        // side) short-circuited without reading any master row in this
+                        // non-empty frame, so no earlier frame can produce rows either.
+                        break;
+                    }
+                    continue;
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (!buffersPrepared) {
+                    prepareBuffers(need);
+                    buffersPrepared = true;
+                }
 
                 final long remaining = need - totalCollected;
                 long ringHead = 0;
                 long ringSize = 0;
                 long ringEmittedSum = 0;
-                long frameJoinedTotal = 0;
-                long curRowId = -1;
-                long curCount = 0;
+                long frameJoinedTotal = 1;
+                long curRowId = anchorCursor.getCurrentRowId();
+                long curCount = 1;
 
                 while (base.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
@@ -136,21 +157,19 @@ final class TailWindowDriver implements QuietCloseable {
                     if (rowId == curRowId) {
                         curCount++;
                     } else {
-                        if (curCount > 0) {
-                            final long slot = (ringHead + ringSize) % ringCap;
-                            frameRing.set(slot << 1, curRowId);
-                            frameRing.set((slot << 1) + 1, curCount);
-                            ringSize++;
-                            ringEmittedSum += curCount;
-                            while (ringSize > 1) {
-                                final long headCount = frameRing.get((ringHead << 1) + 1);
-                                if (ringEmittedSum - headCount >= remaining) {
-                                    ringEmittedSum -= headCount;
-                                    ringHead = (ringHead + 1) % ringCap;
-                                    ringSize--;
-                                } else {
-                                    break;
-                                }
+                        final long slot = (ringHead + ringSize) % ringCap;
+                        frameRing.set(slot << 1, curRowId);
+                        frameRing.set((slot << 1) + 1, curCount);
+                        ringSize++;
+                        ringEmittedSum += curCount;
+                        while (ringSize > 1) {
+                            final long headCount = frameRing.get((ringHead << 1) + 1);
+                            if (ringEmittedSum - headCount >= remaining) {
+                                ringEmittedSum -= headCount;
+                                ringHead = (ringHead + 1) % ringCap;
+                                ringSize--;
+                            } else {
+                                break;
                             }
                         }
                         curRowId = rowId;
@@ -158,66 +177,50 @@ final class TailWindowDriver implements QuietCloseable {
                     }
                 }
 
-                if (curCount > 0) {
-                    final long slot = (ringHead + ringSize) % ringCap;
-                    frameRing.set(slot << 1, curRowId);
-                    frameRing.set((slot << 1) + 1, curCount);
-                    ringSize++;
-                    ringEmittedSum += curCount;
-                    while (ringSize > 1) {
-                        final long headCount = frameRing.get((ringHead << 1) + 1);
-                        if (ringEmittedSum - headCount >= remaining) {
-                            ringEmittedSum -= headCount;
-                            ringHead = (ringHead + 1) % ringCap;
-                            ringSize--;
-                        } else {
-                            break;
-                        }
+                final long tailSlot = (ringHead + ringSize) % ringCap;
+                frameRing.set(tailSlot << 1, curRowId);
+                frameRing.set((tailSlot << 1) + 1, curCount);
+                ringSize++;
+                ringEmittedSum += curCount;
+                while (ringSize > 1) {
+                    final long headCount = frameRing.get((ringHead << 1) + 1);
+                    if (ringEmittedSum - headCount >= remaining) {
+                        ringEmittedSum -= headCount;
+                        ringHead = (ringHead + 1) % ringCap;
+                        ringSize--;
+                    } else {
+                        break;
                     }
                 }
 
                 anchorCursor.onFrameCollected(frameJoinedTotal);
 
-                if (ringSize > 0) {
-                    for (long i = ringSize - 1; i >= 0; i--) {
-                        final long slot = (ringHead + i) % ringCap;
-                        keptRowIds.set(--keptWritePos, frameRing.get(slot << 1));
-                    }
-                    totalCollected += ringEmittedSum;
-                } else if (!anchorCursor.wasCurrentFrameRead()) {
-                    // An operator above (such as an INNER hash join with an empty build
-                    // side) short-circuited without reading any master row in this
-                    // non-empty frame, so no earlier frame can produce rows either.
-                    break;
+                for (long i = ringSize - 1; i >= 0; i--) {
+                    final long keepSlot = (ringHead + i) % ringCap;
+                    keptRowIds.set(--keptWritePos, frameRing.get(keepSlot << 1));
                 }
+                totalCollected += ringEmittedSum;
             }
         }
 
+        // Phase 2 replay never touches frameRing; release oversized ring backing
+        // before streaming starts.
+        if (frameRing.getCapacity() > RETAIN_MAX_RING_LONGS) {
+            frameRing.close();
+        }
         anchorCursor.enterReplayMode(keptRowIds, keptWritePos, need);
         return totalCollected;
-    }
-
-    /**
-     * Ensures native buffers can hold {@code need} row IDs on the global
-     * {@link MemoryTag#NATIVE_OFFLOAD} counter, growing lazily up to
-     * {@code maxNegativeLimit} and retaining backing across executions until
-     * {@link #close()}. Must run before opening the base cursor so a global
-     * RSS OOM throws cleanly without leaving child cursors open.
-     */
-    void prepareBuffers(long need) {
-        assert need > 0 && need <= maxNegativeLimit;
-        if (keptRowIds.getCapacity() < need) {
-            keptRowIds.setCapacity(need);
-        }
-        final long ringCapacity = (need + 1) << 1;
-        if (frameRing.getCapacity() < ringCapacity) {
-            frameRing.setCapacity(ringCapacity);
-        }
     }
 
     void reset() {
         anchorCursor = null;
         need = 0;
+        if (keptRowIds.getCapacity() > RETAIN_MAX_ROWS) {
+            keptRowIds.close();
+        }
+        if (frameRing.getCapacity() > RETAIN_MAX_RING_LONGS) {
+            frameRing.close();
+        }
     }
 
     boolean shouldUseTailWindow(long lo, long hi) {
@@ -226,5 +229,30 @@ final class TailWindowDriver implements QuietCloseable {
                 && hi <= 0
                 && lo < hi
                 && -lo <= maxNegativeLimit;
+    }
+
+    /**
+     * Ensures native buffers can hold {@code need} row IDs on the global
+     * {@link MemoryTag#NATIVE_OFFLOAD} counter. Called lazily on the first
+     * matching row in {@link #discoverTail}, retaining buffers up to
+     * {@link #RETAIN_MAX_ROWS} across executions and releasing larger ones via
+     * {@link DirectLongList#close()} on completion.
+     */
+    private void prepareBuffers(long need) {
+        assert need > 0 && need <= maxNegativeLimit;
+        try {
+            if (keptRowIds.getCapacity() < need) {
+                keptRowIds.setCapacity(need);
+            }
+            final long ringCapacity = (need + 1) << 1;
+            if (frameRing.getCapacity() < ringCapacity) {
+                frameRing.setCapacity(ringCapacity);
+            }
+        } catch (Throwable th) {
+            // Release any partial allocation immediately under RSS OOM.
+            keptRowIds.close();
+            frameRing.close();
+            throw th;
+        }
     }
 }

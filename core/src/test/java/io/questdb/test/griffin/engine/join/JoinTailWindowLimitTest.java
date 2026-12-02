@@ -45,6 +45,8 @@ import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.DefaultConcurrentCacheConfiguration;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
@@ -1095,44 +1097,79 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
                     final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
 
-                    // 1. Global RSS OOM during TailWindowDriver.prepareBuffers() before base opens.
-                    // At LIMIT -1000, keptRowIds takes 8_000 B and frameRing takes 16_016 B (24_016 B total).
-                    // A +12 KiB headroom lets keptRowIds succeed and forces frameRing to hit OOM, exercising
-                    // partial-buffer failure without leaking child readers or native memory.
-                    final long rssBeforePrepare = Unsafe.getRssMemUsed();
-                    Unsafe.setRssMemLimit(rssBeforePrepare + 12 * 1024L);
+                    // 1. Global RSS OOM during cursor open before discoverTail() allocates buffers.
+                    final long rssBeforeOpen = Unsafe.getRssMemUsed();
+                    Unsafe.setRssMemLimit(rssBeforeOpen + 12 * 1024L);
                     try {
                         try (RecordCursor ignore = factory.getCursor(ctx)) {
-                            Assert.fail("Expected global RSS OOM in prepareBuffers");
+                            Assert.fail("Expected global RSS OOM during cursor open");
                         }
                     } catch (CairoException e) {
                         Assert.assertTrue(e.isOutOfMemory());
                     } finally {
                         Unsafe.setRssMemLimit(0);
                     }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
                     Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
                     Assert.assertEquals(0, engine.getBusyReaderCount());
 
-                    // 2. RSS OOM during AsyncTailWindowRecordCursor / PageFrameSequence open.
-                    final long rssBefore = Unsafe.getRssMemUsed();
-                    Unsafe.setRssMemLimit(rssBefore + 32 * 1024L);
-                    try {
-                        try (RecordCursor ignore = factory.getCursor(ctx)) {
-                            // May succeed if existing pool covers allocation; if it throws, must be OOM.
-                        }
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                    } finally {
-                        Unsafe.setRssMemLimit(0);
-                    }
-                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
-                    Assert.assertEquals(0, engine.getBusyReaderCount());
-
-                    // Factory remains reusable after restoring memory limits and retains its buffers until close().
+                    // 2. Global RSS OOM during lazy TailWindowDriver.prepareBuffers() inside discoverTail().
+                    // Cursor open allocates 0 B in TailWindowDriver; imposing +12 KiB headroom before
+                    // hasNext() forces OOM mid-discovery while async filter workers and readers are open.
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                        final long rssBeforeDiscover = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssBeforeDiscover + 12 * 1024L);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("Expected global RSS OOM during discoverTail prepareBuffers");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Factory remains reusable after restoring memory limits and retains buffers <= retain cap.
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
                         assertCursor("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", cursor, factory.getMetadata(), true);
                     }
                     Assert.assertEquals(24_016L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                }
+                Assert.assertEquals(offloadBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+                // 3. Deterministic partial-buffer RSS OOM on oversized LIMIT -10_000 (keptRowIds = 80_000 B
+                // succeeds under +100 KiB headroom; frameRing = 160_016 B throws OOM). Partial keptRowIds
+                // must be released immediately on catch, leaving 0 B retained and factory reusable.
+                final String asofSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000";
+                try (RecordCursorFactory factory = engine.select(asofSql, ctx)) {
+                    final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                        final long rssBeforeDiscover = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssBeforeDiscover + 100 * 1024L);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("Expected global RSS OOM on frameRing allocation");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        assertCursor("id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n", cursor, factory.getMetadata(), true);
+                    }
+                    // Oversized buffers (> retain cap) are freed in reset(), pinning 0 B.
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
                 }
                 Assert.assertEquals(offloadBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
             }
@@ -1474,6 +1511,212 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     assertCursor(expectedAll, cursor, factory.getMetadata(), true);
                 }
                 Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+        });
+    }
+
+    @Test
+    public void testTailWindowReleasesOversizedBuffersAtHighCap() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 1_000_000);
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE small_m (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO small_m VALUES"
+                    + " (1, 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 2, '2024-01-01T02:00:00.000000Z')");
+            execute("CREATE TABLE big_s (k INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO big_s SELECT (x % 2 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(10)");
+
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // Empty table, false gate, cancelled HashJoinLight swap, and EXPLAIN must allocate 0 B even at 1M cap.
+            for (String zeroAllocSql : new String[]{
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -1_000_000",
+                    "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k LIMIT -1_000_000",
+                    "EXPLAIN SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -1_000_000"
+            }) {
+                try (RecordCursorFactory factory = select(zeroAllocSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -1_000_000")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+
+            // Non-empty 1M negative LIMIT frees 16 MiB frameRing before replay streaming and frees
+            // the remaining 8 MiB keptRowIds on cursor close.
+            try (RecordCursorFactory factory = select("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -1_000_000")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(8_000_000L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+        });
+    }
+
+    @Test
+    public void testTailWindowSkipsUnusedAllocationsAndReleasesOversizedBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE empty_w (k INT)");
+            execute("CREATE TABLE small_m (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO small_m VALUES"
+                    + " (1, 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 2, '2024-01-01T02:00:00.000000Z'),"
+                    + " (3, 1, '2024-01-02T01:00:00.000000Z'),"
+                    + " (4, 3, '2024-01-02T02:00:00.000000Z')");
+            execute("CREATE TABLE big_s (k INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO big_s SELECT (x % 3 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(12)");
+
+            final String expectedAll = "id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n";
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // 1. Empty tables, zero-match filters/joins, cancelled HashJoinLight side-swaps, and EXPLAIN
+            // must allocate 0 B in TailWindowDriver (both during execution and while cached).
+            for (String sql : new String[]{
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -10_000",
+                    "SELECT t.id, e.k FROM t JOIN empty_w e ON t.k = e.k LIMIT -10_000",
+                    "SELECT e.id, q.v FROM empty_t e ASOF JOIN q WHERE q.v > 0 LIMIT -10_000",
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k WHERE e.x > 1 LIMIT -10_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 999 LIMIT -10_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE w.k = 999 LIMIT -10_000",
+                    "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k LIMIT -10_000",
+                    "EXPLAIN SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000"
+            }) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+
+            // False RuntimeConstGate above anchor and below AsyncFiltered both allocate 0 B.
+            for (String gateSql : new String[]{
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -10_000",
+                    "SELECT s.id, w.k FROM (SELECT id, k, x FROM t WHERE $1 = 1) s JOIN w ON s.k = w.k WHERE s.x > 1 LIMIT -10_000"
+            }) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                try (RecordCursorFactory factory = select(gateSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+            bindVariableService.clear();
+
+            // Cursor opened and closed without reading rows allocates 0 B.
+            try (RecordCursorFactory factory = select("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")) {
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                // 2. Oversized non-empty run releases 160_016 B frameRing before replay streaming,
+                // supports repeated toTop() over keptRowIds (80_000 B), and releases keptRowIds on close().
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(80_000L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    cursor.toTop();
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+
+            // 3. Parameterized LIMIT $1 releases oversized buffers (> 1_024 rows) on reset() and only
+            // retains buffers <= retain cap across subsequent small/positive executions.
+            final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT $1";
+            try (RecordCursorFactory factory = select(bindSql)) {
+                assertBindSingle(factory, -10_000, expectedAll, true);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1, "id\tv\n8\t6\n", true);
+                Assert.assertEquals(40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, 5, expectedAll, false);
+                Assert.assertEquals(40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1_024, expectedAll, true);
+                Assert.assertEquals(24_592L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1_025, expectedAll, true);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+
+            // 4. 16 cached factories in SelectCache after peak -10_000 -> -1 -> 5 retain 16 * 40 B = 640 B
+            // (instead of 16 * 240_016 B = 3.84 MB).
+            try (ConcurrentAssociativeCache<RecordCursorFactory> cache =
+                         new ConcurrentAssociativeCache<>(new DefaultConcurrentCacheConfiguration() {
+                             @Override
+                             public int getBlocks() {
+                                 return 32;
+                             }
+
+                             @Override
+                             public int getRows() {
+                                 return 4;
+                             }
+                         })) {
+                for (int i = 0; i < 16; i++) {
+                    final String sql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > " + (-i) + " LIMIT $1";
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, -10_000);
+                    final RecordCursorFactory f = select(sql);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    bindVariableService.setLong(0, -1);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    bindVariableService.setLong(0, 5);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    cache.put(sql, f);
+                }
+                Assert.assertEquals(16L * 40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
             }
             bindVariableService.clear();
             Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));

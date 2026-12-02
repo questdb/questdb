@@ -107,9 +107,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         cursor.initLimitFunctions(null, executionContext);
         final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
         final long need = useTailWindow ? -cursor.lo : 0;
-        if (useTailWindow) {
-            tailWindowDriver.prepareBuffers(need);
-        }
 
         RecordCursor baseCursor = null;
         boolean adopted = false;
