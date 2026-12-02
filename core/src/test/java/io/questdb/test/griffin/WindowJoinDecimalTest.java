@@ -146,22 +146,22 @@ public class WindowJoinDecimalTest extends AbstractCairoTest {
                         engine.execute("DROP TABLE IF EXISTS wj_slave", context);
                         engine.execute(
                                 """
-                                CREATE TABLE wj_master AS (
-                                    SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts
-                                    FROM long_sequence(360)
-                                ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                        CREATE TABLE wj_master AS (
+                                            SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts
+                                            FROM long_sequence(360)
+                                        ) TIMESTAMP(ts) PARTITION BY HOUR""",
                                 context
                         );
                         engine.execute(
                                 """
-                                CREATE TABLE wj_slave AS (
-                                    SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts,
-                                    CASE WHEN x <= 60
-                                        THEN 100::DECIMAL(76, 0)
-                                        ELSE '5000000000000000000000000000000000000000000000000000000000000000000000000000'::DECIMAL(76, 0)
-                                    END d
-                                    FROM long_sequence(360)
-                                ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                        CREATE TABLE wj_slave AS (
+                                            SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts,
+                                            CASE WHEN x <= 60
+                                                THEN 100::DECIMAL(76, 0)
+                                                ELSE '5000000000000000000000000000000000000000000000000000000000000000000000000000'::DECIMAL(76, 0)
+                                            END d
+                                            FROM long_sequence(360)
+                                        ) TIMESTAMP(ts) PARTITION BY HOUR""",
                                 context
                         );
 

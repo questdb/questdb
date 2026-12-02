@@ -339,22 +339,22 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                     engine.execute("DROP TABLE IF EXISTS hj_quotes", context);
                     engine.execute(
                             """
-                            CREATE TABLE hj_trades AS (
-                                SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
-                                       x id,
-                                       'A'::SYMBOL sym
-                                FROM long_sequence(60)
-                            ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                    CREATE TABLE hj_trades AS (
+                                        SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
+                                               x id,
+                                               'A'::SYMBOL sym
+                                        FROM long_sequence(60)
+                                    ) TIMESTAMP(ts) PARTITION BY HOUR""",
                             context
                     );
                     engine.execute(
                             """
-                            CREATE TABLE hj_quotes AS (
-                                SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
-                                       'A'::SYMBOL sym,
-                                       (x * 10)::DOUBLE bid
-                                FROM long_sequence(60)
-                            ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                    CREATE TABLE hj_quotes AS (
+                                        SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
+                                               'A'::SYMBOL sym,
+                                               (x * 10)::DOUBLE bid
+                                        FROM long_sequence(60)
+                                    ) TIMESTAMP(ts) PARTITION BY HOUR""",
                             context
                     );
 
