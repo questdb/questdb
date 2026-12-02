@@ -46,6 +46,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -532,7 +533,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     public void testReportsExactSizeAroundEveryFileStepOfEveryOperation() throws Exception {
         final CacheFilesFacade ff = new CacheFilesFacade();
         assertMemoryLeak(ff, () -> {
-            final ObjList<Scenario> scenarios = scenarios();
+            final ObjList<Scenario> scenarios = scenarios(ff);
             for (int i = 0, n = scenarios.size(); i < n; i++) {
                 final Scenario scenario = scenarios.getQuick(i);
                 // merge-append changes only what the writer of a WAL table does
@@ -928,11 +929,31 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
-    private ObjList<Scenario> scenarios() {
+    private ObjList<Scenario> scenarios(CacheFilesFacade ff) {
         final ObjList<Scenario> scenarios = new ObjList<>();
         for (boolean isWal : new boolean[]{false, true}) {
             final String kind = isWal ? "WAL" : "non-WAL";
             final TestUtils.LeakProneCode create = () -> createThreeDayTable(isWal, false);
+            for (boolean isMmapFailed : new boolean[]{false, true}) {
+                // a merge-append write grows the partition's column files without mmap()
+                if (isMmapFailed && isWal && isMergeAppend) {
+                    continue;
+                }
+                // the write fails after it grew the files of earlier columns, and the writer rolls it back
+                scenarios.add(new Scenario(kind + " append into a sealed partition with a failed " + (isMmapFailed ? "mmap" : "allocate"), isWal, create, () -> {
+                    ff.failColumnFileWrites(Files.SEPARATOR + "2024-01-01", Files.SEPARATOR + "v.d", isMmapFailed);
+                    try {
+                        exec("INSERT INTO x SELECT timestamp_sequence('2024-01-01T22:00:00.000000Z', 100_000L), x, 'abc' FROM long_sequence(10_000)");
+                        Assert.assertTrue("the insert did not fail", isWal);
+                        drainWalQueue();
+                        Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token("x")));
+                    } catch (CairoException e) {
+                        Assert.assertFalse(isWal);
+                    } finally {
+                        Assert.assertTrue("the write did not fail", ff.stopFailingColumnFileWrites());
+                    }
+                }));
+            }
             scenarios.add(new Scenario(kind + " row into a sealed partition", isWal, create, () -> {
                 exec("INSERT INTO x VALUES ('2024-01-01T12:30:00.000000Z', 1, 'v')");
                 drainWalQueueIf(isWal);
@@ -1042,16 +1063,24 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private volatile Throwable error;
         private volatile String failedListingSuffix;
         private volatile String failedWalkSuffix;
+        private volatile String failedWriteDirMarker;
+        private volatile String failedWriteFileSuffix;
         private volatile int firedStep;
+        private volatile boolean hasFailedWrite;
         private volatile boolean hasFired;
         private volatile boolean hasNoModificationTimes;
+        private volatile boolean isMmapFailed;
         private volatile int stepCount;
         private volatile Thread steppingThread;
         private volatile String watchedDirMarker;
 
         @Override
         public boolean allocate(long fd, long size) {
-            operationStep(fdPaths.get(fd));
+            final String path = fdPaths.get(fd);
+            operationStep(path);
+            if (!isMmapFailed && isFailedWrite(path)) {
+                return false;
+            }
             return super.allocate(fd, size);
         }
 
@@ -1113,6 +1142,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         public int mkdir(LPSZ path, int mode) {
             operationStep(path, null);
             return super.mkdir(path, mode);
+        }
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (isMmapFailed && isFailedWrite(fdPaths.get(fd))) {
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
         }
 
         @Override
@@ -1199,6 +1236,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             }
         }
 
+        // fails each allocate, or each mmap, of a file with the given name in a directory whose name starts as given
+        private void failColumnFileWrites(String dirMarker, String fileSuffix, boolean isMmapFailed) {
+            this.isMmapFailed = isMmapFailed;
+            failedWriteDirMarker = dirMarker;
+            failedWriteFileSuffix = fileSuffix;
+        }
+
         private void failListing(String dirSuffix) {
             failedListingSuffix = dirSuffix;
         }
@@ -1228,6 +1272,15 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 error = new AssertionError("the action did not complete while the hook waited for it");
             }
             hasFired = true;
+        }
+
+        private boolean isFailedWrite(String path) {
+            final String fileSuffix = failedWriteFileSuffix;
+            if (fileSuffix != null && path != null && path.endsWith(fileSuffix) && path.contains(failedWriteDirMarker)) {
+                hasFailedWrite = true;
+                return true;
+            }
+            return false;
         }
 
         // a partition directory of the watched table or a file in one: its name starts with a digit
@@ -1279,6 +1332,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             if (++stepCount == firedStep) {
                 fire();
             }
+        }
+
+        // returns whether a write failed
+        private boolean stopFailingColumnFileWrites() {
+            failedWriteFileSuffix = null;
+            final boolean hasFailed = hasFailedWrite;
+            hasFailedWrite = false;
+            return hasFailed;
         }
 
         private int stopSteps() {

@@ -5348,6 +5348,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     @Override
     public void rollback() {
+        // a failed commit leaves the files it grew without a _txn change, also when the writer is distressed
+        if (distressed || o3InError || inTransaction()) {
+            engine.getTableDiskSizeCache().evict(tableToken);
+        }
         checkDistressed();
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
