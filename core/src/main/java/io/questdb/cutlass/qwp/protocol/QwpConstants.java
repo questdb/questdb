@@ -72,9 +72,9 @@ public final class QwpConstants {
     public static final long DEFAULT_MIN_IDLE_MS_BEFORE_WRITER_RELEASE = 30_000;
     /**
      * The highest QWP version the query endpoint ({@code /read/v1}) negotiates,
-     * {@link #VERSION_2}. Ingress stays at {@link #VERSION}.
+     * {@link #VERSION_3}. Ingress stays at {@link #VERSION}.
      */
-    public static final byte EGRESS_MAX_VERSION = 2;
+    public static final byte EGRESS_MAX_VERSION = 3;
     /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but does not commit them until a subsequent message without this flag.
@@ -342,7 +342,7 @@ public final class QwpConstants {
     public static final byte TYPE_INT = 0x04;
     /**
      * Column type: INTERVAL, two int64 bounds, both inclusive. Query results
-     * carry it on a connection that negotiated {@link #VERSION_2}; ingress does
+     * carry it on a connection that negotiated {@link #VERSION_3}; ingress does
      * not accept it. Wire format: the null flag and bitmap, a 1-byte unit
      * ({@link #INTERVAL_UNIT_RAW}, {@link #INTERVAL_UNIT_MICROS} or
      * {@link #INTERVAL_UNIT_NANOS}), then lo and hi, little-endian, for each
@@ -374,7 +374,7 @@ public final class QwpConstants {
     /**
      * Column type: NULL, the type of an untyped NULL such as the {@code NULL}
      * and {@code NaN} literals, whose every value is NULL. Query results carry
-     * it on a connection that negotiated {@link #VERSION_2}; ingress does not
+     * it on a connection that negotiated {@link #VERSION_3}; ingress does not
      * accept it. Wire format: nothing, the column has no data in a table block,
      * not even the null flag.
      */
@@ -414,12 +414,23 @@ public final class QwpConstants {
      */
     public static final byte VERSION = 1;
     /**
-     * QWP version 2, which only the query endpoint negotiates. Its query
+     * QWP version 2, which no endpoint negotiates. QuestDB 9.4.0 to 9.4.2
+     * negotiate it on the query endpoint for an earlier wire format: version 1
+     * with the {@code SERVER_INFO} frame, and table blocks that carry a schema
+     * mode and a schema id. Their clients ask for version 2 and would misread
+     * a new format under that number, and those servers answer version 2, with
+     * their own format, to a client that asks for more. The version after
+     * {@link #VERSION} is {@link #VERSION_3} instead.
+     */
+    public static final byte VERSION_2_RETIRED = 2;
+    /**
+     * QWP version 3, which only the query endpoint negotiates. Its query
      * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
      * {@link #TYPE_NULL}. A version 1 connection gets a query error for a
-     * result with a column of either type.
+     * result with a column of either type. It follows version 1, see
+     * {@link #VERSION_2_RETIRED}.
      */
-    public static final byte VERSION_2 = 2;
+    public static final byte VERSION_3 = 3;
 
     private QwpConstants() {
         // utility class

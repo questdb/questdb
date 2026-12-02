@@ -140,9 +140,11 @@ import org.jetbrains.annotations.TestOnly;
  * of the {@code RESULT_BATCH} frames, as /exec does.
  * <p>
  * The QWP version negotiated at the upgrade decides the column types a result
- * can carry: version 2 adds INTERVAL and NULL columns, while a version 1
+ * can carry: version 3 adds INTERVAL and NULL columns, while a version 1
  * connection gets a {@code QUERY_ERROR} for a result with a column of either
- * type. Every frame the server sends carries the negotiated version.
+ * type. No connection runs at version 2, see
+ * {@link QwpConstants#VERSION_2_RETIRED}. Every frame the server sends carries
+ * the negotiated version.
  * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
@@ -444,6 +446,20 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Returns the QWP version a query connection runs at, given the highest
+     * version the client speaks, as {@link #parseClientMaxVersion} reads it:
+     * the highest version the endpoint speaks up to that, so at most
+     * {@link QwpConstants#EGRESS_MAX_VERSION}. The endpoint does not speak
+     * {@link QwpConstants#VERSION_2_RETIRED}, so a client whose highest version
+     * is 2, as clients of QuestDB 9.4.0 to 9.4.2 are, gets version 1. Exposed
+     * for unit tests.
+     */
+    public static int negotiateVersion(int clientMaxVersion) {
+        final int version = Math.min(clientMaxVersion, QwpConstants.EGRESS_MAX_VERSION);
+        return version == QwpConstants.VERSION_2_RETIRED ? QwpConstants.VERSION : version;
+    }
+
+    /**
      * Returns the order to ask {@code factory} for page frames in, or
      * {@link #NO_PAGE_FRAMES} when the query streams through its RecordCursor:
      * a factory without page frames does, and so does one whose page frames do
@@ -471,9 +487,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * present the URL parameter wins, as in {@link #negotiateAcceptEncoding}: it
      * can only have come from the client's own connect URL, so a reverse proxy
      * cannot raise the browser client's version by injecting a header. A client
-     * that names no version from 1 up speaks version 1. The connection then
-     * runs at the lower of this and {@link QwpConstants#EGRESS_MAX_VERSION}.
-     * Exposed for unit tests.
+     * that names no version from 1 up speaks version 1. {@link #negotiateVersion}
+     * then picks the version the connection runs at. Exposed for unit tests.
      */
     public static int parseClientMaxVersion(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
         final int parsed = Numbers.parseNonNegativeIntQuiet(urlParamValue != null ? urlParamValue : headerValue);
@@ -1866,7 +1881,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
         int clientMaxVersion = parseClientMaxVersion(requestHeader);
-        int negotiated = Math.min(clientMaxVersion, QwpConstants.EGRESS_MAX_VERSION);
+        int negotiated = negotiateVersion(clientMaxVersion);
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)

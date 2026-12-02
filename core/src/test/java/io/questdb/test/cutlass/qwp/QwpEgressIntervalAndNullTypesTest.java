@@ -48,26 +48,30 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 /**
- * The INTERVAL and NULL result column types of QWP version 2, below the
+ * The INTERVAL and NULL result column types of QWP version 3, below the
  * connection: which QuestDB types map to them at which version, which version
- * the upgrade carriers ask for, and the bytes {@link QwpResultBatchBuffer}
- * writes for them. The expected bytes follow the wire layout of
- * {@link QwpConstants#TYPE_INTERVAL} and {@link QwpConstants#TYPE_NULL}, written
- * out by hand here; {@code QwpEgressTypesExhaustiveTest} reads the same columns
- * through the Java client.
+ * the upgrade carriers ask for and which one the connection then runs at, and
+ * the bytes {@link QwpResultBatchBuffer} writes for them. The expected bytes
+ * follow the wire layout of {@link QwpConstants#TYPE_INTERVAL} and
+ * {@link QwpConstants#TYPE_NULL}, written out by hand here;
+ * {@code QwpEgressTypesExhaustiveTest} reads the same columns through the Java
+ * client.
  */
 public class QwpEgressIntervalAndNullTypesTest {
 
     @Test
     public void testClientMaxVersionCarriers() {
         Assert.assertEquals("neither carrier", 1, QwpEgressUpgradeProcessor.parseClientMaxVersion(null, null));
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("3"), null));
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.parseClientMaxVersion(null, utf8("3")));
+        // as the clients of QuestDB 9.4.0 to 9.4.2 ask; negotiateVersion() decides what they get
         Assert.assertEquals(2, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("2"), null));
         Assert.assertEquals(2, QwpEgressUpgradeProcessor.parseClientMaxVersion(null, utf8("2")));
         // the connection caps it at the endpoint's own maximum
         Assert.assertEquals(99, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("99"), null));
         // the URL parameter wins over the header, either way
-        Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("2"), utf8("1")));
-        Assert.assertEquals(2, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("1"), utf8("2")));
+        Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("3"), utf8("1")));
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("1"), utf8("3")));
         // no version from 1 up is version 1
         Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("0"), null));
         Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("-2"), null));
@@ -75,21 +79,21 @@ public class QwpEgressIntervalAndNullTypesTest {
         Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("two"), null));
         Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("99999999999"), null));
         // a malformed URL parameter still wins: it is the browser's own
-        Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("2"), utf8("x")));
+        Assert.assertEquals(1, QwpEgressUpgradeProcessor.parseClientMaxVersion(utf8("3"), utf8("x")));
     }
 
     @Test
     public void testColumnDefRecordsIntervalUnit() {
         QwpEgressColumnDef def = new QwpEgressColumnDef();
-        def.of("i", ColumnType.INTERVAL_TIMESTAMP_NANO, QwpConstants.VERSION_2);
+        def.of("i", ColumnType.INTERVAL_TIMESTAMP_NANO, QwpConstants.VERSION_3);
         Assert.assertEquals(QwpConstants.TYPE_INTERVAL, def.getWireType());
         Assert.assertEquals(QwpConstants.INTERVAL_UNIT_NANOS, def.getIntervalUnit());
-        def.of("i", ColumnType.INTERVAL_RAW, QwpConstants.VERSION_2);
+        def.of("i", ColumnType.INTERVAL_RAW, QwpConstants.VERSION_3);
         Assert.assertEquals(QwpConstants.INTERVAL_UNIT_RAW, def.getIntervalUnit());
-        def.of("i", ColumnType.INTERVAL_TIMESTAMP_MICRO, QwpConstants.VERSION_2);
+        def.of("i", ColumnType.INTERVAL_TIMESTAMP_MICRO, QwpConstants.VERSION_3);
         Assert.assertEquals(QwpConstants.INTERVAL_UNIT_MICROS, def.getIntervalUnit());
         // a reused definition forgets the unit
-        def.of("n", ColumnType.NULL, QwpConstants.VERSION_2);
+        def.of("n", ColumnType.NULL, QwpConstants.VERSION_3);
         Assert.assertEquals(QwpConstants.TYPE_NULL, def.getWireType());
         Assert.assertEquals(0, def.getIntervalUnit());
         // the two-argument form is version 1
@@ -104,18 +108,23 @@ public class QwpEgressIntervalAndNullTypesTest {
     }
 
     @Test
-    public void testIntervalAndNullHaveWireTypesFromVersion2() {
+    public void testIntervalAndNullHaveWireTypesFromVersion3() {
         final int[] intervalTypes = {
                 ColumnType.INTERVAL_TIMESTAMP_MICRO,
                 ColumnType.INTERVAL_TIMESTAMP_NANO,
                 ColumnType.INTERVAL_RAW
         };
-        for (int type : intervalTypes) {
-            assertUnsupported(type, QwpConstants.VERSION, "QWP egress: unsupported column type INTERVAL");
-            Assert.assertEquals(QwpConstants.TYPE_INTERVAL, QwpColumnTypeMapper.toWireType(type, QwpConstants.VERSION_2));
+        // no connection runs at version 2, the one below version 3
+        for (byte version : new byte[]{QwpConstants.VERSION, QwpConstants.VERSION_2_RETIRED}) {
+            for (int type : intervalTypes) {
+                assertUnsupported(type, version, "QWP egress: unsupported column type INTERVAL");
+            }
+            assertUnsupported(ColumnType.NULL, version, "QWP egress: unsupported column type NULL");
         }
-        assertUnsupported(ColumnType.NULL, QwpConstants.VERSION, "QWP egress: unsupported column type NULL");
-        Assert.assertEquals(QwpConstants.TYPE_NULL, QwpColumnTypeMapper.toWireType(ColumnType.NULL, QwpConstants.VERSION_2));
+        for (int type : intervalTypes) {
+            Assert.assertEquals(QwpConstants.TYPE_INTERVAL, QwpColumnTypeMapper.toWireType(type, QwpConstants.VERSION_3));
+        }
+        Assert.assertEquals(QwpConstants.TYPE_NULL, QwpColumnTypeMapper.toWireType(ColumnType.NULL, QwpConstants.VERSION_3));
 
         // the one-argument form maps as version 1
         Assert.assertEquals(QwpConstants.TYPE_LONG, QwpColumnTypeMapper.toWireType(ColumnType.LONG));
@@ -125,10 +134,10 @@ public class QwpEgressIntervalAndNullTypesTest {
         } catch (UnsupportedOperationException e) {
             Assert.assertEquals("QWP egress: unsupported column type INTERVAL", e.getMessage());
         }
-        // version 2 leaves the other types as they were, supported or not
-        Assert.assertEquals(QwpConstants.TYPE_LONG, QwpColumnTypeMapper.toWireType(ColumnType.LONG, QwpConstants.VERSION_2));
-        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, QwpColumnTypeMapper.toWireType(ColumnType.STRING, QwpConstants.VERSION_2));
-        assertUnsupported(ColumnType.RECORD, QwpConstants.VERSION_2, "QWP egress: unsupported column type RECORD");
+        // version 3 leaves the other types as they were, supported or not
+        Assert.assertEquals(QwpConstants.TYPE_LONG, QwpColumnTypeMapper.toWireType(ColumnType.LONG, QwpConstants.VERSION_3));
+        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, QwpColumnTypeMapper.toWireType(ColumnType.STRING, QwpConstants.VERSION_3));
+        assertUnsupported(ColumnType.RECORD, QwpConstants.VERSION_3, "QWP egress: unsupported column type RECORD");
     }
 
     @Test
@@ -166,6 +175,18 @@ public class QwpEgressIntervalAndNullTypesTest {
             expected.u8(0).u8(QwpConstants.INTERVAL_UNIT_RAW);
             Assert.assertArrayEquals(expected.toByteArray(), actual);
         });
+    }
+
+    @Test
+    public void testNegotiatedVersion() {
+        Assert.assertEquals(1, QwpEgressUpgradeProcessor.negotiateVersion(1));
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for an earlier wire format,
+        // which their clients ask for: they get version 1, as before version 3
+        Assert.assertEquals(1, QwpEgressUpgradeProcessor.negotiateVersion(2));
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.negotiateVersion(3));
+        // the endpoint caps the client's version at its own maximum
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.negotiateVersion(4));
+        Assert.assertEquals(3, QwpEgressUpgradeProcessor.negotiateVersion(Integer.MAX_VALUE));
     }
 
     @Test
@@ -275,13 +296,13 @@ public class QwpEgressIntervalAndNullTypesTest {
     }
 
     /**
-     * Column definitions of a version 2 connection, from name and QuestDB type pairs.
+     * Column definitions of a version 3 connection, from name and QuestDB type pairs.
      */
     private static ObjList<QwpEgressColumnDef> defs(Object... nameTypePairs) {
         ObjList<QwpEgressColumnDef> cols = new ObjList<>();
         for (int i = 0; i < nameTypePairs.length; i += 2) {
             QwpEgressColumnDef def = new QwpEgressColumnDef();
-            def.of((String) nameTypePairs[i], ((Number) nameTypePairs[i + 1]).intValue(), QwpConstants.VERSION_2);
+            def.of((String) nameTypePairs[i], ((Number) nameTypePairs[i + 1]).intValue(), QwpConstants.VERSION_3);
             cols.add(def);
         }
         return cols;

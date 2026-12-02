@@ -47,8 +47,11 @@ import java.util.Arrays;
  * negotiates, that every frame carries the negotiated version, and the column
  * types each version can carry. A connection that negotiated version 1 fails a
  * query whose result has an INTERVAL or NULL column, as it always did, and one
- * that negotiated version 2 streams such columns. The Java client reading them
- * is {@code QwpEgressTypesExhaustiveTest}'s; this pins the server's own bytes.
+ * that negotiated version 3 streams such columns. No connection runs at
+ * version 2, which QuestDB 9.4.0 to 9.4.2 negotiate for an earlier wire
+ * format: a client that asks for it, as their clients do, gets version 1. The
+ * Java client reading the columns is {@code QwpEgressTypesExhaustiveTest}'s;
+ * this pins the server's own bytes.
  */
 public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
 
@@ -62,50 +65,36 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
     @Test
     public void testVersion1ConnectionFailsQueriesWithIntervalOrNullColumns() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (
-                    final TestServerMain ignored = startFragmented();
-                    Socket socket = new Socket("127.0.0.1", HTTP_PORT)
-            ) {
-                socket.setSoTimeout(60_000);
-                String response = QwpWireTestFixtures.performReadHandshake(socket, "", "");
-                Assert.assertTrue(response, response.contains("\r\nX-QWP-Version: 1\r\n"));
-                InputStream in = socket.getInputStream();
-                OutputStream out = socket.getOutputStream();
-                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.SERVER_INFO);
-
-                sendQuery(out, 1, "SELECT x, NULL n FROM long_sequence(1)");
-                assertQueryError(QwpWireTestFixtures.readServerFrame(in), 1, "QWP egress: unsupported column type NULL");
-                sendQuery(out, 2, "SELECT today() t");
-                assertQueryError(QwpWireTestFixtures.readServerFrame(in), 2, "QWP egress: unsupported column type INTERVAL");
-
-                // the connection still runs queries
-                sendQuery(out, 3, "SELECT 1 x");
-                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_BATCH);
-                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_END);
+            try (final TestServerMain ignored = startFragmented()) {
+                // a client that names no version
+                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("", "");
+                // a client of QuestDB 9.4.0 to 9.4.2, and a browser that asks as one
+                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("", "X-QWP-Max-Version: 2\r\n");
+                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("?qwp_max_version=2", "");
             }
         });
     }
 
     @Test
-    public void testVersion2ResultBatchCarriesNullAndIntervalColumns() throws Exception {
+    public void testVersion3ResultBatchCarriesNullAndIntervalColumns() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (
                     final TestServerMain ignored = startFragmented();
                     Socket socket = new Socket("127.0.0.1", HTTP_PORT)
             ) {
                 socket.setSoTimeout(60_000);
-                QwpWireTestFixtures.performReadHandshake(socket, "?qwp_max_version=2", "");
+                QwpWireTestFixtures.performReadHandshake(socket, "?qwp_max_version=3", "");
                 InputStream in = socket.getInputStream();
                 OutputStream out = socket.getOutputStream();
                 QwpWireTestFixtures.assertQwpMessageKind(
                         QwpWireTestFixtures.readServerFrame(in),
                         QwpEgressMsgKind.SERVER_INFO,
-                        QwpConstants.VERSION_2
+                        QwpConstants.VERSION_3
                 );
 
                 sendQuery(out, 1, "SELECT NULL n, 7 x, interval(1::TIMESTAMP_NS, 2::TIMESTAMP_NS) i");
                 byte[] batch = QwpWireTestFixtures.readServerFrame(in);
-                QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, QwpConstants.VERSION_2);
+                QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, QwpConstants.VERSION_3);
 
                 ByteArrayOutputStream expected = new ByteArrayOutputStream();
                 expected.write(QwpEgressMsgKind.RESULT_BATCH);
@@ -135,7 +124,7 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
                 QwpWireTestFixtures.assertQwpMessageKind(
                         QwpWireTestFixtures.readServerFrame(in),
                         QwpEgressMsgKind.RESULT_END,
-                        QwpConstants.VERSION_2
+                        QwpConstants.VERSION_3
                 );
 
                 // and a QUERY_ERROR carries the version too
@@ -143,7 +132,7 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
                 QwpWireTestFixtures.assertQwpMessageKind(
                         QwpWireTestFixtures.readServerFrame(in),
                         QwpEgressMsgKind.QUERY_ERROR,
-                        QwpConstants.VERSION_2
+                        QwpConstants.VERSION_3
                 );
             }
         });
@@ -153,17 +142,23 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
     public void testVersionCarriers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain ignored = startFragmented()) {
-                // neither carrier: version 1, as with every client before version 2
+                // neither carrier: version 1, as with every client before version 3
                 assertNegotiatedVersion(1, "", "");
-                assertNegotiatedVersion(2, "", "X-QWP-Max-Version: 2\r\n");
+                assertNegotiatedVersion(1, "", "X-QWP-Max-Version: 1\r\n");
+                assertNegotiatedVersion(3, "", "X-QWP-Max-Version: 3\r\n");
+                // a client of QuestDB 9.4.0 to 9.4.2 asks for version 2, which no
+                // connection runs at: the endpoint picks the version below it
+                assertNegotiatedVersion(1, "", "X-QWP-Max-Version: 2\r\n");
                 // the endpoint caps the client's version at its own maximum
-                assertNegotiatedVersion(2, "", "X-QWP-Max-Version: 99\r\n");
+                assertNegotiatedVersion(3, "", "X-QWP-Max-Version: 4\r\n");
+                assertNegotiatedVersion(3, "", "X-QWP-Max-Version: 99\r\n");
                 // a browser, which cannot set headers, names it in the URL
-                assertNegotiatedVersion(2, "?qwp_max_version=2", "");
+                assertNegotiatedVersion(3, "?qwp_max_version=3", "");
+                assertNegotiatedVersion(1, "?qwp_max_version=2", "");
                 assertNegotiatedVersion(1, "?qwp_max_version=1", "");
                 // the URL parameter wins over a header a proxy could inject, either way
-                assertNegotiatedVersion(1, "?qwp_max_version=1", "X-QWP-Max-Version: 2\r\n");
-                assertNegotiatedVersion(2, "?qwp_max_version=2", "X-QWP-Max-Version: 1\r\n");
+                assertNegotiatedVersion(1, "?qwp_max_version=1", "X-QWP-Max-Version: 3\r\n");
+                assertNegotiatedVersion(3, "?qwp_max_version=3", "X-QWP-Max-Version: 1\r\n");
             }
         });
     }
@@ -200,6 +195,35 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
         p += 2;
         Assert.assertEquals(message, new String(frame, p, length, StandardCharsets.UTF_8));
         Assert.assertEquals("the message ends the frame", frame.length, p + length);
+    }
+
+    /**
+     * Upgrades the query endpoint with the given carriers, which must negotiate
+     * version 1, and asserts that the connection fails the queries whose result
+     * has an INTERVAL or a NULL column, and still runs other queries.
+     */
+    private static void assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns(
+            String query,
+            String extraHeaders
+    ) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+            socket.setSoTimeout(60_000);
+            String response = QwpWireTestFixtures.performReadHandshake(socket, query, extraHeaders);
+            Assert.assertTrue(response, response.contains("\r\nX-QWP-Version: 1\r\n"));
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.SERVER_INFO);
+
+            sendQuery(out, 1, "SELECT x, NULL n FROM long_sequence(1)");
+            assertQueryError(QwpWireTestFixtures.readServerFrame(in), 1, "QWP egress: unsupported column type NULL");
+            sendQuery(out, 2, "SELECT today() t");
+            assertQueryError(QwpWireTestFixtures.readServerFrame(in), 2, "QWP egress: unsupported column type INTERVAL");
+
+            // the connection still runs queries
+            sendQuery(out, 3, "SELECT 1 x");
+            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_BATCH);
+            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_END);
+        }
     }
 
     private static byte[] littleEndian(long value) {

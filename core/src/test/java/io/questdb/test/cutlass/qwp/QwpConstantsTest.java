@@ -45,6 +45,21 @@ public class QwpConstantsTest {
     }
 
     @Test
+    public void testEgressVersion3Constants() {
+        // Wire constants: clients that speak version 3 decode these values.
+        Assert.assertEquals(1, VERSION);
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for another wire format
+        Assert.assertEquals(2, VERSION_2_RETIRED);
+        Assert.assertEquals(3, VERSION_3);
+        Assert.assertEquals(VERSION_3, EGRESS_MAX_VERSION);
+        Assert.assertEquals(0x19, TYPE_INTERVAL);
+        Assert.assertEquals(0x1A, TYPE_NULL);
+        Assert.assertEquals(0, INTERVAL_UNIT_RAW);
+        Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
+        Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
+    }
+
+    @Test
     public void testFlagBitPositions() {
         // Verify flag bits are at correct positions
         Assert.assertEquals(0x04, FLAG_GORILLA);
@@ -93,19 +108,6 @@ public class QwpConstantsTest {
         // Type codes with high bit set are unknown — the high bit is not used
         byte badInt = (byte) (TYPE_INT | 0x80);
         Assert.assertTrue(QwpConstants.getTypeName(badInt).startsWith("UNKNOWN"));
-    }
-
-    @Test
-    public void testEgressVersion2Constants() {
-        // Wire constants: clients that speak version 2 decode these values.
-        Assert.assertEquals(1, VERSION);
-        Assert.assertEquals(2, VERSION_2);
-        Assert.assertEquals(VERSION_2, EGRESS_MAX_VERSION);
-        Assert.assertEquals(0x19, TYPE_INTERVAL);
-        Assert.assertEquals(0x1A, TYPE_NULL);
-        Assert.assertEquals(0, INTERVAL_UNIT_RAW);
-        Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
-        Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
     }
 
     @Test

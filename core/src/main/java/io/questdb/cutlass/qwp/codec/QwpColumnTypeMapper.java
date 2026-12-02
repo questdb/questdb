@@ -48,7 +48,7 @@ public final class QwpColumnTypeMapper {
     /**
      * Maps a QuestDB column type to the corresponding QWP wire type code of a
      * connection that negotiated {@code version}. INTERVAL and NULL columns
-     * have a wire type from {@link QwpConstants#VERSION_2} on.
+     * have a wire type from {@link QwpConstants#VERSION_3} on.
      *
      * @throws UnsupportedOperationException if the type is not exportable over QWP
      *                                       at that version.
@@ -97,14 +97,14 @@ public final class QwpColumnTypeMapper {
             case ColumnType.DECIMAL128 -> QwpConstants.TYPE_DECIMAL128;
             case ColumnType.DECIMAL256 -> QwpConstants.TYPE_DECIMAL256;
             case ColumnType.INTERVAL -> {
-                if (version < QwpConstants.VERSION_2) {
+                if (version < QwpConstants.VERSION_3) {
                     throw unsupported(questdbColumnType);
                 }
                 yield QwpConstants.TYPE_INTERVAL;
             }
             // The type of an untyped NULL, such as the NULL and NaN literals.
             case ColumnType.NULL -> {
-                if (version < QwpConstants.VERSION_2) {
+                if (version < QwpConstants.VERSION_3) {
                     throw unsupported(questdbColumnType);
                 }
                 yield QwpConstants.TYPE_NULL;
