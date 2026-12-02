@@ -51,6 +51,11 @@ public class TxReader implements Closeable, Mutable {
     @TestOnly
     static volatile long bodyChecksumFallbackCount = 0;
     public static final long DEFAULT_PARTITION_TIMESTAMP = 0L;
+    // Bit 57: a storage policy licensed TO PARQUET of the partition's current rows. While it holds, the newest partition
+    // converts though it is not frozen, and the conversion carries it to the parquet copy, which thus reads as converted
+    // under a licence and not written since. A write of the rows clears it: a seqTxn stamp, a geometry pointer or a
+    // file size. So does a flip back to native.
+    public static final long PARTITION_CONVERSION_LICENCE_BIT = 1L << 57;
     // bit 60 within the offset-3 reserved flag region: delta-write mode
     public static final long PARTITION_DELTA_WRITE_BIT = 1L << 60;
     public static final long PARTITION_FLAGS_MASK = 0x7FFFF00000000000L;
@@ -106,9 +111,9 @@ public class TxReader implements Closeable, Mutable {
     // the last long (PARTITION_VERSION_OFFSET) holds, for a parquet partition the parquet file
     // size, for a native one its last-modifying seqTxn:
     //
-    // | remote | valid | composite | delta-write | has_delta | seal stamp | reserved | parquet size / native seqTxn |
-    // +--------+-------+-----------+-------------+-----------+------------+----------+------------------------------+
-    // | 1 bit  | 1 bit |   1 bit   |    1 bit    |   1 bit   |   1 bit    |  2 bits  |           56 bits            |
+    // | remote | valid | composite | delta-write | has_delta | seal stamp | licence | reserved | parquet size / native seqTxn |
+    // +--------+-------+-----------+-------------+-----------+------------+---------+----------+------------------------------+
+    // | 1 bit  | 1 bit |   1 bit   |    1 bit    |   1 bit   |   1 bit    |  1 bit  |  1 bit   |           56 bits            |
     //
     // remote is cleared by the value writes that supersede the bytes (setPartitionParquetFileSize, setPartitionSeqTxn),
     // so it can't outlive them; setPartitionFormat preserves it, leaving REMOTE to caller discipline on a format flip.
@@ -121,6 +126,9 @@ public class TxReader implements Closeable, Mutable {
     // Value writes preserve both flags across file-size/seqTxn rewrites.
     // seal stamp (PARTITION_SEAL_STAMP_BIT, bit 58) marks a stamp a PARTITION_SEAL wrote: the copy holds exactly the
     // rows at that seqTxn. A seqTxn stamp, a flip to native and a new record clear it; file-size writes keep it.
+    // licence (PARTITION_CONVERSION_LICENCE_BIT, bit 57) marks rows a storage policy licensed TO PARQUET. Every write of
+    // the value, a geometry pointer included, a flip to native and a new record clear it; a conversion to parquet and a
+    // merge of licensed folders carry it.
     // legacy: a cleared slot reads as 0L (written today) or -1L (older binaries), both folded by isPartitionOffset3Cleared().
     protected static final int PARTITION_TS_OFFSET = 0;
     protected static final int PARTITION_VERSION_OFFSET = 3;
@@ -749,6 +757,26 @@ public class TxReader implements Closeable, Mutable {
         return true;
     }
 
+    /**
+     * Whether every folder from {@code lo} to the newest one carries a conversion licence, with no WAL LAG parked in the
+     * newest one. A licence lapses at the first write of the rows it covers, so while it holds, the run's files hold
+     * exactly the rows {@code _txn} records, as a frozen run's do (see {@link #isLastPartitionRunFrozen}), and a copy
+     * built off a reader snapshot misses nothing. A storage policy licenses the newest partition of a WAL table, whose
+     * every write stamps the rows it changes.
+     */
+    public boolean isLastPartitionRunLicensed(int lo) {
+        final int partitionCount = getPartitionCount();
+        if (lo < 0 || lo >= partitionCount || lagRowCount != 0 || lagTxnCount != 0) {
+            return false;
+        }
+        for (int i = lo; i < partitionCount; i++) {
+            if (!isPartitionConversionLicensed(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean isPartitionDeltaActive(int i) {
         return isPartitionDeltaActiveByRawIndex(i * LONGS_PER_TX_ATTACHED_PARTITION);
     }
@@ -866,6 +894,15 @@ public class TxReader implements Closeable, Mutable {
         // getPartitionOffset3 folds the cleared 0L/-1L sentinels to 0, so a legacy all-ones word
         // (which has bit 61 set) never reads as composite.
         return (getPartitionOffset3(indexRaw) & PARTITION_COMPOSITE_FLAG) != 0;
+    }
+
+    /**
+     * Whether a storage policy licensed TO PARQUET of the partition's current rows, see
+     * {@link #PARTITION_CONVERSION_LICENCE_BIT}.
+     */
+    public boolean isPartitionConversionLicensed(int i) {
+        // getPartitionOffset3 folds the legacy all-ones word, which has bit 57 set, to 0.
+        return (getPartitionOffset3(i * LONGS_PER_TX_ATTACHED_PARTITION) & PARTITION_CONVERSION_LICENCE_BIT) != 0;
     }
 
     public boolean isPartitionParquet(int i) {

@@ -825,6 +825,25 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
     }
 
     /**
+     * Marks the partition's current rows as licensed for TO PARQUET, or clears the mark, preserving the rest of the
+     * offset-3 word. The next write of the rows clears it too, see {@link TxReader#PARTITION_CONVERSION_LICENCE_BIT}.
+     */
+    public void setPartitionConversionLicensed(int partitionIndex, boolean isLicensed) {
+        final int indexRaw = partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION;
+        final long word = getPartitionOffset3(indexRaw);
+        final long updated = isLicensed
+                ? word | PARTITION_CONVERSION_LICENCE_BIT
+                : word & ~PARTITION_CONVERSION_LICENCE_BIT;
+        if (updated != word) {
+            markPartitionDirtyByRawIndex(indexRaw);
+            attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, updated);
+            // The commit's fast path rewrites no partition entry, and a reader reloads the entries of all but the
+            // newest partition only when the partition table version moves, so the flag alone has to bump both.
+            bumpPartitionTableVersion();
+        }
+    }
+
+    /**
      * Sets the delta-write bit, preserving REMOTE, VALID and the offset-3 value. Set-only: the bit
      * is the replicated delta-mode gate and is never cleared in place -- DROP PARTITION removes the
      * whole record.
@@ -879,6 +898,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             assert !isPartitionParquetByRawIndex(indexRaw) : "slot 3 of a parquet partition is its file size";
             assert (geometryRef & PARTITION_VERSION_FLAGS_MASK & ~PARTITION_COMPOSITE_FLAG) == 0
                     : "a geometry ref must not carry foreign flag bits";
+            // A composite partition takes its writes as geometry, not as seqTxn stamps.
+            revokePartitionConversionLicenceByRawIndex(indexRaw);
             final long oldOffset3 = getPartitionOffset3(indexRaw);
             final long flags = oldOffset3 & PARTITION_VERSION_FLAGS_MASK
                     & ~(PARTITION_COMPOSITE_FLAG | PARTITION_SEQ_TXN_VALID_BIT);
@@ -913,6 +934,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         if (indexRaw < 0) {
             throw CairoException.nonCritical().put("bad partition index -1");
         }
+        revokePartitionConversionLicenceByRawIndex(indexRaw);
         long flags = getPartitionOffset3(indexRaw) & PARTITION_VERSION_FLAGS_MASK & ~PARTITION_REMOTE_BIT;
         attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, (size & PARTITION_VERSION_VALUE_MASK) | flags);
     }
@@ -1018,6 +1040,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
      */
     public boolean setPartitionSeqTxnByRawIndex(int indexRaw, long seqTxn) {
         markPartitionDirtyByRawIndex(indexRaw);
+        // A stamp records a change of the rows, composite ones included, so no licence of the old rows stands.
+        revokePartitionConversionLicenceByRawIndex(indexRaw);
         if (isPartitionCompositeByRawIndex(indexRaw)) {
             // A composite partition spends the offset-3 value field on its geometry pointer, so there is nowhere here
             // to put a stamp; its seqTxn goes into the _geometry record instead.
@@ -1449,6 +1473,22 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         txMemBase.putLong(writeBaseOffset + offset, value);
     }
 
+    /**
+     * Clears the conversion licence of a partition whose rows or geometry are about to change, or which flips back to
+     * native. A licence covers the rows it was granted for, no later ones. Bumps the versions, as
+     * {@link #setPartitionConversionLicensed} does.
+     */
+    private void revokePartitionConversionLicenceByRawIndex(int indexRaw) {
+        if (indexRaw < 0) {
+            return;
+        }
+        final long word = getPartitionOffset3(indexRaw);
+        if ((word & PARTITION_CONVERSION_LICENCE_BIT) != 0) {
+            attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, word & ~PARTITION_CONVERSION_LICENCE_BIT);
+            bumpPartitionTableVersion();
+        }
+    }
+
     // Writes the partition table. A valid partitionTableHash describes the bytes in place, which have this
     // record's geometry; each int that changes is folded into it right after its store, so it stays exact for
     // the bytes in place even if the write stops midway, and costs what changed instead of a second pass.
@@ -1487,6 +1527,11 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         markPartitionDirtyByRawIndex(indexRaw);
         if (indexRaw < 0) {
             throw CairoException.nonCritical().put("bad partition index -1");
+        }
+        if (!isParquetFormat) {
+            // A conversion keeps the licence of the rows it copies, as the merge does. A flip back to native undoes
+            // what the licence was for, so the walk decides afresh.
+            revokePartitionConversionLicenceByRawIndex(indexRaw);
         }
         int offset = indexRaw + PARTITION_MASKED_SIZE_OFFSET;
         long maskedSize = attachedPartitions.getQuick(offset);

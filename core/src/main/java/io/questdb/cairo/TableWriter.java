@@ -6078,10 +6078,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * The run may not end on the last {@code _txn} entry. That partition is the one this writer holds open, and
      * whose files carry the WAL lag rows past the live ones - rows no piece accounts for and the copy therefore
      * never saw. The writer's own squash folds the active logical partition on commit; this path stands down. The
-     * one exception is a parquet conversion of a frozen run ({@link TxReader#isLastPartitionRunFrozen}), which a
-     * storage policy seals before it converts: it takes no rows and parks no LAG, so its files hold exactly what
-     * {@code _txn} records. Its native append columns are closed once the parquet folder is in, as
-     * {@link #convertPartitionNativeToParquet} leaves them.
+     * one exception is a parquet conversion of a frozen run ({@link TxReader#isLastPartitionRunFrozen}), which takes
+     * no rows, or of a licensed one ({@link TxReader#isLastPartitionRunLicensed}), which a storage policy found idle
+     * and which has taken no rows since: either parks no LAG, so its files hold exactly what {@code _txn} records. Its
+     * native append columns are closed once the parquet folder is in, as {@link #convertPartitionNativeToParquet}
+     * leaves them, and a licensed run stays writable: rows aimed at it later merge into the parquet folder through O3.
      * <p>
      * READ ONLY source folders are merged like any other. The merged folder is READ ONLY when any source folder
      * is, set in the same {@code _txn} commit that swaps it in, so the freeze is never lost. A sealed folder keeps
@@ -6129,7 +6130,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 || firstIndex < 0
                 || liveMetadataVersion != expectedMetadataVersion
                 || firstIndex + folderCount > partitionCount
-                || (isLastRun && !(isParquetConversion && txWriter.isLastPartitionRunFrozen(firstIndex)));
+                || (isLastRun && !(isParquetConversion
+                && (txWriter.isLastPartitionRunFrozen(firstIndex) || txWriter.isLastPartitionRunLicensed(firstIndex))))
+                // Never around an open transaction: the swap moves the run's rows into the last partition's transient
+                // count, which the transaction's own rows extend.
+                || (isLastRun && isInTransaction);
         for (int i = 0; !stale && i < folderCount; i++) {
             final int offset = i * CompositePartitionSwapCommand.LONGS_PER_FOLDER;
             final int partitionIndex = firstIndex + i;
@@ -18721,18 +18726,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
 
-        // Only a parquet conversion of a frozen run takes the last entry, see swapMergedLogicalPartition.
+        // Only a parquet conversion of a frozen or licensed run takes the last entry, see swapMergedLogicalPartition.
         final boolean isLastRun = firstIndex + folderCount == txWriter.getPartitionCount();
         long mergedSeqTxn = 0;
         boolean isMergedReadOnly = false;
         boolean isMergedSealStamped = false;
         // The bucket holds the run's rows only when every folder was uploaded.
         boolean isMergedRemote = true;
+        // A licence covers the merged rows only when it covered every folder's.
+        boolean isMergedLicensed = true;
         for (int i = 0; i < folderCount; i++) {
             mergedSeqTxn = Math.max(mergedSeqTxn, nativePartitionSeqTxn(firstIndex + i));
             isMergedReadOnly |= txWriter.isPartitionReadOnly(firstIndex + i);
             isMergedSealStamped |= txWriter.isPartitionSealStamped(firstIndex + i);
             isMergedRemote &= txWriter.isPartitionRemote(firstIndex + i);
+            isMergedLicensed &= txWriter.isPartitionConversionLicensed(firstIndex + i);
         }
         for (int i = folderCount - 1; i >= 0; i--) {
             removeAttachedPartitionsTracked(folders.getQuick(i * CompositePartitionSwapCommand.LONGS_PER_FOLDER));
@@ -18744,6 +18752,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         }
         txWriter.insertPartition(firstIndex, logicalPartitionTimestamp, liveRows, newNameTxn);
+        if (isLastRun) {
+            // _txn keeps the last partition's rows as the transient count, and the run's earlier folders were fixed
+            // rows. Every row of the run is the last partition's now, as squashSplitPartitions moves them.
+            txWriter.fixedRowCount += txWriter.getTransientRowCount() - liveRows;
+            assert txWriter.fixedRowCount >= 0;
+            txWriter.transientRowCount = liveRows;
+        }
         setPartitionGeometryRefTracked(logicalPartitionTimestamp, NO_GEOMETRY_REF);
         if (isParquetConversion) {
             txWriter.setPartitionParquet(logicalPartitionTimestamp, parquetFileSize);
@@ -18758,6 +18773,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         } else {
             txWriter.setPartitionSeqTxn(firstIndex, mergedSeqTxn);
+        }
+        if (isMergedLicensed) {
+            // The new folder holds the licensed rows and no others. On a parquet copy the licence says it was
+            // converted under one and not written since, which keeps a storage policy from licensing it again.
+            txWriter.setPartitionConversionLicensed(firstIndex, true);
         }
         if (isMergedReadOnly) {
             txWriter.setPartitionReadOnly(firstIndex, true);

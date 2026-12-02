@@ -1184,9 +1184,10 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
 
     /**
      * Converts the requested logical partition into one parquet folder; true when dispatched. The newest logical
-     * partition converts only while frozen (see {@link TxReader#isLastPartitionRunFrozen}): its files take appends in
-     * place and park WAL LAG past its committed rows, both of which a copy built off a reader snapshot misses. A storage
-     * policy seals it first, so that every instance converts the same rows. The swap re-checks.
+     * partition converts only while frozen or licensed (see {@link TxReader#isLastPartitionRunFrozen} and
+     * {@link TxReader#isLastPartitionRunLicensed}): its files take appends in place and park WAL LAG past its committed
+     * rows, both of which a copy built off a reader snapshot misses. A storage policy licenses the rows it found idle,
+     * so that every instance converts the same rows, and a write lapses the licence. The swap re-checks.
      */
     private boolean convertRequestedPartition(
             TableToken tableToken,
@@ -1196,7 +1197,9 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             int hi,
             long logicalPartitionTimestamp
     ) {
-        if (hi == txReader.getPartitionCount() && !txReader.isLastPartitionRunFrozen(lo)) {
+        if (hi == txReader.getPartitionCount()
+                && !txReader.isLastPartitionRunFrozen(lo)
+                && !txReader.isLastPartitionRunLicensed(lo)) {
             return false;
         }
         long liveRows = 0;
