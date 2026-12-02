@@ -8306,6 +8306,33 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         forgetLastOpenPartition();
     }
 
+    /**
+     * Closes columns[] when the last partition became append-blocked while the writer still maps the native
+     * partition before it. Nothing reopens that partition for append, so the close trims the append pages
+     * the writer pre-allocated, as o3ConsumePartitionUpdateSink() does for a last partition that a commit
+     * appended to and demoted.
+     * <p>
+     * The trim size comes from txWriter, not from the append memories, and includes the WAL lag rows: until
+     * commit00 writes _txn, the _txn on disk can still list them, and a restart reads them back from these
+     * files. processWalCommitFinishApply() resets the lag count only after finishO3Commit() returns.
+     * <p>
+     * The close does not truncate when the open files are not the version _txn lists (another name txn, or
+     * a partition that turned parquet or composite), nor on a merge-append table, where the executor writes
+     * through its own mappings and the row count is not the files' extent.
+     */
+    private void closeActivePartitionBehindAppendBlockedLast() {
+        final int openPartitionRawIndex = txWriter.findAttachedPartitionRawIndexByLoTimestamp(lastOpenPartitionTs);
+        if (openPartitionRawIndex > -1
+                && !isMergeAppendTable()
+                && !txWriter.isPartitionParquetByRawIndex(openPartitionRawIndex)
+                && !txWriter.isPartitionCompositeByRawIndex(openPartitionRawIndex)
+                && txWriter.getPartitionNameTxnByRawIndex(openPartitionRawIndex) == lastOpenPartitionTxnName) {
+            closeActivePartition(txWriter.getPartitionSizeByRawIndex(openPartitionRawIndex) + txWriter.getLagRowCount());
+        } else {
+            closeActivePartition(false);
+        }
+    }
+
     private void closeAppendMemoryTruncate(boolean truncate) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             MemoryMA m = columns.getQuick(i);
@@ -11275,7 +11302,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     if (!isLastPartitionClosed()) {
                         // The last partition just became append-blocked while columns[] is still open from before,
                         // pointing at a stale pre-promotion offset.
-                        closeActivePartition(false);
+                        // PostingIndexWriter.close() drops an undrained seal-purge outbox, so drain it first
+                        drainPendingPostingSealPurgesBeforeIndexerRelease();
+                        closeActivePartitionBehindAppendBlockedLast();
                     }
                     // openPartition, skipped for an append-blocked partition, is also the only thing that
                     // reconfigures a BITMAP indexer's live writer.
@@ -17870,6 +17899,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             finishO3Commit(initialPartitionTimestampHi);
         }
         txWriter.setLagOrdered(true);
+        // Reset the lag count only after finishO3Commit: its parquet-transition trim keeps the lag
+        // rows that the _txn on disk can still reference, and reads their count from txWriter.
         txWriter.setLagRowCount((int) walLagRowCount);
     }
 

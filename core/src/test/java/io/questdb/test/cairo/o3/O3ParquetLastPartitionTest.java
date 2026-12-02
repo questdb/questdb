@@ -181,6 +181,29 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetLastTransitionTrimsColumnAddedLater() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x VALUES ('2022-02-25T00:00:00', 1), ('2022-02-25T01:00:00', 2)");
+            execute("ALTER TABLE x ADD COLUMN b LONG");
+            execute("INSERT INTO x VALUES ('2022-02-25T02:00:00', 3, 30)");
+            execute("ALTER TABLE x SET FORMAT PARQUET");
+            execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 4, 40)");
+            drainWalQueue();
+
+            // b starts at row 2 of day 1 and holds one value
+            Assert.assertEquals(Files.ceilPageSize(Long.BYTES), columnFileLength("x", "2022-02-25T00:00:00.000000Z", "b"));
+            engine.releaseInactive();
+            assertQuery("SELECT ts, a, b FROM x WHERE ts IN '2022-02-25'").noLeakCheck().timestamp("ts").returns("""
+                    ts\ta\tb
+                    2022-02-25T00:00:00.000000Z\t1\tnull
+                    2022-02-25T01:00:00.000000Z\t2\tnull
+                    2022-02-25T02:00:00.000000Z\t3\t30
+                    """);
+        });
+    }
+
+    @Test
     public void testParquetLastTransitionTrimsNativePartition() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -203,6 +226,28 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     @Test
     public void testParquetLastTransitionWithBitmapIndexSyncCommit() throws Exception {
         assertParquetLastTransitionWithBitmapIndex("sync");
+    }
+
+    @Test
+    public void testParquetLastTransitionWithMergeAppendKeepsRows() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, a LONG, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x SELECT timestamp_sequence('2022-02-25T00:00:00', 1_000_000L), x, 's' || x FROM long_sequence(500)");
+            drainWalQueue();
+            execute("ALTER TABLE x SET FORMAT PARQUET");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2022-02-26T00:00:00', 1_000_000L), x, 's' || x FROM long_sequence(10)");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2022-02-25T10:00:00', 1_000_000L), x, 's' || x FROM long_sequence(8_192)");
+            drainWalQueue();
+            engine.releaseInactive();
+            assertQuery("SELECT count(), min(a), max(a), sum(a) FROM x WHERE ts IN '2022-02-25'")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("""
+                            count\tmin\tmax\tsum
+                            8692\t1\t8192\t33683778
+                            """);
+        });
     }
 
     private void appendDay2ThenDay1AndCloseWriter() throws Exception {
