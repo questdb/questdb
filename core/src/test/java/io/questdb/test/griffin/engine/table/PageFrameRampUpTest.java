@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.PartitionFrameState;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -48,10 +49,15 @@ import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.FwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -343,6 +349,141 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
                 assertFrames(factory, PartitionFrameCursorFactory.ORDER_ASC, 2, "0:0-2 0:2-4 0:4-8 0:8-16 0:16-20 0:20-40");
                 assertFrames(factory, PartitionFrameCursorFactory.ORDER_DESC, 2, "0:38-40 0:36-38 0:32-36 0:24-32 0:20-24 0:0-20");
                 assertFrames(factory, PartitionFrameCursorFactory.ORDER_ASC, 0, "0:0-20 0:20-40");
+            }
+        });
+    }
+
+    @Test
+    public void testParquetPrefixCapOnlySplitsLeadingRowGroup() throws Exception {
+        setPageFrameRows(100);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20);
+        assertMemoryLeak(() -> {
+            // Day 0 holds 60 rows across 3 Parquet row groups of 20 rows each; Day 1 stays native (active) and is dropped.
+            execute("CREATE TABLE t AS (SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000) ts FROM long_sequence(60))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (61, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE t DROP PARTITION LIST '2024-01-02'");
+
+            try (RecordCursorFactory factory = select("SELECT * FROM t")) {
+                // Default 1-arg rampUpFrameSizes(4) leaves Parquet row groups uncut in both directions.
+                assertFrames(factory, PartitionFrameCursorFactory.ORDER_ASC, 4, "0:0-20P 0:20-40P 0:40-60P");
+                assertFrames(factory, PartitionFrameCursorFactory.ORDER_DESC, 4, "0:40-60P 0:20-40P 0:0-20P");
+
+                // 2-arg rampUpFrameSizes(4, true) cuts ONLY the leading row group into [prefix, remainder],
+                // leaving all remaining row groups uncut, and restarts on toTop().
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(4, true);
+                    Assert.assertEquals("0:0-4P 0:4-20P 0:20-40P 0:40-60P", frames(cursor));
+                    cursor.toTop();
+                    Assert.assertEquals("0:0-4P 0:4-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_DESC)) {
+                    cursor.rampUpFrameSizes(4, true);
+                    Assert.assertEquals("0:56-60P 0:40-56P 0:20-40P 0:0-20P", frames(cursor));
+                    cursor.toTop();
+                    Assert.assertEquals("0:56-60P 0:40-56P 0:20-40P 0:0-20P", frames(cursor));
+                }
+
+                // Reopening the cursor drops isParquetPrefixCapped.
+                assertFrames(factory, PartitionFrameCursorFactory.ORDER_ASC, 0, "0:0-20P 0:20-40P 0:40-60P");
+
+                // 2x threshold guard: 20 <= 2 * 10 does not split; 20 > 2 * 9 splits into 9 + 11.
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(10, true);
+                    Assert.assertEquals("0:0-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(9, true);
+                    Assert.assertEquals("0:0-9P 0:9-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_DESC)) {
+                    cursor.rampUpFrameSizes(10, true);
+                    Assert.assertEquals("0:40-60P 0:20-40P 0:0-20P", frames(cursor));
+                }
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_DESC)) {
+                    cursor.rampUpFrameSizes(9, true);
+                    Assert.assertEquals("0:51-60P 0:40-51P 0:20-40P 0:0-20P", frames(cursor));
+                }
+            }
+
+            // Projection and ExtraNullColumn wrappers forward the 2-arg overload cleanly.
+            try (RecordCursorFactory factory = select("SELECT x, x x2 FROM t")) {
+                Assert.assertTrue(factory instanceof QueryProgress);
+                Assert.assertTrue(factory.getBaseFactory() instanceof SelectedRecordCursorFactory);
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(4, true);
+                    Assert.assertEquals("0:0-4P 0:4-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
+            }
+            try (RecordCursorFactory outer = select("SELECT * FROM t")) {
+                final RecordCursorFactory base = outer.getBaseFactory();
+                final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(base.getMetadata());
+                metadata.add(new TableColumnMetadata("pad", ColumnType.LONG));
+                final RecordCursorFactory padded = new ExtraNullColumnCursorFactory(metadata, base.getMetadata().getColumnCount(), base);
+                try (PageFrameCursor cursor = padded.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_DESC)) {
+                    cursor.rampUpFrameSizes(4, true);
+                    Assert.assertEquals("0:56-60P 0:40-56P 0:20-40P 0:0-20P", frames(cursor));
+                }
+            }
+
+            // Mixed leading native partition (4 rows) + Parquet partition (20 rows) with budget 10:
+            // remaining budget after native partition 0 is 6 (20 > 12), so Parquet RG 0 splits into 6 + 14.
+            execute("CREATE TABLE m AS (SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000) ts FROM long_sequence(4))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO m SELECT x + 4, timestamp_sequence('2024-01-02'::TIMESTAMP, 1_000_000) FROM long_sequence(20)");
+            execute("INSERT INTO m VALUES (25, '2024-01-03T00:00:00.000000Z')");
+            execute("ALTER TABLE m CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            execute("ALTER TABLE m DROP PARTITION LIST '2024-01-03'");
+            try (RecordCursorFactory factory = select("SELECT * FROM m")) {
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(10, true);
+                    Assert.assertEquals("0:0-4 1:0-6P 1:6-20P", frames(cursor));
+                }
+            }
+
+            // External read_parquet() cursor honors isParquetPrefixCapped, 2x guard, calculateSize(), and toTop().
+            inputRoot = root;
+            execute("CREATE TABLE ext_src AS (SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000) ts FROM long_sequence(60))");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor descriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("ext_src")
+            ) {
+                path.of(root).concat("ramp_ext.parquet");
+                PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+                PartitionEncoder.encodeWithOptions(
+                        descriptor,
+                        path,
+                        ParquetCompression.packCompressionCodecLevel(ParquetCompression.COMPRESSION_LZ4_RAW, 0),
+                        true,
+                        true,
+                        20,
+                        0,
+                        ParquetVersion.PARQUET_VERSION_V1,
+                        0.0
+                );
+            }
+            try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('ramp_ext.parquet')")) {
+                assertFrames(factory, PartitionFrameCursorFactory.ORDER_ASC, 4, "0:0-20P 0:20-40P 0:40-60P");
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(4, true);
+                    final PageFrame first = cursor.next();
+                    Assert.assertNotNull(first);
+                    Assert.assertEquals(0, first.getParquetRowGroup());
+                    Assert.assertEquals(0, first.getParquetRowGroupLo());
+                    Assert.assertEquals(4, first.getParquetRowGroupHi());
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    cursor.calculateSize(counter);
+                    Assert.assertEquals(56, counter.get());
+                    cursor.toTop();
+                    Assert.assertEquals("0:0-4P 0:4-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
+                // 2x threshold guard on read_parquet(): 20 <= 2 * 10 does not split.
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    cursor.rampUpFrameSizes(10, true);
+                    Assert.assertEquals("0:0-20P 0:20-40P 0:40-60P", frames(cursor));
+                }
             }
         });
     }

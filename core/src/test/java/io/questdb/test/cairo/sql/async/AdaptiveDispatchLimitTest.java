@@ -429,6 +429,51 @@ public class AdaptiveDispatchLimitTest {
     }
 
     @Test
+    public void testSingleTailTaskDispatchesAfterLocalPrefix() {
+        // After a 1-frame local prefix (e.g., 1_000-row Parquet prefix), remainingTasks = taskCount - 1 = 5
+        // equals initialLimit + 1 (4 + 1 <= workerCount + 1), so Wave 1 absorbs the 5th task instead of
+        // stranding it behind task 1 completion.
+        final AdaptiveDispatchLimit limit = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT);
+        limit.of(Long.MAX_VALUE);
+        limit.expectLimitedRead();
+        limit.onFrameCollected(0, 1_000, true);
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(1 + INITIAL_LIMIT, 100_000));
+        Assert.assertEquals(INITIAL_LIMIT + 1, limit.get(1 + INITIAL_LIMIT + 1, 100_000));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(1 + INITIAL_LIMIT + 2, 100_000));
+        // Boundary: taskCount <= localCollectedFrameCount stays at initialLimit without underflow.
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(0, 100_000));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(1, 100_000));
+
+        // Multiple local frames (e.g., two small leading partitions) still absorb remaining == initialLimit + 1.
+        limit.onFrameCollected(0, 500, true);
+        Assert.assertEquals(INITIAL_LIMIT + 1, limit.get(2 + INITIAL_LIMIT + 1, 100_000));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(2 + INITIAL_LIMIT + 2, 100_000));
+
+        // Collecting the first parallel frame disables Wave-1 single-tail absorption.
+        limit.onFrameCollected(0, 100_000, false);
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(2 + INITIAL_LIMIT + 1, 100_000));
+
+        // toTop() resets localCollectedFrameCount alongside collectedFrameCount.
+        limit.toTop();
+        Assert.assertEquals(INITIAL_LIMIT + 1, limit.get(INITIAL_LIMIT + 1, 100_000));
+        Assert.assertEquals(INITIAL_LIMIT, limit.get(1 + INITIAL_LIMIT + 1, 100_000));
+
+        // initialLimit == 1 stays strictly non-speculative even after a local prefix.
+        final AdaptiveDispatchLimit nonSpeculative = new AdaptiveDispatchLimit(1, 4);
+        nonSpeculative.of(Long.MAX_VALUE);
+        nonSpeculative.expectLimitedRead();
+        nonSpeculative.onFrameCollected(0, 1_000, true);
+        Assert.assertEquals(1, nonSpeculative.get(3, 100_000));
+
+        // initialLimit > workerCount never expands beyond workerCount + 1 after a local prefix.
+        final AdaptiveDispatchLimit overConfigured = new AdaptiveDispatchLimit(INITIAL_LIMIT, INITIAL_LIMIT - 1);
+        overConfigured.of(Long.MAX_VALUE);
+        overConfigured.expectLimitedRead();
+        overConfigured.onFrameCollected(0, 1_000, true);
+        Assert.assertEquals(INITIAL_LIMIT, overConfigured.get(1 + INITIAL_LIMIT + 1, 100_000));
+    }
+
+    @Test
     public void testSkipCountsTheRowsTheReaderConsumed() {
         final AdaptiveDispatchLimit limit = limitedRead();
         // one frame of 100 rows, of which the reader read 30

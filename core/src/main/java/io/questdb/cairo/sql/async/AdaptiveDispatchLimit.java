@@ -38,10 +38,11 @@ import io.questdb.cairo.sql.RecordCursor;
  * {@code cairo.sql.parallel.filter.dispatch.limit}, so a reader that finds its rows in the first
  * frames stops as early as before, and grows while the reader keeps asking for frames:
  * <ul>
- * <li>on the initial dispatch before any frame is collected, when {@code initialLimit > 1},
- * {@code initialLimit <= workerCount}, and the sequence has exactly {@code initialLimit + 1} tasks,
- * to {@code taskCount} so that the single tail task runs alongside the workers via owner
- * work-stealing instead of stalling behind task 0 completion;</li>
+ * <li>on the initial parallel dispatch before any parallel frame is collected, when
+ * {@code initialLimit > 1}, {@code initialLimit <= workerCount}, and the remaining undispatched
+ * tasks after any local prefix equal {@code initialLimit + 1}, to those remaining tasks so that
+ * the single tail task runs alongside the workers via owner work-stealing instead of stalling
+ * behind the first parallel task's completion;</li>
  * <li>to the number of frames the reader collected, rounded down to a power of two, so that it
  * doubles each time the reader consumes the frames it dispatched and still asks for rows;</li>
  * <li>when the reader announced how many rows it reads, to the number of frames that the rows it
@@ -79,6 +80,8 @@ public final class AdaptiveDispatchLimit {
     private boolean isLimitedRead;
     // The LIMIT of the cursor itself, Long.MAX_VALUE when it has none.
     private long limitRowCount = Long.MAX_VALUE;
+    // Frames collected locally on the owner thread before the first parallel dispatch wave.
+    private int localCollectedFrameCount;
 
     public AdaptiveDispatchLimit(int initialLimit) {
         this(initialLimit, initialLimit);
@@ -144,16 +147,17 @@ public final class AdaptiveDispatchLimit {
                     : (neededRowCount * effectiveFrameCount + foundRowCount - 1) / foundRowCount;
             limit = Math.max(limit, Math.min(frameCount, rampCap));
         }
-        // When a single tail task sits beyond the initial window and fits alongside the workers
-        // via owner work-stealing (taskCount == initialLimit + 1 <= workerCount + 1), dispatch it
-        // in the first wave rather than stalling it behind task 0 completion. Keep initialLimit == 1
-        // strict so callers disabling speculative dispatch never prefetch a second task.
-        if (collectedFrameCount == 0
+        // When a single tail task sits beyond the initial parallel window and fits alongside the
+        // workers via owner work-stealing (remaining == initialLimit + 1 <= workerCount + 1),
+        // dispatch it in the first parallel wave rather than stalling it behind the first parallel
+        // task's completion. Keep initialLimit == 1 strict so callers disabling speculative
+        // dispatch never prefetch a second task.
+        if (collectedFrameCount == localCollectedFrameCount
                 && initialLimit > 1
                 && initialLimit <= workerCount
-                && taskCount > 0
-                && taskCount - 1 == initialLimit) {
-            limit = Math.max(limit, taskCount);
+                && taskCount > localCollectedFrameCount
+                && taskCount - localCollectedFrameCount - 1 == initialLimit) {
+            limit = Math.max(limit, taskCount - localCollectedFrameCount);
         }
         return (int) Math.min(limit, Integer.MAX_VALUE);
     }
@@ -199,7 +203,24 @@ public final class AdaptiveDispatchLimit {
      * @param scannedRowCount unfiltered rows scanned in the frame, or {@code 0} when unavailable
      */
     public void onFrameCollected(long rowCount, long scannedRowCount) {
+        onFrameCollected(rowCount, scannedRowCount, false);
+    }
+
+    /**
+     * Accounts for a collected frame along with its unfiltered scanned row count and whether it
+     * ran on the owner-local prefix before parallel dispatch started.
+     *
+     * @param rowCount        the rows of the frame that the reader reads, zero for an empty frame
+     *                        and for a frame of a cancelled sequence
+     * @param scannedRowCount unfiltered rows scanned in the frame, or {@code 0} when unavailable
+     * @param isLocal         {@code true} when the frame was reduced locally before the first
+     *                        parallel dispatch wave
+     */
+    public void onFrameCollected(long rowCount, long scannedRowCount, boolean isLocal) {
         collectedFrameCount++;
+        if (isLocal) {
+            localCollectedFrameCount++;
+        }
         collectedRowCount += rowCount;
         if (scannedRowCount > 0) {
             collectedScannedRowCount = scannedRowCount > Long.MAX_VALUE - collectedScannedRowCount
@@ -235,6 +256,7 @@ public final class AdaptiveDispatchLimit {
     public void toTop() {
         announcedRowCount = NO_ROW_COUNT;
         collectedFrameCount = 0;
+        localCollectedFrameCount = 0;
         collectedRowCount = 0;
         collectedScannedRowCount = 0;
     }

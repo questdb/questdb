@@ -74,6 +74,9 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private long filterBufEnd = -1;
     // Track the highest partition index that has not been released yet
     private int highestOpenPartitionIndex = -1;
+    // When true, cap the leading Parquet row group's first frame to the remaining rampFirstFrameRowCount
+    // prefix budget so lazy local-prefix reads do not serialize an entire large row group on one thread.
+    private boolean isParquetPrefixCapped;
     private int pageFrameMaxRows;
     private int pageFrameMinRows;
     private PartitionFrameCursor partitionFrameCursor;
@@ -245,6 +248,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         this.pageFrameMinRows = executionContext.getPageFrameMinRows();
         this.pageFrameMaxRows = executionContext.getPageFrameMaxRows();
         this.rampFirstFrameRowCount = 0;
+        this.isParquetPrefixCapped = false;
         if (pushdownFilterConditions != null) {
             for (int i = 0, n = pushdownFilterConditions.size(); i < n; i++) {
                 pushdownFilterConditions.getQuick(i).init(executionContext);
@@ -256,8 +260,14 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
     @Override
     public void rampUpFrameSizes(int firstFrameRowCount) {
+        rampUpFrameSizes(firstFrameRowCount, false);
+    }
+
+    @Override
+    public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
         assert firstFrameRowCount > 0;
         this.rampFirstFrameRowCount = firstFrameRowCount;
+        this.isParquetPrefixCapped = isParquetPrefixCapped;
     }
 
     @Override
@@ -649,8 +659,16 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 );
                 adjustedLo = Math.max(partitionLo, Math.addExact(targetGroupStart, canonicalLo));
             } else {
-                final long frameLimitedLo = reenterPageFrameRowLimit > 0
-                        ? partitionHi - reenterPageFrameRowLimit
+                long rowLimit = reenterPageFrameRowLimit;
+                if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
+                    final long localBudget = rampFirstFrameRowCount - rampRowCount;
+                    final long availableRows = partitionHi - Math.max(partitionLo, targetGroupStart);
+                    if (availableRows > localBudget * 2L) {
+                        rowLimit = rowLimit > 0 ? Math.min(rowLimit, localBudget) : localBudget;
+                    }
+                }
+                final long frameLimitedLo = rowLimit > 0
+                        ? partitionHi - rowLimit
                         : Long.MIN_VALUE;
                 adjustedLo = Math.max(Math.max(partitionLo, targetGroupStart), frameLimitedLo);
             }

@@ -694,6 +694,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+        }
+
+        @Override
         public void releaseConsumedFrames() {
             baseCursor.releaseConsumedFrames();
         }

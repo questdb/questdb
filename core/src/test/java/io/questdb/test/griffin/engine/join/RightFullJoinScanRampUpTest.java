@@ -48,10 +48,15 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Numbers;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -290,7 +295,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                         } else {
                             Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
                         }
-                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", "100", 1);
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                         try (TableReader reader = engine.getReader("t")) {
                             Assert.assertEquals(20, reader.getPartitionCount());
                             Assert.assertEquals(1, reader.getOpenPartitionCount());
@@ -920,6 +925,265 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetMultiRowGroupLocalPrefixEscalatesToParallel() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                // 4 x 100-row Parquet row groups in one partition; active day 2 is dropped after conversion.
+                engine.execute(
+                        "CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k, x::INT x,"
+                                + " (x % 3 = 0) b,"
+                                + " CASE WHEN x % 7 = 0 THEN NULL ELSE ('v_' || x)::VARCHAR END v,"
+                                + " CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, (x + 1)::DOUBLE] END arr,"
+                                + " timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts"
+                                + " FROM long_sequence(400)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        ctx
+                );
+                engine.execute("INSERT INTO t (id, k, x, ts) VALUES (999, 0, 0, '2024-01-02T00:00:00.000000Z')", ctx);
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'", ctx);
+                engine.execute("ALTER TABLE t DROP PARTITION LIST '2024-01-02'", ctx);
+                engine.execute("CREATE TABLE a (k INT)", ctx);
+                engine.execute("INSERT INTO a VALUES (1), (2)", ctx);
+                engine.execute("CREATE TABLE w (k INT)", ctx);
+                engine.execute("INSERT INTO w VALUES (1), (2), (7)", ctx);
+
+                final String hitSql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND t.x > 0 RIGHT JOIN w ON a.k = w.k LIMIT 3";
+                final String missToRg3Sql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND t.x > 350 FULL JOIN w ON a.k = w.k LIMIT 3";
+                final String zeroMatchFullSql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND sin(t.x) > 2.0 FULL JOIN w ON a.k = w.k LIMIT 3";
+                // Bind-parameterized WHERE over an ORDER BY ts DESC subquery goes through
+                // generateConditionalFilterOverFactory(), which calls rampUpLimitedReads() on an
+                // AsyncFilter backed by BwdTableReaderPageFrameCursor.
+                final String descCondSql = "SELECT t.id, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.x >= $1 LIMIT 3";
+
+                final int savedJit = ctx.getJitMode();
+                try {
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                            continue;
+                        }
+                        ctx.setJitMode(jitMode);
+
+                        // 1) Hit in first 10 rows stays local: 10-row prefix only, 0 workers woken.
+                        try (RecordCursorFactory factory = engine.select(hitSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "1\t1\n2\t2\n6\t1\n");
+                                Assert.assertEquals("10", scanFilter.frames());
+                                Assert.assertEquals(1, scanFilter.dispatchedTaskCount());
+                                Assert.assertEquals(1, reducedFrameCount.get());
+                            }
+                        }
+
+                        // 2) Miss in [0, 10) escalates: RG 0 splits once into 10 + 90, RGs 1..3 stay 100.
+                        // Disable Parquet RG pruning for missToRg3Sql so all 4 RGs are scanned in parallel.
+                        ctx.setParquetRowGroupPruningEnabled(false);
+                        try (RecordCursorFactory factory = engine.select(missToRg3Sql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "351\t1\n352\t2\n356\t1\n");
+                                Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
+                                cursor.toTop();
+                                assertRows(factory, cursor, "351\t1\n352\t2\n356\t1\n");
+                            }
+                        }
+                        // With Parquet RG pruning enabled, RGs 0..2 are skipped and RG 3 (rows 300..400) becomes
+                        // the first surviving RG, receiving the 10-row local prefix cut (10 + 90).
+                        ctx.setParquetRowGroupPruningEnabled(true);
+                        try (RecordCursorFactory factory = engine.select(missToRg3Sql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "351\t1\n352\t2\n356\t1\n");
+                                Assert.assertEquals("10 90", scanFilter.frames());
+                            }
+                        }
+
+                        // 3) Zero-match FULL JOIN: escalates after 10-row local prefix and emits NULL-extended w rows.
+                        try (RecordCursorFactory factory = engine.select(zeroMatchFullSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "null\t7\nnull\t2\nnull\t1\n");
+                                Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
+                            }
+                        }
+
+                        // 4) Backward ORDER BY ts DESC: both early hit ($1 = 1) and full escalation ($1 = 500)
+                        // cut only the leading (last) RG.
+                        ctx.getBindVariableService().clear();
+                        ctx.getBindVariableService().setInt(0, 1);
+                        try (RecordCursorFactory factory = engine.select(descCondSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "397\t2\n396\t1\n392\t2\n");
+                                Assert.assertEquals("10", scanFilter.frames());
+                                Assert.assertEquals(1, scanFilter.dispatchedTaskCount());
+                            }
+                            ctx.getBindVariableService().setInt(0, 500);
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "");
+                                Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
+                            }
+                        }
+
+                        // 5) Bit-packed BOOLEAN + VARCHAR + ARRAY spanning the split boundary (rows 8..16).
+                        final String spanSql = "SELECT t.id, t.b, t.v, t.arr, w.k FROM t JOIN a ON t.k = a.k"
+                                + " AND t.id >= 7 AND t.b = true RIGHT JOIN w ON a.k = w.k LIMIT 4";
+                        try (RecordCursorFactory factory = engine.select(spanSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(
+                                        factory,
+                                        cursor,
+                                        "12\ttrue\tv_12\tnull\t2\n"
+                                                + "21\ttrue\t\t[21.0,22.0]\t1\n"
+                                                + "27\ttrue\tv_27\t[27.0,28.0]\t2\n"
+                                                + "36\ttrue\tv_36\tnull\t1\n"
+                                );
+                                Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
+                            }
+                        }
+                    }
+                } finally {
+                    ctx.setJitMode(savedJit);
+                    ctx.setParquetRowGroupPruningEnabled(true);
+                    bindVariableService.clear();
+                }
+
+                // 6) External read_parquet() with 4 x 100-row groups: early hit stays local (10 rows),
+                // miss escalates with single prefix cut (10 90 100 100 100).
+                inputRoot = root;
+                engine.execute(
+                        "CREATE TABLE ext_t AS (SELECT x::INT id, (x % 5)::INT k, x::INT x,"
+                                + " timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts FROM long_sequence(400))",
+                        ctx
+                );
+                try (
+                        Path path = new Path();
+                        PartitionDescriptor descriptor = new PartitionDescriptor();
+                        TableReader reader = engine.getReader("ext_t")
+                ) {
+                    path.of(root).concat("right_join_4rg.parquet");
+                    PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+                    PartitionEncoder.encodeWithOptions(
+                            descriptor,
+                            path,
+                            ParquetCompression.packCompressionCodecLevel(ParquetCompression.COMPRESSION_ZSTD, 3),
+                            true,
+                            true,
+                            100,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            0.0
+                    );
+                }
+                final String extHitSql = "SELECT p.id, w.k FROM read_parquet('right_join_4rg.parquet') p"
+                        + " JOIN a ON p.k = a.k AND p.x > 0 RIGHT JOIN w ON a.k = w.k LIMIT 3";
+                final String extMissSql = "SELECT p.id, w.k FROM read_parquet('right_join_4rg.parquet') p"
+                        + " JOIN a ON p.k = a.k AND sin(p.x) > 2.0 FULL JOIN w ON a.k = w.k LIMIT 3";
+                try (RecordCursorFactory factory = engine.select(extHitSql, ctx)) {
+                    final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        assertRows(factory, cursor, "1\t1\n2\t2\n6\t1\n");
+                        Assert.assertEquals("10", scanFilter.frames());
+                        Assert.assertEquals(1, scanFilter.dispatchedTaskCount());
+                    }
+                }
+                try (RecordCursorFactory factory = engine.select(extMissSql, ctx)) {
+                    final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        assertRows(factory, cursor, "null\t7\nnull\t2\nnull\t1\n");
+                        Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testParquetPrefixCapNonAlignedBitPackedAndColumnTop() throws Exception {
+        // Non-byte-aligned rampStartRows = 7 splits bit-packed BOOLEAN, VARCHAR, ARRAY, and a
+        // column top inside RG 0 under ZSTD compression; output must match rampStartRows = 0 identically.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "zstd");
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                engine.execute(
+                        "CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k, (x % 3 = 0) b,"
+                                + " CASE WHEN x % 4 = 0 THEN NULL ELSE ('v_' || x)::VARCHAR END v,"
+                                + " CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, (x + 1)::DOUBLE] END arr,"
+                                + " timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts"
+                                + " FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        ctx
+                );
+                engine.execute("ALTER TABLE t ADD COLUMN late_v VARCHAR", ctx);
+                engine.execute(
+                        "INSERT INTO t SELECT (x + 5)::INT, ((x + 5) % 5)::INT, ((x + 5) % 3 = 0),"
+                                + " CASE WHEN (x + 5) % 4 = 0 THEN NULL ELSE ('v_' || (x + 5))::VARCHAR END,"
+                                + " CASE WHEN (x + 5) % 6 = 0 THEN NULL ELSE ARRAY[(x + 5)::DOUBLE, (x + 6)::DOUBLE] END,"
+                                + " timestamp_sequence('2024-01-01T00:00:05'::TIMESTAMP, 1_000_000L),"
+                                + " CASE WHEN (x + 5) % 3 = 0 THEN NULL ELSE ('late_' || (x + 5))::VARCHAR END"
+                                + " FROM long_sequence(295)",
+                        ctx
+                );
+                engine.execute("INSERT INTO t (id, k, ts) VALUES (999, 0, '2024-01-02T00:00:00.000000Z')", ctx);
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'", ctx);
+                engine.execute("ALTER TABLE t DROP PARTITION LIST '2024-01-02'", ctx);
+                engine.execute("CREATE TABLE a (k INT)", ctx);
+                engine.execute("INSERT INTO a VALUES (1), (2)", ctx);
+                engine.execute("CREATE TABLE w (k INT)", ctx);
+                engine.execute("INSERT INTO w VALUES (1), (2), (7)", ctx);
+
+                final String[] queries = {
+                        "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM t JOIN a ON t.k = a.k AND t.b = true RIGHT JOIN w ON a.k = w.k LIMIT 15",
+                        "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM t JOIN a ON t.k = a.k AND t.id >= 8 FULL JOIN w ON a.k = w.k LIMIT 15",
+                        "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.id >= $1 AND t.b = false LIMIT 15"
+                };
+
+                ctx.getBindVariableService().clear();
+                ctx.getBindVariableService().setInt(0, 1);
+                final String[] expected = new String[queries.length];
+                setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 0);
+                for (int i = 0; i < queries.length; i++) {
+                    final StringSink sink = new StringSink();
+                    try (RecordCursorFactory factory = engine.select(queries[i], ctx);
+                         RecordCursor cursor = factory.getCursor(ctx)) {
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            TestUtils.println(record, factory.getMetadata(), sink);
+                        }
+                    }
+                    expected[i] = sink.toString();
+                }
+
+                setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 7);
+                for (int i = 0; i < queries.length; i++) {
+                    try (RecordCursorFactory factory = engine.select(queries[i], ctx)) {
+                        final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertRows(factory, cursor, expected[i]);
+                            Assert.assertEquals("7 93 100 100", scanFilter.frames());
+                            cursor.toTop();
+                            assertRows(factory, cursor, expected[i]);
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testParquetPartitionsOnlyOpenFirstPartitionOnEarlyStop() throws Exception {
         assertMemoryLeak(() -> {
             createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
@@ -930,8 +1194,9 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory));
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertRows(factory, cursor, "1\t1\n2\t2\n6\t1\n");
-                    // Parquet row groups keep their size (100 rows), so only partition 0 is opened.
-                    Assert.assertEquals("100", scanFilter.frames());
+                    // Leading Parquet row group caps its local prefix to rampStartRows (10 rows),
+                    // opening only partition 0 without decoding the rest of the row group.
+                    Assert.assertEquals(FIRST_RAMPED_FRAME, scanFilter.frames());
                     Assert.assertEquals(1, reducedFrameCount.get());
                 }
             }

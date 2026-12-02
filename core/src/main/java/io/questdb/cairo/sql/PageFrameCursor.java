@@ -190,6 +190,22 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     }
 
     /**
+     * Same as {@link #rampUpFrameSizes(int)}, and when {@code isParquetPrefixCapped} is {@code true}
+     * also caps the leading Parquet row group's first frame to the remaining {@code firstFrameRowCount}
+     * prefix budget (only when the remaining rows in that row group exceed twice the budget, leaving
+     * the rest of the row group and every following row group uncut). Callers that pull a lazy local
+     * prefix before parallel dispatch (such as {@code AsyncFilteredRecordCursor#nextLocal}) opt in so
+     * a single large Parquet row group does not execute serially on one thread, while eager-dispatch
+     * callers (such as {@code AsyncTailWindowRecordCursor}) leave it {@code false}.
+     *
+     * @param firstFrameRowCount    the rows of the first frame, greater than zero
+     * @param isParquetPrefixCapped whether to cap the leading Parquet row group to the prefix budget
+     */
+    default void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        rampUpFrameSizes(firstFrameRowCount);
+    }
+
+    /**
      * Tells the cursor that the caller holds no pointer into the memory of any frame
      * {@link #next(long)} has returned so far, the most recent one included, and never
      * reads those frames again. A cursor that materializes frames into native memory it

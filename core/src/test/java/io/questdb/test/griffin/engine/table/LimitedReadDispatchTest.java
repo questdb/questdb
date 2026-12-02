@@ -303,6 +303,100 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetLocalPrefixSingleTailTaskAndTailWindowDispatch() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 10);
+        assertMemoryLeak(() -> {
+            // 5 (= INITIAL_LIMIT + 1) and 6 (= INITIAL_LIMIT + 2) Parquet row groups of 100 rows each.
+            execute("CREATE TABLE pq5 AS (SELECT x::INT id, (x % 5)::INT k, x::INT v,"
+                    + " timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts FROM long_sequence(500))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pq5 VALUES (999, 0, 0, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq5 CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE pq5 DROP PARTITION LIST '2024-01-02'");
+
+            execute("CREATE TABLE pq6 AS (SELECT x::INT id, (x % 5)::INT k, x::INT v,"
+                    + " timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts FROM long_sequence(600))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pq6 VALUES (999, 0, 0, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq6 CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE pq6 DROP PARTITION LIST '2024-01-02'");
+
+            execute("CREATE TABLE pq_a (k INT)");
+            execute("INSERT INTO pq_a VALUES (1), (2)");
+            execute("CREATE TABLE pq_w (k INT)");
+            execute("INSERT INTO pq_w VALUES (1), (2)");
+
+            try (SqlExecutionContextImpl multiWorkerCtx = new SqlExecutionContextImpl(engine, INITIAL_LIMIT)) {
+                multiWorkerCtx.with(
+                        configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                        bindVariableService,
+                        null,
+                        -1,
+                        null
+                );
+
+                // Forward RIGHT JOIN ... LIMIT 10 missing in RG 0's 10-row local prefix:
+                // After task 0 runs locally, pq5 has 5 remaining tasks (= INITIAL_LIMIT + 1) so Wave 1
+                // absorbs all 5 into parallel dispatch; pq6 has 6 remaining tasks and stays capped at 4.
+                multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                Assert.assertEquals(
+                        5,
+                        firstParallelWavePublishedTasks(
+                                "SELECT t.id, w.k FROM pq5 t JOIN pq_a a ON t.k = a.k AND abs(t.v) = -1 RIGHT JOIN pq_w w ON a.k = w.k LIMIT 10",
+                                multiWorkerCtx,
+                                1,
+                                false
+                        )
+                );
+                Assert.assertEquals(
+                        4,
+                        firstParallelWavePublishedTasks(
+                                "SELECT t.id, w.k FROM pq6 t JOIN pq_a a ON t.k = a.k AND abs(t.v) = -1 RIGHT JOIN pq_w w ON a.k = w.k LIMIT 10",
+                                multiWorkerCtx,
+                                1,
+                                false
+                        )
+                );
+                if (JitUtil.isJitSupported()) {
+                    multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    Assert.assertEquals(
+                            5,
+                            firstParallelWavePublishedTasks(
+                                    "SELECT t.id, w.k FROM pq5 t JOIN pq_a a ON t.k = a.k AND t.v * 3 = -1 RIGHT JOIN pq_w w ON a.k = w.k LIMIT 10",
+                                    multiWorkerCtx,
+                                    1,
+                                    false
+                            )
+                    );
+                    Assert.assertEquals(
+                            4,
+                            firstParallelWavePublishedTasks(
+                                    "SELECT t.id, w.k FROM pq6 t JOIN pq_a a ON t.k = a.k AND t.v * 3 = -1 RIGHT JOIN pq_w w ON a.k = w.k LIMIT 10",
+                                    multiWorkerCtx,
+                                    1,
+                                    false
+                            )
+                    );
+                }
+
+                // Backward LIMIT -10 (AsyncTailWindowRecordCursor) calls 1-arg rampUpFrameSizes() without
+                // Parquet prefix capping: pq5 keeps 5 uncut row groups (not 6) and dispatches all 5 in Wave 1.
+                multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                Assert.assertEquals(
+                        5,
+                        firstParallelWavePublishedTasks(
+                                "SELECT t.id, w.k FROM pq5 t JOIN pq_w w ON t.k = w.k WHERE abs(t.v) = -1 LIMIT -10",
+                                multiWorkerCtx,
+                                0,
+                                true
+                        )
+                );
+            }
+        });
+    }
+
+    @Test
     public void testPushedDownLimitSizesToTheRowsLeft() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -846,6 +940,42 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     FROM long_sequence(100_000)
                 ) TIMESTAMP(ts) PARTITION BY HOUR
                 """);
+    }
+
+    private int firstParallelWavePublishedTasks(
+            String sql,
+            SqlExecutionContext ctx,
+            int firstParallelTaskIndex,
+            boolean isExpectEmpty
+    ) throws Exception {
+        final int[] wave1Published = {-1};
+        final long pubBefore = engine.getMessageBus().getPageFrameReducePubSeq(0).current();
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+            if (taskIndex == firstParallelTaskIndex && wave1Published[0] == -1) {
+                wave1Published[0] = (int) (engine.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBefore);
+            }
+        });
+        try (RecordCursorFactory factory = select(sql, ctx);
+             RecordCursor cursor = factory.getCursor(ctx)) {
+            final RecordCursorFactory filter = findAsyncFilterInPlan(factory, ctx);
+            int rowCount = 0;
+            while (cursor.hasNext()) {
+                rowCount++;
+            }
+            if (isExpectEmpty) {
+                Assert.assertEquals(0, rowCount);
+                // AsyncTailWindowRecordCursor keeps Parquet RGs uncut (5 frames, not 6).
+                final int frameCount = filter instanceof AsyncJitFilteredRecordCursorFactory jit
+                        ? jit.getFrameCount()
+                        : ((AsyncFilteredRecordCursorFactory) filter).getFrameCount();
+                Assert.assertEquals(5, frameCount);
+            } else {
+                Assert.assertEquals(2, rowCount);
+            }
+        } finally {
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
+        return wave1Published[0];
     }
 
     private int firstWavePublishedTasks(String sql, SqlExecutionContext ctx) throws Exception {

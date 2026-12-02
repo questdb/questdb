@@ -795,6 +795,17 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         frameCursor.rampUpFrameSizes(firstFrameRowCount);
     }
 
+    /**
+     * Same as {@link #rampUpFrameSizes(int)}, forwarding {@code isParquetPrefixCapped} to
+     * {@link PageFrameCursor#rampUpFrameSizes(int, boolean)}.
+     *
+     * @param firstFrameRowCount    the rows of the first frame, greater than zero
+     * @param isParquetPrefixCapped whether to cap the leading Parquet row group to the prefix budget
+     */
+    public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        frameCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+    }
+
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert taskCount == 0 || reduceFinishedCounter.get() == dispatchStartTaskIndex;

@@ -407,7 +407,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                         // the owner thread up to rampFirstFrameRowCount scanned rows before listing
                         // every partition/frame and waking workers via prepareForDispatch().
                         if (frameSequence.getFrameCount() == 0) {
-                            frameSequence.rampUpFrameSizes(rampFirstFrameRowCount);
+                            frameSequence.rampUpFrameSizes(rampFirstFrameRowCount, true);
                         }
                         cursor = frameSequence.nextLocal(countOnly);
                         if (cursor > -1) {
@@ -474,17 +474,18 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                     frameIndex = task.getFrameIndex();
                     frameRowIndex = 0;
                     final long scannedFrameRows = frameSequence.getFrameRowCount(frameIndex);
-                    if (!frameSequence.isReadyToDispatch()) {
+                    final boolean isLocalFrame = !frameSequence.isReadyToDispatch();
+                    if (isLocalFrame) {
                         localScannedRows += scannedFrameRows;
                     }
                     if (frameRowCount > 0 && frameSequence.isActive()) {
-                        dispatchLimit.onFrameCollected(frameRowCount, scannedFrameRows);
+                        dispatchLimit.onFrameCollected(frameRowCount, scannedFrameRows, isLocalFrame);
                         record.init(task.getFrameMemory());
                         break;
                     } else {
                         // Force reset frame size if frameSequence was canceled or failed.
                         frameRowCount = 0;
-                        dispatchLimit.onFrameCollected(0, scannedFrameRows);
+                        dispatchLimit.onFrameCollected(0, scannedFrameRows, isLocalFrame);
                         collectCursor(false);
                     }
                 } else if (cursor == -2) {
