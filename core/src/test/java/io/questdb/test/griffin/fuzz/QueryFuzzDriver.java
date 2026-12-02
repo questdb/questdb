@@ -147,6 +147,16 @@ public final class QueryFuzzDriver {
     }
 
     /**
+     * Runs the campaign with no runner setup and returns its runner. Callers outside this module,
+     * such as Enterprise's fuzz tests, use this overload.
+     */
+    public static QueryRunner run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
+                                  ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup) throws Exception {
+        return run(engine, sqlExecutionContext, config, rnd, tables, queryWorkerNamePrefix, phase, querySetup, runner -> {
+        });
+    }
+
+    /**
      * Runs the campaign and returns its runner, whose counters tell what the run met. The runner
      * setup runs once, on the runner, before the first query.
      */
