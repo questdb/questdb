@@ -569,10 +569,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("INSERT INTO x VALUES (0, 'k1', 1, 20), (0, 'k2', 3, 0), (3_600_000_000, 'k1', 2, 10)");
 
             final String groupByQuery = "SELECT * FROM (SELECT k, count() b FROM x GROUP BY k) WHERE b > 1";
-            assertQuery(
-                    "select-choose k, b from (select-group-by [k, count() b] k, count() b from (select [k] from x timestamp (ts)) where b > 1)",
-                    groupByQuery
-            );
+            assertQuery(groupByQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [k, b]
+                              Filter
+                                predicate: b > 1
+                                Aggregate
+                                  keys: [k]
+                                  values: [count() AS b]
+                                  Scan
+                                    table: x
+                                    columns: [k]
+                            """);
             assertQuery(groupByQuery)
                     .noLeakCheck()
                     .returns("""
@@ -581,10 +591,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String sampleByQuery = "SELECT * FROM (SELECT ts, sum(a) b FROM x SAMPLE BY 1h) WHERE b > 3";
-            assertQuery(
-                    "select-choose ts, b from (select-group-by [timestamp_floor_utc('1h', ts, null, '00:00', null) ts, sum(a) b] timestamp_floor_utc('1h', ts, null, '00:00', null) ts, sum(a) b from (select [ts, a] from x timestamp (ts) stride 1h) where b > 3 order by ts)",
-                    sampleByQuery
-            );
+            assertQuery(sampleByQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, b]
+                              Sort
+                                keys: [ts]
+                                Project
+                                  columns: [ts, b]
+                                  Filter
+                                    predicate: b > 3
+                                    Aggregate
+                                      keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                      values: [sum(a) AS b]
+                                      Scan
+                                        table: x
+                                        columns: [ts, a]
+                            """);
             assertQuery(sampleByQuery)
                     .noLeakCheck()
                     .timestamp("ts")
@@ -595,10 +619,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String virtualQuery = "SELECT * FROM (SELECT k, a * 10 b FROM x) WHERE b > 25";
-            assertQuery(
-                    "select-choose k, b from (select-virtual [k, a * 10 b] k, a * 10 b from (select [k, a] from x timestamp (ts)) where b > 25)",
-                    virtualQuery
-            );
+            assertQuery(virtualQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [k, b]
+                              Filter
+                                predicate: b > 25
+                                Project
+                                  columns: [k, a * 10 AS b]
+                                  Scan
+                                    table: x
+                                    columns: [k, a]
+                            """);
             assertQuery(virtualQuery)
                     .noLeakCheck()
                     .returns("""
@@ -621,13 +654,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("INSERT INTO t2 VALUES ('k1', 1), ('k2', 2)");
 
             final String latestQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 1";
-            assertQuery(
-                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [ts, k] from t1 join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 1)",
-                    latestQuery
-            );
             assertQuery(latestQuery)
                     .noLeakCheck()
-                    .timestamp("ts")
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t2.a]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: t1.ts
+                                    Scan
+                                      table: t1
+                                      columns: [ts, k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 1
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
+            // The light INNER hash join hashes the input it finds smaller, and so keeps the order of neither, unlike the
+            // LEFT JOIN below: the query has no designated timestamp.
+            assertQuery(latestQuery)
+                    .noLeakCheck()
                     .noRandomAccess()
                     .returns("""
                             ts\tk\ta
@@ -635,10 +686,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String leftQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 LEFT JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 2";
-            assertQuery(
-                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [ts, k] from t1 left join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 2)",
-                    leftQuery
-            );
+            assertQuery(leftQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t2.a]
+                              Filter
+                                predicate: t2.a = 2
+                                Join
+                                  Master t1
+                                    LatestBy
+                                      keys: [t1.k]
+                                      timestamp: t1.ts
+                                      Scan
+                                        table: t1
+                                        columns: [ts, k]
+                                  LEFT t2
+                                    keys: [t2.k = t1.k]
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
             assertQuery(leftQuery)
                     .noLeakCheck()
                     .timestamp("ts")
@@ -649,10 +717,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String cteQuery = "WITH l AS (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 1";
-            assertQuery(
-                    "select-choose k, a from (select-choose [t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [k] from t1 join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 1) l",
-                    cteQuery
-            );
+            assertQuery(cteQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.k, t2.a]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: #0
+                                    Scan
+                                      table: t1
+                                      columns: [k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 1
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
             assertQuery(cteQuery)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -663,13 +748,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             // The output of the first table: the scans read a of t1, which the output reads, and not a of t2.
             final String firstTableQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t1.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 20";
-            assertQuery(
-                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t1.a a] t1.ts ts, t1.k k, t1.a a from (select [ts, k, a] from t1 join select [k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 20)",
-                    firstTableQuery
-            );
             assertQuery(firstTableQuery)
                     .noLeakCheck()
-                    .timestamp("ts")
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t1.a]
+                              Join
+                                Master t1
+                                  Filter
+                                    predicate: t1.a = 20
+                                    LatestBy
+                                      keys: [t1.k]
+                                      timestamp: t1.ts
+                                      Scan
+                                        table: t1
+                                        columns: [ts, k, a]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Scan
+                                    table: t2
+                                    columns: [k]
+                            """);
+            assertQuery(firstTableQuery)
+                    .noLeakCheck()
                     .noRandomAccess()
                     .returns("""
                             ts\tk\ta
@@ -683,6 +784,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // A SAMPLE BY with FILL fills its empty buckets with the fill values of the aggregates the query keeps of it. A
         // filter on an output that reads no column of the SAMPLE BY leaves it every column, so it still returns the
         // buckets it fills. Given only the one column its rows need, it would keep no aggregate and fill no bucket.
+        // The new planner keeps no aggregate of the SAMPLE BY, and its fill still returns every bucket.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
             // rows in three of the six hourly buckets from the first one on
@@ -691,10 +793,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("CREATE VIEW v AS (SELECT 'src' label, ts, s, m FROM (" + sampleBy + "))");
             drainWalAndViewQueues();
 
-            assertQuery(
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-group-by ts, sum(a) s, max(a) m from (select [ts, a] from x timestamp (ts)) sample by 1h fill(NULL,0)) where b = 'c')",
-                    "SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'"
-            );
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Fill
+                                    values: []
+                                    SampleBy
+                                      period: 1h
+                                      keys: [ts]
+                                      values: []
+                                      Scan
+                                        table: x
+                                        columns: [ts]
+                            """);
             assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -749,6 +867,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // that reads no column of the set operation gives the first branch the narrowest column, i, whose counterpart
         // a2 reads a1 of its own SELECT, so every branch keeps the column at the position of a1 too, in the order of
         // the SELECT, which computes a1 ahead of a2.
+        // The new planner counts the rows of each branch without reading a column of it.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE w (l LONG, i INT)");
             execute("INSERT INTO w VALUES (1, 2)");
@@ -757,10 +876,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalAndViewQueues();
 
             final String query = "SELECT count() FROM (SELECT 'c' AS label FROM (" + union + ")) WHERE label = 'c'";
-            assertQuery(
-                    "select-group-by count() count from (select-virtual ['c' label] 'c' label from (select-choose [l, i] l, i from (select [l, i] from w) union all select-virtual [i + 1 a1, a1 + 1 a2] i + 1 a1, a1 + 1 a2 from (select [i] from w)) where label = 'c')",
-                    query
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: label = 'c'
+                                Project
+                                  columns: ['c' AS label]
+                                  Union All
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: w
+                                        columns: []
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: w
+                                        columns: []
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -807,6 +944,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // it, and only the first table of the join holds the designated timestamp. A filter on a constant output named
         // like a column of the sub-query once made the scan read that column, an INT here, so a VARCHAR column of the
         // joined table would make the query slower than it was.
+        // The new planner counts the rows of the join without reading a column of it: the scans read the join keys
+        // alone.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE jx (ts TIMESTAMP, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO jx VALUES ('2024-01-01T00:00:00.000000Z', 'k1'), ('2024-01-02T00:00:00.000000Z', 'k2')");
@@ -815,19 +954,79 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // the INT of the joined table rather than the VARCHAR before it
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.v, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jy.j j] jy.v v, jy.j j from (select [k] from jx timestamp (ts) join select [j, k] from jy on jy.k = jx.k)) where j = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
                     3
             );
             // a VARCHAR of the joined table named like the designated timestamp of the first one is not that timestamp
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jy.j j] jy.ts ts, jy.j j from (select [k] from jx timestamp (ts) join select [j, k] from jy on jy.k = jx.k)) where j = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
                     3
             );
             // the designated timestamp of the first table, which the SELECT renames
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j, jx.ts ts1 FROM jx JOIN jy ON (k))) WHERE j = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jx.ts ts1] jy.ts ts, jy.j j, jx.ts ts1 from (select [ts, k] from jx timestamp (ts) join select [k] from jy on jy.k = jx.k)) where j = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
                     3
             );
         });
@@ -839,6 +1038,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // every value of it, and an array or VARCHAR value can cost many times what a LONG does, most of all in a
         // parquet partition. A filter on a constant output named like a column of the sub-query once made the scan read
         // that column, a LONG here, so the first column, an array, would make the query slower than it was.
+        // The new planner counts the rows of the scan without reading a column of it, so the scan reads none.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE w (arr DOUBLE[], v VARCHAR, s STRING, bin BINARY, l256 LONG256, u UUID, l LONG, k SYMBOL, i INT, bo BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -850,68 +1050,191 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // INT is narrower than LONG, and an array or a VARCHAR comes last
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, v, l, i FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [i] arr, v, l, i from (select [i] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the output is named like the LONG, which the scan reads rather than the VARCHAR before it
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' l FROM (SELECT v, l, l256 FROM w)) WHERE l = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' l] 'c' l from (select-choose [l] v, l, l256 from (select [l] from w timestamp (ts))) where l = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: l = 'c'
+                                Project
+                                  columns: ['c' AS l]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the first of the columns that are as narrow: SYMBOL and INT take four bytes each
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT l256, k, i FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [k] l256, k, i from (select [k] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // when every column varies in size, a VARCHAR before a STRING, a BINARY and an array
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s, v FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [v] arr, bin, s, v from (select [v] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // a STRING before a BINARY and an array
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [s] arr, bin, s from (select [s] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // a BINARY before an array
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [bin] arr, bin from (select [bin] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the output is named like the VARCHAR, which the scan reads rather than the array before it
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' v FROM (SELECT arr, v FROM w)) WHERE v = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' v] 'c' v from (select-choose [v] arr, v from (select [v] from w timestamp (ts))) where v = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: v = 'c'
+                                Project
+                                  columns: ['c' AS v]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the expression of the VARCHAR, rather than that of the array before it
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT array_sum(arr) a2, length(v) b FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [length(v) b] array_sum(arr) a2, length(v) b from (select [v] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the designated timestamp when the sub-query selects it, even over a narrower column
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT bo, ts FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] bo, ts from (select [ts] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the type of a column the sub-query takes from a sub-query of its own
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, u, l FROM (SELECT arr, v, u, l FROM w))) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [l] arr, u, l from (select-choose [l] arr, v, u, l from (select [l] from w timestamp (ts)))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // a column of a type the optimiser has not resolved, which a sub-query under a LIMIT computes, comes after
             // one of a resolved type
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT x2, l FROM (SELECT i * 2 x2, l FROM w LIMIT 10))) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [l] x2, l from (select-virtual [l] i * 2 x2, l from (select [l] from w timestamp (ts)) limit 10)) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Limit
+                                    lo: 10
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
                     3
             );
         });
@@ -923,6 +1246,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // than every column. A filter on a constant output named like a column of the sub-query once made it compute
         // that column alone, a sum() of a LONG here, so computing every column, a max() of a VARCHAR included, would
         // make the query slower than it was.
+        // The new planner computes no column of the sub-query, and counts the rows of the scan without reading a
+        // column of it.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE w (v VARCHAR, l LONG, i INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -934,42 +1259,137 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // the expression of the INT, rather than those of the VARCHAR and the LONG
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT concat(v, 'z') v2, l + 1 b, i * 2 i2 FROM w)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [i * 2 i2] concat(v, 'z') v2, l + 1 b, i * 2 i2 from (select [i] from w timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
                     3
             );
             // the aggregate of the LONG, rather than the max() of the VARCHAR
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' s FROM (SELECT max(v) m, sum(l) s FROM w)) WHERE s = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [sum(l) s] max(v) m, sum(l) s from (select [l] from w timestamp (ts))) where s = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
                     1
             );
             // the sum() of the LONG, rather than the count_distinct() of the narrower INT, which hashes every value
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' s FROM (SELECT count_distinct(i) cd, sum(l) s FROM w)) WHERE s = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [sum(l) s] count_distinct(i) cd, sum(l) s from (select [l] from w timestamp (ts))) where s = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
                     1
             );
             // over a sub-query, which count() would leave every column, the aggregate that names a column
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' m FROM (SELECT count() n, max(v) m FROM (SELECT * FROM w))) WHERE m = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' m] 'c' m from (select-group-by [max(v) m] count() n, max(v) m from (select-choose [v] v, l, i, k, ts from (select [v] from w timestamp (ts)))) where m = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: m = 'c'
+                                Project
+                                  columns: ['c' AS m]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
                     1
             );
             // count() reads no column of the table, which gives its rows with no column
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' m FROM (SELECT max(v) m, count() n FROM w)) WHERE m = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' m] 'c' m from (select-group-by [count() n] max(v) m, count() n from (w timestamp (ts))) where m = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: m = 'c'
+                                Project
+                                  columns: ['c' AS m]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
                     1
             );
             // the key, which every read computes, of a SAMPLE BY whose FILL fills no bucket, and no aggregate
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d)) WHERE s = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [timestamp_floor_utc('1d', ts, null, '00:00', null) ts] timestamp_floor_utc('1d', ts, null, '00:00', null) ts, sum(l) s, max(v) m from (select [ts] from w timestamp (ts) stride 1d)) where s = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: [ts]
+                            """,
                     3
             );
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d FILL(NONE))) WHERE s = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [timestamp_floor_utc('1d', ts, null, '00:00', null) ts] timestamp_floor_utc('1d', ts, null, '00:00', null) ts, sum(l) s, max(v) m from (select [ts] from w timestamp (ts) fill(NONE) stride 1d)) where s = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: [ts]
+                            """,
                     3
             );
         });
@@ -982,6 +1402,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // columns does: the designated timestamp when it selects it, or else the narrowest column it takes as is, see
         // testFilterOnOutputThatReadsNoColumnScansNarrowestColumn(). The scan reads that column alone, and not every
         // column of the table.
+        // The new planner counts the rows of the scan without reading a column of it, so the scan reads none.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO x VALUES (0, 'k1', 1, 1.5), (3_600_000_000, 'k1', 2, 2.5), (0, 'k2', 3, 3.5)");
@@ -996,114 +1417,344 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // the output b shadows b of x, which no output reads
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT k, 'c' zz FROM (SELECT * FROM x)) WHERE zz = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' zz] k, 'c' zz from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where zz = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: zz = 'c'
+                                Project
+                                  columns: ['c' AS zz]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             // a filter that cannot match leaves no row to count
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'd'",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'd')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'd'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     0
             );
             // an aggregate that groups no keys computes its value from no column
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT count() b FROM (SELECT * FROM x)) WHERE b > 1",
-                    "select-group-by count() count from (select-group-by [count() b] count() b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b > 1)",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b > 1
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     1
             );
             assertOneColumnScan(
                     "SELECT count() FROM o1 WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c') o1",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    view: o1
+                                    columns: []
+                            """,
                     3
             );
             assertOneColumnScan(
                     "WITH s AS (SELECT * FROM x) SELECT count() FROM (SELECT k, 'c' b FROM s) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) s where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             // the designated timestamp, wherever the SELECT under the filtered one selects it
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM y)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] k, a, b, ts from (select [ts] from y timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: y
+                                    columns: []
+                            """,
                     2
             );
             // the narrowest column the SELECT takes as is, the first of k and a, when it does not select the designated
             // timestamp
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, k, a FROM y)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [k] a * 2 a2, k, a from (select [k] from y timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: y
+                                    columns: []
+                            """,
                     2
             );
             // the keys of a GROUP BY, whose rows are its groups
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT k, sum(a) s FROM x GROUP BY k)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-group-by [k] k, sum(a) s from (select [k] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Aggregate
+                                    keys: [k]
+                                    values: []
+                                    Scan
+                                      table: x
+                                      columns: [k]
+                            """,
                     2
             );
             // the latest row of each key, which LATEST ON reads the key for
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x LATEST ON ts PARTITION BY k)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k, a, b from (select [ts, k] from x latest on ts partition by k)) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  LatestBy
+                                    keys: [k]
+                                    timestamp: #0
+                                    Scan
+                                      table: x
+                                      columns: [k]
+                            """,
                     2
             );
             // a window function no output needs
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM x)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-window [ts] ts, k, row_number() rn over (partition by k order by ts) from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             // every branch of the set operation scans the column at the same position
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k FROM x UNION ALL SELECT ts, k FROM y)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k from (select [ts] from x timestamp (ts)) union all select-choose [ts] ts, k from (select [ts] from y timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Union All
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: x
+                                        columns: []
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: y
+                                        columns: []
+                            """,
                     5
             );
             // a value the statement declares
             assertOneColumnScan(
                     "DECLARE @z := 'c' SELECT count() FROM (SELECT k, @z b FROM (SELECT * FROM x)) WHERE b = @z",
-                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             // the designated timestamp a SELECT over a join takes from a table of the join
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT y.k, x.ts FROM x JOIN y ON (k))) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [x.ts ts] y.k k, x.ts ts from (select [ts, k] from x timestamp (ts) join select [k] from y timestamp (ts) on y.k = x.k)) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master x
+                                        Scan
+                                          table: x
+                                          columns: [k]
+                                      INNER y
+                                        keys: [y.k = x.k]
+                                        Scan
+                                          table: y
+                                          columns: [k]
+                            """,
                     3
             );
             // the narrowest column the SELECT takes as is, the first of k and a, when the table has no designated
             // timestamp
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM z)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [k] k, a, b from (select [k] from z)) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: z
+                                    columns: []
+                            """,
                     2
             );
             // The table itself gives its rows with no column, and a SELECT that computes every column it selects keeps
             // the one it computes from the fewest bytes, see testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn().
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM x) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (x timestamp (ts)) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, b + 1 b1 FROM x)) WHERE b = 'c'",
-                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [a * 2 a2] a * 2 a2, b + 1 b1 from (select [a] from x timestamp (ts))) where b = 'c')",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
                     3
             );
             // A filter that names no column stays with a model that only passes the rows of the sub-query on, and
             // reads no output of a SELECT: it leaves the sub-query as a read without the filter does.
             assertOneColumnScan(
                     "SELECT count() FROM (SELECT * FROM x) WHERE 1 = 1",
-                    "select-group-by count() count from ((select-choose ts, k, a, b from (select [ts, k, a, b] from x timestamp (ts))) _xQdbA1 where 1 = 1)",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Scan
+                                table: x
+                                columns: []
+                            """,
                     3
             );
         });
@@ -1120,10 +1771,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 2, 1), (0, 'k2', 2, 1), (3_600_000_000, 'k2', 1, 2)");
 
                 final String query = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(
-                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from x latest on ts partition by k) where a = 1)",
-                        query
-                );
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, b AS a]
+                                  Filter
+                                    predicate: b = 1
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: ts
+                                      Scan
+                                        table: x
+                                        columns: [ts, k, b]
+                                """);
                 assertQuery(query)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1133,10 +1794,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 """);
 
                 final String subQueryQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM (SELECT ts, k, a, b FROM x) s LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(
-                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from (select-choose [ts, k, b] ts, k, a, b from (select [ts, k, b] from x timestamp (ts))) s latest on ts partition by k) s where a = 1)",
-                        subQueryQuery
-                );
+                assertQuery(subQueryQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, b AS a]
+                                  Filter
+                                    predicate: b = 1
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: ts
+                                      Project
+                                        columns: [ts, k, b]
+                                        Scan
+                                          table: x
+                                          columns: [ts, k, b]
+                                """);
                 // LATEST ON over a sub-query keeps no designated timestamp
                 assertQuery(subQueryQuery)
                         .noLeakCheck()
@@ -1148,10 +1821,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 // The filter also names k, the output the SELECT takes from the column of the same name: the scan reads
                 // k for that output.
                 final String keyQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1 OR k = 'k2' ORDER BY k";
-                assertQuery(
-                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from x latest on ts partition by k) where a = 1 or k = 'k2') order by k",
-                        keyQuery
-                );
+                assertQuery(keyQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Sort
+                                    keys: [k]
+                                    Project
+                                      columns: [ts, k, b AS a]
+                                      Filter
+                                        predicate: or(b = 1, k = 'k2')
+                                        LatestBy
+                                          keys: [k]
+                                          timestamp: ts
+                                          Scan
+                                            table: x
+                                            columns: [ts, k, b]
+                                """);
                 assertQuery(keyQuery)
                         .noLeakCheck()
                         .returns("""
@@ -1163,10 +1850,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 // A filter that a LIMIT keeps out of the SELECT stays with the model above it, which does not project:
                 // the filter names the columns of the SELECT, which takes a, the first, from b of its own model.
                 final String limitQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k LIMIT 10) l WHERE a = 1";
-                assertQuery(
-                        "select-choose ts, k, a from (select [ts, k, a] from (select-choose [b a, ts, k] ts, k, b a from (select [b, ts, k] from x latest on ts partition by k) limit 10) l where a = 1) l",
-                        limitQuery
-                );
+                assertQuery(limitQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Filter
+                                    predicate: a = 1
+                                    Limit
+                                      lo: 10
+                                      Project
+                                        columns: [ts, k, b AS a]
+                                        LatestBy
+                                          keys: [k]
+                                          timestamp: ts
+                                          Scan
+                                            table: x
+                                            columns: [ts, k, b]
+                                """);
                 assertQuery(limitQuery)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1177,10 +1878,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
                 // The same for an output the SELECT computes: a reads b, and the scan reads no column a.
                 final String computedQuery = "SELECT * FROM (SELECT ts, k, b + 0 AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(
-                        "select-choose ts, k, a from (select-virtual [ts, k, b + 0 a] ts, k, b + 0 a from (select [ts, k, b] from x latest on ts partition by k) where a = 1)",
-                        computedQuery
-                );
+                assertQuery(computedQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Filter
+                                    predicate: a = 1
+                                    Project
+                                      columns: [ts, k, b + 0 AS a]
+                                      LatestBy
+                                        keys: [k]
+                                        timestamp: ts
+                                        Scan
+                                          table: x
+                                          columns: [ts, k, b]
+                                """);
                 assertQuery(computedQuery)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1198,10 +1911,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 1970-01-01T01:00:00.000000Z\tk1\t1\t2
                                 """);
                 final String cteQuery = "WITH l AS (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 2";
-                assertQuery(
-                        "select-choose k, a from (select-choose [k, b a] ts, k, b a from (select [k, b] from x latest on ts partition by k) where a = 2) l",
-                        cteQuery
-                );
+                assertQuery(cteQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [k, b AS a]
+                                  Filter
+                                    predicate: b = 2
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: #0
+                                      Scan
+                                        table: x
+                                        columns: [k, b]
+                                """);
                 assertQuery(cteQuery)
                         .noLeakCheck()
                         .returns("""
@@ -9171,9 +9894,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         """);
     }
 
-    // Asserts the optimised model of a query that counts the rows a filtered SELECT keeps, and the count.
-    private void assertOneColumnScan(String query, String expectedModel, long expectedCount) throws Exception {
-        assertQuery(expectedModel, query);
+    // Asserts the optimised logical plan of a query that counts the rows a filtered SELECT keeps, and the count.
+    private void assertOneColumnScan(String query, String expectedPlan, long expectedCount) throws Exception {
+        assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan);
         assertQuery(query)
                 .noLeakCheck()
                 .noRandomAccess()
