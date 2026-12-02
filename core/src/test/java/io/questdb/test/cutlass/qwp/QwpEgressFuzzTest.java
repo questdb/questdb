@@ -61,10 +61,10 @@ import org.junit.Test;
  *       filter, reverse-order limit, the rows of one key or two keys of the
  *       SYMBOL key column, or a descending designated-timestamp scan of the
  *       whole table or of a timestamp interval -- and random per-query options:
- *       a row window, the row count of the whole result, execution statistics
- *       and the error position. A POSTING index that INCLUDEs every data column
- *       turns the key shapes into single-key and multi-key covering index
- *       scans.</li>
+ *       a row window, the row count of the whole result, execution statistics,
+ *       the error position, and a per-query timeout that never fires. A POSTING
+ *       index that INCLUDEs every data column turns the key shapes into
+ *       single-key and multi-key covering index scans.</li>
  *   <li>Streams the results over QWP and asserts per-row-per-cell that the
  *       observed hash matches the stored expected hash. Null cells are checked
  *       against a parallel null map.</li>
@@ -694,7 +694,8 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
 
     /**
      * Drives {@code client.execute(sql)} with random per-query options, see
-     * {@link #randomQueryOptions}, and dispatches every batch to the supplied
+     * {@link #randomQueryOptions}, and a random timeout, see
+     * {@link #randomTimeoutMs}, and dispatches every batch to the supplied
      * verifier. The verifier receives the row's position in the whole ordered
      * result, past the rows the window skipped, and returns the running
      * position; we assert the rows the window streamed against
@@ -704,11 +705,12 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      */
     private void assertRows(QwpQueryClient client, String sql, long expected, BatchVerifier verifier) {
         final QwpQueryOptions options = randomQueryOptions(expected);
-        final String msg = "[" + sql + ", " + options + ']';
+        final long timeoutMs = randomTimeoutMs();
+        final String msg = "[" + sql + ", " + options + ", timeoutMs=" + timeoutMs + ']';
         final long skipped = Math.min(options.getSkipRows(), expected);
         final long[] seen = {skipped};
         final long[] streamed = {-1};
-        client.execute(sql, new QwpColumnBatchHandler() {
+        client.execute(sql, null, new QwpColumnBatchHandler() {
             @Override
             public void onBatch(QwpColumnBatch batch) {
                 seen[0] = verifier.verify(batch, seen[0]);
@@ -729,7 +731,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             public void onError(byte status, String message) {
                 Assert.fail("query failed " + msg + ": " + message);
             }
-        }, options);
+        }, options, timeoutMs);
         Assert.assertEquals("row count " + msg, windowRows(options, expected), seen[0] - skipped);
         Assert.assertEquals("total_rows " + msg, windowRows(options, expected), streamed[0]);
     }
@@ -781,6 +783,19 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         return options.countRows(random.nextInt(3) == 0)
                 .stats(random.nextInt(3) == 0)
                 .errorPosition(random.nextInt(3) == 0);
+    }
+
+    /**
+     * A per-query timeout that never fires: none, an hour, or the largest one
+     * the client accepts. A timeout replaces the server's query.timeout for its
+     * query, and must leave the rows and the details alone.
+     */
+    private long randomTimeoutMs() {
+        return switch (random.nextInt(3)) {
+            case 0 -> 0;
+            case 1 -> 3_600_000;
+            default -> Long.MAX_VALUE;
+        };
     }
 
     /**
@@ -1162,15 +1177,17 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         // Plan a query shape; compute which rows / cols appear + in what order.
         QueryPlan plan = planQuery(table, colCount, rowCount, shape, rowKeys);
 
-        // Run query + verify per row-per col, through a random row window and with random
-        // details requested. A covering scan emits a frame per partition at most; half the
-        // cases cap covering frames at a few rows instead, so the multi-key shape streams
-        // many frames per partition and frees each before it builds the next.
+        // Run query + verify per row-per col, through a random row window, with random
+        // details requested and a random timeout. A covering scan emits a frame per
+        // partition at most; half the cases cap covering frames at a few rows instead,
+        // so the multi-key shape streams many frames per partition and frees each
+        // before it builds the next.
         final QwpQueryOptions options = randomQueryOptions(plan.rows.length);
+        final long timeoutMs = randomTimeoutMs();
         AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options);
         CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(random.nextBoolean() ? -1 : 1 + random.nextInt(16));
         try {
-            client.execute(plan.sql, new QwpColumnBatchHandler() {
+            client.execute(plan.sql, null, new QwpColumnBatchHandler() {
                 @Override
                 public void onBatch(QwpColumnBatch batch) {
                     state.observe(batch);
@@ -1188,9 +1205,9 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
 
                 @Override
                 public void onError(byte status, String message) {
-                    Assert.fail("egress error [" + table + "]: " + message);
+                    Assert.fail("egress error [" + table + ", timeoutMs=" + timeoutMs + "]: " + message);
                 }
-            }, options);
+            }, options, timeoutMs);
         } finally {
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(-1);
         }

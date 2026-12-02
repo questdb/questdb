@@ -117,10 +117,13 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         if (!pattern.isRuntimeConstant() && !replacement.isRuntimeConstant()) {
             final CharSequence patternStr = pattern.getStrA(null);
             if (patternStr == null) {
+                // FunctionParser drops the arguments once the factory returns, so close them here
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
             CharSequence replacementStr = replacement.getStrA(null);
             if (replacementStr == null) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
             // Optimize for patterns like "^https?://(?:www\.)?([^/]+)/.*$" and replacements like "$1".

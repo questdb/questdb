@@ -151,17 +151,18 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
+        // never both constant and runtime constant, see Function#isRuntimeConstant()
         final ObjList<Function> args = args();
-        boolean anyRuntimeConst = false;
-        for (int i = args.size() - 1; i >= 0; i--) {
+        boolean hasRuntimeConstant = false;
+        for (int i = 0, n = args.size(); i < n; i++) {
             final Function function = args.getQuick(i);
             if (function.isRuntimeConstant()) {
-                anyRuntimeConst = true;
+                hasRuntimeConstant = true;
             } else if (!function.isConstant()) {
                 return false;
             }
         }
-        return anyRuntimeConst;
+        return hasRuntimeConstant;
     }
 
     @Override
