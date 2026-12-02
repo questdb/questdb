@@ -795,7 +795,19 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      *                         whose expression reads it, or from the body of a view it reads, which the view lends
      *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
      */
-    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+    /**
+     * The view a statement reads, as the parser expanded it: {@code isReadOverridden} holds when a value of the
+     * statement reached an OVERRIDABLE variable of the view or of a view it reads, and {@code isOwnReadOverridden} when
+     * one reached a variable the body of the view itself reads.
+     */
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden, boolean isOwnReadOverridden) {
+
+        /**
+         * A view whose read counts every value that reaches it as one its own body reads.
+         */
+        public TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+            this(definition, isReadOverridden, isReadOverridden);
+        }
 
         /**
          * Returns whether the view's definition names the object, directly or through the views it reads as

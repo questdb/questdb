@@ -260,6 +260,9 @@ public class SqlParser {
     // from those declarations or from the declarations in effect where a view it reads is read, see flagViewReads()
     // and SqlExecutionContext.TableFunctionView.isReadOverridden().
     private final BoolList viewReadOverrides = new BoolList();
+    // At the same index as viewReadOverrides: whether a value has reached a variable the body of the view itself reads,
+    // the innermost view the parser was expanding when a read took it, see flagViewReads().
+    private final BoolList viewReadOwnOverrides = new BoolList();
     // The declarations whose values set a variable of a view they read, which flag the reads of the views around the
     // declaration only when a read takes the value, see parseDeclare() and flagDeclaredValueRead().
     private final ObjList<ExpressionNode> viewReadOverridingDecls = new ObjList<>();
@@ -1606,6 +1609,7 @@ public class SqlParser {
         viewReadDecls.clear();
         viewReadFrameLo = 0;
         viewReadOverrides.clear();
+        viewReadOwnOverrides.clear();
         viewReadOverridingDecls.clear();
         viewReferencePosition = 0;
         viewTextLength = 0;
@@ -1710,6 +1714,7 @@ public class SqlParser {
         // The values of the declarations in effect where the view is read reach its body, see compileViewQuery() below.
         viewReadDecls.add(model.getDecls());
         viewReadOverrides.add(false);
+        viewReadOwnOverrides.add(false);
         if (viewExpansionDepth++ == 0) {
             viewReferencePosition = viewPosition;
         }
@@ -1729,6 +1734,7 @@ public class SqlParser {
             viewExpansionDepth--;
             viewReadDecls.popLast();
             viewReadOverrides.setPos(viewReadOverrides.size() - 1);
+            viewReadOwnOverrides.setPos(viewReadOwnOverrides.size() - 1);
             viewsBeingCompiled.popLast();
         }
     }
@@ -1760,7 +1766,7 @@ public class SqlParser {
         final ExpressionNode viewExpr = literal(viewDefinition.getViewToken().getTableName(), viewPosition);
         // the definition the model is expanded from, whose dependencies the view's authority covers,
         // see TableUtils.getTableFunctionView()
-        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden);
+        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden, viewReadOwnOverrides.getLast());
         viewModel.setOriginatingViewNameExpr(viewExpr);
         viewModel.setViewNameExpr(viewExpr);
         return viewModel;
@@ -2334,8 +2340,14 @@ public class SqlParser {
         // Views expanded inside a CTE definition or a declared value need their flags now; the enclosing views need
         // them only if a read takes the definition or the value. Keep looking up declarations in all reachable frames
         // while deferring those flags.
-        for (int i = Math.max(viewReadFrameLo, deferredViewReadFrameLo), n = viewReadOverrides.size(); i < n; i++) {
+        final int frameLo = Math.max(viewReadFrameLo, deferredViewReadFrameLo);
+        for (int i = frameLo, n = viewReadOverrides.size(); i < n; i++) {
             viewReadOverrides.setQuick(i, true);
+        }
+        // the body of the innermost view reads the value itself
+        final int innermost = viewReadOwnOverrides.size() - 1;
+        if (innermost >= frameLo) {
+            viewReadOwnOverrides.setQuick(innermost, true);
         }
     }
 

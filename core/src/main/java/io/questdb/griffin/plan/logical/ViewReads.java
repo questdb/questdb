@@ -251,8 +251,10 @@ public final class ViewReads implements Mutable, PlanVisitor {
         if (view != null) {
             ownReadViews.put(view.getViewToken().getTableName(), view);
             final ViewGraph viewGraph = engine.getViewGraph();
-            viewGraph.collectReadColumns(engine, view, tableName, false, lentColumns);
-            if (!scan.isViewReadOverridden()) {
+            if (scan.isViewReadOverridden()) {
+                viewGraph.collectOverriddenReadColumns(engine, view, scan.getOverriddenReadLenders(), tableName, lentColumns);
+            } else {
+                viewGraph.collectReadColumns(engine, view, tableName, false, lentColumns);
                 viewGraph.collectReadColumns(engine, view, tableName, true, otherReadLentColumns);
             }
         } else {

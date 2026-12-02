@@ -105,6 +105,33 @@ public class ViewGraph implements Mutable {
         walkReads(engine, view, tableName, sink, visitedViews);
     }
 
+    /**
+     * Adds to the sink the columns of the table that the view lends to a read that sets an OVERRIDABLE variable: those
+     * the view lends every read, and those each of {@code lenderViewNames}, the views below it whose bodies the value
+     * reaches, lends every read as it is defined now, see {@code ScanPlan.getOverriddenReadLenders()}. A view lends
+     * every read the columns its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. A
+     * {@code *} stands for every column: it lands in the sink as {@code *} and ends the walk.
+     */
+    public void collectOverriddenReadColumns(
+            CairoEngine engine,
+            ViewDefinition view,
+            ObjList<String> lenderViewNames,
+            CharSequence tableName,
+            LowerCaseCharSequenceHashSet sink
+    ) {
+        final LowerCaseCharSequenceHashSet columns = view.getDependencies().get(tableName);
+        if (columns != null && addReadColumns(columns, false, sink)) {
+            return;
+        }
+        for (int i = 0, n = lenderViewNames.size(); i < n; i++) {
+            final ViewDefinition lender = innerView(engine, lenderViewNames.getQuick(i));
+            final LowerCaseCharSequenceHashSet lentColumns = lender != null ? lender.getDependencies().get(tableName) : null;
+            if (lentColumns != null && addReadColumns(lentColumns, false, sink)) {
+                return;
+            }
+        }
+    }
+
     public void getDependentViews(TableToken tableToken, ObjList<TableToken> sink) {
         final ViewDependencyList list = getOrCreateDependentViews(tableToken.getTableName());
         final ReadOnlyObjList<TableToken> dependentViews = list.lockForRead();

@@ -48,6 +48,8 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final IntHashSet authorizedColumns = new IntHashSet();
     private final IntList checkedColumnIndexes = new IntList();
     private final ObjList<CharSequence> columnNames = new ObjList<>();
+    // the views below the scan's view whose columns a read that sets a variable takes, see setOverriddenReadLenders()
+    private final ObjList<String> overriddenReadLenders = new ObjList<>();
     // whether the statement sets an OVERRIDABLE variable of the view the scan reads through, see authorizeSelect()
     private final boolean isViewReadOverridden;
     private final long metadataVersion;
@@ -117,6 +119,15 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         }
     }
 
+    /**
+     * Sets the views below the view the scan reads its table through whose columns a read that sets an OVERRIDABLE
+     * variable takes, see {@code ScanPlan.getOverriddenReadLenders()} and {@link #authorizeSelect}.
+     */
+    public void setOverriddenReadLenders(ObjList<String> viewNames) {
+        overriddenReadLenders.clear();
+        overriddenReadLenders.addAll(viewNames);
+    }
+
     @Override
     public void setPushdownFilterCondition(
             long partitionTableVersion,
@@ -183,11 +194,16 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             // the view lends to every read, what it lends only to such reads, see
             // ViewDefinition.OTHER_READ_COLUMN_PREFIX, and what the views it reads lend as they are defined now. A
             // read that sets one can make the view read any column the variable sees, so it reads only the columns
-            // the plan of the view's own SELECT reads, see ViewGraph.collectReadColumns().
+            // the view and the views below it whose bodies the value reaches lend every read, see
+            // ViewGraph.collectOverriddenReadColumns().
             columnNames.clear();
             if (columnIndexes.size() > 0) {
                 viewReadColumns.clear();
-                engine.getViewGraph().collectReadColumns(engine, viewDefinition, tableToken.getTableName(), !isViewReadOverridden, viewReadColumns);
+                if (isViewReadOverridden) {
+                    engine.getViewGraph().collectOverriddenReadColumns(engine, viewDefinition, overriddenReadLenders, tableToken.getTableName(), viewReadColumns);
+                } else {
+                    engine.getViewGraph().collectReadColumns(engine, viewDefinition, tableToken.getTableName(), true, viewReadColumns);
+                }
                 if (viewReadColumns.excludes("*")) {
                     for (int i = 0, n = columnIndexes.size(); i < n; i++) {
                         final String columnName = table.getColumnName(columnIndexes.getQuick(i));
