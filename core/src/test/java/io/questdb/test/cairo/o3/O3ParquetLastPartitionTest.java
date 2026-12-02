@@ -184,21 +184,22 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     public void testParquetLastTransitionTrimsColumnAddedLater() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO x VALUES ('2022-02-25T00:00:00', 1), ('2022-02-25T01:00:00', 2)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2022-02-25T00:00:00', 1_000_000L), x FROM long_sequence(10_000)");
             execute("ALTER TABLE x ADD COLUMN b LONG");
-            execute("INSERT INTO x VALUES ('2022-02-25T02:00:00', 3, 30)");
+            execute("INSERT INTO x VALUES ('2022-02-25T03:00:00', 10_001, 30)");
             execute("ALTER TABLE x SET FORMAT PARQUET");
-            execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 4, 40)");
+            execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 10_002, 40)");
             drainWalQueue();
 
-            // b starts at row 2 of day 1 and holds one value
+            // b starts at row 10,000 of day 1 and holds one value, while a holds 10,001: a trim that ignored the
+            // column top would leave b as long as a
+            Assert.assertEquals(Files.ceilPageSize(10_001L * Long.BYTES), columnFileLength("x", "2022-02-25T00:00:00.000000Z", "a"));
             Assert.assertEquals(Files.ceilPageSize(Long.BYTES), columnFileLength("x", "2022-02-25T00:00:00.000000Z", "b"));
             engine.releaseInactive();
-            assertQuery("SELECT ts, a, b FROM x WHERE ts IN '2022-02-25'").noLeakCheck().timestamp("ts").returns("""
+            assertQuery("SELECT ts, a, b FROM x WHERE ts >= '2022-02-25T02:46:39' AND ts IN '2022-02-25'").noLeakCheck().timestamp("ts").returns("""
                     ts\ta\tb
-                    2022-02-25T00:00:00.000000Z\t1\tnull
-                    2022-02-25T01:00:00.000000Z\t2\tnull
-                    2022-02-25T02:00:00.000000Z\t3\t30
+                    2022-02-25T02:46:39.000000Z\t10000\tnull
+                    2022-02-25T03:00:00.000000Z\t10001\t30
                     """);
         });
     }

@@ -8312,12 +8312,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * the writer pre-allocated, as o3ConsumePartitionUpdateSink() does for a last partition that a commit
      * appended to and demoted.
      * <p>
-     * The trim size comes from txWriter, not from the append memories, and includes the WAL lag rows: until
-     * commit00 writes _txn, the _txn on disk can still list them, and a restart reads them back from these
-     * files. processWalCommitFinishApply() resets the lag count only after finishO3Commit() returns.
+     * The trim size comes from txWriter, not from the append memories, so a stale memory offset cannot cut
+     * committed rows. The trim does not keep WAL lag rows the writer stored after them: this commit has merged
+     * them, and a writer that opens or rolls back over a _txn that still lists them drops the lag and applies
+     * its transactions again from the WAL, see discardWalLag().
      * <p>
      * The close does not truncate when the open files are not the version _txn lists (another name txn, or
-     * a partition that turned parquet or composite), nor on a merge-append table, where the executor writes
+     * a partition that turned parquet, composite or delta-active), nor on a merge-append table, where the executor writes
      * through its own mappings and the row count is not the files' extent.
      */
     private void closeActivePartitionBehindAppendBlockedLast() {
@@ -8326,8 +8327,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 && !isMergeAppendTable()
                 && !txWriter.isPartitionParquetByRawIndex(openPartitionRawIndex)
                 && !txWriter.isPartitionCompositeByRawIndex(openPartitionRawIndex)
+                && !txWriter.isPartitionDeltaActiveByRawIndex(openPartitionRawIndex)
                 && txWriter.getPartitionNameTxnByRawIndex(openPartitionRawIndex) == lastOpenPartitionTxnName) {
-            closeActivePartition(txWriter.getPartitionSizeByRawIndex(openPartitionRawIndex) + txWriter.getLagRowCount());
+            closeActivePartition(txWriter.getPartitionSizeByRawIndex(openPartitionRawIndex));
         } else {
             closeActivePartition(false);
         }
@@ -17899,8 +17901,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             finishO3Commit(initialPartitionTimestampHi);
         }
         txWriter.setLagOrdered(true);
-        // Reset the lag count only after finishO3Commit: its parquet-transition trim keeps the lag
-        // rows that the _txn on disk can still reference, and reads their count from txWriter.
         txWriter.setLagRowCount((int) walLagRowCount);
     }
 
