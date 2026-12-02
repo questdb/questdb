@@ -4530,6 +4530,279 @@ public class TickCalendarTest {
         }
     }
 
+    @Test
+    public void testDurationAfterCalendarValidatesOncePerExpansion() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList out = new LongList();
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+            final long jan31 = driver.parseFloorLiteral("2025-01-31T12:00:00.000000Z");
+            final String fridayExtended = forTimestampType(
+                    "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T22:30:14.999999Z}]",
+                    timestampType
+            );
+
+            // 1. parseFirst bridged 1,440-slot 3-part duration: Phase 6 hits cap with 0
+            // validateDuration() calls (Phase 3c already validated), and evaluate() validates once.
+            final String bridged1440 = "[$today, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1h30m15s";
+            long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, bridged1440, 0, bridged1440.length(), 0)) {
+                Assert.assertTrue(bridged1440, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+                callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                Assert.assertEquals(bridged1440, fridayExtended, intervalToString(driver, out));
+            }
+
+            // 2. parseFirst bridged 44,640-slot calendar duration: 1 validation across all 44,671 leaves.
+            final String bridged44640 = "[$today-30d..$today, 2025-01-[01..31]T[00..23]:[00..59]:00]#XNYS;1h";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, bridged44640, 0, bridged44640.length(), 0)) {
+                Assert.assertTrue(bridged44640, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+                callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                out.clear();
+                compiled.evaluate(out, jan31);
+                Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                // XNYS has 20 regular trading days in January 2025 (23 weekdays minus Jan 1, Jan 9, Jan 20).
+                Assert.assertEquals(20, out.size() / 2);
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T14:30:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-31T22:00:00.000000Z") - 1, out.getQuick(out.size() - 1));
+            }
+
+            // 3. compileTickExpr() Phase 6 own-extent calendar lists (bracketed and non-bracketed):
+            // Phase 3c compileDurationParts() already validated the duration, so Phase 6 makes 0 calls.
+            final String compileBracketed = "[2025-01-24T[00..23]:[00..59], $today]#XNYS;1h30m15s";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, compileBracketed, 0, compileBracketed.length(), 0)) {
+                Assert.assertFalse(compileBracketed, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(compileBracketed, fridayExtended, intervalToString(driver, out));
+            }
+
+            final String compileMultiStatic = "[2025-01-23, 2025-01-24, 2025-01-27, $today]#XNYS;1h30m15s";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, compileMultiStatic, 0, compileMultiStatic.length(), 0)) {
+                Assert.assertFalse(compileMultiStatic, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(
+                        compileMultiStatic,
+                        forTimestampType(
+                                "[{lo=2025-01-23T14:30:00.000000Z, hi=2025-01-23T22:30:14.999999Z},"
+                                        + "{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T22:30:14.999999Z},"
+                                        + "{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T22:30:14.999999Z}]",
+                                timestampType
+                        ),
+                        intervalToString(driver, out)
+                );
+            }
+
+            // 4. Bare date-variable calendar parses: bracketed range, non-bracketed range, time list,
+            // parseAnyFormat fallback time list, and empty duration each validate once.
+            final String bareBracketRange = "$today..$today+3dT[00..23]:[00..59]#XNYS;1h30m15s";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T22:30:14.999999Z},"
+                                    + "{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T22:30:14.999999Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, bareBracketRange, friday)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            final String bareDayRange = "$today..$today+4d#XNYS;1h";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z},"
+                                    + "{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T21:59:59.999999Z},"
+                                    + "{lo=2025-01-28T14:30:00.000000Z, hi=2025-01-28T21:59:59.999999Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, bareDayRange, friday)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            final String bareTimeList = "$todayT[09:00,10:00,15:00,16:00]#XNYS;1h";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:00:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, bareTimeList, friday)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            final String bareAnyFormatTimeList = "$todayT[15:00:00UTC,18:00:00+01:00,19:00:00Z]#XNYS;1h";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z},"
+                                    + "{lo=2025-01-24T17:00:00.000000Z, hi=2025-01-24T18:00:00.000000Z},"
+                                    + "{lo=2025-01-24T19:00:00.000000Z, hi=2025-01-24T20:00:00.000000Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, bareAnyFormatTimeList, friday)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            final String bareEmptyDuration = "$todayT[14..20]:[00..59]#XNYS;";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T20:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, bareEmptyDuration, friday)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            // 5. Multi-element parseFirst list combining non-bracketed and bracketed elements
+            // validates duration once across all elements; non-calendar month-level bracket
+            // expansion (expandImpreciseDateInBracket) keeps DURATION_APPLY (0 validateDuration calls).
+            final String multiElemParseFirst = "[$today, 2025-01-24T[00..23]:[00..59]:00, 2025-01-27]#XNYS;1h30m15s";
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, multiElemParseFirst, 0, multiElemParseFirst.length(), 0)) {
+                Assert.assertTrue(multiElemParseFirst, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+                callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                Assert.assertEquals(
+                        multiElemParseFirst,
+                        forTimestampType(
+                                "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T22:30:14.999999Z},"
+                                        + "{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T22:30:14.999999Z}]",
+                                timestampType
+                        ),
+                        intervalToString(driver, out)
+                );
+            }
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, "2025-[01..02]T15:00;1h", 0, 22, 0, out, sink, friday, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(59, out.size() / 2);
+            Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T15:00:00.000000Z"), out.getQuick(0));
+            Assert.assertEquals(driver.parseFloorLiteral("2025-02-28T16:00:00.000000Z") - 1, out.getQuick(out.size() - 1));
+
+            // 6. Error precedence: first leaf date/range/variable errors beat invalid duration;
+            // valid first leaf fails on invalid duration before parsing the second leaf.
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid date: 2025-01-24T25:00", parseTickExpr(driver, "$todayT[25:00,15:00]#XNYS;1x", friday));
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$todayT[15:00,25:00]#XNYS;1x", friday));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid date: 2025-01-24T25:00:00UTC", parseTickExpr(driver, "$todayT[25:00:00UTC,15:00:00UTC]#XNYS;1x", friday));
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$todayT[15:00:00UTC,25:00:00UTC]#XNYS;1x", friday));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid date range: start is after end", parseTickExpr(driver, "$tomorrow..$today#XNYS;1x", friday));
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Unknown date variable: $tody", parseTickExpr(driver, "$tody#XNYS;1x", friday));
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            // Empty day range on Saturday still validates the list duration suffix.
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$today..$today+0bd#XNYS;1x", saturday));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            // 7. Same-thread MergeRange reuse: a valid calendar parse must not suppress duration
+            // validation on a subsequent invalid calendar parse or break non-calendar durations.
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$todayT[15:00,16:00]#XNYS;1x", friday));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-23T15:00:00.000000Z, hi=2025-01-23T15:59:59.999999Z},"
+                                    + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, "2025-01-[23..24]T15:00;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-23T15:00:00.000000Z, hi=2025-01-23T15:59:59.999999Z},"
+                                    + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, "2025-01-[23..24]T15:00:00UTC;1h", friday)
+            );
+            // Non-bracketed parseIntervalSuffix(), repeating interval, compileImpreciseDateWithTime(),
+            // and non-bracketed validateTimeSuffix() paths keep DURATION_APPLY semantics.
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00@UTC#XNYS;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00#XNYS;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00@UTC;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00@UTC", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType(
+                            "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z},"
+                                    + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]",
+                            timestampType
+                    ),
+                    parseTickExpr(driver, "2025-01-24T15:00;1h;1d;2", friday)
+            );
+            final String impreciseWithTime = "[2025-01, $today]T15:00;1h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, impreciseWithTime, 0, impreciseWithTime.length(), 0)) {
+                Assert.assertFalse(impreciseWithTime, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(31, out.size() / 2);
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T15:00:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-31T16:00:00.000000Z") - 1, out.getQuick(out.size() - 1));
+            }
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            // Point-in-time bare variable with non-bracketed ignored time suffix (validateTimeSuffix
+            // direct parseExpandedInterval path) still validates the calendar duration once.
+            final long fridayTrading = driver.parseFloorLiteral("2025-01-24T15:30:00.000000Z");
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:30:00.000000Z, hi=2025-01-24T16:30:00.000000Z}]", timestampType),
+                    parseTickExpr(driver, "$nowT15:00#XNYS;1h", fridayTrading)
+            );
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     /**
      * Adds the extent of the time slot on the day: its hour, minute or second, or the point in time
      * of a time with a zone, such as 15:00:00Z, 15:00:00UTC or 15:00:00+01:00. A slot with a

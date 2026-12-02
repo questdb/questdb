@@ -5731,6 +5731,87 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCalendarDurationValidatesOncePerSqlQuery() throws Exception {
+        // Multi-slot TICK calendar expressions with a duration must validate the duration once per
+        // expansion (and 0 times in Phase 6 compilation after Phase 3c compileDurationParts()) across
+        // SQL literals, reused factories, and bind variables on TIMESTAMP and TIMESTAMP_NS tables.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final long fridayNoon = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+            final String parseFirstExpr = "[$today, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1h30m15s";
+            final String ownExtentExpr = "[2025-01-24T[00..23]:[00..59], $today]#XNYS;1h30m15s";
+            final String bareMultiSlotExpr = "$todayT[14..20]:[00..59]#XNYS;1h30m15s";
+            setCurrentMicros(fridayNoon);
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_cal_dur");
+                    execute("""
+                            CREATE TABLE t_cal_dur AS (
+                                SELECT timestamp_sequence('2025-01-24T00:00:00.000000Z', 60_000_000L)::%s ts
+                                FROM long_sequence(1440)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """.formatted(tsType));
+
+                    // 1. parseFirst literal: compile-time validate() runs parseFirst() once (1 call,
+                    // not 1,441), and each subsequent open runs 1 call (not 1,441).
+                    long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_dur WHERE ts IN '" + parseFirstExpr + "'")) {
+                        Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+                        for (int open = 0; open < 2; open++) {
+                            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                // XNYS Friday session 14:30..20:59:59.999999 + 1h30m15s = 14:30..22:30:14.999999 (481 minutes).
+                                Assert.assertEquals(481L, cursor.getRecord().getLong(0));
+                            }
+                            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                        }
+                    }
+
+                    // 2. Compiled own-extent literal: 0 validateDuration() calls at compile and open.
+                    callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_dur WHERE ts IN '" + ownExtentExpr + "'")) {
+                        Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(481L, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                    }
+
+                    // 3. Bare multi-slot bind variable: 1 validateDuration() call per open (not 420).
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, bareMultiSlotExpr);
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_dur WHERE ts IN $1")) {
+                        callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(481L, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                    }
+                    bindVariableService.clear();
+
+                    // 4. Non-calendar multi-slot duration literal keeps normal addDuration() semantics.
+                    callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_dur WHERE ts IN '2025-01-24T[15..16]:00;1h'");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(120L, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,
