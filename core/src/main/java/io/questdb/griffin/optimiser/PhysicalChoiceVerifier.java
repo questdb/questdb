@@ -272,15 +272,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the generator may build the plan again for a further reader of its rows: nothing in it must be built
-     * once, see {@link LogicalPlans#holdsOnceBuiltNode}, so building it again consumes no shared id and registers no
-     * decorrelation domain twice.
-     */
-    private static boolean isRegenerable(LogicalPlan plan) {
-        return !LogicalPlans.holdsOnceBuiltNode(plan);
-    }
-
-    /**
      * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
      * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
      * see {@link PlanToFactoryRules#copyRejectedColumn}. A consumer that reads them once more, {@code isReadOnceMore},
@@ -529,8 +520,9 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks how a domain read reads its producer: through a shared cursor exactly when the producer's GROUP BY serves
-     * them, else by building the producer's plan again, which only a producer the generator may build again allows, see
-     * {@link #isRegenerable}.
+     * them, else by building the producer's plan again, which only a producer that holds nothing the generator builds
+     * once allows, see {@link LogicalPlans#holdsOnceBuiltNode}: building it again consumes no shared id and registers no
+     * decorrelation domain twice.
      */
     static String domainRead(DomainReadPlan read, boolean isPlanned) {
         final ReadPlan.Algorithm algorithm = read.getAlgorithm();
@@ -541,7 +533,7 @@ final class PhysicalChoiceVerifier {
         final boolean isServed = PhysicalProperties.supportsSharedCursors(producer) == PhysicalProperties.Capability.YES;
         final boolean isValid = switch (algorithm) {
             case SHARED -> isServed;
-            case REGENERATED -> !isServed && isRegenerable(producer.getChild());
+            case REGENERATED -> !isServed && !LogicalPlans.holdsOnceBuiltNode(producer.getChild());
         };
         return isValid ? null : PlanVerifier.DOMAIN_READ_ALGORITHM;
     }

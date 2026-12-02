@@ -2000,6 +2000,9 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 ordered.setQuick(0, ordered.getQuick(1));
                 ordered.setQuick(1, step);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                assertFails(step.getInput(), PlanVerifier.SOURCE_READ_SOURCE, "SourceReadPlan");
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
         });
     }

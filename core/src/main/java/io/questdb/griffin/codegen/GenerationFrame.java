@@ -41,7 +41,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
-import io.questdb.griffin.engine.join.SourceReadRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowMapSpec;
@@ -475,7 +474,7 @@ final class GenerationFrame implements Closeable, Mutable {
      * read, whose plan names the input, {@code sourceName}, instead of repeating its factory.
      */
     RecordCursorFactory shareSourceCursor(int entry, @Nullable CharSequence sourceName) {
-        return addSharedConsumer(entry, new SourceReadRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry),
+        return addSharedConsumer(entry, new SharedRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry),
                 Chars.toString(sourceName)));
     }
 

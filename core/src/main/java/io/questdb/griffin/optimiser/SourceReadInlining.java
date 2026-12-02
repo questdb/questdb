@@ -25,16 +25,17 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BoolList;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 
 /**
@@ -51,7 +52,9 @@ final class SourceReadInlining implements OptimiserPass {
     private final OptimiserContext context;
     private final LogicalPlanCopier copier;
     private final FilterPushdown filterPushdown;
+    private final ColumnReads columnReads = new ColumnReads();
     private final BoolList inlinedReads = new BoolList();
+    private final IntHashSet readColumnIds = new IntHashSet();
     private final PlanNodePools planNodes;
     private boolean isParallelGroupByEnabled;
     private ProjectPlan lastInlined;
@@ -146,11 +149,16 @@ final class SourceReadInlining implements OptimiserPass {
     /**
      * Whether no GROUP BY of the read's source may serve the read a shared cursor, see
      * {@link LogicalPlans#sharedReadTarget} and {@link PlanToFactoryRules#mayServeSharedCursors}, and the generator
-     * would build the source again for the read, see {@link LogicalPlans#isRereadable}.
+     * would build the source again for the read, judged by the columns the read reads, see
+     * {@link LogicalPlans#isRereadable}.
      */
     private boolean isInlinable(SourceReadPlan read) {
         final LogicalPlan source = read.getTarget();
         final AggregatePlan target = LogicalPlans.sharedReadTarget(source);
-        return (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) && LogicalPlans.isRereadable(source, isParallelGroupByEnabled);
+        if (target != null && PlanToFactoryRules.mayServeSharedCursors(target)) {
+            return false;
+        }
+        columnReads.ofSourceRead(read, readColumnIds);
+        return LogicalPlans.isRereadable(source, isParallelGroupByEnabled, readColumnIds);
     }
 }

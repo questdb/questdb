@@ -553,8 +553,10 @@ public final class PlanVerifier {
 
     /**
      * Checks a source read: each of its columns pairs with a column of its source of its type, and the source is an
-     * input of a join whose step the walk is in, ordered before that step, so the generator builds the source first
-     * and in the same frame. {@link PhysicalChoiceVerifier#sourceRead} checks how it reads the source.
+     * input of a join whose step the walk is in, ordered before that step, so the generator builds the source first.
+     * The optimiser verifies the root of each generation frame on its own and the walk enters no subquery, so the walk
+     * holds only the joins of the read's frame, and the generator builds the source in that frame.
+     * {@link PhysicalChoiceVerifier#sourceRead} checks how the read reads the source.
      */
     private void sourceRead(SourceReadPlan read) {
         final OutputSchema output = read.getOutput();

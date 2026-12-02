@@ -690,7 +690,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLateralSourceReadRejectsRecordColumn() throws Exception {
+    public void testLateralSourceReadRecordColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             final String source = "(SELECT x, pg_catalog.pg_class() r FROM t) o JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
@@ -705,8 +705,33 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             3\t3
                             4\t0
                             """);
-            final String sql = "SELECT o.x, o.r, l.c FROM " + source;
-            assertException(sql, sql.indexOf("pg_catalog"), "cannot share rows with a RECORD column [column=r]");
+            // no copy holds the RECORD column r, so the domain of l builds o again, which yields the same x each time;
+            // each row of t pairs with every row of pg_class, and 9, 6, 3 and 0 rows of u exceed x = 1, 2, 3 and 4
+            final long classCount;
+            try (
+                    RecordCursorFactory factory = select("SELECT count() FROM pg_catalog.pg_class()", sqlExecutionContext);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                classCount = cursor.getRecord().getLong(0);
+            }
+            final int[] counts = {9, 6, 3, 0};
+            final StringBuilder expected = new StringBuilder("x\tr\tc\n");
+            for (int x = 1; x <= counts.length; x++) {
+                for (long i = 0; i < classCount; i++) {
+                    expected.append(x).append("\t\t").append(counts[x - 1]).append('\n');
+                }
+            }
+            assertQuery("SELECT o.x, o.r, l.c FROM " + source)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("RecordAsAField")
+                    .returns(expected.toString());
+            // the domain of l0 shares the rows of the GROUP BY g, so the generator builds o only once, and no copy of
+            // its rows holds r
+            final String nested = "SELECT o.x, o.r, o.c0, l.c FROM (SELECT g.x, pg_catalog.pg_class() r, l0.c c0 FROM (SELECT x, count() n FROM t GROUP BY x) g"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > g.x) l0) o JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            assertException(nested, nested.indexOf("pg_catalog"), "cannot share rows with a RECORD column [column=r]");
         });
     }
 

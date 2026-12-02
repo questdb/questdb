@@ -59,7 +59,8 @@ public final class LogicalPlans {
     private static final ExpressionVisitor OUTER_COLUMN_READS = expression -> expression instanceof OuterColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int RESULT_STABLE = 1;
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
-    private static final PlanVisitor SOURCE_READS = plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
+            || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor VOLATILE_NODES = expression -> !isStableWithinExecution(expression)
             || !(expression instanceof FunctionExpression || expression instanceof ColumnExpression || expression instanceof ConstantExpression
@@ -830,7 +831,9 @@ public final class LogicalPlans {
      * Whether the plan holds a node the generator builds once: a decorrelation domain that domain reads read, a domain
      * read, or a source read that takes a shared cursor of its source's factory, see
      * {@link ReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
-     * {@link SourceReadPlan#getSharedHead()}, or that operator planning has not planned yet.
+     * {@link SourceReadPlan#getSharedHead()}, or that operator planning has not planned yet. A domain read builds its
+     * producer again only when it holds none, see {@link ReadPlan.Algorithm#REGENERATED}; a source read asks more of
+     * its source, see {@link #isRebuildableForSourceRead}.
      */
     public static boolean holdsOnceBuiltNode(LogicalPlan plan) {
         return !plan.walkTopDown(ONCE_BUILT);
@@ -838,21 +841,23 @@ public final class LogicalPlans {
 
     /**
      * Whether the generator may build the plan again for a source read of its rows, see
-     * {@link ReadPlan.Algorithm#REGENERATED}: the plan holds no node the generator builds once, see
-     * {@link #holdsOnceBuiltNode}, and no source read. A source read that builds its source again would build the
-     * source reads of the source again too, so the builds would double with each LATERAL join nested in the source.
+     * {@link ReadPlan.Algorithm#REGENERATED}: the plan holds no source read, domain read or decorrelation domain that
+     * domain reads read, so it holds no node the generator builds once either, see {@link #holdsOnceBuiltNode}. A
+     * source read that builds its source again would build the source reads of the source again too, so the builds
+     * would double with each LATERAL join nested in the source.
      */
     public static boolean isRebuildableForSourceRead(LogicalPlan plan) {
-        return plan.walkTopDown(SOURCE_READS) && !holdsOnceBuiltNode(plan);
+        return plan.walkTopDown(SOURCE_READ_REBUILDS);
     }
 
     /**
      * Whether a source read may read the plan's rows from a factory the generator builds for the plan again: every
-     * evaluation yields the same multiset of rows, see {@link #isResultStable}, and the generator may build the plan
-     * again for it, see {@link #isRebuildableForSourceRead}.
+     * evaluation yields the same multiset of the columns {@code readColumnIds} holds, the columns the read pairs and
+     * those they are computed from, see {@link #isResultStable}, and the generator may build the plan again for it,
+     * see {@link #isRebuildableForSourceRead}.
      */
-    public static boolean isRereadable(LogicalPlan plan, boolean isParallelGroupByEnabled) {
-        return isRebuildableForSourceRead(plan) && isResultStable(plan, isParallelGroupByEnabled, null);
+    public static boolean isRereadable(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
+        return isRebuildableForSourceRead(plan) && isResultStable(plan, isParallelGroupByEnabled, readColumnIds);
     }
 
     /**

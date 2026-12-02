@@ -8460,6 +8460,30 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralSharedSourceCopyKeepsToJoinBudget() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(1_000))");
+            execute("CREATE TABLE u AS (SELECT x FROM long_sequence(3))");
+            // the domain of l and the join share one copy of the rows of o, whose x the random call keeps the domain
+            // from computing again; a thousand rows exceed the join budget of one page of 256 bytes, and three fit
+            final String lateral = " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM t) o" + lateral)
+                    .failsWith("materialized rows exceed the memory limit [maxBytes=256] (raise cairo.sql.hash.join.value.max.pages)");
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM u) o" + lateral + " ORDER BY o.x")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            x\tc
+                            1\t2
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
     public void testLateralDomainReadKeepsHashJoinAggregation() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (i INT, d DOUBLE)");

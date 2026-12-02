@@ -114,6 +114,8 @@ final class OperatorPlanning implements Mutable {
         return TreeWalk.CONTINUE;
     };
     private final IntHashSet columnIds;
+    private final ColumnReads sourceColumnReads = new ColumnReads();
+    private final IntHashSet sourceReadColumnIds = new IntHashSet();
     private final PlanVisitor sourceReads = plan -> {
         if (plan instanceof SourceReadPlan read) {
             final AggregatePlan target = sourceReadTarget(read);
@@ -467,16 +469,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the plan reads the rows of a master input through a source read, under single-input operators.
-     */
-    private static boolean isSourceRead(LogicalPlan plan) {
-        while (plan.inputCount() == 1) {
-            plan = plan.inputAt(0);
-        }
-        return plan instanceof SourceReadPlan;
-    }
-
-    /**
      * Decides how the generator reads the producer of a domain read: through a shared cursor of the factory it builds
      * once for the producer when the producer's GROUP BY serves them, counting the read as one more consumer of the
      * producer's rows, else from a factory it builds for the producer's plan again.
@@ -579,7 +571,7 @@ final class OperatorPlanning implements Mutable {
     private AggregatePlan.Algorithm aggregateAlgorithm(AggregatePlan aggregate, LogicalPlan base) {
         final SqlExecutionContext executionContext = context.getExecutionContext();
         final int workerCount = executionContext.getSharedQueryWorkerCount();
-        if (!executionContext.isParallelGroupByEnabled() || isSourceRead(base)
+        if (!executionContext.isParallelGroupByEnabled()
                 || aggregate.hasGroupingSets() && (workerCount == 0 || aggregate.getGroupingSets().size() > PARALLEL_GROUPING_SETS_MAP_BUDGET / (workerCount + 1))) {
             return AggregatePlan.Algorithm.SERIAL;
         }
@@ -1488,7 +1480,8 @@ final class OperatorPlanning implements Mutable {
      * columns of a decorrelation domain, which the generator builds before the read in the same frame, see
      * {@link #isGenerated}: through a shared cursor of the factory it builds for the source when that factory serves
      * them; else from a factory it builds for the source's plan again when every evaluation of the plan yields the same
-     * rows and the plan holds nothing the generator builds once, see {@link LogicalPlans#isRereadable}, which reads the
+     * rows of the columns the read reads, or no copy holds its rows, and the plan holds nothing the generator builds
+     * once, see {@link #isRebuilt}, which reads the
      * head of the source's set operations through a shared cursor where the head serves them, see
      * {@link SourceReadPlan#getSharedHead()}; else through a shared cursor of a copy of the source's rows, which the
      * join then reads too, see {@link RowCopy#SHARED}. Counts each shared cursor of a GROUP BY it plans, see
@@ -1501,7 +1494,7 @@ final class OperatorPlanning implements Mutable {
         if (PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
             read.setAlgorithm(ReadPlan.Algorithm.SHARED);
             countSharedConsumer(LogicalPlans.sharedCursorAggregate(input));
-        } else if (LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled())) {
+        } else if (isRebuilt(read)) {
             read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
             final LogicalPlan head = PhysicalProperties.sharedHead(input);
             if (head != null) {
@@ -1517,6 +1510,18 @@ final class OperatorPlanning implements Mutable {
             input.setOutputCopy(RowCopy.SHARED);
             read.setAlgorithm(ReadPlan.Algorithm.SHARED);
         }
+    }
+
+    /**
+     * Whether the generator builds the read's source again for the read, see {@link ReadPlan.Algorithm#REGENERATED}:
+     * the source yields the same rows of the columns the read reads each time, see {@link #isRereadable}, or no copy of
+     * its rows can hold one of its columns, see {@link PlanToFactoryRules#copyRejectedColumn}, and the generator may
+     * build it again, see {@link LogicalPlans#isRebuildableForSourceRead}, as it did for every source before source
+     * reads.
+     */
+    private boolean isRebuilt(SourceReadPlan read) {
+        final LogicalPlan input = read.getTarget();
+        return isRereadable(read) || PlanToFactoryRules.copyRejectedColumn(input) >= 0 && LogicalPlans.isRebuildableForSourceRead(input);
     }
 
     /**
@@ -2259,8 +2264,8 @@ final class OperatorPlanning implements Mutable {
      * The aggregate whose rows the source read will read through a shared cursor once {@link #planSourceRead} plans
      * it, as far as the shape of the plan decides it: the read's source under column projections, when its factory may
      * serve shared cursors, see {@link PlanToFactoryRules#mayServeSharedCursors}, or the head of the source's set
-     * operations, when the generator may also build the source again for the read, see {@link LogicalPlans#isRereadable},
-     * and read the head through a shared cursor. Null otherwise, as for a read of a copy of the source's rows.
+     * operations, when the generator may also build the source again for the read, see {@link #isRebuilt}, and read
+     * the head through a shared cursor. Null otherwise, as for a read of a copy of the source's rows.
      */
     private @Nullable AggregatePlan sourceReadTarget(SourceReadPlan read) {
         final LogicalPlan input = read.getTarget();
@@ -2268,8 +2273,16 @@ final class OperatorPlanning implements Mutable {
         if (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) {
             return null;
         }
-        return LogicalPlans.leadingBranch(input) == input
-                || LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled()) ? target : null;
+        return LogicalPlans.leadingBranch(input) == input || isRebuilt(read) ? target : null;
+    }
+
+    /**
+     * Whether the generator may build the read's source again for the read, judged by the columns the read reads, see
+     * {@link LogicalPlans#isRereadable}.
+     */
+    private boolean isRereadable(SourceReadPlan read) {
+        sourceColumnReads.ofSourceRead(read, sourceReadColumnIds);
+        return LogicalPlans.isRereadable(read.getTarget(), context.getExecutionContext().isParallelGroupByEnabled(), sourceReadColumnIds);
     }
 
     /**
