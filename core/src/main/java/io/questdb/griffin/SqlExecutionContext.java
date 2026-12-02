@@ -387,7 +387,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * per-worker clones of an already-compiled primary function (filters, group-by inner
      * projections, or window functions). Any compile-time validation that ran when the primary
      * function compiled has already succeeded on the identical AST, so factories may skip
-     * repeating it on worker clones.
+     * repeating it on worker clones and defer compile-time IR work whose runtime state the
+     * primary donates via {@link io.questdb.cairo.sql.Function#offerStateTo}, keeping a lazy
+     * fallback in {@code init()} when an ancestor does not propagate {@code offerStateTo()}.
      * <p>
      * Callers raise the flag in a {@code try/finally} block that restores the prior value, and
      * {@link SqlExecutionContextImpl#reset()} clears it defensively.

@@ -25,7 +25,9 @@
 package io.questdb.test.griffin.engine.functions;
 
 import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
@@ -60,6 +62,7 @@ import org.junit.Test;
 
 import java.time.LocalDate;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class InTimestampTimestampTest extends AbstractCairoTest {
     // a Friday that XNYS trades on from 14:30 to 21:00Z
@@ -736,6 +739,331 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testCompiledTickExprLazyWorkerFallbackWithoutOfferStateTo() throws Exception {
+        // Functions that initialize child expressions manually without propagating offerStateTo()
+        // leave worker EqTimestampCompiledTickExprFunction clones with isStateInherited == false.
+        // Worker clones must still skip eager compileTickExpr() during SQL compilation, compile
+        // lazily on the first cursor open, preserve EXPIRE ROWS leniency, reuse the lazily
+        // compiled expression on later opens, and return exact results across clock changes.
+        final AtomicLong xnysLookups = new AtomicLong();
+        final FactoryProvider previousFactoryProvider = factoryProvider;
+        useCountingTickCalendar(xnysLookups);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        try {
+            assertMemoryLeak(() -> {
+                final int workerCount = 4;
+                final WorkerPool pool = new TestWorkerPool(workerCount, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                TestUtils.execute(
+                        pool,
+                        (eng, compiler, context) -> {
+                            setCurrentMicros(MONDAY_NOON);
+                            try {
+                                createWorkerCloneTickTable(eng, context, false);
+
+                                // {sql, fridayExpectedCount, mondayExpectedCount}
+                                final String[][] calendarCases = {
+                                        {
+                                                "SELECT count() FROM t WHERE within_box(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0, 10.0) AND s ~ 'abc'",
+                                                "5",
+                                                "10"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE within_radius(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0) AND s ~ 'abc'",
+                                                "5",
+                                                "10"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE s ~ CASE WHEN '2025-01-27T15:00:00.000000Z'::timestamp IN '$today#XNYS;1h'::VARCHAR THEN 'abc' ELSE 'zzz' END",
+                                                "0",
+                                                "42"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE regexp_replace(s, CASE WHEN '2025-01-27T15:00:00.000000Z'::timestamp IN concat('$today', '#XNYS;1h') THEN 'abc' ELSE 'zzz' END, 'x') = 'x1'",
+                                                "0",
+                                                "42"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE sym_plain IN ('zzz', CASE WHEN '2025-01-27T15:00:00.000000Z'::timestamp IN '$today#XNYS;1h' THEN 'abc1' ELSE 'yyy' END) AND s ~ 'abc'",
+                                                "0",
+                                                "42"
+                                        }
+                                };
+
+                                for (String[] c : calendarCases) {
+                                    setCurrentMicros(FRIDAY_NOON);
+                                    context.initNow();
+                                    xnysLookups.set(0);
+                                    final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                                    try (RecordCursorFactory factory = compiler.compile(c[0], context).getRecordCursorFactory()) {
+                                        Assert.assertEquals("compile xnys lookups for " + c[0], 1, xnysLookups.get());
+                                        Assert.assertEquals("compile validate() count for " + c[0], 1, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
+
+                                        // First open lazily compiles the worker clones once.
+                                        xnysLookups.set(0);
+                                        try (RecordCursor cursor = factory.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            Assert.assertEquals("friday count for " + c[0], Long.parseLong(c[1]), cursor.getRecord().getLong(0));
+                                        }
+                                        Assert.assertEquals("first open lazy xnys lookups for " + c[0], workerCount, xnysLookups.get());
+
+                                        // Second open on a different day reuses the lazily compiled worker expressions.
+                                        setCurrentMicros(MONDAY_NOON);
+                                        context.initNow();
+                                        xnysLookups.set(0);
+                                        try (RecordCursor cursor = factory.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            Assert.assertEquals("monday count for " + c[0], Long.parseLong(c[2]), cursor.getRecord().getLong(0));
+                                        }
+                                        Assert.assertEquals("second open xnys lookups for " + c[0], 0, xnysLookups.get());
+                                    }
+                                }
+                            } finally {
+                                setCurrentMicros(-1);
+                            }
+                        },
+                        configuration,
+                        LOG
+                );
+
+                // EXPIRE ROWS combined with a non-propagating wrapper on a WAL materialized view:
+                // at 12:00Z, '$today + 18h..$now' is reversed and throws unless lazy worker
+                // compilation replays setExpiryPolicy(true).
+                final long mondayEvening = MicrosFormatUtils.parseTimestamp("2025-01-27T20:00:00.000000Z");
+                setCurrentMicros(MONDAY_NOON);
+                try {
+                    createWorkerCloneTickTable(engine, sqlExecutionContext, true);
+                    execute(
+                            "CREATE MATERIALIZED VIEW mv_exp_wb AS (SELECT * FROM t_wal) " +
+                                    "EXPIRE ROWS WHEN within_box(CASE WHEN tm IN '$today + 18h..$now' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0, 10.0)"
+                    );
+                    drainWalAndMatViewQueues();
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, workerCount)) {
+                        ctx.initNow();
+                        try (RecordCursorFactory factory = select("SELECT count() FROM mv_exp_wb WHERE s ~ 'abc'", ctx)) {
+                            Assert.assertEquals(42L, executeCountOrRowCount(factory, ctx, false));
+
+                            setCurrentMicros(mondayEvening);
+                            ctx.initNow();
+                            Assert.assertEquals(37L, executeCountOrRowCount(factory, ctx, false));
+                        }
+                    }
+                } finally {
+                    setCurrentMicros(-1);
+                }
+            });
+        } finally {
+            factoryProvider = previousFactoryProvider;
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprWorkerClonesDoNotRecompile() throws Exception {
+        // Compound non-thread-safe parallel filters, parallel group-by inner projections, and
+        // EXPIRE ROWS compound reads clone the filter AST W times for workers. Worker clones
+        // inherit intervals via offerStateTo() and must skip eager compileTickExpr() during
+        // SQL compilation rather than compiling the TICK expression W + 1 times.
+        final AtomicLong xnysLookups = new AtomicLong();
+        final FactoryProvider previousFactoryProvider = factoryProvider;
+        useCountingTickCalendar(xnysLookups);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        try {
+            assertMemoryLeak(() -> {
+                final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                TestUtils.execute(
+                        pool,
+                        (eng, compiler, context) -> {
+                            setCurrentMicros(MONDAY_NOON);
+                            final int savedJitMode = context.getJitMode();
+                            try {
+                                createWorkerCloneTickTable(eng, context, false);
+
+                                // {sql, fridayExpectedCount, mondayExpectedCount, isRowCountQuery}
+                                final String[][] singleCompileQueries = {
+                                        {
+                                                "SELECT count() FROM t WHERE tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m' AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT x FROM t WHERE tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m' AND s ~ 'abc'",
+                                                "5", "10", "true"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE tm NOT IN '$today#XNYS;1h' AND s ~ 'abc'",
+                                                "37", "32", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE tn IN '$today#XNYS;1h' AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE dt IN '$today#XNYS;1h' AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE tm IN '$today#XNYS;1h'::VARCHAR AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE tm IN concat('$today', '#XNYS;1h') AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE to_timestamp(s_ts, 'yyyy-MM-ddTHH:mm:ss') IN '$today#XNYS;1h'",
+                                                "10", "20", "false"
+                                        },
+                                        {
+                                                "SELECT sum(CASE WHEN tm IN '$today#XNYS;1h' AND s ~ 'abc' THEN 1 ELSE 0 END) FROM t",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE '2025-01-27T15:00:00.000000Z'::timestamp IN '$today#XNYS;1h' AND s ~ 'abc'",
+                                                "0", "42", "false"
+                                        }
+                                };
+
+                                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                                    context.setJitMode(mode);
+                                    for (String[] q : singleCompileQueries) {
+                                        final String sql = q[0];
+                                        final long friExpected = Long.parseLong(q[1]);
+                                        final long monExpected = Long.parseLong(q[2]);
+                                        final boolean isRowCount = Boolean.parseBoolean(q[3]);
+
+                                        setCurrentMicros(FRIDAY_NOON);
+                                        context.initNow();
+                                        xnysLookups.set(0);
+                                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                                        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                                            Assert.assertFalse(context.isCompilingWorkerClone());
+                                            Assert.assertEquals("compile xnys lookups for " + sql + " [jit=" + mode + ']', 1, xnysLookups.get());
+                                            Assert.assertEquals("compile validate() count for " + sql + " [jit=" + mode + ']', 1, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
+
+                                            xnysLookups.set(0);
+                                            long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                            long actual = executeCountOrRowCount(factory, context, isRowCount);
+                                            Assert.assertEquals("friday result for " + sql + " [jit=" + mode + ']', friExpected, actual);
+                                            Assert.assertEquals("friday exec xnys lookups for " + sql, 0, xnysLookups.get());
+                                            Assert.assertEquals("friday eval count for " + sql, 1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                                            // Re-execute on Monday to verify lazy worker clones stay uncompiled and refresh intervals.
+                                            setCurrentMicros(MONDAY_NOON);
+                                            context.initNow();
+                                            xnysLookups.set(0);
+                                            evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                            actual = executeCountOrRowCount(factory, context, isRowCount);
+                                            Assert.assertEquals("monday result for " + sql + " [jit=" + mode + ']', monExpected, actual);
+                                            Assert.assertEquals("monday exec xnys lookups for " + sql, 0, xnysLookups.get());
+                                            Assert.assertEquals("monday eval count for " + sql, 1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                                        }
+                                    }
+                                }
+
+                                // Verify compile count stays constant across worker counts (W = 1, 4, 16)
+                                // including PreparedSymbolPatternFilter (indexed symbol regex + tick residual).
+                                final String compoundSql = "SELECT count() FROM t WHERE tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m' AND s ~ 'abc'";
+                                final String symPatternSql = "SELECT count() FROM t WHERE sym ~ '^abc' AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                                for (int w : new int[]{1, 4, 16}) {
+                                    try (SqlExecutionContext wCtx = TestUtils.createSqlExecutionCtx(eng, w)) {
+                                        wCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                                        setCurrentMicros(FRIDAY_NOON);
+                                        wCtx.initNow();
+
+                                        xnysLookups.set(0);
+                                        try (RecordCursorFactory ignored = compiler.compile(compoundSql, wCtx).getRecordCursorFactory()) {
+                                            Assert.assertEquals("compound compile xnys lookups at W=" + w, 1, xnysLookups.get());
+                                        }
+
+                                        xnysLookups.set(0);
+                                        try (RecordCursorFactory factory = compiler.compile(symPatternSql, wCtx).getRecordCursorFactory()) {
+                                            Assert.assertEquals("sym pattern compile xnys lookups at W=" + w, 1, xnysLookups.get());
+                                            xnysLookups.set(0);
+                                            long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                            Assert.assertEquals(5L, executeCountOrRowCount(factory, wCtx, false));
+                                            Assert.assertEquals(0, xnysLookups.get());
+                                            Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                                            setCurrentMicros(MONDAY_NOON);
+                                            wCtx.initNow();
+                                            xnysLookups.set(0);
+                                            evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                            Assert.assertEquals(10L, executeCountOrRowCount(factory, wCtx, false));
+                                            Assert.assertEquals(0, xnysLookups.get());
+                                            Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                                        }
+                                    }
+                                }
+                            } finally {
+                                context.setJitMode(savedJitMode);
+                                setCurrentMicros(-1);
+                            }
+                        },
+                        configuration,
+                        LOG
+                );
+
+                // WAL materialized view with EXPIRE ROWS + non-thread-safe reader filter: exercises
+                // setExpiryPolicy(true) on both primary (compiledExpr != null) and worker clones
+                // (compiledExpr == null), and verifies MV DDL error precedence stays unchanged.
+                setCurrentMicros(MONDAY_NOON);
+                try {
+                    createWorkerCloneTickTable(engine, sqlExecutionContext, true);
+                    execute("CREATE MATERIALIZED VIEW mv_exp AS (SELECT * FROM t_wal) EXPIRE ROWS WHEN tm NOT IN '$today#XNYS;1h'");
+                    drainWalAndMatViewQueues();
+                    try (SqlExecutionContext wCtx = TestUtils.createSqlExecutionCtx(engine, 8)) {
+                        setCurrentMicros(FRIDAY_NOON);
+                        wCtx.initNow();
+                        xnysLookups.set(0);
+                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                        try (RecordCursorFactory factory = select("SELECT count() FROM mv_exp WHERE s ~ 'abc'", wCtx)) {
+                            Assert.assertEquals("EXPIRE ROWS compile xnys lookups", 1, xnysLookups.get());
+                            Assert.assertEquals("EXPIRE ROWS compile validate() count", 1, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
+
+                            xnysLookups.set(0);
+                            long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            Assert.assertEquals(5L, executeCountOrRowCount(factory, wCtx, false));
+                            Assert.assertEquals(0, xnysLookups.get());
+                            Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                            setCurrentMicros(MONDAY_NOON);
+                            wCtx.initNow();
+                            xnysLookups.set(0);
+                            evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            Assert.assertEquals(10L, executeCountOrRowCount(factory, wCtx, false));
+                            Assert.assertEquals(0, xnysLookups.get());
+                            Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                        }
+                    }
+
+                    // WAL UPDATE exercises isBackgroundJob() == true during WAL apply on a compound filter.
+                    setCurrentMicros(FRIDAY_NOON);
+                    sqlExecutionContext.initNow();
+                    execute("UPDATE t_wal SET x = x + 1000 WHERE tm IN '$today#XNYS;1h' AND s ~ 'abc'");
+                    drainWalQueue();
+                    assertQuery("SELECT count() FROM t_wal WHERE x > 1000")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n5\n");
+
+                    // Primary compile error precedence must stay unchanged when non-deterministic functions are disallowed.
+                    try {
+                        execute("CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() FROM t_wal WHERE tm IN '$today#BADCAL' SAMPLE BY 1h)");
+                        Assert.fail("expected SqlException");
+                    } catch (SqlException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "Invalid day name: BADCAL");
+                    }
+                } finally {
+                    setCurrentMicros(-1);
+                }
+            });
+        } finally {
+            factoryProvider = previousFactoryProvider;
+        }
     }
 
     @Test
@@ -5459,6 +5787,111 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     /**
      * Makes the engine use the test tick calendars, XNYS and XHKG, see {@link TestTickCalendarService}.
      */
+    private static void createWorkerCloneTickTable(CairoEngine eng, SqlExecutionContext ctx, boolean wal) throws SqlException {
+        final String tableName = wal ? "t_wal" : "t";
+        eng.execute("CREATE TABLE " + tableName + """
+                 (
+                    x LONG,
+                    s STRING,
+                    sym SYMBOL INDEX,
+                    sym_plain SYMBOL,
+                    s_ts STRING,
+                    tm TIMESTAMP,
+                    tn TIMESTAMP_NS,
+                    dt DATE,
+                    ts TIMESTAMP
+                ) TIMESTAMP(ts) PARTITION BY DAY""" + (wal ? " WAL" : ""), ctx);
+        eng.execute("INSERT INTO " + tableName + """
+                 SELECT x,
+                       CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::STRING,
+                       CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::SYMBOL,
+                       CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::SYMBOL,
+                       CASE
+                           WHEN x <= 20 THEN '2025-01-24T10:00:00'
+                           WHEN x <= 30 THEN '2025-01-24T15:00:00'
+                           WHEN x <= 40 THEN '2025-01-24T23:00:00'
+                           WHEN x <= 50 THEN '2025-01-27T10:00:00'
+                           WHEN x <= 60 THEN '2025-01-27T15:00:00'
+                           WHEN x <= 70 THEN '2025-01-27T19:00:00'
+                           ELSE '2025-01-27T23:00:00'
+                       END::STRING,
+                       CASE
+                           WHEN x <= 20 THEN '2025-01-24T10:00:00.000000Z'
+                           WHEN x <= 30 THEN '2025-01-24T15:00:00.000000Z'
+                           WHEN x <= 40 THEN '2025-01-24T23:00:00.000000Z'
+                           WHEN x <= 50 THEN '2025-01-27T10:00:00.000000Z'
+                           WHEN x <= 60 THEN '2025-01-27T15:00:00.000000Z'
+                           WHEN x <= 70 THEN '2025-01-27T19:00:00.000000Z'
+                           ELSE '2025-01-27T23:00:00.000000Z'
+                       END::TIMESTAMP,
+                       CASE
+                           WHEN x <= 20 THEN '2025-01-24T10:00:00.000000000Z'
+                           WHEN x <= 30 THEN '2025-01-24T15:00:00.000000000Z'
+                           WHEN x <= 40 THEN '2025-01-24T23:00:00.000000000Z'
+                           WHEN x <= 50 THEN '2025-01-27T10:00:00.000000000Z'
+                           WHEN x <= 60 THEN '2025-01-27T15:00:00.000000000Z'
+                           WHEN x <= 70 THEN '2025-01-27T19:00:00.000000000Z'
+                           ELSE '2025-01-27T23:00:00.000000000Z'
+                       END::TIMESTAMP_NS,
+                       CASE
+                           WHEN x <= 20 THEN '2025-01-24T10:00:00.000Z'
+                           WHEN x <= 30 THEN '2025-01-24T15:00:00.000Z'
+                           WHEN x <= 40 THEN '2025-01-24T23:00:00.000Z'
+                           WHEN x <= 50 THEN '2025-01-27T10:00:00.000Z'
+                           WHEN x <= 60 THEN '2025-01-27T15:00:00.000Z'
+                           WHEN x <= 70 THEN '2025-01-27T19:00:00.000Z'
+                           ELSE '2025-01-27T23:00:00.000Z'
+                       END::DATE,
+                       CASE
+                           WHEN x <= 20 THEN '2025-01-24T10:00:00.000000Z'
+                           WHEN x <= 30 THEN '2025-01-24T15:00:00.000000Z'
+                           WHEN x <= 40 THEN '2025-01-24T23:00:00.000000Z'
+                           WHEN x <= 50 THEN '2025-01-27T10:00:00.000000Z'
+                           WHEN x <= 60 THEN '2025-01-27T15:00:00.000000Z'
+                           WHEN x <= 70 THEN '2025-01-27T19:00:00.000000Z'
+                           ELSE '2025-01-27T23:00:00.000000Z'
+                       END::TIMESTAMP
+                FROM long_sequence(80)
+                """, ctx);
+        eng.execute("INSERT INTO " + tableName + """
+                 VALUES
+                (81, 'abc1', 'abc1', 'abc1', NULL, NULL, NULL, NULL, '2025-01-27T23:30:00.000000Z'),
+                (82, 'abc1', 'abc1', 'abc1', NULL, NULL, NULL, NULL, '2025-01-27T23:30:00.000000Z')
+                """, ctx);
+        if (wal) {
+            drainWalQueue(eng);
+        }
+    }
+
+    private static long executeCountOrRowCount(RecordCursorFactory factory, SqlExecutionContext ctx, boolean isRowCount) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(ctx)) {
+            if (isRowCount) {
+                long rows = 0;
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+                return rows;
+            }
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getLong(0);
+        }
+    }
+
+    private static void useCountingTickCalendar(AtomicLong xnysLookups) {
+        final TickCalendarService countingService = exchange -> {
+            if (Chars.equalsIgnoreCase("XNYS", exchange)) {
+                xnysLookups.incrementAndGet();
+            }
+            return TestTickCalendarService.INSTANCE.getSchedule(exchange);
+        };
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> countingService;
+            }
+        };
+    }
+
     private static void useTickCalendar() {
         factoryProvider = new DefaultFactoryProvider() {
             @Override
