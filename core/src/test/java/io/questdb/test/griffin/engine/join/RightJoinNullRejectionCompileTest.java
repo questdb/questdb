@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -798,6 +799,131 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
                 compiler.clear();
                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
             }
+        });
+    }
+
+    @Test
+    public void testDeepRightSkewedPredicatesDoNotOverflowWalkOrRename() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final int deep = 12_000;
+
+            // 1. 12,000-deep right-skewed predicate with a bind variable at the leaf paired with an earlier
+            //    invalid regex: SqlOptimiser runs iterative walkPredicateAst() and ExpressionNode.deepClone()
+            //    across all 12,000 levels before SqlCodeGenerator fails on the regex, with zero stack overflow
+            //    on default -Xss1m and zero retained scratch references afterwards.
+            final StringBuilder deepBindSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ '[' AND "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepBindSql.append("coalesce(a.x, ");
+            }
+            deepBindSql.append("$1");
+            for (int i = 0; i < deep; i++) {
+                deepBindSql.append(')');
+            }
+            deepBindSql.append(" = 1");
+
+            // 2. 12,000-deep right-skewed predicate ending in an unknown function: exercises iterative
+            //    walkPredicateAst(), ExpressionNode.deepClone(), AND renameNullProbeLiterals() across all
+            //    12,000 levels before FunctionParser rejects the unknown function.
+            final StringBuilder deepRenameSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepRenameSql.append("coalesce(a.x, ");
+            }
+            deepRenameSql.append("no_such_probe_func(a.x)");
+            for (int i = 0; i < deep; i++) {
+                deepRenameSql.append(')');
+            }
+            deepRenameSql.append(" = 1");
+
+            // 3. 12,000-deep right-skewed predicate ending in a subquery: exercises walkPredicateAst()
+            //    PROBE_FAILED early-exit cleanup from depth 12,000.
+            final StringBuilder deepSubquerySql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ '[' AND "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepSubquerySql.append("coalesce(a.x, ");
+            }
+            deepSubquerySql.append("(SELECT 1)");
+            for (int i = 0; i < deep; i++) {
+                deepSubquerySql.append(')');
+            }
+            deepSubquerySql.append(" = 1");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final long visitsBeforeBind = compiler.getNullProbeAstVisitsForTesting();
+                try {
+                    Misc.free(compiler.compile(deepBindSql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from invalid regex");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
+                }
+                Assert.assertTrue(
+                        "Expected walkPredicateAst() to traverse all 12,000 levels",
+                        compiler.getNullProbeAstVisitsForTesting() - visitsBeforeBind > 2L * deep
+                );
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                final long visitsBeforeRename = compiler.getNullProbeAstVisitsForTesting();
+                try {
+                    Misc.free(compiler.compile(deepRenameSql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from unknown function");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("unknown function name"));
+                }
+                Assert.assertTrue(
+                        "Expected walkPredicateAst() to traverse all 12,000 levels",
+                        compiler.getNullProbeAstVisitsForTesting() - visitsBeforeRename > 2L * deep
+                );
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                final long visitsBeforeSubq = compiler.getNullProbeAstVisitsForTesting();
+                try {
+                    Misc.free(compiler.compile(deepSubquerySql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from subquery inside coalesce");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("inconvertible types"));
+                }
+                Assert.assertTrue(
+                        "Expected walkPredicateAst() to traverse to depth 12,000 before QUERY abort",
+                        compiler.getNullProbeAstVisitsForTesting() - visitsBeforeSubq > 2L * deep
+                );
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            // 4. End-to-end RIGHT JOIN with 1,500-deep multi-arg coalesce mixing literals and maximal
+            //    constant subtrees (1 + 2): verifies iterative walkPredicateAst() + renameNullProbeLiterals()
+            //    preserve exact null-rejection, single-pass constant folding, and query results.
+            final int endToEndDepth = 1_500;
+            final StringBuilder multiArgSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+            );
+            for (int i = 0; i < endToEndDepth; i++) {
+                multiArgSql.append("coalesce(a.x, ");
+            }
+            multiArgSql.append("coalesce(a.x, a.x, 1 + 2)");
+            for (int i = 0; i < endToEndDepth; i++) {
+                multiArgSql.append(')');
+            }
+            multiArgSql.append(" = 10");
+            assertQuery(multiArgSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(multiArgSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light");
         });
     }
 

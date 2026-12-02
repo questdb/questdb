@@ -81,6 +81,7 @@ public class ExpressionNode implements Mutable, Sinkable {
     public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
+    private static final int ITERATIVE_TRAVERSAL_DEPTH = 64;
     public final ObjList<ExpressionNode> args = new ObjList<>(4);
     public boolean implemented;
     public boolean innerPredicate = false;
@@ -148,7 +149,7 @@ public class ExpressionNode implements Mutable, Sinkable {
     private boolean isConstFoldLongValid;
     private boolean isConstFoldWidening;
 
-    // IMPORTANT: update deepClone method after adding a new field
+    // IMPORTANT: update shallowClone / deepClone methods after adding a new field
     private ExpressionNode() {
     }
 
@@ -506,49 +507,14 @@ public class ExpressionNode implements Mutable, Sinkable {
      * {@code false} otherwise
      */
     public boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence) {
-        if (type == CONSTANT) {
-            isConstantExpression = true;
-            cacheConstantFold();
-            return true;
-        }
+        return reassociateConstants(cairoSqlLegacyOperatorPrecedence, 0);
+    }
 
-        if (paramCount > 2) {
-            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
-            for (int i = 0; i < paramCount; i++) {
-                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
-                // and no later transformation violates this invariant.
-                final ExpressionNode arg = args.getQuick(i);
-                if (arg.type == CONSTANT) {
-                    // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
-                    // cache. isReassociationSafe is the only reader of that cache, and it only ever
-                    // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
-                    // pass has recursed into as a BINARY pair - which always re-caches through the
-                    // CONSTANT arm above. An args slot is never on that route. IN (1, ..., 10_000)
-                    // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
-                    // element paid a guaranteed-failing parseInt first: NumericException.instance()
-                    // allocates and fills a stack trace under -ea, which is how QuestDB runs its
-                    // tests.
-                    arg.isConstantExpression = true;
-                    // Fail closed rather than merely unread. The cleared defaults spell "no widening,
-                    // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
-                    // the opposite of what a real integer or quoted leaf gets. Marking it widening
-                    // keeps the guard shut if a future caller ever does read it.
-                    // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this arm;
-                    // restoring the cacheConstantFold() call here turns it red.
-                    arg.isConstFoldWidening = true;
-                } else {
-                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-                }
-            }
-            return false;
-        }
-
-        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
-        // fold triple via cacheConstantFold), so grandchild constancy checks and the
-        // reassociation-safety guard below are O(1) field reads.
-        boolean lhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-        boolean rhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-
+    private boolean reassociateBinaryOp(
+            boolean lhsConst,
+            boolean rhsConst,
+            boolean cairoSqlLegacyOperatorPrecedence
+    ) {
         if (type != OPERATION || paramCount != 2) {
             return false;
         }
@@ -638,6 +604,114 @@ public class ExpressionNode implements Mutable, Sinkable {
         }
 
         return false;
+    }
+
+    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, int depth) {
+        if (type == CONSTANT) {
+            isConstantExpression = true;
+            cacheConstantFold();
+            return true;
+        }
+        if (depth >= ITERATIVE_TRAVERSAL_DEPTH) {
+            return reassociateConstantsIterative(cairoSqlLegacyOperatorPrecedence);
+        }
+
+        if (paramCount > 2) {
+            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
+            for (int i = 0; i < paramCount; i++) {
+                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
+                // and no later transformation violates this invariant.
+                final ExpressionNode arg = args.getQuick(i);
+                if (arg.type == CONSTANT) {
+                    // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
+                    // cache. isReassociationSafe is the only reader of that cache, and it only ever
+                    // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
+                    // pass has recursed into as a BINARY pair - which always re-caches through the
+                    // CONSTANT arm above. An args slot is never on that route. IN (1, ..., 10_000)
+                    // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
+                    // element paid a guaranteed-failing parseInt first: NumericException.instance()
+                    // allocates and fills a stack trace under -ea, which is how QuestDB runs its
+                    // tests.
+                    arg.isConstantExpression = true;
+                    // Fail closed rather than merely unread. The cleared defaults spell "no widening,
+                    // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
+                    // the opposite of what a real integer or quoted leaf gets. Marking it widening
+                    // keeps the guard shut if a future caller ever does read it.
+                    // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this arm;
+                    // restoring the cacheConstantFold() call here turns it red.
+                    arg.isConstFoldWidening = true;
+                } else {
+                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+                }
+            }
+            return false;
+        }
+
+        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
+        // fold triple via cacheConstantFold), so grandchild constancy checks and the
+        // reassociation-safety guard below are O(1) field reads.
+        boolean lhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        boolean rhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        return reassociateBinaryOp(lhsConst, rhsConst, cairoSqlLegacyOperatorPrecedence);
+    }
+
+    private boolean reassociateConstantsIterative(boolean cairoSqlLegacyOperatorPrecedence) {
+        final ObjList<ExpressionNode> work = new ObjList<>();
+        final ObjList<ExpressionNode> postOrder = new ObjList<>();
+        work.add(this);
+        while (work.size() > 0) {
+            final int top = work.size() - 1;
+            final ExpressionNode cur = work.getQuick(top);
+            work.setQuick(top, null);
+            work.setPos(top);
+
+            if (cur.type == CONSTANT) {
+                cur.isConstantExpression = true;
+                cur.cacheConstantFold();
+                continue;
+            }
+            if (cur.paramCount > 2) {
+                for (int i = 0; i < cur.paramCount; i++) {
+                    final ExpressionNode arg = cur.args.getQuick(i);
+                    if (arg.type == CONSTANT) {
+                        arg.isConstantExpression = true;
+                        arg.isConstFoldWidening = true;
+                    } else if (arg.lhs != null || arg.rhs != null || arg.paramCount > 2) {
+                        work.add(arg);
+                    }
+                }
+                continue;
+            }
+            if (cur.type == OPERATION && cur.paramCount == 2) {
+                postOrder.add(cur);
+            }
+            final ExpressionNode curLhs = cur.lhs;
+            if (curLhs != null) {
+                if (curLhs.type == CONSTANT) {
+                    curLhs.isConstantExpression = true;
+                    curLhs.cacheConstantFold();
+                } else if (curLhs.lhs != null || curLhs.rhs != null || curLhs.paramCount > 2) {
+                    work.add(curLhs);
+                }
+            }
+            final ExpressionNode curRhs = cur.rhs;
+            if (curRhs != null) {
+                if (curRhs.type == CONSTANT) {
+                    curRhs.isConstantExpression = true;
+                    curRhs.cacheConstantFold();
+                } else if (curRhs.lhs != null || curRhs.rhs != null || curRhs.paramCount > 2) {
+                    work.add(curRhs);
+                }
+            }
+        }
+
+        for (int i = postOrder.size() - 1; i >= 0; i--) {
+            final ExpressionNode cur = postOrder.getQuick(i);
+            final boolean lhsConst = cur.lhs != null && cur.lhs.isConstantExpression;
+            final boolean rhsConst = cur.rhs != null && cur.rhs.isConstantExpression;
+            cur.reassociateBinaryOp(lhsConst, rhsConst, cairoSqlLegacyOperatorPrecedence);
+        }
+        return isConstantExpression;
     }
 
     @Override
@@ -888,20 +962,104 @@ public class ExpressionNode implements Mutable, Sinkable {
             final ObjectPool<WindowExpression> windowExpressionPool,
             final ExpressionNode node
     ) {
+        return deepClone(pool, windowExpressionPool, node, 0);
+    }
+
+    private static ExpressionNode deepClone(
+            final ObjectPool<ExpressionNode> pool,
+            final ObjectPool<WindowExpression> windowExpressionPool,
+            final ExpressionNode node,
+            int depth
+    ) {
         final boolean isSharingQueries = windowExpressionPool != null;
         if (node == null || (isSharingQueries && node.type == QUERY)) {
             return node;
         }
-        ExpressionNode copy = pool.next();
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            copy.args.add(deepClone(pool, windowExpressionPool, node.args.get(i)));
+        if (depth >= ITERATIVE_TRAVERSAL_DEPTH) {
+            return deepCloneIterative(pool, windowExpressionPool, node);
         }
+        final ExpressionNode copy = shallowClone(pool, node);
+        final int nextDepth = depth + 1;
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            copy.args.add(deepClone(pool, windowExpressionPool, node.args.getQuick(i), nextDepth));
+        }
+        copy.lhs = deepClone(pool, windowExpressionPool, node.lhs, nextDepth);
+        copy.rhs = deepClone(pool, windowExpressionPool, node.rhs, nextDepth);
+        if (isSharingQueries && node.windowExpression != null) {
+            copy.windowExpression = node.windowExpression.deepCloneSharingQueries(windowExpressionPool, pool, copy);
+        } else {
+            copy.windowExpression = node.windowExpression; // shallow copy - WindowColumn is pooled
+        }
+        return copy;
+    }
+
+    private static ExpressionNode deepCloneIterative(
+            final ObjectPool<ExpressionNode> pool,
+            final ObjectPool<WindowExpression> windowExpressionPool,
+            final ExpressionNode root
+    ) {
+        final boolean isSharingQueries = windowExpressionPool != null;
+        final ExpressionNode rootCopy = shallowClone(pool, root);
+        final ObjList<ExpressionNode> srcStack = new ObjList<>();
+        final ObjList<ExpressionNode> dstStack = new ObjList<>();
+        srcStack.add(root);
+        dstStack.add(rootCopy);
+        while (srcStack.size() > 0) {
+            final int top = srcStack.size() - 1;
+            final ExpressionNode src = srcStack.getQuick(top);
+            final ExpressionNode dst = dstStack.getQuick(top);
+            srcStack.setPos(top);
+            dstStack.setPos(top);
+
+            final int n = src.args.size();
+            for (int i = 0; i < n; i++) {
+                final ExpressionNode arg = src.args.getQuick(i);
+                if (arg == null || (isSharingQueries && arg.type == QUERY)) {
+                    dst.args.add(arg);
+                } else {
+                    final ExpressionNode argCopy = shallowClone(pool, arg);
+                    dst.args.add(argCopy);
+                    srcStack.add(arg);
+                    dstStack.add(argCopy);
+                }
+            }
+            final ExpressionNode lhs = src.lhs;
+            if (lhs != null) {
+                if (isSharingQueries && lhs.type == QUERY) {
+                    dst.lhs = lhs;
+                } else {
+                    final ExpressionNode lhsCopy = shallowClone(pool, lhs);
+                    dst.lhs = lhsCopy;
+                    srcStack.add(lhs);
+                    dstStack.add(lhsCopy);
+                }
+            }
+            final ExpressionNode rhs = src.rhs;
+            if (rhs != null) {
+                if (isSharingQueries && rhs.type == QUERY) {
+                    dst.rhs = rhs;
+                } else {
+                    final ExpressionNode rhsCopy = shallowClone(pool, rhs);
+                    dst.rhs = rhsCopy;
+                    srcStack.add(rhs);
+                    dstStack.add(rhsCopy);
+                }
+            }
+            if (isSharingQueries && src.windowExpression != null) {
+                dst.windowExpression = src.windowExpression.deepCloneSharingQueries(windowExpressionPool, pool, dst);
+            } else {
+                dst.windowExpression = src.windowExpression; // shallow copy - WindowColumn is pooled
+            }
+        }
+        return rootCopy;
+    }
+
+    private static ExpressionNode shallowClone(final ObjectPool<ExpressionNode> pool, final ExpressionNode node) {
+        final ExpressionNode copy = pool.next();
         copy.token = node.token;
         copy.queryModel = node.queryModel;
         copy.precedence = node.precedence;
         copy.position = node.position;
-        copy.lhs = deepClone(pool, windowExpressionPool, node.lhs);
-        copy.rhs = deepClone(pool, windowExpressionPool, node.rhs);
         copy.type = node.type;
         copy.paramCount = node.paramCount;
         copy.intrinsicValue = node.intrinsicValue;
@@ -924,11 +1082,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;
-        if (isSharingQueries && node.windowExpression != null) {
-            copy.windowExpression = node.windowExpression.deepCloneSharingQueries(windowExpressionPool, pool, copy);
-        } else {
-            copy.windowExpression = node.windowExpression; // shallow copy - WindowColumn is pooled
-        }
         copy.lateralDepth = node.lateralDepth;
         copy.constFoldLongValue = node.constFoldLongValue;
         copy.isConstFoldLongValid = node.isConstFoldLongValid;

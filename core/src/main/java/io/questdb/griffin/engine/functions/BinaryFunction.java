@@ -29,7 +29,6 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.std.Misc;
 
 /**
  * Interface for functions that take two arguments.
@@ -42,8 +41,14 @@ public interface BinaryFunction extends Function {
 
     @Override
     default void close() {
-        Misc.free(getLeft());
-        Misc.free(getRight());
+        final Function left = getLeft();
+        if (left != null) {
+            left.close();
+        }
+        final Function right = getRight();
+        if (right != null) {
+            right.close();
+        }
     }
 
     @Override

@@ -233,12 +233,18 @@ public class SqlOptimiser implements Mutable {
     private static final int NULL_ROW_FALSE = 2;
     private static final int NULL_ROW_TRUE = 1;
     private static final int NULL_ROW_UNKNOWN = 0;
-    // Bottom-up AST classification tags for walkPredicateAst()
+    // Bottom-up AST classification tags for walkPredicateAst() (0..4, 3 bits per tag in probeWalkMeta)
     private static final int PROBE_BIND_VAR = 2;
     private static final int PROBE_FAILED = 0;
     private static final int PROBE_HAS_LITERAL = 4;
     private static final int PROBE_NONTRIVIAL_CONST = 3;
     private static final int PROBE_TRIVIAL_CONST = 1;
+    // Frame layout for iterative walkPredicateAst() in probeWalkMeta: (childIdx, flags, constMark)
+    private static final int PROBE_WALK_FRAME_STRIDE = 3;
+    private static final int PROBE_WALK_HAS_LITERAL_BIT = 1 << 6;
+    private static final int PROBE_WALK_MAX_RETAINED_META_CAPACITY = 64 * PROBE_WALK_FRAME_STRIDE;
+    private static final int PROBE_WALK_RES_MASK = 7;
+    private static final int PROBE_WALK_RHS_SHIFT = 3;
     // these are bit flags
     private static final int SAMPLE_BY_REWRITE_NO_WRAP = 0;
     private static final int SAMPLE_BY_REWRITE_WRAP_ADD_TIMESTAMP_COPIES = 2;
@@ -457,6 +463,9 @@ public class SqlOptimiser implements Mutable {
     private final ObjList<IntHashSet> postFilterTableRefs = new ObjList<>();
     // Scratch stack holding non-trivial literal-free arguments of multi-arg nodes during bottom-up AST walks
     private final ObjList<ExpressionNode> probeConstNodes = new ObjList<>();
+    // Scratch stacks for iterative walkPredicateAst() and renameNullProbeLiterals()
+    private final IntList probeWalkMeta = new IntList();
+    private final ObjStack<ExpressionNode> probeWalkNodes = new ObjStack<>();
     private final ObjectPool<QueryColumn> queryColumnPool;
     private final ObjectPool<QueryModel> queryModelPool;
     // Reusable hash set for collecting referenced column aliases during pass-through optimization
@@ -806,7 +815,7 @@ public class SqlOptimiser implements Mutable {
         nullProbeColumnTokens.clear();
         nullProbeColumnTypes.clear();
         clearNullProbeMetadata();
-        probeConstNodes.clear();
+        clearProbeWalkScratch();
         nullRejectedKeyedOuterJoins.clear();
         nullRejectionCandidateModels.clear();
         nullRejectionCandidateStates.clear();
@@ -1031,6 +1040,7 @@ public class SqlOptimiser implements Mutable {
                 + joinModelNameIndex.getReferenceCount() + joinModelReferenceCollector.getReferenceCount()
                 + literalCollector.getReferenceCount() + outerJoinOnNameQualifier.getReferenceCount()
                 + parentJoinModelsColumnTypes.getReferenceCount() + tableNullRowColumnTypes.getReferenceCount()
+                + countNonNull(probeConstNodes) + probeWalkNodes.size()
                 + (lastStableConstNode != null ? 1 : 0);
     }
 
@@ -10961,17 +10971,105 @@ public class SqlOptimiser implements Mutable {
         return res == PROBE_HAS_LITERAL;
     }
 
-    // Walks a predicate AST once bottom-up in O(AST), classifying each subtree as failing, constant,
-    // bind-variable, or column-bearing. When requireStable is true, rejects any unstable maximal
-    // literal-free subtree; when probeColumnTypes is non-null, collects distinct column tokens/types
-    // into nullProbeColumnTokens/Types and checks that every maximal literal-free subtree folds to a
-    // compile-time constant (aborting immediately when !requireStable, or clearing nullProbeCollectable
-    // when requireStable so stability analysis finishes for the rest of the predicate).
+    // Walks a predicate AST once bottom-up iteratively in O(AST) time and O(1) JVM stack, classifying
+    // each subtree as failing, constant, bind-variable, or column-bearing. When requireStable is true,
+    // rejects any unstable maximal literal-free subtree; when probeColumnTypes is non-null, collects
+    // distinct column tokens/types into nullProbeColumnTokens/Types and checks that every maximal
+    // literal-free subtree folds to a compile-time constant (aborting immediately when !requireStable,
+    // or clearing nullProbeCollectable when requireStable so stability analysis finishes for the rest
+    // of the predicate).
     private int walkPredicateAst(
-            ExpressionNode node,
+            ExpressionNode root,
             @Nullable NullRowColumnTypes probeColumnTypes,
             boolean requireStable,
             SqlExecutionContext sqlExecutionContext
+    ) {
+        final int rootLeaf = classifyProbeLeaf(root, probeColumnTypes, requireStable);
+        if (rootLeaf >= 0) {
+            return rootLeaf;
+        }
+        final boolean checkFoldable = probeColumnTypes != null;
+        probeWalkNodes.clear();
+        probeWalkMeta.clear();
+        probeConstNodes.clear();
+        probeWalkNodes.push(root);
+        probeWalkMeta.add(0); // childIdx: 0 = lhs, 1 = rhs, 2.. = args[childIdx - 2]
+        probeWalkMeta.add(0); // flags: lhsRes (0..2) | rhsRes (3..5) | hasLiteral (6)
+        probeWalkMeta.add(0); // constMark in probeConstNodes
+        try {
+            while (probeWalkNodes.notEmpty()) {
+                final int top = probeWalkNodes.size() - 1;
+                final int metaBase = top * PROBE_WALK_FRAME_STRIDE;
+                final ExpressionNode cur = probeWalkNodes.peek();
+                final int childIdx = probeWalkMeta.getQuick(metaBase);
+                final int argCount = cur.args.size();
+
+                if (childIdx < 2 + argCount) {
+                    final ExpressionNode child = childIdx == 0
+                            ? cur.lhs
+                            : childIdx == 1
+                            ? cur.rhs
+                            : cur.args.getQuick(childIdx - 2);
+                    probeWalkMeta.setQuick(metaBase, childIdx + 1);
+                    final int leafRes = classifyProbeLeaf(child, probeColumnTypes, requireStable);
+                    if (leafRes == PROBE_FAILED) {
+                        return PROBE_FAILED;
+                    }
+                    if (leafRes >= 0) {
+                        recordProbeChildResult(metaBase, childIdx, child, leafRes);
+                    } else {
+                        probeWalkNodes.push(child);
+                        probeWalkMeta.add(0);
+                        probeWalkMeta.add(0);
+                        probeWalkMeta.add(probeConstNodes.size());
+                    }
+                    continue;
+                }
+
+                // All children of cur have been classified; finalize cur bottom-up.
+                final int flags = probeWalkMeta.getQuick(metaBase + 1);
+                final int constMark = probeWalkMeta.getQuick(metaBase + 2);
+                final int curRes;
+                if ((flags & PROBE_WALK_HAS_LITERAL_BIT) == 0) {
+                    rewindProbeConstNodes(constMark);
+                    curRes = PROBE_NONTRIVIAL_CONST;
+                } else {
+                    final int lhsRes = flags & PROBE_WALK_RES_MASK;
+                    final int rhsRes = (flags >>> PROBE_WALK_RHS_SHIFT) & PROBE_WALK_RES_MASK;
+                    if (!checkMaximalConstChild(cur.lhs, lhsRes, requireStable, checkFoldable, sqlExecutionContext)
+                            || !checkMaximalConstChild(cur.rhs, rhsRes, requireStable, checkFoldable, sqlExecutionContext)) {
+                        return PROBE_FAILED;
+                    }
+                    for (int i = constMark, hi = probeConstNodes.size(); i < hi; i++) {
+                        final ExpressionNode arg = probeConstNodes.getQuick(i);
+                        final int argRes = arg.type == BIND_VARIABLE ? PROBE_BIND_VAR : PROBE_NONTRIVIAL_CONST;
+                        if (!checkMaximalConstChild(arg, argRes, requireStable, checkFoldable, sqlExecutionContext)) {
+                            return PROBE_FAILED;
+                        }
+                    }
+                    rewindProbeConstNodes(constMark);
+                    curRes = PROBE_HAS_LITERAL;
+                }
+
+                probeWalkNodes.pop();
+                probeWalkMeta.setPos(metaBase);
+                if (top == 0) {
+                    return curRes;
+                }
+                final int parentMetaBase = (top - 1) * PROBE_WALK_FRAME_STRIDE;
+                final int parentChildIdx = probeWalkMeta.getQuick(parentMetaBase) - 1;
+                recordProbeChildResult(parentMetaBase, parentChildIdx, cur, curRes);
+            }
+            return PROBE_FAILED;
+        } finally {
+            clearProbeWalkScratch();
+        }
+    }
+
+    private int classifyProbeLeaf(
+            ExpressionNode node,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            boolean requireStable
     ) {
         if (node == null) {
             return PROBE_TRIVIAL_CONST;
@@ -10995,50 +11093,48 @@ public class SqlOptimiser implements Mutable {
         if (node.type == ExpressionNode.QUERY) {
             return PROBE_FAILED;
         }
-        final int lhsRes = walkPredicateAst(node.lhs, probeColumnTypes, requireStable, sqlExecutionContext);
-        if (lhsRes == PROBE_FAILED) {
-            return PROBE_FAILED;
+        return -1;
+    }
+
+    private void clearProbeWalkScratch() {
+        probeConstNodes.clear();
+        probeWalkNodes.clear();
+        if (probeWalkNodes.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            probeWalkNodes.resetCapacity();
         }
-        final int rhsRes = walkPredicateAst(node.rhs, probeColumnTypes, requireStable, sqlExecutionContext);
-        if (rhsRes == PROBE_FAILED) {
-            return PROBE_FAILED;
+        if (probeWalkMeta.capacity() > PROBE_WALK_MAX_RETAINED_META_CAPACITY) {
+            probeWalkMeta.restoreInitialCapacity();
+        } else {
+            probeWalkMeta.clear();
         }
-        boolean hasLiteral = lhsRes == PROBE_HAS_LITERAL || rhsRes == PROBE_HAS_LITERAL;
-        final int n = node.args.size();
-        final int mark = probeConstNodes.size();
-        for (int i = 0; i < n; i++) {
-            final ExpressionNode arg = node.args.getQuick(i);
-            final int argRes = walkPredicateAst(arg, probeColumnTypes, requireStable, sqlExecutionContext);
-            if (argRes == PROBE_FAILED) {
-                probeConstNodes.setPos(mark);
-                return PROBE_FAILED;
+    }
+
+    private void recordProbeChildResult(int metaBase, int childIdx, ExpressionNode child, int childRes) {
+        int flags = probeWalkMeta.getQuick(metaBase + 1);
+        if (childIdx == 0) {
+            flags = (flags & ~PROBE_WALK_RES_MASK) | childRes;
+            if (childRes == PROBE_HAS_LITERAL) {
+                flags |= PROBE_WALK_HAS_LITERAL_BIT;
             }
-            if (argRes == PROBE_HAS_LITERAL) {
-                hasLiteral = true;
-            } else if (argRes != PROBE_TRIVIAL_CONST) {
-                probeConstNodes.add(arg);
+            probeWalkMeta.setQuick(metaBase + 1, flags);
+        } else if (childIdx == 1) {
+            flags = (flags & ~(PROBE_WALK_RES_MASK << PROBE_WALK_RHS_SHIFT)) | (childRes << PROBE_WALK_RHS_SHIFT);
+            if (childRes == PROBE_HAS_LITERAL) {
+                flags |= PROBE_WALK_HAS_LITERAL_BIT;
             }
+            probeWalkMeta.setQuick(metaBase + 1, flags);
+        } else if (childRes == PROBE_HAS_LITERAL) {
+            probeWalkMeta.setQuick(metaBase + 1, flags | PROBE_WALK_HAS_LITERAL_BIT);
+        } else if (childRes != PROBE_TRIVIAL_CONST) {
+            probeConstNodes.add(child);
         }
-        if (!hasLiteral) {
-            probeConstNodes.setPos(mark);
-            return PROBE_NONTRIVIAL_CONST;
-        }
-        final boolean checkFoldable = probeColumnTypes != null;
-        if (!checkMaximalConstChild(node.lhs, lhsRes, requireStable, checkFoldable, sqlExecutionContext)
-                || !checkMaximalConstChild(node.rhs, rhsRes, requireStable, checkFoldable, sqlExecutionContext)) {
-            probeConstNodes.setPos(mark);
-            return PROBE_FAILED;
-        }
-        for (int i = mark, hi = probeConstNodes.size(); i < hi; i++) {
-            final ExpressionNode arg = probeConstNodes.getQuick(i);
-            final int argRes = arg.type == BIND_VARIABLE ? PROBE_BIND_VAR : PROBE_NONTRIVIAL_CONST;
-            if (!checkMaximalConstChild(arg, argRes, requireStable, checkFoldable, sqlExecutionContext)) {
-                probeConstNodes.setPos(mark);
-                return PROBE_FAILED;
-            }
+    }
+
+    private void rewindProbeConstNodes(int mark) {
+        for (int i = mark, n = probeConstNodes.size(); i < n; i++) {
+            probeConstNodes.setQuick(i, null);
         }
         probeConstNodes.setPos(mark);
-        return PROBE_HAS_LITERAL;
     }
 
     private boolean checkMaximalConstChild(
@@ -14608,22 +14704,54 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private void renameNullProbeLiteral(ExpressionNode node) {
+        final int index = nullProbeColumnIndex(node.token);
+        // collectNullProbeColumns() / collectOtherProbeColumns() gave every literal a probe column
+        assert index > -1;
+        node.token = nullProbeColumnName(index);
+    }
+
     // Renames each literal of the probe of evaluateOnNullRow() to the name of its probe column
-    private void renameNullProbeLiterals(ExpressionNode node) {
-        if (node == null) {
+    private void renameNullProbeLiterals(ExpressionNode root) {
+        if (root == null) {
             return;
         }
-        if (node.type == LITERAL) {
-            final int index = nullProbeColumnIndex(node.token);
-            // collectNullProbeColumns() gave every literal of the conjunct a probe column
-            assert index > -1;
-            node.token = nullProbeColumnName(index);
+        if (root.type == LITERAL) {
+            renameNullProbeLiteral(root);
             return;
         }
-        renameNullProbeLiterals(node.lhs);
-        renameNullProbeLiterals(node.rhs);
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            renameNullProbeLiterals(node.args.getQuick(i));
+        probeWalkNodes.clear();
+        try {
+            ExpressionNode node = root;
+            while (node != null) {
+                if (node.type == LITERAL) {
+                    renameNullProbeLiteral(node);
+                } else {
+                    for (int i = node.args.size() - 1; i >= 0; i--) {
+                        final ExpressionNode arg = node.args.getQuick(i);
+                        if (arg != null) {
+                            probeWalkNodes.push(arg);
+                        }
+                    }
+                    if (node.lhs != null) {
+                        if (node.rhs != null) {
+                            probeWalkNodes.push(node.rhs);
+                        }
+                        node = node.lhs;
+                        continue;
+                    }
+                    if (node.rhs != null) {
+                        node = node.rhs;
+                        continue;
+                    }
+                }
+                node = probeWalkNodes.pop();
+            }
+        } finally {
+            probeWalkNodes.clear();
+            if (probeWalkNodes.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+                probeWalkNodes.resetCapacity();
+            }
         }
     }
 

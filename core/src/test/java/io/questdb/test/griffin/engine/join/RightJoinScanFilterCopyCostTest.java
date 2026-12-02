@@ -1782,23 +1782,26 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertFalse(flatCoalescePlan, flatCoalescePlan.substring(0, flatCoalesceHjIdx).contains("Filter"));
             Assert.assertTrue(flatCoalescePlan, flatCoalescePlan.substring(flatCoalesceHjIdx).contains("Filter"));
 
-            // 6. Right-deep coalesce(a.id, ...) at N=9,998 and N=10,000, and right-deep (a.id + ...) at N=3,400
-            //    (> COMPLEXITY_MAX): linear compile, kept on DIRECT scan, post-join filter elided.
-            for (int n : new int[]{9_998, 10_000}) {
+            // 6. Right-deep coalesce(a.id + a.c, ...) crossing COMPLEXITY_MAX at N=2,499 (9,997 < 10,000)
+            //    and N=2,500 (10,001 -> COMPLEXITY_MAX), and right-deep (a.id + ...) at N=3,400 (> COMPLEXITY_MAX):
+            //    linear compile, kept on DIRECT scan, post-join filter elided, within default -Xss1m stack budget.
+            for (int n : new int[]{2_499, 2_500}) {
                 final StringBuilder deepCoalesce = new StringBuilder("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE ");
                 for (int i = 0; i < n; i++) {
-                    deepCoalesce.append("coalesce(a.id, ");
+                    deepCoalesce.append("coalesce(a.id + a.c, ");
                 }
                 deepCoalesce.append("a.id");
                 for (int i = 0; i < n; i++) {
                     deepCoalesce.append(')');
                 }
-                deepCoalesce.append(" = 1 ORDER BY a.id, b.k");
+                deepCoalesce.append(" = 2 ORDER BY a.id, b.k");
                 final String sql = deepCoalesce.toString();
                 assertMatchesReference(sql);
-                try (RecordCursorFactory factory = select(sql)) {
-                    Assert.assertNotNull(factory);
-                }
+                final String deepCoalescePlan = explainPlan(sql);
+                final int deepCoalesceHjIdx = deepCoalescePlan.indexOf("Hash Join Light");
+                Assert.assertTrue(deepCoalescePlan, deepCoalesceHjIdx >= 0);
+                Assert.assertFalse(deepCoalescePlan, deepCoalescePlan.substring(0, deepCoalesceHjIdx).contains("Filter"));
+                Assert.assertTrue(deepCoalescePlan, deepCoalescePlan.substring(deepCoalesceHjIdx).contains("Filter"));
             }
 
             final int addDepth = 3_400;

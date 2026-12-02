@@ -65,6 +65,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjStack;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
@@ -169,6 +170,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     private static final int WIDE_LANE_SOURCE_FLOAT_WIDENING_CONST = 1;
     private static final int WIDE_LANE_SOURCE_I8_OPERAND = 3;
     private static final int WIDE_LANE_SOURCE_NARROW_INT_LEAF = 2;
+    private static final int WIDTH_SEMANTICS_STACK_SHRINK_THRESHOLD = 64;
     // Memoizes arithExprType() for the current predicate, keyed by node identity. The classification
     // walks the whole subtree (and folds pure-constant arithmetic), and the marker passes ask for it
     // repeatedly at every level, so without the cache a deep chain costs O(depth^2) subtree walks and
@@ -292,6 +294,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     // is UNDEFINED_CODE itself, so it hands a pushed UNDEFINED back without removing it and the
     // walk's depth drifts from the backend's on every comparison mask. See popType().
     private final IntList typeStack = new IntList();
+    private final ObjStack<ExpressionNode> widthSemanticsStack = new ObjStack<>();
     private ObjList<Function> bindVarFunctions;
     private final LongObjHashMap.LongObjConsumer<ExpressionNode> backfillNodeConsumer = this::backfillNode;
     private SqlExecutionContext executionContext;
@@ -363,6 +366,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         intWidthNullElements.clear();
         i64WidenLeaves.clear();
         narrowKeptConstants.clear();
+        clearWidthSemanticsStack();
     }
 
     @Override
@@ -3739,154 +3743,203 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         }
     }
 
-    private void markWidthSemantics(ExpressionNode node, WidthCtx w) {
-        if (node == null) {
-            return;
-        }
-        final boolean isFloatActive = w.isFloatActive;
-        final boolean isFloatUnderLong = w.isFloatUnderLong;
-        markNarrowConstCmpWidenNode(node);
-        final boolean isIn = node.type == ExpressionNode.FUNCTION && SqlKeywords.isInKeyword(node.token);
-        if (node.type != ExpressionNode.OPERATION && !isIn) {
-            return;
-        }
+    private static boolean isWidthSemanticsNode(ExpressionNode node) {
+        return node != null && (node.type == ExpressionNode.OPERATION
+                || (node.type == ExpressionNode.FUNCTION && SqlKeywords.isInKeyword(node.token)));
+    }
 
-        final boolean isUnaryMinus = node.paramCount == 1 && Chars.equals(node.token, '-');
-        if (isArithmeticOperation(node) || isUnaryMinus) {
-            final boolean isFloatLong = isFloatActive
-                    && (isFloatUnderLong || arithExprType(node) == I8_TYPE);
-            final WidthCtx childCtx = new WidthCtx(isFloatActive, isFloatLong);
-            final int exprType = arithExprType(node);
-            if (isUnaryMinus) {
-                markWidthSemanticsOperand(node.rhs != null ? node.rhs : node.lhs, exprType, childCtx);
-            } else {
-                // A DOUBLE-width arithmetic node has to COMPUTE at f64, not merely compare there.
-                // Its DOUBLE literal operands are the only 8-byte source the observer cannot see,
-                // so widening them is what puts the node on convert()'s f64 arm. A unary minus is
-                // skipped: descend() folds "-1.5" into a single immediate and the constant it
-                // wraps is not an arithmetic operand at all, so marking it would drop a filter
-                // such as "afloat > -1.5" onto the scalar backend for nothing.
-                if (exprType == F8_TYPE) {
-                    markDoubleWidthArithConstOperand(node, node.lhs);
-                    markDoubleWidthArithConstOperand(node, node.rhs);
-                }
-                markWidthSemanticsOperand(node.lhs, exprType, childCtx);
-                markWidthSemanticsOperand(node.rhs, exprType, childCtx);
-            }
+    private void clearWidthSemanticsStack() {
+        widthSemanticsStack.clear();
+        if (widthSemanticsStack.getCapacity() > WIDTH_SEMANTICS_STACK_SHRINK_THRESHOLD) {
+            widthSemanticsStack.resetCapacity();
+        }
+    }
+
+    private void markWidthSemantics(ExpressionNode root) {
+        if (!isWidthSemanticsNode(root)) {
             return;
         }
-
-        if (isIn && node.args.size() > 0) {
-            final ExpressionNode key = node.args.getLast();
-            final int keyType = arithExprType(key);
-            // `k IN (e0, e1, ...)` re-serializes the key once per element, but the key is ONE node
-            // and carries one emitted width, so a single 64-bit pairing pulls the whole list to
-            // 64 bits. Decide that first, then harmonise every operand to it: the Java InLong path
-            // reads the key through getLong() and a narrow-int element through
-            // Numbers.intToLong(getInt()), so sign-extending either is value preserving.
-            boolean hasLongPairing = false;
-            for (int i = 0, n = node.args.size() - 1; i < n; i++) {
-                if (foldCmpType(keyType, node.args.getQuick(i)) == I8_TYPE) {
-                    hasLongPairing = true;
-                    break;
+        ExpressionNode cur = root;
+        try {
+            while (cur != null) {
+                markNarrowConstCmpWidenNode(cur);
+                final boolean isIn = cur.type == ExpressionNode.FUNCTION && SqlKeywords.isInKeyword(cur.token);
+                final boolean isUnaryMinus = cur.paramCount == 1 && Chars.equals(cur.token, '-');
+                if (isArithmeticOperation(cur) || isUnaryMinus) {
+                    final int exprType = arithExprType(cur);
+                    if (isUnaryMinus) {
+                        final ExpressionNode child = cur.rhs != null ? cur.rhs : cur.lhs;
+                        markWidthSemanticsOperand(child, exprType);
+                        cur = isWidthSemanticsNode(child) ? child : widthSemanticsStack.pop();
+                    } else {
+                        // A DOUBLE-width arithmetic node has to COMPUTE at f64, not merely compare there.
+                        // Its DOUBLE literal operands are the only 8-byte source the observer cannot see,
+                        // so widening them is what puts the node on convert()'s f64 arm. A unary minus is
+                        // skipped: descend() folds "-1.5" into a single immediate and the constant it
+                        // wraps is not an arithmetic operand at all, so marking it would drop a filter
+                        // such as "afloat > -1.5" onto the scalar backend for nothing.
+                        if (exprType == F8_TYPE) {
+                            markDoubleWidthArithConstOperand(cur, cur.lhs);
+                            markDoubleWidthArithConstOperand(cur, cur.rhs);
+                        }
+                        markWidthSemanticsOperand(cur.lhs, exprType);
+                        markWidthSemanticsOperand(cur.rhs, exprType);
+                        final boolean pushLhs = isWidthSemanticsNode(cur.lhs);
+                        final boolean pushRhs = isWidthSemanticsNode(cur.rhs);
+                        if (pushLhs && pushRhs) {
+                            widthSemanticsStack.push(cur.rhs);
+                            cur = cur.lhs;
+                        } else if (pushLhs) {
+                            cur = cur.lhs;
+                        } else if (pushRhs) {
+                            cur = cur.rhs;
+                        } else {
+                            cur = widthSemanticsStack.pop();
+                        }
+                    }
+                    continue;
                 }
-            }
-            if (hasLongPairing) {
-                markCmpOperandWidenedToI64(key);
-            }
-            for (int i = 0, n = node.args.size() - 1; i < n; i++) {
-                final ExpressionNode element = node.args.getQuick(i);
-                // A NULL element follows the width the LIST settled on. While the list stays at
-                // INT width that is the key's I4 (INT_NULL); once a 64-bit pairing lifts the key to
-                // i64 it is LONG_NULL at I8 - which is what the Java filter compares against, since
-                // Numbers.intToLong(INT_NULL) is LONG_NULL. The predicate-wide observer knows
-                // neither, because it sees the narrowest column anywhere in the predicate.
-                if (isNullConstant(element)) {
+
+                if (isIn && cur.args.size() > 0) {
+                    final ExpressionNode key = cur.args.getLast();
+                    final int keyType = arithExprType(key);
+                    // `k IN (e0, e1, ...)` re-serializes the key once per element, but the key is ONE node
+                    // and carries one emitted width, so a single 64-bit pairing pulls the whole list to
+                    // 64 bits. Decide that first, then harmonise every operand to it: the Java InLong path
+                    // reads the key through getLong() and a narrow-int element through
+                    // Numbers.intToLong(getInt()), so sign-extending either is value preserving.
+                    boolean hasLongPairing = false;
+                    for (int i = 0, n = cur.args.size() - 1; i < n; i++) {
+                        if (foldCmpType(keyType, cur.args.getQuick(i)) == I8_TYPE) {
+                            hasLongPairing = true;
+                            break;
+                        }
+                    }
                     if (hasLongPairing) {
-                        // No hasI64WidenArithConstant, for the reason
-                        // markCmpOperandWidenedToI64 gives: the key this element pairs with is
-                        // widened in the same breath and carries the consequence.
-                        i64WidenConstants.add(element);
-                    } else if (keyType == I4_TYPE) {
-                        intWidthNullElements.add(element);
+                        markCmpOperandWidenedToI64(key);
+                    }
+                    for (int i = 0, n = cur.args.size() - 1; i < n; i++) {
+                        final ExpressionNode element = cur.args.getQuick(i);
+                        // A NULL element follows the width the LIST settled on. While the list stays at
+                        // INT width that is the key's I4 (INT_NULL); once a 64-bit pairing lifts the key to
+                        // i64 it is LONG_NULL at I8 - which is what the Java filter compares against, since
+                        // Numbers.intToLong(INT_NULL) is LONG_NULL. The predicate-wide observer knows
+                        // neither, because it sees the narrowest column anywhere in the predicate.
+                        if (isNullConstant(element)) {
+                            if (hasLongPairing) {
+                                // No hasI64WidenArithConstant, for the reason
+                                // markCmpOperandWidenedToI64 gives: the key this element pairs with is
+                                // widened in the same breath and carries the consequence.
+                                i64WidenConstants.add(element);
+                            } else if (keyType == I4_TYPE) {
+                                intWidthNullElements.add(element);
+                            }
+                        }
+                        if (hasLongPairing) {
+                            markCmpOperandWidenedToI64(element);
+                        }
+                        markIntCmpFloatOperand(key, element);
+                        markIntCmpFloatOperand(element, key);
+                    }
+                    ExpressionNode next = isWidthSemanticsNode(key) ? key : null;
+                    for (int i = cur.args.size() - 2; i >= 0; i--) {
+                        final ExpressionNode element = cur.args.getQuick(i);
+                        if (isWidthSemanticsNode(element)) {
+                            if (next != null) {
+                                widthSemanticsStack.push(next);
+                            }
+                            next = element;
+                        }
+                    }
+                    cur = next != null ? next : widthSemanticsStack.pop();
+                    continue;
+                }
+
+                int cmpType = foldCmpType(UNDEFINED_CODE, cur.lhs);
+                cmpType = foldCmpType(cmpType, cur.rhs);
+                for (int i = 0, n = cur.args.size(); i < n; i++) {
+                    cmpType = foldCmpType(cmpType, cur.args.getQuick(i));
+                }
+                final boolean isCmpLong = cmpType == I8_TYPE;
+                // The two-operand IN form (single element, key and element in lhs / rhs) reaches here
+                // instead of the args loop above and needs the same harmonisation.
+                if (isCmpLong && cur.paramCount == 2 && (isComparisonToken(cur.token) || isIn)) {
+                    // A bare narrow-int leaf (column / bind variable) compared at long width against
+                    // a LONG operand must sign-extend to i64, so the four-lane AVX2 path compares it
+                    // at 64-bit width: the LONG operand loads at full width and cmp_* dispatches on a
+                    // single dtype, so an un-widened narrow leaf produces a width-mismatched vector
+                    // compare (garbage lanes). markNarrowConstCmpWidenPair covers the narrow-vs-out-of-
+                    // range-constant case and the IN path covers IN keys, but neither covers a plain
+                    // column-vs-column / column-vs-bind comparison. Outside wide-lane mode the emitted
+                    // SX_I64 forces scalar via serialize()'s i64WidenLeaves gate, matching master's
+                    // mixed-size scalar path.
+                    // Both operands of a 64-bit comparison are read at 64 bits by the Java filter, so
+                    // widening either is exact. A narrow LEAF sign-extends (IntColumn#getLong), and an
+                    // integer CONSTANT has to follow it: the type observer sees columns only, so an
+                    // all-INT-column predicate would emit it at I4 against the peer's i64 lanes.
+                    markCmpOperandWidenedToI64(cur.lhs);
+                    markCmpOperandWidenedToI64(cur.rhs);
+                }
+                // Not gated on isFloatActive: an out-of-INT-range constant compared against a narrow
+                // arithmetic subtree has to widen whatever else the predicate contains. markNarrowConstCmp-
+                // WidenPair covers only a bare LITERAL / BIND_VARIABLE leaf, so a unary-minus-wrapped column
+                // (-i < 2147483649) fell through both and the constant was emitted as a lossy F4 immediate.
+                // The scalar and vectorized backends then disagreed with each other, which made the answer
+                // depend on whether the host has AVX2. maybeWidenCmpConstOperand carries its own predicate -
+                // an integer CONSTANT of I8 type against an OPERATION with a narrow arithExprType - so it
+                // is safe to ask unconditionally.
+                if (cur.paramCount == 2 && isComparisonToken(cur.token)) {
+                    maybeWidenCmpConstOperand(cur.lhs, cur.rhs);
+                    maybeWidenCmpConstOperand(cur.rhs, cur.lhs);
+                }
+                // An INT-width integer expression against a FLOAT operand compares at f32 in both
+                // backends and at f64 in the Java filter. The single-value IN form spells the same
+                // pairing with key and element in lhs / rhs, so it takes the same rule.
+                if (cur.paramCount == 2 && (isComparisonToken(cur.token) || isIn)) {
+                    markIntCmpFloatOperand(cur.lhs, cur.rhs);
+                    markIntCmpFloatOperand(cur.rhs, cur.lhs);
+                }
+                // The single-value IN form keeps its key / element in lhs / rhs, so it needs the same
+                // key-width NULL rule the args loop above applies. See intWidthNullElements.
+                if (isIn && cur.paramCount == 2) {
+                    final ExpressionNode nullElement = isNullConstant(cur.rhs) ? cur.rhs
+                            : isNullConstant(cur.lhs) ? cur.lhs : null;
+                    if (nullElement != null) {
+                        final int keyWidth = arithExprType(nullElement == cur.rhs ? cur.lhs : cur.rhs);
+                        if (keyWidth == I8_TYPE) {
+                            // No hasI64WidenArithConstant here either - see markCmpOperandWidenedToI64.
+                            i64WidenConstants.add(nullElement);
+                        } else if (keyWidth == I4_TYPE) {
+                            intWidthNullElements.add(nullElement);
+                        }
                     }
                 }
-                final boolean isPairLong = foldCmpType(keyType, element) == I8_TYPE;
-                if (hasLongPairing) {
-                    markCmpOperandWidenedToI64(element);
+                ExpressionNode next = null;
+                for (int i = cur.args.size() - 1; i >= 0; i--) {
+                    final ExpressionNode arg = cur.args.getQuick(i);
+                    if (isWidthSemanticsNode(arg)) {
+                        if (next != null) {
+                            widthSemanticsStack.push(next);
+                        }
+                        next = arg;
+                    }
                 }
-                markIntCmpFloatOperand(key, element);
-                markIntCmpFloatOperand(element, key);
-                markWidthSemantics(element, new WidthCtx(isFloatActive, isPairLong));
-            }
-            markWidthSemantics(key, new WidthCtx(isFloatActive, false));
-            return;
-        }
-
-        int cmpType = foldCmpType(UNDEFINED_CODE, node.lhs);
-        cmpType = foldCmpType(cmpType, node.rhs);
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            cmpType = foldCmpType(cmpType, node.args.getQuick(i));
-        }
-        final boolean isCmpLong = cmpType == I8_TYPE;
-        // The two-operand IN form (single element, key and element in lhs / rhs) reaches here
-        // instead of the args loop above and needs the same harmonisation.
-        if (isCmpLong && node.paramCount == 2 && (isComparisonToken(node.token) || isIn)) {
-            // A bare narrow-int leaf (column / bind variable) compared at long width against
-            // a LONG operand must sign-extend to i64, so the four-lane AVX2 path compares it
-            // at 64-bit width: the LONG operand loads at full width and cmp_* dispatches on a
-            // single dtype, so an un-widened narrow leaf produces a width-mismatched vector
-            // compare (garbage lanes). markNarrowConstCmpWidenPair covers the narrow-vs-out-of-
-            // range-constant case and the IN path covers IN keys, but neither covers a plain
-            // column-vs-column / column-vs-bind comparison. Outside wide-lane mode the emitted
-            // SX_I64 forces scalar via serialize()'s i64WidenLeaves gate, matching master's
-            // mixed-size scalar path.
-            // Both operands of a 64-bit comparison are read at 64 bits by the Java filter, so
-            // widening either is exact. A narrow LEAF sign-extends (IntColumn#getLong), and an
-            // integer CONSTANT has to follow it: the type observer sees columns only, so an
-            // all-INT-column predicate would emit it at I4 against the peer's i64 lanes.
-            markCmpOperandWidenedToI64(node.lhs);
-            markCmpOperandWidenedToI64(node.rhs);
-        }
-        // Not gated on isFloatActive: an out-of-INT-range constant compared against a narrow
-        // arithmetic subtree has to widen whatever else the predicate contains. markNarrowConstCmp-
-        // WidenPair covers only a bare LITERAL / BIND_VARIABLE leaf, so a unary-minus-wrapped column
-        // (-i < 2147483649) fell through both and the constant was emitted as a lossy F4 immediate.
-        // The scalar and vectorized backends then disagreed with each other, which made the answer
-        // depend on whether the host has AVX2. maybeWidenCmpConstOperand carries its own predicate -
-        // an integer CONSTANT of I8 type against an OPERATION with a narrow arithExprType - so it
-        // is safe to ask unconditionally.
-        if (node.paramCount == 2 && isComparisonToken(node.token)) {
-            maybeWidenCmpConstOperand(node.lhs, node.rhs);
-            maybeWidenCmpConstOperand(node.rhs, node.lhs);
-        }
-        // An INT-width integer expression against a FLOAT operand compares at f32 in both
-        // backends and at f64 in the Java filter. The single-value IN form spells the same
-        // pairing with key and element in lhs / rhs, so it takes the same rule.
-        if (node.paramCount == 2 && (isComparisonToken(node.token) || isIn)) {
-            markIntCmpFloatOperand(node.lhs, node.rhs);
-            markIntCmpFloatOperand(node.rhs, node.lhs);
-        }
-        // The single-value IN form keeps its key / element in lhs / rhs, so it needs the same
-        // key-width NULL rule the args loop above applies. See intWidthNullElements.
-        if (isIn && node.paramCount == 2) {
-            final ExpressionNode nullElement = isNullConstant(node.rhs) ? node.rhs
-                    : isNullConstant(node.lhs) ? node.lhs : null;
-            if (nullElement != null) {
-                final int keyWidth = arithExprType(nullElement == node.rhs ? node.lhs : node.rhs);
-                if (keyWidth == I8_TYPE) {
-                    // No hasI64WidenArithConstant here either - see markCmpOperandWidenedToI64.
-                    i64WidenConstants.add(nullElement);
-                } else if (keyWidth == I4_TYPE) {
-                    intWidthNullElements.add(nullElement);
+                if (isWidthSemanticsNode(cur.rhs)) {
+                    if (next != null) {
+                        widthSemanticsStack.push(next);
+                    }
+                    next = cur.rhs;
                 }
+                if (isWidthSemanticsNode(cur.lhs)) {
+                    if (next != null) {
+                        widthSemanticsStack.push(next);
+                    }
+                    next = cur.lhs;
+                }
+                cur = next != null ? next : widthSemanticsStack.pop();
             }
-        }
-        final WidthCtx cmpCtx = new WidthCtx(isFloatActive, isCmpLong);
-        markWidthSemantics(node.lhs, cmpCtx);
-        markWidthSemantics(node.rhs, cmpCtx);
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            markWidthSemantics(node.args.getQuick(i), cmpCtx);
+        } finally {
+            clearWidthSemanticsStack();
         }
     }
 
@@ -4048,9 +4101,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         }
     }
 
-    private void markWidthSemanticsOperand(ExpressionNode child, int parentType, WidthCtx w) {
-        final boolean isFloatActive = w.isFloatActive;
-        final boolean isFloatUnderLong = w.isFloatUnderLong;
+    private void markWidthSemanticsOperand(ExpressionNode child, int parentType) {
         if (parentType == I1_TYPE || parentType == I2_TYPE || parentType == I4_TYPE) {
             // A narrow arithmetic node computes at its own width and wraps, so its integer constant
             // operands must be emitted at that width whatever else the predicate contains.
@@ -4103,7 +4154,6 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 forceScalarOnUnharmonisedNarrowArith(child);
             }
         }
-        boolean isFloatChildActive = isFloatActive;
         // An out-of-INT-range integer constant operand. The predicate-wide type observer sees
         // columns only, so an all-INT-column predicate types it at I4 and serializeNumber's
         // parseInt rejects it outright; a co-present FLOAT column types it at F4 and
@@ -4118,9 +4168,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         if (isIntegerConst(child) && arithExprType(child) == I8_TYPE) {
             i64WidenConstants.add(child);
             hasI64WidenArithConstant = true;
-            isFloatChildActive = false;
         }
-        markWidthSemantics(child, new WidthCtx(isFloatChildActive, isFloatUnderLong));
     }
 
     /**
@@ -6484,7 +6532,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                         hasFloatInPredicate = false;
                     }
                     // One top-down pass installs every per-comparison leaf-promotion mark.
-                    markWidthSemantics(node, new WidthCtx(hasFloatInPredicate, false));
+                    markWidthSemantics(node);
                 }
                 if (topLevelBooleanColumn) {
                     columnType = ColumnType.BOOLEAN;
@@ -6754,23 +6802,6 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
 
         boolean hasMixedSizes() {
             return typesObserver.hasMixedSizes();
-        }
-    }
-
-    /**
-     * Immutable bundle of the width-semantics flags {@link #markWidthSemantics} threads down the
-     * predicate tree. Each of the three rewrite passes carries an {@code active} flag plus an
-     * {@code underLong} flag (whether the subtree already sits under a LONG-width parent), and the
-     * wrap pass additionally tracks whether a narrower width has already been resolved. Grouping them
-     * in one value keeps the recursive signatures to two parameters instead of eight adjacent booleans.
-     */
-    private static final class WidthCtx {
-        final boolean isFloatActive;
-        final boolean isFloatUnderLong;
-
-        WidthCtx(boolean isFloatActive, boolean isFloatUnderLong) {
-            this.isFloatActive = isFloatActive;
-            this.isFloatUnderLong = isFloatUnderLong;
         }
     }
 }

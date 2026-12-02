@@ -27,6 +27,7 @@ package io.questdb.test.griffin.model;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8String;
@@ -328,6 +329,167 @@ public class ExpressionNodeTest {
 
         node.clear();
         Assert.assertNull(node.scalarBoundHolder);
+    }
+
+    @Test
+    public void testDeepCloneHandlesVeryDeepTreesWithoutStackOverflow() {
+        final int depth = 20_000;
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1024);
+        final ObjectPool<WindowExpression> windowPool = new ObjectPool<>(WindowExpression.FACTORY, 16);
+
+        // 1. Right-skewed rhs chain of depth 20,000 (well past DEEP_CLONE_ITERATIVE_DEPTH and -Xss1m):
+        //    both deepClone() and deepCloneSharingQueries() must succeed iteratively and preserve fields.
+        final ExpressionNode queryLeaf = pool.next().of(ExpressionNode.QUERY, "subq", 0, depth);
+        ExpressionNode rhsChain = queryLeaf;
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, i);
+            node.paramCount = 2;
+            node.lhs = pool.next().of(ExpressionNode.LITERAL, "a.id", 0, i);
+            node.rhs = rhsChain;
+            if (i == 100) {
+                node.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+                node.scanFilterCopyId = 42;
+                node.lateralDepth = 3;
+                node.isJoinKeyEquality = true;
+                node.isOptimiserAndOffset = true;
+                final WindowExpression win = windowPool.next().of("w", node);
+                win.getPartitionBy().add(pool.next().of(ExpressionNode.LITERAL, "p", 0, i));
+                node.windowExpression = win;
+            }
+            rhsChain = node;
+        }
+
+        final ExpressionNode plainClone = ExpressionNode.deepClone(pool, rhsChain);
+        ExpressionNode origCur = rhsChain;
+        ExpressionNode cloneCur = plainClone;
+        for (int i = 0; i < depth; i++) {
+            Assert.assertNotSame(origCur, cloneCur);
+            Assert.assertEquals(origCur.position, cloneCur.position);
+            Assert.assertEquals(origCur.token, cloneCur.token);
+            Assert.assertNotSame(origCur.lhs, cloneCur.lhs);
+            Assert.assertEquals("a.id", cloneCur.lhs.token);
+            if (i == 100) {
+                Assert.assertEquals(ExpressionNode.SCAN_FILTER_COPY_DIRECT, cloneCur.scanFilterCopyKind);
+                Assert.assertEquals(42, cloneCur.scanFilterCopyId);
+                Assert.assertEquals(3, cloneCur.lateralDepth);
+                Assert.assertTrue(cloneCur.isJoinKeyEquality);
+                Assert.assertTrue(cloneCur.isOptimiserAndOffset);
+                Assert.assertSame(origCur.windowExpression, cloneCur.windowExpression);
+            }
+            origCur = origCur.rhs;
+            cloneCur = cloneCur.rhs;
+        }
+        Assert.assertNotSame(queryLeaf, cloneCur);
+        Assert.assertEquals(ExpressionNode.QUERY, cloneCur.type);
+
+        final ExpressionNode sharedClone = ExpressionNode.deepCloneSharingQueries(pool, windowPool, rhsChain);
+        origCur = rhsChain;
+        cloneCur = sharedClone;
+        for (int i = 0; i < depth; i++) {
+            Assert.assertNotSame(origCur, cloneCur);
+            if (i == 100) {
+                Assert.assertNotNull(cloneCur.windowExpression);
+                Assert.assertNotSame(origCur.windowExpression, cloneCur.windowExpression);
+                Assert.assertSame(cloneCur, cloneCur.windowExpression.getAst());
+                Assert.assertEquals(1, cloneCur.windowExpression.getPartitionBy().size());
+                Assert.assertNotSame(
+                        origCur.windowExpression.getPartitionBy().getQuick(0),
+                        cloneCur.windowExpression.getPartitionBy().getQuick(0)
+                );
+            }
+            origCur = origCur.rhs;
+            cloneCur = cloneCur.rhs;
+        }
+        Assert.assertSame(queryLeaf, cloneCur);
+
+        // 2. Left-skewed lhs chain and multi-arg args chain (with null entry) of depth 20,000.
+        ExpressionNode lhsChain = pool.next().of(ExpressionNode.LITERAL, "x", 0, depth);
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "+", 0, i);
+            node.paramCount = 2;
+            node.lhs = lhsChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "1", 0, i);
+            lhsChain = node;
+        }
+        final ExpressionNode lhsClone = ExpressionNode.deepClone(pool, lhsChain);
+        origCur = lhsChain;
+        cloneCur = lhsClone;
+        for (int i = 0; i < depth; i++) {
+            Assert.assertNotSame(origCur, cloneCur);
+            Assert.assertEquals(i, cloneCur.position);
+            Assert.assertNotSame(origCur.rhs, cloneCur.rhs);
+            origCur = origCur.lhs;
+            cloneCur = cloneCur.lhs;
+        }
+        Assert.assertNotSame(origCur, cloneCur);
+        Assert.assertEquals("x", cloneCur.token);
+
+        ExpressionNode argsChain = pool.next().of(ExpressionNode.LITERAL, "leaf", 0, depth);
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "f", 0, i);
+            node.paramCount = 3;
+            node.args.add(pool.next().of(ExpressionNode.CONSTANT, "0", 0, i));
+            node.args.add(null);
+            node.args.add(argsChain);
+            argsChain = node;
+        }
+        final ExpressionNode argsClone = ExpressionNode.deepClone(pool, argsChain);
+        origCur = argsChain;
+        cloneCur = argsClone;
+        for (int i = 0; i < depth; i++) {
+            Assert.assertNotSame(origCur, cloneCur);
+            Assert.assertEquals(3, cloneCur.args.size());
+            Assert.assertNotSame(origCur.args.getQuick(0), cloneCur.args.getQuick(0));
+            Assert.assertNull(cloneCur.args.getQuick(1));
+            origCur = origCur.args.getQuick(2);
+            cloneCur = cloneCur.args.getQuick(2);
+        }
+        Assert.assertNotSame(origCur, cloneCur);
+        Assert.assertEquals("leaf", cloneCur.token);
+    }
+
+    @Test
+    public void testReassociateConstantsHandlesVeryDeepTreesWithoutStackOverflow() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 64);
+        final int depth = 20_000;
+
+        // 1. Right-skewed 20,000-deep function chain with constant tail.
+        ExpressionNode funcChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, depth);
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, i);
+            node.paramCount = 2;
+            node.lhs = pool.next().of(ExpressionNode.LITERAL, "x", 0, i);
+            node.rhs = funcChain;
+            funcChain = node;
+        }
+        Assert.assertFalse(funcChain.reassociateConstants(false));
+
+        // 2. Left-skewed 20,000-deep associative `and` chain: (((x and true) and true) ... and true)
+        //    must regroup into x and (const tree) without overflowing the stack.
+        final ExpressionNode colLeaf = pool.next().of(ExpressionNode.LITERAL, "x", 0, 0);
+        ExpressionNode andChain = colLeaf;
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "and", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = andChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "true", 0, i + 1);
+            andChain = node;
+        }
+        Assert.assertFalse(andChain.reassociateConstants(false));
+        Assert.assertSame(colLeaf, andChain.lhs);
+        Assert.assertTrue(andChain.rhs.isConstantExpression);
+
+        // 3. All-constant 20,000-deep `+` chain returns true and marks root constant.
+        ExpressionNode constChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, 0);
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "+", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = constChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "1", 0, i + 1);
+            constChain = node;
+        }
+        Assert.assertTrue(constChain.reassociateConstants(false));
+        Assert.assertTrue(constChain.isConstantExpression);
     }
 
     @Test

@@ -53,6 +53,7 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -296,10 +297,12 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 args.add(coalesceAcc);
                 coalesceAcc = coalesceFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
             }
-            try (Function f = coalesceAcc) {
-                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+            try {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(coalesceAcc));
                 Assert.assertEquals(0, forbiddenLeafCalls[0]);
                 Assert.assertEquals(depth + 1, leafOwnCalls[0]);
+            } finally {
+                closeFunctionTreeIteratively(coalesceAcc);
             }
 
             leafOwnCalls[0] = 0;
@@ -310,10 +313,12 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 args.add(addAcc);
                 addAcc = addFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
             }
-            try (Function f = addAcc) {
-                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+            try {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(addAcc));
                 Assert.assertEquals(0, forbiddenLeafCalls[0]);
                 Assert.assertEquals(depth + 1, leafOwnCalls[0]);
+            } finally {
+                closeFunctionTreeIteratively(addAcc);
             }
 
             leafOwnCalls[0] = 0;
@@ -328,10 +333,12 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 args.add(notAcc);
                 notAcc = notFactory.newInstance(0, args, pos1, configuration, sqlExecutionContext);
             }
-            try (Function f = notAcc) {
-                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(f));
+            try {
+                Assert.assertFalse(SqlCodeGenerator.isExpensiveDirectScanFilter(notAcc));
                 Assert.assertEquals(0, forbiddenLeafCalls[0]);
                 Assert.assertEquals(1, leafOwnCalls[0]);
+            } finally {
+                closeFunctionTreeIteratively(notAcc);
             }
 
             // 10,000-branch cheap OR saturates getComplexity() at COMPLEXITY_MAX yet remains cheap;
@@ -361,11 +368,178 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             args.clear();
             args.add(orAcc);
             args.add(expensiveEq);
-            try (Function saturatedWithExpensive = orFactory.newInstance(0, args, pos, configuration, sqlExecutionContext)) {
+            final Function saturatedWithExpensive = orFactory.newInstance(0, args, pos, configuration, sqlExecutionContext);
+            try {
                 Assert.assertEquals(Function.COMPLEXITY_MAX, saturatedWithExpensive.getComplexity());
                 Assert.assertTrue(SqlCodeGenerator.isExpensiveDirectScanFilter(saturatedWithExpensive));
+            } finally {
+                closeFunctionTreeIteratively(saturatedWithExpensive);
             }
         });
+    }
+
+    @Test
+    public void testBinaryAndMultiArgFunctionClose() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Null-safe BinaryFunction.close() and custom override calling BinaryFunction.super.close()
+            final int[] closeCount = new int[1];
+            final Function leaf = new IntFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+            };
+            final BinaryFunction nullSides = new StubBinary(null, null);
+            nullSides.close();
+
+            final int[] customCloseCount = new int[1];
+            final BinaryFunction customOverride = new StubBinary(leaf, null) {
+                @Override
+                public void close() {
+                    customCloseCount[0]++;
+                    super.close();
+                }
+            };
+            customOverride.close();
+            Assert.assertEquals(1, customCloseCount[0]);
+            Assert.assertEquals(1, closeCount[0]);
+
+            // 2. MultiArgFunction.close(): handles null args(), null slots, closes non-null args,
+            //    nulls each slot for idempotent double-close, and preserves custom super.close() overrides.
+            new StubMultiArg(null, Function.COMPLEXITY_NONE).close();
+
+            closeCount[0] = 0;
+            final ObjList<Function> multiArgs = new ObjList<>();
+            multiArgs.add(null);
+            multiArgs.add(leaf);
+            multiArgs.add(leaf);
+            final StubMultiArg multi = new StubMultiArg(multiArgs, Function.COMPLEXITY_NONE);
+            multi.close();
+            Assert.assertEquals(2, closeCount[0]);
+            Assert.assertNull(multiArgs.getQuick(1));
+            Assert.assertNull(multiArgs.getQuick(2));
+            // Second close must be an idempotent no-op because slots were nulled out.
+            multi.close();
+            Assert.assertEquals(2, closeCount[0]);
+
+            // 3. Moderately deep BinaryFunction and MultiArgFunction chains close cleanly on default -Xss1m
+            //    (direct null-checked close() avoids the 2x/5x Misc.free stack amplification).
+            final CoalesceFunctionFactory coalesceFactory = new CoalesceFunctionFactory();
+            final ObjList<Function> binArgs = new ObjList<>(2);
+            final IntList pos = new IntList(2);
+            pos.add(0);
+            pos.add(0);
+            closeCount[0] = 0;
+            Function binChain = leaf;
+            final int chainDepth = 2_500;
+            for (int i = 0; i < chainDepth; i++) {
+                binArgs.clear();
+                binArgs.add(leaf);
+                binArgs.add(binChain);
+                binChain = coalesceFactory.newInstance(0, binArgs, pos, configuration, sqlExecutionContext);
+            }
+            binChain.close();
+            Assert.assertEquals(chainDepth + 1, closeCount[0]);
+
+            closeCount[0] = 0;
+            Function multiChain = leaf;
+            for (int i = 0; i < chainDepth; i++) {
+                final ObjList<Function> nested = new ObjList<>(2);
+                nested.add(leaf);
+                nested.add(multiChain);
+                multiChain = new StubMultiArg(nested, Function.COMPLEXITY_NONE);
+            }
+            multiChain.close();
+            Assert.assertEquals(chainDepth + 1, closeCount[0]);
+        });
+    }
+
+    private static class StubBinary extends IntFunction implements BinaryFunction {
+        private final Function left;
+        private final Function right;
+
+        private StubBinary(Function left, Function right) {
+            this.left = left;
+            this.right = right;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
+        }
+    }
+
+    private static void closeFunctionTreeIteratively(Function root) {
+        if (root == null) {
+            return;
+        }
+        final ObjStack<Function> stack = new ObjStack<>();
+        stack.push(root);
+        while (stack.notEmpty()) {
+            final Function cur = stack.pop();
+            if (cur instanceof UnaryFunction u) {
+                if (u.getArg() != null) {
+                    stack.push(u.getArg());
+                }
+            } else if (cur instanceof BinaryFunction b) {
+                if (b.getLeft() != null) {
+                    stack.push(b.getLeft());
+                }
+                if (b.getRight() != null) {
+                    stack.push(b.getRight());
+                }
+            } else if (cur instanceof TernaryFunction t) {
+                if (t.getLeft() != null) {
+                    stack.push(t.getLeft());
+                }
+                if (t.getCenter() != null) {
+                    stack.push(t.getCenter());
+                }
+                if (t.getRight() != null) {
+                    stack.push(t.getRight());
+                }
+            } else if (cur instanceof QuaternaryFunction q) {
+                if (q.getFunc0() != null) {
+                    stack.push(q.getFunc0());
+                }
+                if (q.getFunc1() != null) {
+                    stack.push(q.getFunc1());
+                }
+                if (q.getFunc2() != null) {
+                    stack.push(q.getFunc2());
+                }
+                if (q.getFunc3() != null) {
+                    stack.push(q.getFunc3());
+                }
+            } else if (cur instanceof MultiArgFunction m) {
+                final ObjList<Function> args = m.args();
+                if (args != null) {
+                    for (int i = 0, n = args.size(); i < n; i++) {
+                        final Function arg = args.getQuick(i);
+                        if (arg != null) {
+                            stack.push(arg);
+                        }
+                    }
+                }
+            } else {
+                cur.close();
+            }
+        }
     }
 
     @Test

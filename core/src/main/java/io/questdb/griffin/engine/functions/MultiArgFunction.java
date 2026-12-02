@@ -30,7 +30,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public interface MultiArgFunction extends Function {
@@ -48,7 +47,16 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default void close() {
-        Misc.freeObjList(args());
+        final ObjList<Function> args = args();
+        if (args != null) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final Function arg = args.getQuick(i);
+                if (arg != null) {
+                    arg.close();
+                    args.setQuick(i, null);
+                }
+            }
+        }
     }
 
     @Override
