@@ -1277,6 +1277,9 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
         // (partitionTimestampHi) back to it. A horizon left on the dropped partition tripped
         // processWalCommit's partition-timestamp consistency assert on the next insert and
         // suspended the table.
+        // the test suite turns merge-append on, and a merge-append table re-syncs the append horizon on every
+        // commit: pin the production default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, n LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""

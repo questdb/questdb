@@ -43,6 +43,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -60,6 +61,16 @@ import org.junit.Test;
  * 500-row offset therefore fails the length check on hosts with 4, 16 or 64 KiB pages.
  */
 public class O3ParquetLastPartitionTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // The test suite turns merge-append on, and a merge-append table never keeps the last partition open
+        // and takes no WAL lag. Pin the production default: these tests cover the writer that holds the
+        // native last partition open when a parquet partition becomes the last one.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+    }
 
     @Test
     public void testO3AppendIntoNativePartitionAfterColumnTypePrepassSurvivesWriterClose() throws Exception {
@@ -116,6 +127,8 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             // the apply job ejects after every transaction, and the ejection persists the WAL lag in _txn
             setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+            // only a one-transaction block keeps lag: the block row limit would fold both inserts into one block
+            setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
             execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL WITH maxUncommittedRows=50");
             final TableToken token = engine.verifyTableName("x");
             ff.of(token);
@@ -146,7 +159,7 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
             drainWalQueue();
             Assert.assertFalse("re-apply suspended the table", engine.getTableSequencerAPI().isSuspended(token));
 
-            // the restarted apply reads the lag back from day 1's files, so no row may be lost or zeroed
+            // the restarted writer discards the persisted lag and applies its transaction again from the WAL, so no row may be lost or zeroed
             assertQuery("SELECT count(), sum(a), min(a), max(a) FROM x")
                     .noLeakCheck()
                     .noRandomAccess()

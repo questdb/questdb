@@ -362,6 +362,9 @@ public class TableFormatTest extends AbstractCairoTest {
         // processWalCommit's partition-timestamp consistency assert on the next insert and
         // suspended the table. With assertions off, the row it committed was missing from the
         // partition row count instead.
+        // the test suite turns merge-append on, and a merge-append table re-syncs the append horizon on every
+        // commit: pin the production default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, n LONG) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
             execute("""
@@ -1073,6 +1076,9 @@ public class TableFormatTest extends AbstractCairoTest {
         // next single-transaction apply then tripped processWalCommit's partition-timestamp
         // consistency assert and suspended the table. With assertions off, the row it committed
         // was missing from the partition row count instead.
+        // the test suite turns merge-append on, and a merge-append table re-syncs the append horizon on every
+        // commit: pin the production default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, n LONG) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
             execute("INSERT INTO tango VALUES ('2024-01-05T00:00:00.000000Z', 1)");
