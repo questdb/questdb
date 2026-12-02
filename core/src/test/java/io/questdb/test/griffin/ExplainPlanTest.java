@@ -31,6 +31,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -173,6 +174,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.StationaryNanosClock;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -1966,6 +1968,72 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table test (x long)");
             execute("create table other (x long)");
             assertExplainAfterCompilerReuse("update test set x = 1", "update other set x = 2");
+        });
+    }
+
+    @Test
+    public void testExplainUpdateTimestampNsWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            final long commitMicros = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+            execute("""
+                    create table trades_ns (
+                        amount int,
+                        u_now timestamp,
+                        u_now_ns timestamp_ns,
+                        now_as_long long,
+                        ts timestamp_ns
+                    ) timestamp(ts) partition by day WAL""");
+            drainWalQueue();
+
+            // Client-side EXPLAIN on a WAL table shows the WAL stub plan (StationaryNanosClock = 0).
+            assertQuery("update trades_ns set amount = 0 where ts in '$today'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Update table: trades_ns
+                                VirtualRecord
+                                  functions: [0]
+                                    Filter filter: ts in [0,86399999999999]
+                                        on: trades_ns
+                            """);
+
+            // WAL-apply EXPLAIN with microsecond commitTimestamp tagged as TIMESTAMP_MICRO
+            // produces the nanosecond interval scan for 2026-12-02 and keeps now() microsecond-typed.
+            try (SqlExecutionContextImpl walApplyCtx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public boolean isWalApplication() {
+                    return true;
+                }
+            }) {
+                walApplyCtx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null);
+                walApplyCtx.setParallelFilterEnabled(false);
+                walApplyCtx.setNowAndFixClock(commitMicros, ColumnType.TIMESTAMP_MICRO);
+
+                assertQuery("update trades_ns set u_now = now(), u_now_ns = now_ns(), now_as_long = cast(now() as long) where ts in '$today'")
+                        .noLeakCheck()
+                        .withContext(walApplyCtx)
+                        .assertsPlan("""
+                                Update table: trades_ns
+                                    VirtualRecord
+                                      functions: [now(),now_ns(),now()::long]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: trades_ns
+                                              intervals: [("2026-12-02T00:00:00.000000000Z","2026-12-02T23:59:59.999999999Z")]
+                                """);
+
+                assertQuery("update trades_ns set amount = 0 where ts in '$now - 1h..$now'")
+                        .noLeakCheck()
+                        .withContext(walApplyCtx)
+                        .assertsPlan("""
+                                Update table: trades_ns
+                                    VirtualRecord
+                                      functions: [0]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: trades_ns
+                                              intervals: [("2026-12-02T11:00:00.000000000Z","2026-12-02T12:00:00.000000000Z")]
+                                """);
+            }
         });
     }
 

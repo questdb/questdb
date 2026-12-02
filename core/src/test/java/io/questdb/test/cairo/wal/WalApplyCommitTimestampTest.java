@@ -25,6 +25,9 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -370,6 +373,103 @@ public class WalApplyCommitTimestampTest extends AbstractCairoTest {
                                 """);
             } finally {
                 bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testTimestampNsWalUpdateExplainPlans() throws Exception {
+        // Verify the compiled WAL-apply execution plans on a TIMESTAMP_NS WAL table when the clock
+        // is fixed with microsecond commitTimestamp and ColumnType.TIMESTAMP_MICRO:
+        //  1) interval scans resolve to 2026-12-02 nanosecond bounds (not 1970-01-21);
+        //  2) now() retains TIMESTAMP (microsecond) type in VirtualRecord (matching BYPASS WAL).
+        assertMemoryLeak(() -> {
+            final long commitMicros = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+            setCurrentMicros(commitMicros);
+            sqlExecutionContext.initNow();
+            try {
+                final String cols = "(ts TIMESTAMP_NS, v INT, u_now TIMESTAMP, u_now_ns TIMESTAMP_NS, now_as_long LONG) TIMESTAMP(ts) PARTITION BY DAY ";
+                execute("CREATE TABLE w_ns_plan " + cols + "WAL");
+                execute("CREATE TABLE nw_ns_plan " + cols + "BYPASS WAL");
+                drainWalQueue();
+
+                try (SqlExecutionContextImpl walApplyCtx = new SqlExecutionContextImpl(engine, 1) {
+                    @Override
+                    public boolean isWalApplication() {
+                        return true;
+                    }
+                }) {
+                    walApplyCtx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null);
+                    walApplyCtx.setParallelFilterEnabled(false);
+                    walApplyCtx.setNowAndFixClock(commitMicros, ColumnType.TIMESTAMP_MICRO);
+
+                    assertQuery("UPDATE w_ns_plan SET v = 2 WHERE ts IN '$today'")
+                            .noLeakCheck()
+                            .withContext(walApplyCtx)
+                            .assertsPlan("""
+                                    Update table: w_ns_plan
+                                        VirtualRecord
+                                          functions: [2]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: w_ns_plan
+                                                  intervals: [("2026-12-02T00:00:00.000000000Z","2026-12-02T23:59:59.999999999Z")]
+                                    """);
+
+                    assertQuery("UPDATE w_ns_plan SET v = 2 WHERE ts IN '$now - 1h..$now'")
+                            .noLeakCheck()
+                            .withContext(walApplyCtx)
+                            .assertsPlan("""
+                                    Update table: w_ns_plan
+                                        VirtualRecord
+                                          functions: [2]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: w_ns_plan
+                                                  intervals: [("2026-12-02T11:00:00.000000000Z","2026-12-02T12:00:00.000000000Z")]
+                                    """);
+
+                    assertQuery("UPDATE w_ns_plan SET v = 2 WHERE ts IN today()")
+                            .noLeakCheck()
+                            .withContext(walApplyCtx)
+                            .assertsPlan("""
+                                    Update table: w_ns_plan
+                                        VirtualRecord
+                                          functions: [2]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: w_ns_plan
+                                                  intervals: [("2026-12-02T00:00:00.000000000Z","2026-12-02T23:59:59.999999999Z")]
+                                    """);
+
+                    assertQuery("UPDATE w_ns_plan SET u_now = now(), u_now_ns = now_ns(), now_as_long = cast(now() as long) WHERE ts IN '$today'")
+                            .noLeakCheck()
+                            .withContext(walApplyCtx)
+                            .assertsPlan("""
+                                    Update table: w_ns_plan
+                                        VirtualRecord
+                                          functions: [now(),now_ns(),now()::long]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: w_ns_plan
+                                                  intervals: [("2026-12-02T00:00:00.000000000Z","2026-12-02T23:59:59.999999999Z")]
+                                    """);
+
+                    // BYPASS WAL produces the identical VirtualRecord functions and nanosecond interval.
+                    assertQuery("UPDATE nw_ns_plan SET u_now = now(), u_now_ns = now_ns(), now_as_long = cast(now() as long) WHERE ts IN '$today'")
+                            .noLeakCheck()
+                            .assertsPlan("""
+                                    Update table: nw_ns_plan
+                                        VirtualRecord
+                                          functions: [now(),now_ns(),now()::long]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: nw_ns_plan
+                                                  intervals: [("2026-12-02T00:00:00.000000000Z","2026-12-02T23:59:59.999999999Z")]
+                                    """);
+                }
+            } finally {
                 setCurrentMicros(-1);
             }
         });
