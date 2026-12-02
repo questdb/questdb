@@ -8790,6 +8790,177 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariablePointInTimeValidatesTimeSuffixOncePerDateList() throws SqlException {
+        // Point-in-time date lists ignore the list-level time suffix, so validateTimeSuffix() must
+        // run at most once per date list rather than once per distinct or alternating date (which
+        // otherwise causes bilinear O(N * T) expansion across both static elements and point-in-time
+        // date-variable ranges, with or without per-slot timezones).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String suffix1020 = "T[00..16]:[00..59]:00";
+
+        // 1,000 distinct timed dates (2024-01-01..2026-09-26) under a 1,020-slot dead suffix
+        final StringBuilder distinct1000 = new StringBuilder("[");
+        final LocalDate startDate = LocalDate.of(2024, 1, 1);
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                distinct1000.append(',');
+            }
+            distinct1000.append(startDate.plusDays(i)).append("T09:00");
+        }
+        distinct1000.append(']').append(suffix1020);
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, distinct1000, 0, distinct1000.length(), 0, out, sink, now);
+        Assert.assertEquals(1_000, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 2 alternating timed dates repeated 1,000 times (2,000 elements merging to 2 intervals)
+        final StringBuilder alt2000 = new StringBuilder("[");
+        for (int i = 0; i < 2_000; i++) {
+            if (i > 0) {
+                alt2000.append(',');
+            }
+            alt2000.append((i & 1) == 0 ? "2024-01-01T09:00" : "2024-01-02T09:00");
+        }
+        alt2000.append(']').append(suffix1020);
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, alt2000, 0, alt2000.length(), 0, out, sink, now);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Per-slot timezones ('@') in the dead time suffix (both fixed UTC and DST-observing named zone)
+        final StringBuilder atUtcSuffix = new StringBuilder("T[");
+        final StringBuilder atNySuffix = new StringBuilder("T[");
+        for (int h = 0; h < 17; h++) {
+            if (h > 0) {
+                atUtcSuffix.append(',');
+                atNySuffix.append(',');
+            }
+            if (h < 10) {
+                atUtcSuffix.append('0');
+                atNySuffix.append('0');
+            }
+            atUtcSuffix.append(h).append(":00@UTC");
+            atNySuffix.append(h).append(":00@America/New_York");
+        }
+        atUtcSuffix.append("]:[00..59]");
+        atNySuffix.append("]:[00..59]");
+
+        final String distinct1000AtUtc = distinct1000.substring(0, distinct1000.length() - suffix1020.length()) + atUtcSuffix;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, distinct1000AtUtc, 0, distinct1000AtUtc.length(), 0, out, sink, now);
+        Assert.assertEquals(1_000, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String alt2000AtNy = alt2000.substring(0, alt2000.length() - suffix1020.length()) + atNySuffix;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, alt2000AtNy, 0, alt2000AtNy.length(), 0, out, sink, now);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Alternating point-in-time date-variable ranges (expandDateVariableRange path)
+        final StringBuilder rangeAlt1000 = new StringBuilder("[");
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                rangeAlt1000.append(',');
+            }
+            rangeAlt1000.append((i & 1) == 0 ? "$now - 1d..$now" : "$now - 2d..$now");
+        }
+        rangeAlt1000.append(']').append(suffix1020);
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, rangeAlt1000, 0, rangeAlt1000.length(), 0, out, sink, now);
+        Assert.assertEquals(1, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Reversed point-in-time range (below TICK_CHECK_RANGE_ORDER) followed by distinct timed dates
+        final String reversedThenTimed = "[$now..$now - 1h, 2024-01-01T09:00, 2024-01-02T09:00]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver,
+                configuration,
+                reversedThenTimed,
+                0,
+                reversedThenTimed.length(),
+                0,
+                out,
+                sink,
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT
+        );
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Mixed point-in-time ranges, $now, and static timed dates validate once
+        final String mixed = "[$now - 1d..$now, 2024-01-01T09:00, $now, 2024-01-02T09:00]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, mixed, 0, mixed.length(), 0, out, sink, now);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // A day element consumes the time suffix, so validateTimeSuffix() is not called at all
+        final String withDay = "[2024-01-01T09:00, 2024-01-02T09:00, 2024-01-03]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, withDay, 0, withDay.length(), 0, out, sink, now);
+        Assert.assertEquals(1_022, out.size() / 2);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Empty weekend business-day range defers validation and still validates once
+        final String withEmptyBdRange = "[2024-01-01T09:00, 2024-01-02T09:00, $today..$today + 0bd]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, withEmptyBdRange, 0, withEmptyBdRange.length(), 0, out, sink, saturday);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Bracketed date prefix in either position validates once and produces identical results
+        final String expectedBracketed = forTimestampType(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},"
+                        + "{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]"
+        );
+        for (String expr : new String[]{
+                "[2024-01-01T09:00, 2024-01-[01..02]T09:00]" + suffix1020,
+                "[2024-01-[01..02]T09:00, 2024-01-01T09:00]" + suffix1020
+        }) {
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+            TestUtils.assertEquals(expectedBracketed, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+        }
+
+        // Malformed later dates, malformed suffixes, and over-limit suffixes still fail cleanly
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails("[2024-01-01T09:00, 2024-02-30T09:00]T10:00", now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid date: 2024-02-30T09:00");
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails("[2024-01-01T09:00, 2024-01-02T09:00]T25:00", now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid date: 2024-01-01T25:00");
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails(
+                "[2024-01-01T09:00, 2024-01-02T09:00]T[00..17]:[00..59]:00",
+                now,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariablePointInTimeWellFormedTimePartKeepsInterval() throws SqlException {
         // An element that keeps its own time ignores a time part of the list that parses: with every
         // time part that a day takes within the interval limit, the expression selects what it

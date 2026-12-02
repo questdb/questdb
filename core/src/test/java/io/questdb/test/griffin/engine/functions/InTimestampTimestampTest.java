@@ -58,6 +58,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.LocalDate;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class InTimestampTimestampTest extends AbstractCairoTest {
@@ -3526,6 +3527,94 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(jitMode);
                 setCurrentMicros(-1);
             }
+        });
+    }
+
+    @Test
+    public void testPointInTimeWithManyDistinctDatesValidatesTimeSuffixOnce() throws Exception {
+        // Point-in-time date lists with many distinct or alternating dates under an ignored time
+        // suffix must validate the suffix once per parse across SQL literals, bind variables, and
+        // per-row EqTimestampStrFunction evaluations on both TIMESTAMP and TIMESTAMP_NS tables.
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final String suffix1020 = "T[00..16]:[00..59]:00";
+            final StringBuilder distinct1000 = new StringBuilder("[");
+            final LocalDate startDate = LocalDate.of(2024, 1, 1);
+            for (int i = 0; i < 1_000; i++) {
+                if (i > 0) {
+                    distinct1000.append(',');
+                }
+                distinct1000.append(startDate.plusDays(i)).append("T09:00");
+            }
+            distinct1000.append(']').append(suffix1020);
+            final String distinctExpr = distinct1000.toString();
+
+            final StringBuilder alt2000 = new StringBuilder("[");
+            for (int i = 0; i < 2_000; i++) {
+                if (i > 0) {
+                    alt2000.append(',');
+                }
+                alt2000.append((i & 1) == 0 ? "2024-01-01T09:00" : "2024-01-02T09:00");
+            }
+            alt2000.append(']').append(suffix1020);
+            final String altExpr = alt2000.toString();
+
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_d10");
+                    execute("CREATE TABLE t_d10 (ts " + tsType + ", expr STRING) TIMESTAMP(ts) PARTITION BY YEAR");
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, distinctExpr);
+                    execute(
+                            "INSERT INTO t_d10 SELECT timestamp_sequence('2024-01-01T09:00:00.000000Z', 86400000000L), $1 FROM long_sequence(50)"
+                    );
+                    bindVariableService.clear();
+
+                    // 1. SQL literal (distinct 1,000 dates and alternating 2,000 elements)
+                    long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_d10 WHERE ts IN '" + distinctExpr + "'");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(50L, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+                    callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_d10 WHERE ts IN '" + altExpr + "'");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(2L, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+                    // 2. Bind variable open
+                    bindVariableService.setStr(0, distinctExpr);
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_d10 WHERE ts IN $1")) {
+                        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(50L, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                    }
+                    bindVariableService.clear();
+
+                    // 3. Per-row EqTimestampStrFunction over 50 rows (1 validation per row, not 50,000)
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_d10 WHERE ts IN expr")) {
+                        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(50L, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(50L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+            }
+
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
         });
     }
 

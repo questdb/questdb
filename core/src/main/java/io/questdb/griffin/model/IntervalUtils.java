@@ -53,6 +53,8 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 public final class IntervalUtils {
     public static final int HI_INDEX = 1;
     public static final int LO_INDEX = 0;
@@ -100,6 +102,7 @@ public final class IntervalUtils {
     // Day filter bitmask constants (bit 0 = Monday, bit 6 = Sunday)
     private static final int DAY_FILTER_WORKDAY = (1 << (MONDAY - 1)) | (1 << (TUESDAY - 1)) | (1 << (WEDNESDAY - 1))
             | (1 << (THURSDAY - 1)) | (1 << (FRIDAY - 1)); // Mon-Fri
+    private static final AtomicLong timeSuffixValidateCallCount = new AtomicLong();
     // compileTickExpr thread-locals (3 sinks + 2 LongLists + 1 LongLongHashSet):
     //   tlCompileDateVarElements — the date variable elements of the date list being compiled, by
     //                              their IR words
@@ -673,6 +676,16 @@ public final class IntervalUtils {
     @TestOnly
     public static int getTimeSuffixIntervalsCapacityForTesting() {
         return tlTimeSuffixIntervals.get().capacity();
+    }
+
+    /**
+     * Returns the cumulative number of {@link #validateTimeSuffix} invocations since class load.
+     * Tests capture the count before a parse or query and assert on the delta afterwards. Only
+     * calls with assertions enabled are counted.
+     */
+    @TestOnly
+    public static long getTimeSuffixValidateCallCountForTesting() {
+        return timeSuffixValidateCallCount.get();
     }
 
     public static TimestampDriver getTimestampDriverByIntervalType(int intervalType) {
@@ -3856,16 +3869,18 @@ public final class IntervalUtils {
         int elementStart = contentStart;
         boolean globalTzUsed = false;
         // Whether the date list contains any day element that can consume the list's time suffix:
-        // -1 = unchecked, 0 = no day element (validate inline per distinct date), 1 = has a day
-        // element (skip inline validation and only validate at the end if every day element turns
-        // out empty, e.g., a weekend business-day range).
+        // -1 = unchecked, 0 = no day element (validate inline once on the first point-in-time
+        // element), 1 = has a day element (skip inline validation and only validate at the end if
+        // every day element turns out empty, e.g., a weekend business-day range).
         int listHasDayElement = -1;
+        // True once a day element consumes the list's time suffix or validateTimeSuffix() has
+        // already validated it for this date list.
         boolean suffixTimeUsed = false;
         boolean suffixDurationUsed = false;
         boolean hasEmptyDayRange = false;
-        // Pooled sink lazily acquired either to deduplicate inline validateTimeSuffix() calls on
-        // repeated dates (listHasDayElement == 0) or to record the first element's fallback date
-        // for deferred validation if all day elements add no days (listHasDayElement == 1).
+        // Pooled sink lazily acquired only when listHasDayElement == 1 (or an empty day range
+        // occurs) to record the first element's fallback date for deferred validation if all day
+        // elements add no days.
         StringSink timeSuffixDateSink = null;
 
         try {
@@ -3917,7 +3932,7 @@ public final class IntervalUtils {
                                     if (listHasDayElement < 0) {
                                         listHasDayElement = hasDayElementInDateList(seq, contentStart, contentEnd) ? 1 : 0;
                                     }
-                                    if (timeSuffixDateSink == null) {
+                                    if (listHasDayElement == 1 && timeSuffixDateSink == null) {
                                         timeSuffixDateSink = tlExpansionSinks.get().next();
                                     }
                                 }
@@ -4087,29 +4102,21 @@ public final class IntervalUtils {
                             }
                             if (listHasDayElement == 0) {
                                 // The element keeps its own time and skips the time part of the list below.
-                                // When no day element in the list consumes the time part, validate it here
-                                // (once per distinct date) as a day would, before the text after ';'.
-                                if (timeSuffixDateSink == null
-                                        || !Chars.equals(elementSeq, resolvedElementStart, elementTimeStart, timeSuffixDateSink, 0, timeSuffixDateSink.length())) {
-                                    validateTimeSuffix(
-                                            timestampDriver,
-                                            configuration,
-                                            checks,
-                                            elementSeq,
-                                            resolvedElementStart,
-                                            elementTimeStart,
-                                            seq,
-                                            suffixStart,
-                                            suffixTimeEnd,
-                                            errorPos
-                                    );
-                                    if (timeSuffixDateSink == null) {
-                                        timeSuffixDateSink = tlExpansionSinks.get().next();
-                                    } else {
-                                        timeSuffixDateSink.clear();
-                                    }
-                                    timeSuffixDateSink.put(elementSeq, resolvedElementStart, elementTimeStart);
-                                }
+                                // When no day element in the list consumes the time part, validate it once
+                                // here as a day would, before the text after ';'.
+                                validateTimeSuffix(
+                                        timestampDriver,
+                                        configuration,
+                                        checks,
+                                        elementSeq,
+                                        resolvedElementStart,
+                                        elementTimeStart,
+                                        seq,
+                                        suffixStart,
+                                        suffixTimeEnd,
+                                        errorPos
+                                );
+                                suffixTimeUsed = true;
                             } else if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty()) {
                                 // A day element exists in the list and is expected to consume the time
                                 // suffix; record this date in case every day element turns out empty.
@@ -4519,6 +4526,7 @@ public final class IntervalUtils {
         if (rangeLo > rangeHi && (checks & TICK_CHECK_RANGE_ORDER) != 0) {
             throw SqlException.$(errorPos + rangeOpPos - elementStart, "Invalid date range: start is after end");
         }
+        boolean suffixTimeHandled = false;
         if (isPointInTimeRange) {
             // The range is one interval from start to end, which ignores the time part and the duration
             // of the list, as the compiled form does. A time part that does not parse fails it as it
@@ -4526,18 +4534,13 @@ public final class IntervalUtils {
             // fail it whatever the order of the range: that order depends on "now", and SQL checks a
             // literal against the "now" it compiles at, not the one it runs at.
             if (suffixStart < suffixTimeEnd) {
-                sink.clear();
-                appendDate(timestampDriver, startTimestamp, sink);
                 if (validatePointInTimeSuffixNow) {
-                    if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty() || !Chars.equals(sink, timeSuffixDateSink)) {
-                        validateTimeSuffix(timestampDriver, configuration, checks, sink, 0, sink.length(), seq, suffixStart, suffixTimeEnd, errorPos);
-                        if (timeSuffixDateSink != null) {
-                            timeSuffixDateSink.clear();
-                            timeSuffixDateSink.put(sink);
-                        }
-                    }
+                    sink.clear();
+                    appendDate(timestampDriver, startTimestamp, sink);
+                    validateTimeSuffix(timestampDriver, configuration, checks, sink, 0, sink.length(), seq, suffixStart, suffixTimeEnd, errorPos);
+                    suffixTimeHandled = true;
                 } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()) {
-                    timeSuffixDateSink.put(sink);
+                    appendDate(timestampDriver, startTimestamp, timeSuffixDateSink);
                 }
             }
             if (durationSemicolon >= 0) {
@@ -4551,7 +4554,7 @@ public final class IntervalUtils {
                     : (isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0));
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink);
             if (isPointInTimeRange) {
-                return RANGE_SUFFIX_DURATION_USED;
+                return RANGE_SUFFIX_DURATION_USED | (suffixTimeHandled ? RANGE_SUFFIX_TIME_USED : 0);
             }
             int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
             if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
@@ -4624,7 +4627,11 @@ public final class IntervalUtils {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
                         durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
             }
-            return (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
+            int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
+            if (suffixTimeHandled) {
+                flags |= RANGE_SUFFIX_TIME_USED;
+            }
+            return flags;
         }
 
         // Day-based range: iterate from start to end by days. When one endpoint is a point in time,
@@ -6449,6 +6456,11 @@ public final class IntervalUtils {
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
     }
 
+    private static boolean recordTimeSuffixValidateCallForTesting() {
+        timeSuffixValidateCallCount.incrementAndGet();
+        return true;
+    }
+
     /**
      * Appends the first expanded leaf of a numeric-bracketed date prefix {@code date[dateLo, dateHi)}
      * into an empty {@code sink}. Returns {@code true} when every bracket group is a well-formed
@@ -6767,6 +6779,7 @@ public final class IntervalUtils {
             int durationLim,
             int errorPos
     ) throws SqlException {
+        assert recordTimeSuffixValidateCallForTesting();
         final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
         final StringSink timeSink = sinks.next();
         final LongList intervals = tlTimeSuffixIntervals.get();
