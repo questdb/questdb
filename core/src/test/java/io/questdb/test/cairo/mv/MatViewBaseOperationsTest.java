@@ -1977,7 +1977,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
         try (Path path = new Path(); Path other = new Path()) {
             path.of(configuration.getDbRoot()).concat(tableToken).concat(partition).put(DETACHED_DIR_MARKER).$();
             other.of(configuration.getDbRoot()).concat(tableToken).concat(partition).put(configuration.getAttachPartitionSuffix()).$();
-            Assert.assertTrue(Files.rename(path.$(), other.$()) > -1);
+            Assert.assertEquals(Files.FILES_RENAME_OK, Files.rename(path.$(), other.$()));
         }
     }
 

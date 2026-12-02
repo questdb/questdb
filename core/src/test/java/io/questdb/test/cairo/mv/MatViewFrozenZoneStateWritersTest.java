@@ -253,7 +253,7 @@ public class MatViewFrozenZoneStateWritersTest extends AbstractCairoTest {
         try (Path path = new Path(); Path other = new Path()) {
             path.of(configuration.getDbRoot()).concat(baseToken).concat(partition).put(TableUtils.DETACHED_DIR_MARKER).$();
             other.of(configuration.getDbRoot()).concat(baseToken).concat(partition).put(configuration.getAttachPartitionSuffix()).$();
-            Assert.assertTrue(Files.rename(path.$(), other.$()) > -1);
+            Assert.assertEquals(Files.FILES_RENAME_OK, Files.rename(path.$(), other.$()));
         }
         execute("ALTER TABLE base ATTACH PARTITION LIST '" + partition + "'");
         drainWalAndMatViewQueues();

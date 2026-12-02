@@ -259,7 +259,10 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
     }
 
     // Turns the detached partition of the base for the day into one that ATTACH PARTITION takes, and returns whether
-    // the base had it detached.
+    // the base had it detached. An ATTACH that found the day's partition back, because INSERT threads wrote rows for
+    // the day between the DETACH and the ATTACH, leaves its directory in place. The helper removes that directory, so
+    // that the next ATTACH of the day takes the partition just detached, not one detached before later column changes,
+    // whose columns ATTACH refuses.
     private static boolean makeAttachable(int day) {
         final TableToken baseToken = engine.verifyTableName("base");
         final StringSink partition = new StringSink();
@@ -271,7 +274,12 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 return false;
             }
             other.of(configuration.getDbRoot()).concat(baseToken).concat(partition).put(configuration.getAttachPartitionSuffix()).$();
-            Assert.assertTrue(Files.rename(path.$(), other.$()) > -1);
+            if (Files.exists(other.$())) {
+                LOG.info().$("fuzz: removing the partition that an earlier ATTACH left [path=").$(other).I$();
+                Assert.assertTrue(Files.rmdir(other, true));
+                other.$();
+            }
+            Assert.assertEquals(Files.FILES_RENAME_OK, Files.rename(path.$(), other.$()));
             return true;
         }
     }
