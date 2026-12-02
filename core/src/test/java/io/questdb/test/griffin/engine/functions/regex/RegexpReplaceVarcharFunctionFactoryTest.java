@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.regex;
 
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -61,6 +62,31 @@ public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
                 "no group 11",
                 "select regexp_replace('abc'::varchar, '^https?://(?:www\\.)?([^/]+)/.*$', '$11')"
         );
+    }
+
+    @Test
+    public void testNullPatternOrReplacementClosesValue() throws Exception {
+        // json_extract() owns native memory. For a NULL pattern or replacement the factory
+        // returns a NULL constant and must close the value function it drops.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v VARCHAR)");
+            execute("INSERT INTO x VALUES ('{\"a\":\"x\"}')");
+            final ObjList<String> queries = new ObjList<>(
+                    "SELECT regexp_replace(json_extract(v, '$.a'), null, 'y') FROM x",
+                    "SELECT regexp_replace(json_extract(v, '$.a'), 'x', null) FROM x",
+                    "SELECT regexp_replace(json_extract(v, '$.a'), CASE WHEN false THEN null END, 'y') FROM x",
+                    "SELECT regexp_replace(json_extract(v, '$.a'), 'x', CASE WHEN false THEN null END) FROM x"
+            );
+            for (int i = 0, n = queries.size(); i < n; i++) {
+                assertQuery(queries.getQuick(i))
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                regexp_replace
+
+                                """);
+            }
+        });
     }
 
     @Test
