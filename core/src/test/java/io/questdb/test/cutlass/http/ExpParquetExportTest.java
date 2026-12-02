@@ -2322,8 +2322,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             requestParquetExport(httpClient, sink, query, 400);
                             Assert.fail("the export must fail at the query memory limit");
                         } catch (HttpClientException e) {
-                            // The response has started, so the client cannot read the failure as a response.
-                            TestUtils.assertContains(e.getMessage(), "malformed chunk");
+                            // The response has started, so the server closes the connection instead of sending the
+                            // failure as a response.
+                            TestUtils.assertContains(e.getMessage(), "peer disconnect");
                         } finally {
                             queryMemoryLimit.set(0);
                         }
