@@ -147,15 +147,17 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, 1);
+            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, 1, shiftInputCeiling(getType()));
         }
 
         @Override
         public int invertTimestampIntervals(LongList intervals, int startIndex, Interval scratch) {
             // the conversion takes the local times of each run of one offset of the zone exactly,
             // across the changes of the clocks too, but would overflow near the ends of the range
+            // and a negative zone offset adds a positive shift that wraps inputs near Long.MAX_VALUE
             final long margin = timestampDriver.fromHours(48);
-            if (MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)) {
+            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, shiftInputCeiling(getType()))
+                    || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)) {
                 return NONE;
             }
             if (!IntervalUtils.utcIntervalsToLocal(tzRules, intervals, startIndex, margin)) {

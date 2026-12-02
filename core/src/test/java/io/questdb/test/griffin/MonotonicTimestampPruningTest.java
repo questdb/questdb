@@ -2252,6 +2252,54 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimezoneOpenLowerWraparoundKeepsFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t VALUES (1, '2262-04-11T20:00:00.000000Z');");
+            setCurrentMicros(parseMicros("2026-12-02T12:00:00.000000Z"));
+            try {
+                final String expected = """
+                        price\tts
+                        1.0\t2262-04-11T20:00:00.000000Z
+                        """;
+                final String[] predicates = {
+                        "to_timezone(ts::TIMESTAMP_NS, 'Australia/Sydney') <= '2026-12-04T00:00:00.000000000Z'",
+                        "to_timezone(ts::TIMESTAMP_NS, 'Australia/Sydney') <= now()",
+                        "to_utc(ts::TIMESTAMP_NS, 'America/Los_Angeles') <= '2026-12-04T00:00:00.000000000Z'",
+                        "dateadd('s', -1, ts::TIMESTAMP_NS, 'Pacific/Kiritimati') <= '2026-12-04T00:00:00.000000000Z'",
+                        "timestamp_floor('1h', ts::TIMESTAMP_NS, null, '00:00', 'Australia/Sydney') <= '2026-12-04T00:00:00.000000000Z'",
+                        "timestamp_floor('7m', ts::TIMESTAMP_NS, null, '00:00', 'Australia/Sydney') <= '2026-12-04T00:00:00.000000000Z'",
+                        "timestamp_floor('1h', ts::TIMESTAMP_NS, null, '00:00', '+10:00') <= '2026-12-04T00:00:00.000000000Z'",
+                        "timestamp_floor('1d', to_timezone(ts::TIMESTAMP_NS, 'Australia/Sydney'), '2026-12-02T00:00:00.000000000Z') IN '2026-12-02;2d'",
+                        "timestamp_floor('1d', ts::TIMESTAMP_NS, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') IN '2026-12-02;2d'",
+                        "timestamp_floor('1d', ts::TIMESTAMP_NS, '2026-12-02T00:00:00.000000000Z', '00:00', 'Australia/Sydney') IN '2026-12-02;2d'",
+                        "timestamp_floor_utc('1d', ts::TIMESTAMP_NS, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') IN '2026-12-01;3d'"
+                };
+                for (String predicate : predicates) {
+                    assertQuery("SELECT * FROM t WHERE " + predicate)
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(expected);
+                }
+                // Direct TIMESTAMP (micros) cannot wrap under a named zone: stays EXACT and
+                // filter-free for sub-second microsecond units, and falls back to a filter when
+                // the upper bound overflows floorPreimageShifted.
+                assertQuery("SELECT * FROM t WHERE timestamp_floor('500000U', ts, null, '00:00', 'Australia/Sydney') >= '2026-12-02T00:00:00.000000Z'")
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanNotContaining("filter:")
+                        .returns(expected);
+                assertQuery("SELECT * FROM t WHERE timestamp_floor('1h', ts, null, '00:00', 'Australia/Sydney') <= 9223372036854775806")
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(expected);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testToTimezoneFallBackOverlapSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");

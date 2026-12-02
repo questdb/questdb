@@ -143,12 +143,17 @@ public interface MonotonicTimestampFunction {
      * {@code arg + shiftSign * offset(arg)} ({@code to_timezone} uses {@code -1},
      * {@code to_utc} uses {@code +1}). Grades {@link #EXACT} when the zone offset is
      * provably constant across the preimage, otherwise {@link #SUPERSET} (a symmetric
-     * 24h widening that bounds any real offset), or {@link #NONE} when widening overflows.
+     * 24h widening that bounds any real offset), or {@link #NONE} when widening overflows
+     * or a positive effective zone offset can wrap an input past {@code Long.MAX_VALUE}
+     * into {@code [lo, hi]}.
      */
-    static int invertZoneOffsetShift(Interval io, TimeZoneRules tzRules, TimestampDriver timestampDriver, int shiftSign) {
+    static int invertZoneOffsetShift(Interval io, TimeZoneRules tzRules, TimestampDriver timestampDriver, int shiftSign, long maxTimestamp) {
         final long margin = timestampDriver.fromHours(24);
         final long lo = io.getLo();
         final long hi = io.getHi();
+        if (shiftWrapsIntoRange(margin, lo, hi, maxTimestamp)) {
+            return NONE;
+        }
         final boolean isLoFinite = lo != Numbers.LONG_NULL;
         final boolean isHiFinite = hi != Long.MAX_VALUE;
 
@@ -172,6 +177,18 @@ public interface MonotonicTimestampFunction {
         }
         io.of(widenedLo, widenedHi);
         return SUPERSET;
+    }
+
+    /**
+     * Multi-interval counterpart to {@link #shiftWrapsIntoRange}: returns whether a positive
+     * forward shift of up to {@code shift} can wrap a storable input past {@code Long.MAX_VALUE}
+     * into the first interval of {@code intervals[startIndex..)}. The intervals are ascending,
+     * disjoint and non-empty, so only the first interval can receive wrapped values near
+     * {@code Long.MIN_VALUE}, and only when it does not already cover up to {@code Long.MAX_VALUE}.
+     */
+    static boolean shiftWrapsIntoIntervals(long shift, LongList intervals, int startIndex, long maxTimestamp) {
+        return intervals.size() > startIndex
+                && shiftWrapsIntoRange(shift, intervals.getQuick(startIndex), intervals.getQuick(startIndex + 1), maxTimestamp);
     }
 
     /**

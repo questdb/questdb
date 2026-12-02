@@ -184,14 +184,15 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             }
             // a positive local add near the domain max overflows the long boundary and wraps to a
             // low value; with an open lower but finite upper bound that wrapped value matches and
-            // splits the preimage. The designated timestamp is non-negative, so a negative add
-            // cannot underflow.
-            if (stride > 0 && io.getLo() == Numbers.LONG_NULL && io.getHi() != Long.MAX_VALUE) {
-                return NONE;
-            }
+            // splits the preimage. Even with stride <= 0, the initial +offset to local time can wrap
+            // near Long.MAX_VALUE and stay negative after subtracting a different historical offset.
             // 48h bounds any zone offset difference (e.g. Samoa's 2011 date-line shift);
             // calendar units add a further +/-1 unit of day-clamping slack.
             final long margin = timestampDriver.fromDays(2);
+            if ((stride > 0 && io.getLo() == Numbers.LONG_NULL && io.getHi() != Long.MAX_VALUE)
+                    || MonotonicTimestampFunction.shiftWrapsIntoRange(margin, io.getLo(), io.getHi(), shiftInputCeiling(getType()))) {
+                return NONE;
+            }
             final boolean isCalendar = period == 'M' || period == 'y';
             // a fixed unit is a constant local shift, exact when no transition splits source and target
             if (!isCalendar && tryExactShift(io, margin)) {
@@ -245,7 +246,8 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             final long shift = periodAddFunction.add(0, stride);
             final long margin = timestampDriver.fromHours(48);
             final int size = intervals.size();
-            if (size > startIndex && (MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)
+            if (size > startIndex && (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, shiftInputCeiling(getType()))
+                    || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)
                     || (shift > 0 && intervals.getQuick(startIndex) < Long.MIN_VALUE + shift + 2 * margin)
                     || (shift < 0 && intervals.getQuick(size - 1) > Long.MAX_VALUE + shift - 2 * margin))) {
                 return NONE;

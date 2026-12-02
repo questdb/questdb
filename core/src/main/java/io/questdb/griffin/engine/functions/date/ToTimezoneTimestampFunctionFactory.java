@@ -148,7 +148,7 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, -1);
+            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, -1, shiftInputCeiling(getType()));
         }
 
         @Override
@@ -156,8 +156,11 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
             // to_timezone() returns the local time of the timestamp, so the timestamps whose result
             // falls in a local interval are the instants whose local time falls in it, which the
             // conversion of a TICK timezone selects exactly, across the changes of the clocks too.
-            // The conversion would overflow on a local time within a day of the ends of the range.
-            if (MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, timestampDriver.fromHours(24))) {
+            // The conversion would overflow on a local time within a day of the ends of the range,
+            // and a positive zone offset wraps timestamps near Long.MAX_VALUE into an open-lower interval.
+            final long margin = timestampDriver.fromHours(24);
+            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, shiftInputCeiling(getType()))
+                    || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, margin)) {
                 return NONE;
             }
             IntervalUtils.localIntervalsToUtc(tzRules, intervals, startIndex);
