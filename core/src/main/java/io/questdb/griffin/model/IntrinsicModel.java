@@ -206,6 +206,7 @@ public class IntrinsicModel implements Mutable {
             TimestampDriver.TimestampAddMethod addMethod,
             int offset,
             boolean isInjective,
+            long minTimestamp,
             long maxTimestamp
     ) throws SqlException {
         if (other.intrinsicValue == FALSE) {
@@ -221,6 +222,7 @@ public class IntrinsicModel implements Mutable {
                 addMethod,
                 offset,
                 isInjective,
+                minTimestamp,
                 maxTimestamp
         );
         // The builder can reach an empty set inside the merge (an empty source interval list shifts

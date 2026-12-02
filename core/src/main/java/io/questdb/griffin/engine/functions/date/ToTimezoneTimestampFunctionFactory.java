@@ -148,7 +148,15 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, -1, shiftInputCeiling(getType()));
+            return MonotonicTimestampFunction.invertZoneOffsetShift(
+                    io,
+                    tzRules,
+                    timestampDriver,
+                    -1,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    timestampFunc instanceof MonotonicTimestampFunction
+            );
         }
 
         @Override
@@ -157,9 +165,14 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
             // falls in a local interval are the instants whose local time falls in it, which the
             // conversion of a TICK timezone selects exactly, across the changes of the clocks too.
             // The conversion would overflow on a local time within a day of the ends of the range,
-            // and a positive zone offset wraps timestamps near Long.MAX_VALUE into an open-lower interval.
+            // and a positive tail offset wraps timestamps near Long.MAX_VALUE into an open-lower interval.
             final long margin = timestampDriver.fromHours(24);
-            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, shiftInputCeiling(getType()))
+            final long minTimestamp = shiftInputFloor();
+            final long maxTimestamp = shiftInputCeiling(getType());
+            final boolean isLowerNearMin = minTimestamp < Long.MIN_VALUE + margin;
+            final long maxPosForwardShift = isLowerNearMin ? margin : tzRules.getMaxTailOffset();
+            final long maxNegForwardShift = isLowerNearMin ? -margin : 0;
+            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(maxPosForwardShift, maxNegForwardShift, intervals, startIndex, minTimestamp, maxTimestamp)
                     || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, margin)) {
                 return NONE;
             }

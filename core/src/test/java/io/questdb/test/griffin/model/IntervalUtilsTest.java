@@ -1857,8 +1857,18 @@ public class IntervalUtilsTest {
         }
 
         @Override
+        public long getMaxTailOffset() {
+            return delegate.getMaxTailOffset();
+        }
+
+        @Override
         public long getMinRepeatGap() {
             return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getMinTailOffset() {
+            return delegate.getMinTailOffset();
         }
 
         @Override
@@ -1934,8 +1944,18 @@ public class IntervalUtilsTest {
         }
 
         @Override
+        public long getMaxTailOffset() {
+            return delegate.getMaxTailOffset();
+        }
+
+        @Override
         public long getMinRepeatGap() {
             return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getMinTailOffset() {
+            return delegate.getMinTailOffset();
         }
 
         @Override

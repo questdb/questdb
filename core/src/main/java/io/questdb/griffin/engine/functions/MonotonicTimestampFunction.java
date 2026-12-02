@@ -72,8 +72,9 @@ public interface MonotonicTimestampFunction {
      * {@code RuntimeIntervalModelBuilder}. Keep them on one guard - they used to disagree, and the
      * pushdown consumed predicates the row filter declined.
      */
-    static boolean calendarShiftWrapsIntoRange(int stride, long lo, long hi) {
-        return stride > 0 && lo == Numbers.LONG_NULL && hi != Long.MAX_VALUE;
+    static boolean calendarShiftWrapsIntoRange(int stride, long lo, long hi, long minTimestamp) {
+        return (stride > 0 && lo == Numbers.LONG_NULL && hi != Long.MAX_VALUE)
+                || (stride < 0 && minTimestamp < 0 && lo != Numbers.LONG_NULL && hi == Long.MAX_VALUE);
     }
 
     /**
@@ -98,10 +99,11 @@ public interface MonotonicTimestampFunction {
      * offset applied to every timestamp: the inverse subtracts {@code shift} back. Returns
      * {@link #EXACT}, or {@link #NONE} when subtracting {@code shift} would overflow the long
      * boundary or when the forward shift wraps part of the preimage out of a single interval.
-     * {@code maxTimestamp} is the ceiling on this shift's input (see {@link #shiftInputCeiling}):
-     * it decides whether the forward shift can actually reach a storable overflow value.
+     * {@code minTimestamp} and {@code maxTimestamp} bound this shift's input (see
+     * {@link #shiftInputFloor} and {@link #shiftInputCeiling}): they decide whether the forward
+     * shift can actually reach a storable overflow or underflow value.
      */
-    static int invertConstantShift(Interval io, long shift, long maxTimestamp) {
+    static int invertConstantShift(Interval io, long shift, long minTimestamp, long maxTimestamp) {
         if (shift == Numbers.LONG_NULL) {
             return NONE;
         }
@@ -115,7 +117,7 @@ public interface MonotonicTimestampFunction {
             // predicate every row satisfies. Answer with the input untouched.
             return EXACT;
         }
-        if (shiftWrapsIntoRange(shift, inLo, inHi, maxTimestamp)) {
+        if (shiftWrapsIntoRange(shift, inLo, inHi, minTimestamp, maxTimestamp)) {
             return NONE;
         }
         long lo = inLo;
@@ -126,7 +128,9 @@ public interface MonotonicTimestampFunction {
             }
             lo -= shift;
         } else if (shift < 0) {
-            lo = Long.MIN_VALUE - shift;
+            // arg == Long.MIN_VALUE - shift maps to Long.MIN_VALUE (LONG_NULL), which is SQL NULL
+            // and never satisfies <= hi; the first valid preimage timestamp is one tick higher.
+            lo = Long.MIN_VALUE - shift + 1;
         }
         if (hi != Long.MAX_VALUE) {
             if ((shift > 0 && hi <= Long.MIN_VALUE + shift) || (shift < 0 && hi >= Long.MAX_VALUE + shift)) {
@@ -142,24 +146,43 @@ public interface MonotonicTimestampFunction {
 
     /**
      * Inverts {@code [lo, hi]} for a named-zone function whose result is
-     * {@code arg + shiftSign * offset(arg)} ({@code to_timezone} uses {@code -1},
+     * {@code arg - shiftSign * offset(arg)} ({@code to_timezone} uses {@code -1},
      * {@code to_utc} uses {@code +1}). Grades {@link #EXACT} when the zone offset is
      * provably constant across the preimage, otherwise {@link #SUPERSET} (a symmetric
      * 24h widening that bounds any real offset), or {@link #NONE} when widening overflows
-     * or a positive effective zone offset can wrap an input past {@code Long.MAX_VALUE}
-     * into {@code [lo, hi]}.
+     * or an effective zone offset can wrap an input past {@code Long.MAX_VALUE} or
+     * {@code Long.MIN_VALUE} into {@code [lo, hi]}.
      */
-    static int invertZoneOffsetShift(Interval io, TimeZoneRules tzRules, TimestampDriver timestampDriver, int shiftSign, long maxTimestamp) {
+    static int invertZoneOffsetShift(
+            Interval io,
+            TimeZoneRules tzRules,
+            TimestampDriver timestampDriver,
+            int shiftSign,
+            long minTimestamp,
+            long maxTimestamp,
+            boolean isNested
+    ) {
         final long margin = timestampDriver.fromHours(24);
         final long lo = io.getLo();
         final long hi = io.getHi();
-        if (shiftWrapsIntoRange(margin, lo, hi, maxTimestamp)) {
+        // When inputs can approach Long.MIN_VALUE (within 24h), keep the conservative margin in
+        // both directions to guard negative underflow wraparound and historic LMT truncation at
+        // open ends. Otherwise only a positive tail forward shift can wrap past Long.MAX_VALUE.
+        final boolean isLowerNearMin = minTimestamp < Long.MIN_VALUE + margin;
+        final long maxPosForwardShift = isLowerNearMin
+                ? margin
+                : (shiftSign < 0 ? tzRules.getMaxTailOffset() : -tzRules.getMinTailOffset());
+        final long maxNegForwardShift = isLowerNearMin ? -margin : 0;
+        if (shiftWrapsIntoRange(maxPosForwardShift, lo, hi, minTimestamp, maxTimestamp)
+                || shiftWrapsIntoRange(maxNegForwardShift, lo, hi, minTimestamp, maxTimestamp)) {
             return NONE;
         }
         final boolean isLoFinite = lo != Numbers.LONG_NULL;
         final boolean isHiFinite = hi != Long.MAX_VALUE;
+        final boolean hasUpperWrapRisk = maxPosForwardShift > 0 && maxPosForwardShift > Long.MAX_VALUE - maxTimestamp;
 
-        if ((isLoFinite || isHiFinite) && tryZoneOffsetExact(io, tzRules, margin, shiftSign, lo, hi, isLoFinite, isHiFinite)) {
+        if ((isLoFinite || isHiFinite)
+                && tryZoneOffsetExact(io, tzRules, margin, shiftSign, lo, hi, isLoFinite, isHiFinite, isNested, hasUpperWrapRisk)) {
             return EXACT;
         }
 
@@ -193,44 +216,77 @@ public interface MonotonicTimestampFunction {
     }
 
     /**
-     * Multi-interval counterpart to {@link #shiftWrapsIntoRange}: returns whether a positive
-     * forward shift of up to {@code shift} can wrap a storable input past {@code Long.MAX_VALUE}
-     * into the first interval of {@code intervals[startIndex..)}. The intervals are ascending,
-     * disjoint and non-empty, so only the first interval can receive wrapped values near
-     * {@code Long.MIN_VALUE}, and only when it does not already cover up to {@code Long.MAX_VALUE}.
+     * Multi-interval counterpart to {@link #shiftWrapsIntoRange}: returns whether a forward shift
+     * bounded by {@code [maxNegForwardShift, maxPosForwardShift]} can wrap a storable input past
+     * {@code Long.MAX_VALUE} into the first interval, past {@code Long.MIN_VALUE} into the last
+     * interval, or out of an open-upper interval that the exact multi-interval zone converters leave
+     * untruncated. The intervals are ascending, disjoint and non-empty.
      */
-    static boolean shiftWrapsIntoIntervals(long shift, LongList intervals, int startIndex, long maxTimestamp) {
-        return intervals.size() > startIndex
-                && shiftWrapsIntoRange(shift, intervals.getQuick(startIndex), intervals.getQuick(startIndex + 1), maxTimestamp);
+    static boolean shiftWrapsIntoIntervals(
+            long maxPosForwardShift,
+            long maxNegForwardShift,
+            LongList intervals,
+            int startIndex,
+            long minTimestamp,
+            long maxTimestamp
+    ) {
+        final int size = intervals.size();
+        if (size <= startIndex) {
+            return false;
+        }
+        final long firstLo = intervals.getQuick(startIndex);
+        final long firstHi = intervals.getQuick(startIndex + 1);
+        final long lastLo = intervals.getQuick(size - 2);
+        final long lastHi = intervals.getQuick(size - 1);
+        return shiftWrapsIntoRange(maxPosForwardShift, firstLo, firstHi, minTimestamp, maxTimestamp)
+                || shiftWrapsIntoRange(maxNegForwardShift, lastLo, lastHi, minTimestamp, maxTimestamp)
+                || (firstLo != Numbers.LONG_NULL && lastHi == Long.MAX_VALUE
+                && maxPosForwardShift > 0 && maxPosForwardShift > Long.MAX_VALUE - maxTimestamp);
     }
 
     /**
-     * Returns true when the forward function {@code arg + shift} can overflow the {@code long}
-     * boundary into {@code [lo, hi]} in a way that splits the preimage. The designated timestamp is
-     * non-negative, so only a positive shift can overflow (a negative one stays well above
-     * {@code Long.MIN_VALUE}); the overflow wraps to a low value. The wrapped value only splits the
-     * preimage when the upper bound is finite -- with an open upper bound the wrap merges
-     * contiguously with the non-wrapping range. A split cannot be captured by a single interval, so
-     * the inverse must decline ({@link #NONE}) and leave the predicate a row filter.
+     * Returns true when the forward function {@code arg + shift} can overflow {@code Long.MAX_VALUE}
+     * or underflow {@code Long.MIN_VALUE} into {@code [lo, hi]} in a way that splits the preimage.
+     * A direct designated timestamp lies in {@code [0, maxTimestamp]}, so a negative shift cannot
+     * underflow, while an inner monotonic sub-expression can reach {@code Long.MIN_VALUE + 1} and
+     * underflow to a high value near {@code Long.MAX_VALUE}. A split cannot be captured by a single
+     * interval, so the inverse must decline ({@link #NONE}) and leave the predicate a row filter.
      * <p>
-     * The split can only carry real rows if a <em>storable</em> timestamp overflows. The write path
-     * ({@code TableWriter}/{@code WalWriter.validateBounds}) caps every designated timestamp at
-     * {@code maxTimestamp}, so overflow is reachable only when {@code maxTimestamp + shift} itself
-     * wraps, i.e. {@code shift > Long.MAX_VALUE - maxTimestamp}. For micros the ceiling is
-     * {@code 9999-12-31}, leaving a gap of ~284000 years, so no realistic stride overflows and
-     * {@code dateadd('<fixed>', +stride, ts) < / <= bound} still prunes exactly. Nanos report the
-     * long ceiling ({@code maxTimestamp == Long.MAX_VALUE}) even though the write path caps them at
-     * {@code 2261-12-31}, because tables written before that cap took effect can still hold larger
-     * values; any positive shift is therefore treated as wrapping and the predicate stays a row
-     * filter. Do not drop this ceiling check -- without it a
-     * {@code ts} whose {@code ts + stride} overflows negative satisfies the predicate but would be
-     * wrongly pruned away.
+     * Overflow is reachable only when {@code maxTimestamp + shift} wraps, i.e.
+     * {@code shift > Long.MAX_VALUE - maxTimestamp}. Underflow is reachable only when
+     * {@code minTimestamp < 0} and {@code minTimestamp + shift} wraps past {@code Long.MIN_VALUE},
+     * i.e. {@code shift < Long.MIN_VALUE - minTimestamp}. For direct micros columns the ceiling is
+     * {@code 9999-12-31} and the floor is {@code 0}, so realistic shifts never trigger this check.
+     * Nanos report {@code maxTimestamp == Long.MAX_VALUE} for legacy rows written before the write
+     * cap took effect, and {@code minTimestamp == 0}.
      */
-    static boolean shiftWrapsIntoRange(long shift, long lo, long hi, long maxTimestamp) {
-        return shift > 0
-                && hi != Long.MAX_VALUE
-                && lo <= Long.MIN_VALUE + (shift - 1)
-                && shift > Long.MAX_VALUE - maxTimestamp;
+    static boolean shiftWrapsIntoRange(long shift, long lo, long hi, long minTimestamp, long maxTimestamp) {
+        if (shift > 0) {
+            return hi != Long.MAX_VALUE
+                    && lo <= Long.MIN_VALUE + (shift - 1)
+                    && shift > Long.MAX_VALUE - maxTimestamp;
+        }
+        if (shift < 0) {
+            return lo != Numbers.LONG_NULL
+                    && hi >= Long.MAX_VALUE + (shift + 1)
+                    && minTimestamp < 0
+                    && shift < Long.MIN_VALUE - minTimestamp;
+        }
+        return false;
+    }
+
+    /**
+     * Returns a sound lower bound (at most {@code 0}) on any non-null output of {@code arg + shift}
+     * given {@code arg in [inputFloor, maxTimestamp]} with {@code inputFloor <= 0}.
+     */
+    static long shiftedFloor(long inputFloor, long shift, long maxTimestamp) {
+        if (shift == Numbers.LONG_NULL) {
+            return Long.MIN_VALUE + 1;
+        }
+        if (shift >= 0) {
+            return shift > Long.MAX_VALUE - maxTimestamp ? Long.MIN_VALUE + 1 : inputFloor;
+        }
+        return inputFloor <= Long.MIN_VALUE - shift ? Long.MIN_VALUE + 1 : inputFloor + shift;
     }
 
     private static boolean tryZoneOffsetExact(
@@ -241,7 +297,9 @@ public interface MonotonicTimestampFunction {
             long lo,
             long hi,
             boolean isLoFinite,
-            boolean isHiFinite
+            boolean isHiFinite,
+            boolean isNested,
+            boolean hasUpperWrapRisk
     ) {
         final long windowLo;
         final long windowHi;
@@ -255,6 +313,13 @@ public interface MonotonicTimestampFunction {
             ref = lo;
         } else if (isLoFinite) {
             if (lo < Long.MIN_VALUE + margin || lo > Long.MAX_VALUE - margin) {
+                return false;
+            }
+            // On nested chains (e.g. ts::TIMESTAMP_NS), truncating Long.MAX_VALUE to a finite
+            // bound would hide cast-overflow exceptions from CastTimestampToTimestamp and depends
+            // on the upper-end DST season. Fall back to SUPERSET with hi = Long.MAX_VALUE so
+            // pruning from lo still applies and the residual filter handles the upper boundary.
+            if (isNested && hasUpperWrapRisk) {
                 return false;
             }
             windowLo = lo - margin;
@@ -273,10 +338,24 @@ public interface MonotonicTimestampFunction {
             return false;
         }
         final long offset = shiftSign * tzRules.getOffset(ref);
-        io.of(
-                isLoFinite ? lo + offset : (offset > 0 ? Long.MIN_VALUE + offset : Numbers.LONG_NULL),
-                isHiFinite ? hi + offset : (offset < 0 ? Long.MAX_VALUE + offset : Long.MAX_VALUE)
-        );
+        final long outLo = isLoFinite ? lo + offset : Numbers.LONG_NULL;
+        final long outHi;
+        if (isHiFinite) {
+            outHi = hi + offset;
+        } else if (hasUpperWrapRisk) {
+            // A direct TIMESTAMP_NS column with a positive forward shift near Long.MAX_VALUE
+            // wraps inputs above Long.MAX_VALUE + tailOffset. Derive the cutoff from the zone's
+            // actual offset at Long.MAX_VALUE (only when no DST transition falls within 48h of it)
+            // rather than extrapolating ref's season.
+            if (tzRules.getNextDST(Long.MAX_VALUE - 2 * margin) != Long.MAX_VALUE) {
+                return false;
+            }
+            final long tailOffset = shiftSign * tzRules.getOffset(Long.MAX_VALUE);
+            outHi = tailOffset < 0 ? Long.MAX_VALUE + tailOffset : Long.MAX_VALUE;
+        } else {
+            outHi = Long.MAX_VALUE;
+        }
+        io.of(outLo, outHi);
         return true;
     }
 
@@ -340,6 +419,16 @@ public interface MonotonicTimestampFunction {
     }
 
     /**
+     * Returns a sound lower bound (always {@code <= 0}) on any non-null value this function can
+     * produce over storable designated timestamps. Callers inspect this through
+     * {@link #shiftInputFloor()} to decide whether an outer negative shift can underflow
+     * {@code Long.MIN_VALUE}.
+     */
+    default long minOutputTimestamp() {
+        return Long.MIN_VALUE + 1;
+    }
+
+    /**
      * Nondecreasing on the non-negative domain of a designated timestamp.
      * This is stronger than the interval-pruning contract, which permits supersets.
      */
@@ -363,6 +452,18 @@ public interface MonotonicTimestampFunction {
         return getTimestampArg() instanceof MonotonicTimestampFunction
                 ? Long.MAX_VALUE
                 : ColumnType.getTimestampDriver(timestampType).getMaxDesignatedTimestamp();
+    }
+
+    /**
+     * Returns the floor (always {@code <= 0}) on this shift function's input for the
+     * negative-underflow check in {@link #shiftWrapsIntoRange}. A direct designated-timestamp
+     * column is non-negative ({@code 0}), while an inner monotonic sub-expression reports its
+     * sound output floor via {@link #minOutputTimestamp()}.
+     */
+    default long shiftInputFloor() {
+        return getTimestampArg() instanceof MonotonicTimestampFunction m
+                ? m.minOutputTimestamp()
+                : 0L;
     }
 
     /**

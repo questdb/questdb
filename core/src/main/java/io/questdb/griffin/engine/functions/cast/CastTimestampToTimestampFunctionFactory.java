@@ -145,5 +145,12 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
             // micro widens to nano, which inverts every finite upper end exactly, see above
             return ColumnType.isTimestampMicro(leftTimestampType);
         }
+
+        @Override
+        public long minOutputTimestamp() {
+            // Micro-to-nano widening throws on overflow rather than wrapping negative, and
+            // nano-to-micro narrowing preserves sign, so non-negative inputs stay non-negative.
+            return shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
+        }
     }
 }

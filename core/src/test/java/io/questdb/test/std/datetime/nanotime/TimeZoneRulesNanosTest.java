@@ -29,6 +29,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
@@ -416,6 +417,57 @@ public class TimeZoneRulesNanosTest {
         final long jul1_2026_utc = Nanos.toNanos(2026, false, 6, 30, 13, 0);
         Assert.assertEquals(jul1_2026_utc, rulesF.getNextDST(dec31_15z));
         Assert.assertEquals(Long.MAX_VALUE, rulesF.getNextDST(Nanos.toNanos(2261, false, 12, 31, 15, 0)));
+
+        // Tail offset bounds across fixed-offset, historic-only, recurring DST (excluding 19th-century LMT),
+        // and synthetic rules with historic transitions within 48h of Long.MAX_VALUE.
+        final FixedTimeZoneRule fixedNeg = new FixedTimeZoneRule(-5 * Nanos.HOUR_NANOS);
+        Assert.assertEquals(-5 * Nanos.HOUR_NANOS, fixedNeg.getMinTailOffset());
+        Assert.assertEquals(-5 * Nanos.HOUR_NANOS, fixedNeg.getMaxTailOffset());
+
+        final TimeZoneRulesNanos utcRules = new TimeZoneRulesNanos(ZoneId.of("Etc/UTC").getRules());
+        Assert.assertEquals(0L, utcRules.getMinTailOffset());
+        Assert.assertEquals(0L, utcRules.getMaxTailOffset());
+
+        Assert.assertEquals(0L, london.getMinTailOffset());
+        Assert.assertEquals(Nanos.HOUR_NANOS, london.getMaxTailOffset());
+
+        final TimeZoneRulesNanos newYork = new TimeZoneRulesNanos(ZoneId.of("America/New_York").getRules());
+        Assert.assertEquals(-5 * Nanos.HOUR_NANOS, newYork.getMinTailOffset());
+        Assert.assertEquals(-4 * Nanos.HOUR_NANOS, newYork.getMaxTailOffset());
+
+        final TimeZoneRulesNanos kiritimati = new TimeZoneRulesNanos(ZoneId.of("Pacific/Kiritimati").getRules());
+        Assert.assertEquals(14 * Nanos.HOUR_NANOS, kiritimati.getMinTailOffset());
+        Assert.assertEquals(14 * Nanos.HOUR_NANOS, kiritimati.getMaxTailOffset());
+
+        // Synthetic historic transition within 48h of Long.MAX_VALUE (2262-04-11T23:47:16.854775807Z):
+        // falls back to scanning wallOffsets[] so pre-cutoff offsets are included.
+        final ZoneRules historicNearUtcMax = ZoneRules.of(
+                offM2,
+                offM2,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2262, 4, 10, 12, 0), offM2, off1)
+                ),
+                List.of()
+        );
+        final TimeZoneRulesNanos nearUtcMaxRules = new TimeZoneRulesNanos(historicNearUtcMax);
+        Assert.assertEquals(-2 * Nanos.HOUR_NANOS, nearUtcMaxRules.getMinTailOffset());
+        Assert.assertEquals(Nanos.HOUR_NANOS, nearUtcMaxRules.getMaxTailOffset());
+
+        // Synthetic historic transition whose UTC cutoff is > 48h before Long.MAX_VALUE, but whose
+        // positive offset (+12h) pushes localCutoffTransition within 48h of Long.MAX_VALUE.
+        final ZoneRules historicNearLocalMax = ZoneRules.of(
+                off12,
+                off12,
+                List.of(),
+                List.of(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2262, 4, 10, 6, 0), off12, off13)
+                ),
+                List.of()
+        );
+        final TimeZoneRulesNanos nearLocalMaxRules = new TimeZoneRulesNanos(historicNearLocalMax);
+        Assert.assertEquals(12 * Nanos.HOUR_NANOS, nearLocalMaxRules.getMinTailOffset());
+        Assert.assertEquals(13 * Nanos.HOUR_NANOS, nearLocalMaxRules.getMaxTailOffset());
     }
 
     @Test

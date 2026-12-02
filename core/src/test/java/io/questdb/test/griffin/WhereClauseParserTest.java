@@ -46,6 +46,7 @@ import io.questdb.griffin.WhereClauseParser;
 import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.QueryModel;
@@ -3339,6 +3340,76 @@ public class WhereClauseParserTest extends AbstractCairoTest {
             Assert.fail("expected SqlException");
         } catch (SqlException e) {
             Assert.assertEquals("[0] unknown function name: and_offset", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testAndOffsetReentrySavesAndRestoresInputFloor() throws Exception {
+        final RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+        final TableReader r = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? reader : readerNanos;
+        final boolean[] hasReentered = {false};
+        final FunctionParser reentrantParser = new FunctionParser(configuration, engine.getFunctionFactoryCache()) {
+            @Override
+            public Function parseFunction(
+                    ExpressionNode node,
+                    RecordMetadata meta,
+                    SqlExecutionContext execCtx
+            ) throws SqlException {
+                if (Chars.equals("reentry_bound", node.token)) {
+                    hasReentered[0] = true;
+                    // Re-enter the same WhereClauseParser while the outer and_offset('y', 1) holds
+                    // a negative andOffsetInputFloor. saveStateInto/clearTransientState must isolate
+                    // this inner call with floor 0 so the inner negative-shift and_offset succeeds,
+                    // and restoreStateFrom must restore the outer state on exit.
+                    final QueryModel innerModel = QueryModel.FACTORY.newInstance();
+                    try (SqlCompiler innerCompiler = engine.getSqlCompiler()) {
+                        final IntrinsicModel inner = e.extract(
+                                column -> column,
+                                innerCompiler.testParseExpression("and_offset(timestamp >= '1969-12-31T00:00:00.000000Z', 'h', 8)", innerModel),
+                                m,
+                                null,
+                                m.getTimestampIndex(),
+                                functionParser,
+                                m,
+                                execCtx,
+                                false,
+                                r,
+                                false,
+                                expressionNodePool
+                        );
+                        Assert.assertTrue(inner.hasIntervalFilters());
+                        TestUtils.assertEquals(
+                                replaceTimestampSuffix("[{lo=1969-12-31T08:00:00.000000Z, hi=294247-01-10T04:00:54.775807Z}]"),
+                                intervalToString(inner)
+                        );
+                    }
+                    return TimestampConstant.newInstance(0L, timestampType.getTimestampType());
+                }
+                return super.parseFunction(node, meta, execCtx);
+            }
+        };
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final IntrinsicModel outer = e.extract(
+                    column -> column,
+                    compiler.testParseExpression("and_offset(timestamp >= reentry_bound(), 'y', 1)", queryModel),
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    reentrantParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(hasReentered[0]);
+            Assert.assertTrue(outer.hasIntervalFilters());
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=1971-01-01T00:00:00.000000Z, hi=294247-01-10T04:00:54.775807Z}]"),
+                    intervalToString(outer)
+            );
         }
     }
 

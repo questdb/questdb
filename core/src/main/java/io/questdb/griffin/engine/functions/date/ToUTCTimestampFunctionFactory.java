@@ -147,16 +147,29 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, 1, shiftInputCeiling(getType()));
+            return MonotonicTimestampFunction.invertZoneOffsetShift(
+                    io,
+                    tzRules,
+                    timestampDriver,
+                    1,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    timestampFunc instanceof MonotonicTimestampFunction
+            );
         }
 
         @Override
         public int invertTimestampIntervals(LongList intervals, int startIndex, Interval scratch) {
             // the conversion takes the local times of each run of one offset of the zone exactly,
             // across the changes of the clocks too, but would overflow near the ends of the range
-            // and a negative zone offset adds a positive shift that wraps inputs near Long.MAX_VALUE
+            // and a negative tail zone offset adds a positive shift that wraps inputs near Long.MAX_VALUE
             final long margin = timestampDriver.fromHours(48);
-            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(margin, intervals, startIndex, shiftInputCeiling(getType()))
+            final long minTimestamp = shiftInputFloor();
+            final long maxTimestamp = shiftInputCeiling(getType());
+            final boolean isLowerNearMin = minTimestamp < Long.MIN_VALUE + margin;
+            final long maxPosForwardShift = isLowerNearMin ? margin : -tzRules.getMinTailOffset();
+            final long maxNegForwardShift = isLowerNearMin ? -margin : 0;
+            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(maxPosForwardShift, maxNegForwardShift, intervals, startIndex, minTimestamp, maxTimestamp)
                     || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)) {
                 return NONE;
             }

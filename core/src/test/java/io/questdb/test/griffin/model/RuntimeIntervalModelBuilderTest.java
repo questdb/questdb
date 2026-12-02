@@ -1201,6 +1201,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
                     ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getAddMethod('h'),
                     0,
                     true,
+                    0L,
                     ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getMaxDesignatedTimestamp()
             );
 

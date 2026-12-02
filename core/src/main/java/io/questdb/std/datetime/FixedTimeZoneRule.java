@@ -60,8 +60,18 @@ public class FixedTimeZoneRule implements TimeZoneRules {
     }
 
     @Override
+    public long getMaxTailOffset() {
+        return offset;
+    }
+
+    @Override
     public long getMinRepeatGap() {
         return Long.MAX_VALUE;
+    }
+
+    @Override
+    public long getMinTailOffset() {
+        return offset;
     }
 
     @Override

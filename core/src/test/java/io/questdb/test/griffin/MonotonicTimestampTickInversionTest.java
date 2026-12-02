@@ -71,6 +71,7 @@ import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
+import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -86,7 +87,15 @@ import org.junit.Test;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
+import java.time.zone.ZoneRules;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -2043,6 +2052,120 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNanoNonWrappingZonesKeepFilterFreeTickAndLegacyOpenUpper() throws Exception {
+        assertMemoryLeak(() -> {
+            final long anchor = parseMicros("2026-12-02T12:00:00.000000Z");
+            final long beforeOrigin = parseMicros("2026-12-01T12:00:00.000000Z");
+            final long pastOrigin = parseMicros("2026-12-10T12:00:00.000000Z");
+            try {
+                // 1. Direct TIMESTAMP_NS table: zones whose tail forward shift near Long.MAX_VALUE
+                //    is <= 0 keep their filter-free fast path across non-zero-origin floors.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2026-12-01T12:00:00.000000000Z', '2026-12-01T12:00:00.000000000Z', 1),
+                            ('2026-12-02T12:00:00.000000000Z', '2026-12-02T12:00:00.000000000Z', 2),
+                            ('2026-12-05T12:00:00.000000000Z', '2026-12-05T12:00:00.000000000Z', 3)""");
+                setCurrentMicros(anchor);
+                final String[] nonWrappingPredicates = {
+                        "timestamp_floor('1d', to_timezone({ts}, 'America/New_York'), '2026-12-02T00:00:00.000000000Z') IN '$today'",
+                        "timestamp_floor('1d', to_timezone({ts}, 'Etc/UTC'), '2026-12-02T00:00:00.000000000Z') IN '$today'",
+                        "timestamp_floor('1d', to_utc({ts}, 'Europe/London'), '2026-12-02T00:00:00.000000000Z') IN '$today'",
+                        "timestamp_floor('1d', to_utc({ts}, 'Australia/Sydney'), '2026-12-02T00:00:00.000000000Z') IN '$today'",
+                        "timestamp_floor('1d', timestamp_floor('1h', {ts}, null, '00:00', 'America/New_York'), '2026-12-02T00:00:00.000000000Z') IN '$today'",
+                        "timestamp_floor('1d', dateadd('s', -1, {ts}, 'Etc/GMT+5'), '2026-12-02T00:00:00.000000000Z') IN '$today'"
+                };
+                for (String predicate : nonWrappingPredicates) {
+                    assertNoRowFilter(predicate);
+                    assertSameRowsAsRowFilter(predicate);
+                    Assert.assertEquals(predicate, 2L, rowCount(predicate));
+                }
+                // dateadd('s', -1, ts, 'America/New_York') can still shift +1h across DST fall-back,
+                // so it stays guarded and retains its residual filter on TIMESTAMP_NS.
+                final String dstFallBackAdd = "timestamp_floor('1d', dateadd('s', -1, {ts}, 'America/New_York'), '2026-12-02T00:00:00.000000000Z') IN '$today'";
+                assertRowFilterKept(dstFallBackAdd);
+                assertSameRowsAsRowFilter(dstFallBackAdd);
+                execute("DROP TABLE t");
+
+                // 2. Legacy pre-PR-#7550 TIMESTAMP_NS rows at Long.MAX_VALUE - 10h30m and Long.MAX_VALUE:
+                //    open-upper >= must use the actual offset at Long.MAX_VALUE (Apr 2262: London BST +1h,
+                //    Sydney AEST +10h) rather than ref's season.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2261-12-30T00:00:00.000000000Z', '2261-12-30T00:00:00.000000000Z', 1),
+                            ('2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z', 2)""");
+                final long nearMax = Long.MAX_VALUE - 10L * 3_600_000_000_000L - 30L * 60_000_000_000L;
+                final TableToken token = engine.verifyTableName("t");
+                engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                final String tableDir = configuration.getDbRoot() + "/" + token.getDirName();
+                writeLongLE(tableDir + "/default/ts.d", nearMax, Long.MAX_VALUE);
+                writeLongLE(tableDir + "/default/ts2.d", nearMax, Long.MAX_VALUE);
+                try (TxWriter txWriter = new TxWriter(configuration.getFilesFacade(), configuration);
+                     Path path = new Path()) {
+                    path.of(tableDir).concat(TableUtils.TXN_FILE_NAME).$();
+                    txWriter.ofRW(path.$(), ColumnType.TIMESTAMP_NANO, PartitionBy.NONE);
+                    txWriter.finishPartitionSizeUpdate(nearMax, Long.MAX_VALUE);
+                    txWriter.commit(new ObjList<>());
+                }
+                setCurrentMicros(anchor);
+
+                // London Jan (0h) vs Apr 2262 BST (+1h): Long.MAX_VALUE wraps negative and is excluded,
+                // while nearMax stays valid and the query remains filter-free.
+                assertNoRowFilter("to_timezone({ts}, 'Europe/London') >= '2022-01-15T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("to_timezone({ts}, 'Europe/London') >= '2022-01-15T00:00:00.000000000Z'");
+                Assert.assertEquals(1L, rowCount("to_timezone({ts}, 'Europe/London') >= '2022-01-15T00:00:00.000000000Z'"));
+
+                // Sydney Dec (+11h) vs Apr 2262 AEST (+10h): nearMax (Long.MAX_VALUE - 10h30m) does NOT
+                // wrap and must be returned (filter-free); Long.MAX_VALUE wraps negative and is excluded.
+                assertNoRowFilter("to_timezone({ts}, 'Australia/Sydney') >= '2026-12-02T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("to_timezone({ts}, 'Australia/Sydney') >= '2026-12-02T00:00:00.000000000Z'");
+                Assert.assertEquals(1L, rowCount("to_timezone({ts}, 'Australia/Sydney') >= '2026-12-02T00:00:00.000000000Z'"));
+
+                // Fixed-offset floor +10:00: Long.MAX_VALUE wraps negative; without origin only nearMax
+                // matches (filter-free); with origin 2026-12-02, >= origin matches both (clamped to origin),
+                // while >= 2026-12-05 matches only nearMax.
+                assertNoRowFilter("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                Assert.assertEquals(1L, rowCount("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'"));
+
+                assertNoRowFilter("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                Assert.assertEquals(2L, rowCount("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'"));
+
+                assertNoRowFilter("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-05T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-05T00:00:00.000000000Z'");
+                Assert.assertEquals(1L, rowCount("timestamp_floor('1d', {ts}, '2026-12-02T00:00:00.000000000Z', '00:00', '+10:00') >= '2026-12-05T00:00:00.000000000Z'"));
+
+                // Named-TZ dateadd('s', -1, ts, 'Pacific/Kiritimati') >= ... wraps both nearMax and
+                // Long.MAX_VALUE (+14h > 10h30m); keeps residual filter and returns 0 rows.
+                assertRowFilterKept("dateadd('s', -1, {ts}, 'Pacific/Kiritimati') >= '2026-12-02T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("dateadd('s', -1, {ts}, 'Pacific/Kiritimati') >= '2026-12-02T00:00:00.000000000Z'");
+                Assert.assertEquals(0L, rowCount("dateadd('s', -1, {ts}, 'Pacific/Kiritimati') >= '2026-12-02T00:00:00.000000000Z'"));
+                execute("DROP TABLE t");
+
+                // 3. Cached factory compiled before origin for AllConstFunc with negative tzOffset
+                //    over a nested negative dateadd, plus named-TZ TICK inversions over a nested
+                //    negative dateadd near Long.MIN_VALUE, must retain their residual filters.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 1)");
+                final long[] clockSteps = {beforeOrigin, anchor, pastOrigin};
+                for (String predicate : new String[]{
+                        "timestamp_floor('1d', dateadd('d', -106751991, {ts}), '2026-12-02T00:00:00Z', '00:00', '-08:00') IN '$today'",
+                        "timestamp_floor('1d', to_utc(dateadd('d', -106751991, {ts}), 'Australia/Sydney'), '2026-12-02T00:00:00Z') IN '$today'",
+                        "timestamp_floor('1d', timestamp_floor('1h', dateadd('d', -106751991, {ts}), null, '00:00', 'America/New_York'), '2026-12-02T00:00:00Z') IN '$today'",
+                        "timestamp_floor('1d', dateadd('h', 1, dateadd('d', -106751991, {ts}), 'Australia/Sydney'), '2026-12-02T00:00:00Z') IN '$today'"
+                }) {
+                    assertHeldFactoryAcrossClocks(predicate, true, beforeOrigin, clockSteps);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testOverflowAtCompileKeepsRowFilter() throws Exception {
         // dateadd() by -15,000 weeks, about 287 years, maps 2024 back past the start of the range of
         // a nanosecond timestamp, so the query keeps the row filter, which selects the rows
@@ -2111,51 +2234,147 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
         // invertConstantShift: null shift and exact sentinel hits decline; one step inside stays EXACT
         io.of(0L, 1_000L);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, Numbers.LONG_NULL, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, Numbers.LONG_NULL, 0L, Long.MAX_VALUE));
 
         io.of(Long.MIN_VALUE + posShift, Long.MIN_VALUE + posShift + 1_000L);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, Long.MAX_VALUE));
         io.of(Long.MIN_VALUE + posShift + 1L, Long.MIN_VALUE + posShift + 1_000L);
-        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, Long.MAX_VALUE));
         Assert.assertEquals(Long.MIN_VALUE + 1L, io.getLo());
         Assert.assertEquals(Long.MIN_VALUE + 1_000L, io.getHi());
 
         io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, 0L));
         io.of(Numbers.LONG_NULL, Long.MIN_VALUE + posShift + 1L);
-        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L));
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, 0L));
         Assert.assertEquals(Numbers.LONG_NULL, io.getLo());
         Assert.assertEquals(Long.MIN_VALUE + 1L, io.getHi());
 
         io.of(Long.MAX_VALUE + negShift, Long.MAX_VALUE);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, 0L, Long.MAX_VALUE));
         io.of(Long.MAX_VALUE + negShift - 1L, Long.MAX_VALUE);
-        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, 0L, Long.MAX_VALUE));
         Assert.assertEquals(Long.MAX_VALUE - 1L, io.getLo());
         Assert.assertEquals(Long.MAX_VALUE, io.getHi());
 
         io.of(0L, Long.MAX_VALUE + negShift);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, 0L, Long.MAX_VALUE));
         io.of(0L, Long.MAX_VALUE + negShift - 1L);
-        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MAX_VALUE));
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, 0L, Long.MAX_VALUE));
         Assert.assertEquals(-negShift, io.getLo());
         Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+
+        // Negative shift on nested chain (minTimestamp = Long.MIN_VALUE + 1): underflow into
+        // open-upper or near-MAX interval declines; shift = -1 only maps MIN+1 to LONG_NULL
+        // without wrapping positive; open-lower excludes the exact LONG_NULL hit (+1).
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoRange(0L, 0L, Long.MAX_VALUE, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoRange(-1L, 0L, Long.MAX_VALUE, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertTrue(MonotonicTimestampFunction.shiftWrapsIntoRange(-2L, 0L, Long.MAX_VALUE, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoRange(-2L, Numbers.LONG_NULL, Long.MAX_VALUE, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoRange(-2L, 0L, Long.MAX_VALUE - 2L, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertTrue(MonotonicTimestampFunction.shiftWrapsIntoRange(-2L, 0L, Long.MAX_VALUE - 1L, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoRange(negShift, 0L, Long.MAX_VALUE, 0L, Long.MAX_VALUE));
+        io.of(0L, Long.MAX_VALUE);
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        io.of(Numbers.LONG_NULL, 0L);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MIN_VALUE + 1, Long.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE - negShift + 1L, io.getLo());
+        Assert.assertEquals(-negShift, io.getHi());
+
+        // shiftedFloor boundary checks: null shift, wrapping positive shift, non-wrapping positive
+        // shift, saturating negative shift, and exact negative shift.
+        Assert.assertEquals(Long.MIN_VALUE + 1L, MonotonicTimestampFunction.shiftedFloor(0L, Numbers.LONG_NULL, Long.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1L, MonotonicTimestampFunction.shiftedFloor(0L, 1L, Long.MAX_VALUE));
+        Assert.assertEquals(-1_000L, MonotonicTimestampFunction.shiftedFloor(-1_000L, 1_000L, 0L));
+        Assert.assertEquals(Long.MIN_VALUE + 1L, MonotonicTimestampFunction.shiftedFloor(Long.MIN_VALUE + 500L, -500L, 0L));
+        Assert.assertEquals(Long.MIN_VALUE + 1L, MonotonicTimestampFunction.shiftedFloor(Long.MIN_VALUE + 501L, -500L, 0L));
+
+        // calendarShiftWrapsIntoRange: positive open-lower wraps, negative open-upper with negative
+        // floor wraps, full open and finite ranges do not.
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(1, Numbers.LONG_NULL, Long.MAX_VALUE, 0L));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(1, Numbers.LONG_NULL, 0L, 0L));
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(1, 0L, Long.MAX_VALUE, 0L));
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(-1, Numbers.LONG_NULL, Long.MAX_VALUE, Long.MIN_VALUE + 1L));
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(-1, 0L, 1_000L, Long.MIN_VALUE + 1L));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(-1, 0L, Long.MAX_VALUE, Long.MIN_VALUE + 1L));
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(-1, 0L, Long.MAX_VALUE, 0L));
+        Assert.assertFalse(MonotonicTimestampFunction.calendarShiftWrapsIntoRange(0, Numbers.LONG_NULL, 0L, Long.MIN_VALUE + 1L));
 
         // invertZoneOffsetShift: exact margin boundary declines; one step inside stays SUPERSET
         final TimeZoneRules london = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
         final long margin = MicrosTimestampDriver.INSTANCE.fromHours(24);
         final long maxMicros = MicrosTimestampDriver.INSTANCE.getMaxDesignatedTimestamp();
         io.of(Long.MIN_VALUE + margin, 0L);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, maxMicros));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, 0L, maxMicros, false));
         io.of(Long.MIN_VALUE + margin + 1L, 0L);
-        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, maxMicros));
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, 0L, maxMicros, false));
         Assert.assertEquals(Long.MIN_VALUE + 1L, io.getLo());
 
         io.of(0L, Long.MAX_VALUE - margin);
-        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, maxMicros));
+        Assert.assertEquals(MonotonicTimestampFunction.NONE, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, 0L, maxMicros, false));
         io.of(0L, Long.MAX_VALUE - margin - 1L);
-        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, maxMicros));
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertZoneOffsetShift(io, london, MicrosTimestampDriver.INSTANCE, -1, 0L, maxMicros, false));
         Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+
+        // invertZoneOffsetShift with a synthetic transition within 48h of Long.MAX_VALUE falls back
+        // to SUPERSET instead of extrapolating ref's offset across the upper boundary.
+        final TimeZoneRulesNanos boundaryTransitionRules =
+                new TimeZoneRulesNanos(
+                        ZoneRules.of(
+                                ZoneOffset.UTC,
+                                ZoneOffset.UTC,
+                                List.of(),
+                                List.of(
+                                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 4, 11, 23, 0), ZoneOffset.UTC, ZoneOffset.ofHours(1)),
+                                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 10, 12, 0, 0), ZoneOffset.ofHours(1), ZoneOffset.UTC)
+                                ),
+                                List.of(
+                                        ZoneOffsetTransitionRule.of(Month.APRIL, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, ZoneOffset.UTC, ZoneOffset.UTC, ZoneOffset.ofHours(1)),
+                                        ZoneOffsetTransitionRule.of(Month.OCTOBER, 11, null, LocalTime.of(23, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, ZoneOffset.UTC, ZoneOffset.ofHours(1), ZoneOffset.UTC)
+                                )
+                        )
+                );
+        final long nanoLo = parseMicros("2026-07-15T00:00:00.000000Z") * 1_000L;
+        io.of(nanoLo, Long.MAX_VALUE);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.SUPERSET,
+                MonotonicTimestampFunction.invertZoneOffsetShift(io, boundaryTransitionRules, NanosTimestampDriver.INSTANCE, -1, 0L, Long.MAX_VALUE, false)
+        );
+        Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+
+        // Direct TIMESTAMP_NS open-upper [lo, MAX] on a zone whose tail offset is 0 at Long.MAX_VALUE
+        // (while maxTailOffset > 0 in summer) leaves hi = Long.MAX_VALUE and stays EXACT.
+        final TimeZoneRulesNanos zeroAtMaxRules =
+                new TimeZoneRulesNanos(
+                        ZoneRules.of(
+                                ZoneOffset.UTC,
+                                ZoneOffset.UTC,
+                                List.of(),
+                                List.of(
+                                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 1, 15, 1, 0), ZoneOffset.UTC, ZoneOffset.ofHours(1)),
+                                        ZoneOffsetTransition.of(LocalDateTime.of(2020, 2, 15, 2, 0), ZoneOffset.ofHours(1), ZoneOffset.UTC)
+                                ),
+                                List.of(
+                                        ZoneOffsetTransitionRule.of(Month.JANUARY, 15, null, LocalTime.of(1, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, ZoneOffset.UTC, ZoneOffset.UTC, ZoneOffset.ofHours(1)),
+                                        ZoneOffsetTransitionRule.of(Month.FEBRUARY, 15, null, LocalTime.of(1, 0), false, ZoneOffsetTransitionRule.TimeDefinition.UTC, ZoneOffset.UTC, ZoneOffset.ofHours(1), ZoneOffset.UTC)
+                                )
+                        )
+                );
+        io.of(nanoLo, Long.MAX_VALUE);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                MonotonicTimestampFunction.invertZoneOffsetShift(io, zeroAtMaxRules, NanosTimestampDriver.INSTANCE, -1, 0L, Long.MAX_VALUE, false)
+        );
+        Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+
+        // Direct TIMESTAMP_NS open-upper [lo, MAX] on multi-interval zone inverters declines when
+        // positive tail shift can wrap (Sydney), declines on nested negative underflow, and stays
+        // EXACT when tail shift <= 0 on a direct column (New York).
+        final LongList openUpper = new LongList();
+        openUpper.add(nanoLo, Long.MAX_VALUE);
+        Assert.assertTrue(MonotonicTimestampFunction.shiftWrapsIntoIntervals(3_600_000_000_000L, 0L, openUpper, 0, 0L, Long.MAX_VALUE));
+        Assert.assertFalse(MonotonicTimestampFunction.shiftWrapsIntoIntervals(-14_400_000_000_000L, 0L, openUpper, 0, 0L, Long.MAX_VALUE));
+        Assert.assertTrue(MonotonicTimestampFunction.shiftWrapsIntoIntervals(0L, -3_600_000_000_000L, openUpper, 0, Long.MIN_VALUE + 1L, Long.MAX_VALUE));
 
         assertMemoryLeak(() -> {
             // floorPreimageShifted (fixed-offset timestamp_floor): exact sentinel hits decline exactness
@@ -2625,10 +2844,14 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         }
     }
 
-    private static void writeLongLE(String filePath, long value) throws Exception {
+    private static void writeLongLE(String filePath, long... values) throws Exception {
+        final ByteBuffer buf = ByteBuffer.allocate(8 * values.length).order(ByteOrder.LITTLE_ENDIAN);
+        for (long value : values) {
+            buf.putLong(value);
+        }
         try (RandomAccessFile raf = new RandomAccessFile(filePath, "rw")) {
             raf.seek(0);
-            raf.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array());
+            raf.write(buf.array());
         }
     }
 
@@ -2835,8 +3058,18 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         }
 
         @Override
+        public long getMaxTailOffset() {
+            return delegate.getMaxTailOffset();
+        }
+
+        @Override
         public long getMinRepeatGap() {
             return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getMinTailOffset() {
+            return delegate.getMinTailOffset();
         }
 
         @Override

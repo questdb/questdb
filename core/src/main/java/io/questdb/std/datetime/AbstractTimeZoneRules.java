@@ -60,7 +60,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private final long lastWall;
     private final long localCutoffTransition;
     private final LongList localHistoricTransitions = new LongList();
+    private final long maxTailOffset;
     private final int maxYear;
+    private final long minTailOffset;
     private final long multiplier;
     private final int ruleCount;
     private final TransitionRule[] rules;
@@ -133,6 +135,35 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             localHistoricTransitions.add(savingsLocalTransitions[i].toInstant(ZoneOffset.UTC).getEpochSecond() * multiplier);
         }
         localCutoffTransition = localHistoricTransitions.getLast();
+
+        final long tailGuard = 2 * DAY_SECONDS * multiplier;
+        if (standardOffset != Long.MIN_VALUE) {
+            minTailOffset = standardOffset;
+            maxTailOffset = standardOffset;
+        } else {
+            long minOff = Long.MAX_VALUE;
+            long maxOff = Long.MIN_VALUE;
+            if (ruleCount > 0) {
+                for (int i = 0; i < ruleCount; i++) {
+                    final long before = this.rules[i].offsetBefore * multiplier;
+                    final long after = this.rules[i].offsetAfter * multiplier;
+                    minOff = Math.min(minOff, Math.min(before, after));
+                    maxOff = Math.max(maxOff, Math.max(before, after));
+                }
+            } else {
+                minOff = lastWall;
+                maxOff = lastWall;
+            }
+            if (cutoffTransition >= Long.MAX_VALUE - tailGuard || localCutoffTransition >= Long.MAX_VALUE - tailGuard) {
+                for (int i = 0, n = this.wallOffsets.length; i < n; i++) {
+                    final long off = this.wallOffsets[i] * multiplier;
+                    minOff = Math.min(minOff, off);
+                    maxOff = Math.max(maxOff, off);
+                }
+            }
+            minTailOffset = minOff;
+            maxTailOffset = maxOff;
+        }
 
         // warm-up L1 transitions cache
         final int cutoffYear = getYear(cutoffTransition);
@@ -265,8 +296,18 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     @Override
+    public long getMaxTailOffset() {
+        return maxTailOffset;
+    }
+
+    @Override
     public long getMinRepeatGap() {
         return getRepeats().minGap;
+    }
+
+    @Override
+    public long getMinTailOffset() {
+        return minTailOffset;
     }
 
     @Override

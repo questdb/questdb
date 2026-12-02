@@ -2300,6 +2300,303 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimezoneNanoNonWrappingZonesKeepPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (price DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY;");
+            execute("""
+                    INSERT INTO tn VALUES
+                        (1, '2026-12-01T12:00:00.000000000Z'),
+                        (2, '2026-12-02T12:00:00.000000000Z'),
+                        (3, '2026-12-05T12:00:00.000000000Z')""");
+            setCurrentMicros(parseMicros("2026-12-02T12:00:00.000000Z"));
+            try {
+                final String expectedRow1 = """
+                        price\tts
+                        1.0\t2026-12-01T12:00:00.000000000Z
+                        """;
+                final String expectedRows12 = """
+                        price\tts
+                        1.0\t2026-12-01T12:00:00.000000000Z
+                        2.0\t2026-12-02T12:00:00.000000000Z
+                        """;
+                // Zones whose tail forward shift near Long.MAX_VALUE is <= 0 cannot wrap past
+                // Long.MAX_VALUE on a direct TIMESTAMP_NS column (ts >= 0), so open-lower
+                // predicates stay EXACT and filter-free.
+                final String[] exactRow1Predicates = {
+                        "to_timezone(ts, 'America/New_York') <= '2026-12-02T00:00:00.000000000Z'",
+                        "to_timezone(ts, 'Etc/UTC') <= '2026-12-02T00:00:00.000000000Z'",
+                        "to_utc(ts, 'Europe/London') <= '2026-12-02T00:00:00.000000000Z'",
+                        "to_utc(ts, 'Australia/Sydney') <= '2026-12-02T00:00:00.000000000Z'",
+                        "timestamp_floor('1h', ts, null, '00:00', 'America/New_York') <= '2026-12-02T00:00:00.000000000Z'"
+                };
+                for (String predicate : exactRow1Predicates) {
+                    assertQuery("SELECT * FROM tn WHERE " + predicate)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval forward scan on: tn")
+                            .withPlanNotContaining("filter:")
+                            .returns(expectedRow1);
+                }
+                final String[] exactOriginPredicates = {
+                        "timestamp_floor('1d', to_timezone(ts, 'America/New_York'), '2026-12-02T00:00:00.000000000Z') IN '2026-12-02'",
+                        "timestamp_floor('1d', to_utc(ts, 'Europe/London'), '2026-12-02T00:00:00.000000000Z') IN '2026-12-02'",
+                        "timestamp_floor('1d', to_utc(ts, 'Australia/Sydney'), '2026-12-02T00:00:00.000000000Z') IN '2026-12-02'",
+                        "timestamp_floor('1d', timestamp_floor('1h', ts, null, '00:00', 'America/New_York'), '2026-12-02T00:00:00.000000000Z') IN '2026-12-02'"
+                };
+                for (String predicate : exactOriginPredicates) {
+                    assertQuery("SELECT * FROM tn WHERE " + predicate)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval forward scan on: tn")
+                            .withPlanNotContaining("filter:")
+                            .returns(expectedRows12);
+                }
+                // Direct TIMESTAMP_NS open-upper >= on a non-wrapping zone stays EXACT and filter-free.
+                assertQuery("SELECT * FROM tn WHERE timestamp_floor('1h', ts, null, '00:00', 'America/New_York') >= '2026-12-02T00:00:00.000000000Z'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: tn")
+                        .withPlanNotContaining("filter:")
+                        .returns("""
+                                price\tts
+                                2.0\t2026-12-02T12:00:00.000000000Z
+                                3.0\t2026-12-05T12:00:00.000000000Z
+                                """);
+                // timestamp_floor_utc on TIMESTAMP_NS: sub-day uses standardOffset (-5h <= 0) and
+                // keeps interval pruning, while day-or-larger subtracts a potentially different DST
+                // offset (+1h net shift) and declines open-lower interval pruning to guard wraparound.
+                assertQuery("SELECT * FROM tn WHERE timestamp_floor_utc('1h', ts, null, '00:00', 'America/New_York') <= '2026-12-02T00:00:00.000000000Z'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: tn")
+                        .withPlanContaining("filter:")
+                        .returns(expectedRow1);
+                assertQuery("SELECT * FROM tn WHERE timestamp_floor_utc('1d', ts, null, '00:00', 'America/New_York') <= '2026-12-02T00:00:00.000000000Z'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("Interval forward scan on: tn")
+                        .withPlanContaining("filter:")
+                        .returns(expectedRow1);
+                // Runtime bound on non-wrapping zone still prunes partitions via Interval forward scan
+                // while retaining the residual filter.
+                assertQuery("SELECT * FROM tn WHERE to_timezone(ts, 'America/New_York') <= now()")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: tn")
+                        .withPlanContaining("filter:")
+                        .returns(expectedRows12);
+                assertQuery("SELECT * FROM tn WHERE to_timezone(ts, 'America/New_York') <= (SELECT min(ts) FROM tn)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: tn")
+                        .withPlanContaining("filter:")
+                        .returns(expectedRow1);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testTimezoneOpenUpperSeasonAndFloorWraparound() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Open-upper >= on ts::TIMESTAMP_NS where ref's season differs from Long.MAX_VALUE's
+            //    season (2262-04-11): Australia/Sydney is +11h in Dec vs +10h in Apr 2262;
+            //    America/Los_Angeles is -8h in Jan vs -7h in Apr 2262.
+            execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, '2262-04-11T13:17:16.000000Z', '2262-04-11T13:17:16.000000Z'),
+                        (2, '2262-04-11T16:17:16.000000Z', '2262-04-11T16:17:16.000000Z')""");
+            assertQuery("SELECT price, ts FROM t WHERE to_timezone(ts::TIMESTAMP_NS, 'Australia/Sydney') >= '2026-12-02T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t2262-04-11T13:17:16.000000Z
+                            """);
+            assertQuery("SELECT price, ts FROM t WHERE to_utc(ts::TIMESTAMP_NS, 'America/Los_Angeles') >= '2026-01-15T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t2262-04-11T13:17:16.000000Z
+                            2.0\t2262-04-11T16:17:16.000000Z
+                            """);
+
+            // Nested ts::TIMESTAMP_NS with a non-wrapping zone (America/New_York, maxTailOffset = -4h)
+            // takes the isNested && !hasUpperWrapRisk arm in tryZoneOffsetExact, while CastTimestampToTimestamp
+            // still retains the filter for hi == Long.MAX_VALUE so out-of-range micros still throw.
+            assertQuery("SELECT price, ts FROM t WHERE to_timezone(ts::TIMESTAMP_NS, 'America/New_York') >= '2026-12-02T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t2262-04-11T13:17:16.000000Z
+                            2.0\t2262-04-11T16:17:16.000000Z
+                            """);
+
+            // Adding a row beyond year 2262 must still surface the cast overflow error instead of
+            // truncating hi and silently pruning the row away.
+            execute("INSERT INTO t VALUES (3, '3000-01-01T00:00:00.000000Z', '3000-01-01T00:00:00.000000Z');");
+            assertExceptionNoLeakCheck(
+                    "SELECT price, ts FROM t WHERE to_timezone(ts::TIMESTAMP_NS, 'Australia/Sydney') >= '2026-12-02T00:00:00.000000000Z'",
+                    0,
+                    "inconvertible value:"
+            );
+            execute("DROP TABLE t;");
+
+            // 2. Open-upper >= on timestamp_floor over dateadd('d', 103819094, ts) wraps
+            //    '9999-12-31T23:59:59Z' negative; floorPreimageShifted must not leave hi open as
+            //    EXACT and falsely return the wrapped row.
+            execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t VALUES (1, '9999-12-31T23:59:59.000000Z', '9999-12-31T23:59:59.000000Z');");
+            final String empty = "price\tts\n";
+            for (String predicate : new String[]{
+                    "timestamp_floor('1h', dateadd('d', 103819094, ts), null, '00:00', 'Australia/Sydney') >= '2026-12-02T00:00:00.000000Z'",
+                    "timestamp_floor('1h', dateadd('d', 103819094, ts), null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000Z'"
+            }) {
+                assertQuery("SELECT price, ts FROM t WHERE " + predicate)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(empty);
+            }
+        });
+    }
+
+    @Test
+    public void testTimezoneNestedNegativeUnderflowKeepsFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z'),
+                        (2, '1970-01-01T00:30:00.000000Z', '1970-01-01T00:30:00.000000Z'),
+                        (3, '1970-01-01T00:56:00.000000Z', '1970-01-01T00:56:00.000000Z')""");
+            // dateadd('d', -106751991, '1970-01-01T00:00:00Z') = Long.MIN_VALUE + 4h0m54.775808s.
+            // An outer negative shift > 4h0m54.775808s underflows Long.MIN_VALUE and wraps near
+            // Long.MAX_VALUE, satisfying >= '1969-12-31T00:00:00Z'.
+            final String[] underflowPredicates = {
+                    "to_timezone(dateadd('d', -106751991, {col}), 'America/Los_Angeles') >= '1969-12-31T00:00:00.000000Z'",
+                    "to_timezone(dateadd('d', -106751991, {col}), '-08:00') >= '1969-12-31T00:00:00.000000Z'",
+                    "to_utc(dateadd('d', -106751991, {col}), 'Australia/Sydney') >= '1969-12-31T00:00:00.000000Z'",
+                    "timestamp_floor('1h', dateadd('d', -106751991, {col}), null, '00:00', 'America/Los_Angeles') >= '1969-12-31T00:00:00.000000Z'",
+                    "timestamp_floor('1h', dateadd('d', -106751991, {col}), null, '00:00', '-08:00') >= '1969-12-31T00:00:00.000000Z'",
+                    "dateadd('h', -8, dateadd('d', -106751991, {col})) >= '1969-12-31T00:00:00.000000Z'",
+                    "dateadd('s', -1, dateadd('d', -106751991, {col}), 'Pacific/Kiritimati') >= '1969-12-31T00:00:00.000000Z'",
+                    "dateadd('s', 0, dateadd('d', -106751991, {col}), 'Pacific/Kiritimati') >= '1969-12-31T00:00:00.000000Z'",
+                    "dateadd('d', -106751991, {col}) - 28_800_000_000 >= '1969-12-31T00:00:00.000000Z'",
+                    "dateadd('d', -106751991, {col}) + (-28_800_000_000) >= '1969-12-31T00:00:00.000000Z'"
+            };
+            for (String predicate : underflowPredicates) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t WHERE " + predicate.replace("{col}", "ts2"),
+                        "SELECT price, ts FROM t WHERE " + predicate.replace("{col}", "ts")
+                );
+                assertQuery("SELECT count() FROM t WHERE " + predicate.replace("{col}", "ts"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("filter:")
+                        .returns("count\n3\n");
+            }
+            // Calendar negative add on a nested chain also declines open-upper inversion and keeps
+            // the filter rather than extrapolating past Long.MIN_VALUE.
+            assertSqlCursors(
+                    "SELECT price, ts FROM t WHERE dateadd('M', -1, dateadd('d', -106751991, ts2)) >= '1969-12-31T00:00:00.000000Z'",
+                    "SELECT price, ts FROM t WHERE dateadd('M', -1, dateadd('d', -106751991, ts)) >= '1969-12-31T00:00:00.000000Z'"
+            );
+            assertQuery("SELECT count() FROM t WHERE dateadd('M', -1, dateadd('d', -106751991, ts)) >= '1969-12-31T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n0\n");
+            // Nested and_offset pushdown (two stacked subqueries) must match the row-filter
+            // spelling for both >= (declining negative underflow) and <= (keeping lo finite when
+            // lo > minTimestamp so rows that wrapped near Long.MAX_VALUE are excluded).
+            assertQuery("""
+                    SELECT price FROM (
+                        SELECT price, dateadd('h', -8, t1) t2 FROM (
+                            SELECT price, dateadd('d', -106751991, ts) t1 FROM t
+                        )
+                    ) WHERE t2 >= '1969-12-31T00:00:00.000000Z'""")
+                    .noLeakCheck()
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price
+                            1.0
+                            2.0
+                            3.0
+                            """);
+            assertQuery("""
+                    SELECT price FROM (
+                        SELECT price, dateadd('h', -8, t1) t2 FROM (
+                            SELECT price, dateadd('d', -106751991, ts) t1 FROM t
+                        )
+                    ) WHERE t2 <= '1969-12-31T00:00:00.000000Z'""")
+                    .noLeakCheck()
+                    .withPlanContaining("1970-01-01T03:59:05.224193Z")
+                    .returns("price\n");
+            // Re-entrant WhereClauseParser.extract() via a scalar subquery saves and restores
+            // andOffsetInputFloor while the inner table scan evaluates nested and_offset underflow.
+            assertQuery("""
+                    SELECT price, ts FROM t
+                    WHERE ts <= (
+                        SELECT t2 FROM (
+                            SELECT price, dateadd('h', -8, t1) t2 FROM (
+                                SELECT price, dateadd('d', -106751991, ts) t1 FROM t
+                            )
+                        ) WHERE t2 >= '1969-12-31T00:00:00.000000Z' AND price = 1
+                    )""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000Z
+                            2.0\t1970-01-01T00:30:00.000000Z
+                            3.0\t1970-01-01T00:56:00.000000Z
+                            """);
+
+            // Exact LONG_NULL hit on row 1: (Long.MIN_VALUE + 14_454_775_808) - 14_454_775_808 == LONG_NULL,
+            // which is SQL NULL and must NOT satisfy <= '2026-12-02'.
+            assertQuery("SELECT price, ts FROM t WHERE dateadd('d', -106751991, ts) - 14_454_775_808 <= '2026-12-02T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            price\tts
+                            2.0\t1970-01-01T00:30:00.000000Z
+                            3.0\t1970-01-01T00:56:00.000000Z
+                            """);
+            // Nested negative shift on fixed-offset floor open-lower: all 3 rows underflow to
+            // positive values near Long.MAX_VALUE and must NOT satisfy <= '1969-12-31'.
+            assertQuery("SELECT price, ts FROM t WHERE timestamp_floor('1h', dateadd('d', -106751991, ts), null, '00:00', '-08:00') <= '1969-12-31T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("price\tts\n");
+
+            // Nested LMT trap: America/New_York has tail offset <= 0 (-4h), but near Long.MIN_VALUE
+            // its LMT offset is -4h56m02s (not -5h EST or -4h EDT). Only row 3 ('00:56:00Z') stays
+            // non-underflowed (Long.MIN_VALUE + 52s <= bound); rows 1 and 2 underflow past Long.MIN_VALUE.
+            for (String bound : new String[]{"'2026-01-15T00:00:00.000000Z'", "'2026-07-15T00:00:00.000000Z'"}) {
+                assertQuery("SELECT price, ts FROM t WHERE to_timezone(dateadd('d', -106751991, ts), 'America/New_York') <= " + bound)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns("""
+                                price\tts
+                                3.0\t1970-01-01T00:56:00.000000Z
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testToTimezoneFallBackOverlapSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");

@@ -1203,6 +1203,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * @param offset       the offset value to apply, i.e. the NEGATED {@code dateadd} stride
      * @param isInjective  false for the calendar units ('M', 'y'), whose day-of-month clamp folds
      *                     several source timestamps onto one shifted value
+     * @param minTimestamp the floor on the forward shift's input, the counterpart of
+     *                     {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunction#shiftInputFloor
+     *                     shiftInputFloor}: {@code 0} when this shift sits directly on the column,
+     *                     or the shifted lower bound accumulated by outer {@code and_offset} layers
      * @param maxTimestamp the ceiling on the forward shift's input, the counterpart of
      *                     {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunction#shiftInputCeiling
      *                     shiftInputCeiling}: the driver's designated-timestamp ceiling when this
@@ -1216,6 +1220,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             TimestampDriver.TimestampAddMethod addMethod,
             int offset,
             boolean isInjective,
+            long minTimestamp,
             long maxTimestamp
     ) throws SqlException {
         if (other == null || isEmptySet() || addMethod == null || !other.intervalApplied) {
@@ -1311,7 +1316,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                     // the bound. Leaving the sentinel open there returned every row for
                     // "t > bound"; leaving the lower one open returned none for "t < bound".
                     shiftedInterval.of(srcLo, srcHi);
-                    if (MonotonicTimestampFunction.invertConstantShift(shiftedInterval, shift, maxTimestamp) == MonotonicTimestampFunction.NONE) {
+                    if (MonotonicTimestampFunction.invertConstantShift(shiftedInterval, shift, minTimestamp, maxTimestamp) == MonotonicTimestampFunction.NONE) {
                         // Decline the whole pushdown: the caller frees the temp model and rebuilds the
                         // dateadd as a residual row filter, which re-checks each row with the same
                         // wrapping arithmetic the projection uses. Nothing has been merged into this
@@ -1325,19 +1330,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                     hi = shiftedInterval.getHi();
                     // The inverse maps each OPEN sentinel onto the exact domain endpoint it shifts
                     // to. Restore the marker whenever the finite bound it produced excludes no
-                    // STORABLE timestamp - a designated timestamp lives in [0, maxTimestamp] - so
+                    // STORABLE timestamp - a designated timestamp lives in [minTimestamp, maxTimestamp] - so
                     // the scan keeps its open end, the plan keeps reading MIN/MAX, and the "spans
                     // the whole range" shortcut below stays reachable.
-                    //
-                    // The lower end always qualifies: a negative shift lands it on
-                    // Long.MIN_VALUE + |shift|, which is still negative, and a non-negative shift
-                    // leaves the sentinel alone. The upper end qualifies only when the shift cannot
-                    // carry a storable timestamp past Long.MAX_VALUE - shift, i.e. when that bound
-                    // already sits at or above the ceiling. On TIMESTAMP_NS the ceiling IS
-                    // Long.MAX_VALUE, so it never does - and there the finite bound is load-bearing,
-                    // because the timestamps above it wrap to the bottom of the range instead of
-                    // staying above the source bound.
-                    if (srcLo == Numbers.LONG_NULL) {
+                    if (srcLo == Numbers.LONG_NULL && lo <= minTimestamp) {
                         lo = Numbers.LONG_NULL;
                     }
                     if (srcHi == Long.MAX_VALUE && hi >= maxTimestamp) {
@@ -1346,7 +1342,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                 } else {
                     // A calendar shift is not a constant, so it cannot be measured against the
                     // ceiling; the shared guard tests the shape of the bounds instead.
-                    if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, srcLo, srcHi)) {
+                    if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, srcLo, srcHi, minTimestamp)) {
                         return false;
                     }
                     isOffsetOutOfRange = false;

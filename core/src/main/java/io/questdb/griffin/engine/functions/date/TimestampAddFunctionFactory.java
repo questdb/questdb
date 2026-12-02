@@ -137,6 +137,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public long minOutputTimestamp() {
+            if (!CommonUtils.isFixedDurationUnit(period)) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), periodAddFunction.add(0, stride), shiftInputCeiling(getType()));
+        }
+
+        @Override
         public boolean preservesTimestampOrder() {
             if (timestampFunc.getType() != getType()
                     || (stride != 0 && period != 'u' && period != 'H' && !CommonUtils.isFixedDurationUnit(period))) {
@@ -156,7 +164,7 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
             if (period == 'M' || period == 'y') {
                 // Calendar add clamps day-of-month, so it is non-monotonic by up to
                 // one unit; widen the naive inverse and keep the residual filter.
-                if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, lo, hi)) {
+                if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, lo, hi, shiftInputFloor())) {
                     return NONE;
                 }
                 if (lo != Numbers.LONG_NULL) {
@@ -180,7 +188,7 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
             }
             if (CommonUtils.isFixedDurationUnit(period)) {
                 // a fixed unit adds the same constant to every timestamp
-                return MonotonicTimestampFunction.invertConstantShift(io, periodAddFunction.add(0, stride), shiftInputCeiling(getType()));
+                return MonotonicTimestampFunction.invertConstantShift(io, periodAddFunction.add(0, stride), shiftInputFloor(), shiftInputCeiling(getType()));
             }
             return NONE;
         }

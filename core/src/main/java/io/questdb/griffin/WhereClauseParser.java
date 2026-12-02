@@ -170,6 +170,7 @@ public final class WhereClauseParser implements Mutable {
     // node's output, which can exceed the driver's designated-timestamp ceiling by the accumulated
     // shifts; the wrap guard must fall back to Long.MAX_VALUE there. Mirrors
     // MonotonicTimestampFunction.shiftInputCeiling, which asks the same question of a function chain.
+    private long andOffsetInputFloor;
     private boolean isInsideAndOffset;
     private boolean noIndex;
     private CharSequence preferredKeyColumn;
@@ -248,6 +249,7 @@ public final class WhereClauseParser implements Mutable {
         timestamp = null;
         preferredKeyColumn = null;
         expressionNodePool = null;
+        andOffsetInputFloor = 0L;
         isInsideAndOffset = false;
         resolvedBoundFunc = null;
         allKeyValuesAreKnown = true;
@@ -816,8 +818,16 @@ public final class WhereClauseParser implements Mutable {
 
         // Process the inner predicate recursively
         final boolean isNestedAndOffset = isInsideAndOffset;
+        final long prevAndOffsetFloor = andOffsetInputFloor;
+        final long shiftInputCeiling = isNestedAndOffset
+                ? Long.MAX_VALUE
+                : timestampDriver.getMaxDesignatedTimestamp();
+        final long nextAndOffsetFloor = isInjective
+                ? MonotonicTimestampFunction.shiftedFloor(prevAndOffsetFloor, addMethod.add(0, -offsetValue), shiftInputCeiling)
+                : Long.MIN_VALUE + 1;
         boolean isExtracted;
         isInsideAndOffset = true;
+        andOffsetInputFloor = nextAndOffsetFloor;
         try {
             isExtracted = removeAndIntrinsics(
                     timestampDriver,
@@ -833,6 +843,7 @@ public final class WhereClauseParser implements Mutable {
             );
         } finally {
             isInsideAndOffset = isNestedAndOffset;
+            andOffsetInputFloor = prevAndOffsetFloor;
         }
 
         if (tempModel.intrinsicValue == IntrinsicModel.FALSE) {
@@ -861,10 +872,7 @@ public final class WhereClauseParser implements Mutable {
             // Only the outermost wrapper shifts the designated timestamp itself, so only it may use
             // the driver's storage ceiling to decide whether the forward dateadd can wrap a real row
             // into the requested range.
-            final long shiftInputCeiling = isNestedAndOffset
-                    ? Long.MAX_VALUE
-                    : timestampDriver.getMaxDesignatedTimestamp();
-            if (model.mergeIntervalModelWithAddMethod(tempModel, addMethod, offsetValue, isInjective, shiftInputCeiling)) {
+            if (model.mergeIntervalModelWithAddMethod(tempModel, addMethod, offsetValue, isInjective, prevAndOffsetFloor, shiftInputCeiling)) {
                 if (isExtracted && isInjective) {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
@@ -2784,6 +2792,7 @@ public final class WhereClauseParser implements Mutable {
         preferredKeyColumn = state.preferredKeyColumn;
         noIndex = state.noIndex;
         isConstFunction = state.isConstFunction;
+        andOffsetInputFloor = state.andOffsetInputFloor;
         isInsideAndOffset = state.isInsideAndOffset;
         resolvedBoundConst = state.resolvedBoundConst;
         resolvedBoundFunc = state.resolvedBoundFunc;
@@ -2837,6 +2846,7 @@ public final class WhereClauseParser implements Mutable {
         state.preferredKeyColumn = preferredKeyColumn;
         state.noIndex = noIndex;
         state.isConstFunction = isConstFunction;
+        state.andOffsetInputFloor = andOffsetInputFloor;
         state.isInsideAndOffset = isInsideAndOffset;
         state.resolvedBoundConst = resolvedBoundConst;
         state.resolvedBoundFunc = resolvedBoundFunc;
@@ -4486,6 +4496,7 @@ public final class WhereClauseParser implements Mutable {
         private final ObjList<Function> tmpFunctions = new ObjList<>();
         private boolean allKeyExcludedValuesAreKnown;
         private boolean allKeyValuesAreKnown;
+        private long andOffsetInputFloor;
         private boolean isConstFunction;
         private boolean isInsideAndOffset;
         private boolean noIndex;

@@ -56,6 +56,12 @@ public interface TimeZoneRules {
     }
 
     /**
+     * Returns the largest UTC offset (in the resolution of these rules) that {@link #getOffset}
+     * or {@link #getLocalOffset} can return for timestamps near {@link Long#MAX_VALUE}.
+     */
+    long getMaxTailOffset();
+
+    /**
      * Returns a span of local time no longer than the shortest one from the end of the local times
      * that a clock change of the zone repeats to the start of those that a later one repeats, or
      * {@code Long.MAX_VALUE} when the zone repeats local times at one clock change at most. A local
@@ -64,6 +70,12 @@ public interface TimeZoneRules {
      * {@link #isRepeatedTimeOfDay(long)}.
      */
     long getMinRepeatGap();
+
+    /**
+     * Returns the smallest UTC offset (in the resolution of these rules) that {@link #getOffset}
+     * or {@link #getLocalOffset} can return for timestamps near {@link Long#MAX_VALUE}.
+     */
+    long getMinTailOffset();
 
     /**
      * Computes UTC epoch time for the next Daylight Saving Transition.
