@@ -5398,6 +5398,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     @Override
     public void rollback() {
+        // a failed commit leaves the files it grew without a _txn change, also when the writer is distressed
+        if (distressed || o3InError || inTransaction()) {
+            engine.getTableDiskSizeCache().evict(tableToken);
+        }
         checkDistressed();
         maxTimestampSinceLastCommit = Long.MIN_VALUE;
         pendingRowTimestamp = Long.MIN_VALUE;

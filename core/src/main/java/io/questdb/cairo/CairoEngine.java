@@ -331,6 +331,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final TxnScoreboardPool scoreboardPool;
     private final SequencerMetadataPool sequencerMetadataPool;
     private final SymbolMapCachePool symbolMapCachePool;
+    private final TableDiskSizeCache tableDiskSizeCache = new TableDiskSizeCache(this);
     private final TableFlagResolver tableFlagResolver;
     private final IDGenerator tableIdGenerator;
     private final TableMetadataPool tableMetadataPool;
@@ -1366,6 +1367,7 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         viewGraph.clear();
         dependentViewGraph.clear();
+        tableDiskSizeCache.clear();
         matViewStateStore.clear();
         matViewTimerQueue.clear();
         liveViewRegistry.clear();
@@ -2672,6 +2674,10 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public SymbolMapCachePool getSymbolMapCachePool() {
         return symbolMapCachePool;
+    }
+
+    public TableDiskSizeCache getTableDiskSizeCache() {
+        return tableDiskSizeCache;
     }
 
     public TableFlagResolver getTableFlagResolver() {
