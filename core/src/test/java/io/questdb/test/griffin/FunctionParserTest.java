@@ -106,6 +106,7 @@ import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
 import io.questdb.griffin.engine.functions.math.AddLongFunctionFactory;
 import io.questdb.griffin.engine.functions.math.NegShortFunctionFactory;
 import io.questdb.griffin.engine.functions.math.SubIntFunctionFactory;
+import io.questdb.griffin.engine.functions.rnd.RndIntervalFunctionFactory;
 import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
 import io.questdb.griffin.engine.functions.str.LengthSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.str.ToCharBinFunctionFactory;
@@ -2148,6 +2149,88 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         } catch (SqlException e) {
             assertEquals(2, e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), "argument type mismatch for function `x` at #1 expected: INT constant, actual: INT");
+        }
+    }
+
+    @Test
+    public void testRandomFunctionDefaultsToNonDeterministicAndUnstable() throws Exception {
+        functions.add(new RndIntervalFunctionFactory());
+        functions.add(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return "random_only()";
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext sqlExecutionContext
+            ) {
+                return new IntFunction() {
+                    @Override
+                    public int getInt(Record rec) {
+                        return 0;
+                    }
+
+                    @Override
+                    public boolean isRandom() {
+                        return true;
+                    }
+                };
+            }
+        });
+
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        final FunctionParser parser = createFunctionParser();
+        try (Function rndInterval = parseFunction("rnd_interval()", metadata, parser)) {
+            assertTrue(rndInterval.isRandom());
+            assertTrue(rndInterval.isNonDeterministic());
+            assertFalse(rndInterval.isStableWithinExecution());
+        }
+        try (Function randomOnly = parseFunction("random_only()", metadata, parser)) {
+            assertTrue(randomOnly.isRandom());
+            assertTrue(randomOnly.isNonDeterministic());
+            assertFalse(randomOnly.isStableWithinExecution());
+        }
+        try (Function explicitDetRandom = new IntFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return 0;
+            }
+
+            @Override
+            public boolean isNonDeterministic() {
+                return false;
+            }
+
+            @Override
+            public boolean isRandom() {
+                return true;
+            }
+        }) {
+            assertFalse(explicitDetRandom.isStableWithinExecution());
+        }
+
+        final boolean isAllowed = sqlExecutionContext.allowNonDeterministicFunctions();
+        sqlExecutionContext.setAllowNonDeterministicFunction(false);
+        try {
+            assertParseFails(
+                    "rnd_interval()",
+                    sqlExecutionContext,
+                    0,
+                    "non-deterministic function cannot be used in materialized view: rnd_interval"
+            );
+            assertParseFails(
+                    "random_only()",
+                    sqlExecutionContext,
+                    0,
+                    "non-deterministic function cannot be used in materialized view: random_only"
+            );
+        } finally {
+            sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
         }
     }
 

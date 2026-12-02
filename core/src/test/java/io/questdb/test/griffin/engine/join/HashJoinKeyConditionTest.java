@@ -372,7 +372,7 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k + rnd_int(0, 1, 0)")
                     .noLeakCheck()
                     .assertsPlanContaining("Filter filter: m.k+rnd_int(0,1,0)<s.v");
-            // rnd_interval() reports a random value without being non-deterministic
+            // rnd_interval() is random and non-deterministic, so it must stay after the join
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.ts + m.k < interval_start(rnd_interval())")
                     .noLeakCheck()
                     .assertsPlanContaining("Filter filter: s.ts+m.k<interval_start(rnd_interval())");
@@ -421,7 +421,7 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
     // Each conjunct that moves into the join compiles once: the join keeps the function that decided that it moves,
     // and ANDs them as FunctionParser does, one function for up to four conjuncts, so here the AND of the first four
     // and the fifth. The first conjunct that stays because it is random compiles twice, once to find that out and once
-    // after the join: rnd_int() is not stable, rnd_interval() is stable but random. The conjuncts after it stay without
+    // after the join: both rnd_int() and rnd_interval() are random and unstable. The conjuncts after it stay without
     // that check, as a conjunct that stays may guard them, and compile once, after the join, as does one that reads a
     // master column that is no key, or no column, and the whole filter when no conjunct moves.
     // test_close_counter('<n>')::INT is n, and the random terms are 0. Each conjunct that moves drops one s row that

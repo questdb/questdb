@@ -362,12 +362,13 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
-     * Returns true if this function is non-deterministic.
+     * Returns true if this function is non-deterministic. Random functions are
+     * non-deterministic by default.
      *
      * @return true if non-deterministic
      */
     default boolean isNonDeterministic() {
-        return false;
+        return isRandom();
     }
 
     default boolean isNullConstant() {
@@ -414,15 +415,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * runs. Genuinely traversal-unstable functions ({@code rnd_*}, {@code systimestamp()},
      * {@code sysdate()}) re-sample on every call and must report false.
      * <p>
-     * The default derives from {@link #isNonDeterministic()}: deterministic implies stable,
-     * and non-deterministic functions are assumed unstable unless they override this method
-     * with a proof of within-execution stability. Consumers must treat {@code false} as
-     * "stability not proven", never as a licence to re-evaluate.
+     * The default derives from {@link #isNonDeterministic()} and {@link #isRandom()}:
+     * deterministic, non-random functions imply stability, while non-deterministic or random
+     * functions are assumed unstable unless they override this method with a proof of
+     * within-execution stability. Consumers must treat {@code false} as "stability not proven",
+     * never as a licence to re-evaluate.
      *
      * @return true if the value cannot change within a single query execution
      */
     default boolean isStableWithinExecution() {
-        return !isNonDeterministic();
+        return !isNonDeterministic() && !isRandom();
     }
 
     /**

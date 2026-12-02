@@ -639,6 +639,23 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining("tail-window: true")
                     .returns("id\tr\n7\t1\n8\t1\n");
 
+            // rnd_interval() is random and non-deterministic and must be excluded by every tail-window stability gate.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND interval_start(rnd_interval()) >= 0::TIMESTAMP LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k < w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t13\n8\t13\n");
+            assertQuery("SELECT t.id, u.v FROM t, UNNEST(CASE WHEN interval_start(rnd_interval()) >= 0::TIMESTAMP THEN ARRAY[t.id::DOUBLE] ELSE ARRAY[]::DOUBLE[] END) u(v) LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tv\n9\t9.0\n10\t10.0\n");
+            assertQuery("SELECT sub.id, w.k FROM (SELECT id, k, interval_start(rnd_interval()) r FROM t) sub JOIN w ON sub.k = w.k WHERE sub.r >= 0::TIMESTAMP LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+
             // AdaptiveSymbolPattern and multi-key CoveringIndex are excluded, while single-key CoveringIndex works.
             execute("CREATE TABLE tc (id INT, k INT, x INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tc SELECT id, k, x, sym, ts FROM t");

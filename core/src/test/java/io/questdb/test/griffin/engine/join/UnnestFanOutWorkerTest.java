@@ -1204,6 +1204,53 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnstableRndIntervalSkipsFanOut() throws Exception {
+        // rnd_interval() is random and unstable within execution, so UNNEST expressions calling it must not
+        // attach per-worker AsyncFilterFanOut copies that would race on executionContext.getRandom().
+        withPool(context -> {
+            createJsonTable();
+            execute("""
+                    CREATE TABLE ta AS (
+                        SELECT x::INT id, (x % 7 + 1)::INT x,
+                            ARRAY[x::DOUBLE, x + 0.5] arr,
+                            timestamp_sequence('1995-01-01T00:00:00.000000Z', 1_728_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] queries = {
+                    "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN t.ts < interval_start(rnd_interval()) THEN t.j ELSE '[]'::VARCHAR END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.id, u.v FROM ta t, UNNEST(CASE WHEN t.ts < interval_start(rnd_interval()) THEN t.arr ELSE ARRAY[]::DOUBLE[] END) u(v) WHERE t.x > 0 LIMIT -4"
+            };
+            try {
+                for (String sql : queries) {
+                    try (RecordCursorFactory factory = select(sql, context)) {
+                        Assert.assertNull(sql, findScanAtom(factory).getFanOut());
+                        planSink.of(factory, context);
+                        Assert.assertFalse(planSink.getSink().toString(), planSink.getSink().toString().contains("fan-out limit:"));
+
+                        String expected = null;
+                        for (int rep = 0; rep < 10; rep++) {
+                            context.setRandom(new Rnd(123456789L, 987654321L));
+                            sink.clear();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                println(factory, cursor);
+                            }
+                            final String actual = sink.toString();
+                            if (expected == null) {
+                                expected = actual;
+                            } else {
+                                Assert.assertEquals("non-deterministic output across fixed-seed repeats: " + sql, expected, actual);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                context.setRandom(null);
+            }
+        });
+    }
+
     private void assertBoundRows(RecordCursorFactory factory, SqlExecutionContextImpl context, long limit, String expected) throws Exception {
         bindVariableService.setLong(0, limit);
         try (RecordCursor cursor = factory.getCursor(context)) {

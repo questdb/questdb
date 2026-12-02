@@ -33,6 +33,7 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
@@ -51,6 +52,7 @@ import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
@@ -1055,6 +1057,53 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelReadParquetEnabled(savedParallelPq);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
                 inputRoot = savedInputRoot;
+            }
+        });
+    }
+
+    @Test
+    public void testUnstableRndIntervalNotPushedIntoConditionalFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, k INT, ts TIMESTAMP)");
+            execute("CREATE TABLE b (id INT, k INT)");
+            for (int i = 1; i <= 20; i++) {
+                execute("INSERT INTO a VALUES (" + i + ", " + i + ", '2025-01-01T00:00:00.000000Z')");
+                execute("INSERT INTO b VALUES (" + (100 + i) + ", " + i + ")");
+            }
+
+            final String[] queries = {
+                    "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k"
+                            + " WHERE coalesce(a.ts, '2001-01-01'::TIMESTAMP) < interval_start(rnd_interval())",
+                    "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k"
+                            + " WHERE coalesce(a.ts, '2001-01-01'::TIMESTAMP) < interval_start(rnd_interval())"
+            };
+            try {
+                for (String sql : queries) {
+                    final String plan = explainPlan(sql);
+                    Assert.assertFalse("rnd_interval() must not push into Conditional Filter:\n" + plan,
+                            plan.contains("Conditional Filter"));
+                    try (RecordCursorFactory factory = select(sql)) {
+                        Assert.assertNull(findConditionalFactory(factory));
+                        for (int seed = 1; seed <= 20; seed++) {
+                            final long s0 = seed <= 10 ? seed : seed * 0x9e3779b97f4a7c15L;
+                            final long s1 = seed <= 10 ? seed : seed * 0xbf58476d1ce4e5b9L;
+                            sqlExecutionContext.setRandom(new Rnd(s0, s1));
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final Record rec = cursor.getRecord();
+                                while (cursor.hasNext()) {
+                                    // Every b.k matches an a.k, so a NULL-extended (NULL, b.id) row is impossible.
+                                    Assert.assertNotEquals(
+                                            "fabricated phantom NULL-extended row for seed=" + seed + ": " + sql,
+                                            Numbers.INT_NULL,
+                                            rec.getInt(0)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setRandom(null);
             }
         });
     }

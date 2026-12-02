@@ -18210,9 +18210,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     // Compiles the condition, and returns it when it has the same value however often it runs for one row: it reads
-    // no random value, nor one that changes during the execution, such as systimestamp(). rnd_interval() reports
-    // isRandom() only, so stability alone does not rule out a random value. Frees the condition and returns null
-    // otherwise.
+    // no random value, nor one that changes during the execution, such as systimestamp(). Checks both stability and
+    // !isRandom() defensively so a custom function overriding isStableWithinExecution() cannot bypass the random
+    // guard. Frees the condition and returns null otherwise.
     private @Nullable Function compileStableJoinCondition(
             ExpressionNode condition,
             RecordMetadata joinMetadata,
